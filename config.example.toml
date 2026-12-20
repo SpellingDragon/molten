@@ -1,0 +1,152 @@
+# molten configuration template (TOML)
+# Default discovery order:
+#   1. --config <path>
+#   2. MOLTEN_CONFIG (compat alias: BRIDGE_CONFIG)
+#   3. <state-dir>/config.toml
+#   4. <state-dir>/config.json
+# Where <state-dir> defaults to ~/.config/molten (override with MOLTEN_DIR or BRIDGE_DIR).
+#
+# Both snake_case and camelCase keys are accepted via serde aliases.
+# Copy to ~/.config/molten/config.toml and run `molten set-key --generate-gateway-key`
+# (which generates a `molten_<hex>` gateway key) before non-loopback exposure.
+
+host = "127.0.0.1"
+port = 8318
+key = "CHANGE_ME"
+
+# Outbound request pacing and concurrency queue limits (milliseconds)
+min_interval_ms = 500
+jitter_ms = 250
+queue_timeout_ms = 30000
+abort_wait_ms = 10000
+
+# Inbound HTTP payload limit and gemini-api clipping budgets (bytes / item counts)
+max_inbound_bytes = 268435456
+max_body_bytes = 4194304
+max_contents = 200
+max_latest_images = 4
+max_image_bytes = 8388608
+max_turn_media_bytes = 12582912
+
+# Primary upstream ReasoningDriver:
+#   - "acp" (alias "agy")
+#   - "dsh" (aliases "deepseek-harness", "deepseek")
+#   - "claude-code" (alias "claude")
+#   - "gemini-api" (aliases "apikey", "gemini")
+upstream = "acp"
+
+# Optional top-level capability overrides (overridden by per-driver [*.capabilities])
+# [capabilities]
+# image_direct = false
+# safe_shutdown = true
+
+[acp]
+bin = "agy"
+# subcommand defaults to "acp" for the "agy" profile and none for "generic".
+# subcommand = "acp"
+# profile defaults to "agy" when upstream is "agy" or bin contains "agy", otherwise "generic".
+# profile = "agy"
+args = ["--dangerously-skip-permissions"]
+# cwd = "/path/to/repo"
+effort = "high"
+# Optional downgrade for non-compaction ephemeral side-channel requests (e.g. "low")
+# ephemeral_effort = "low"
+# ephemeral_model = "gemini-2.5-flash"
+
+# Native tool lockdown via PreToolUse hook (molten hook-gate -> POST /internal/hook)
+mcp_only = true
+max_live_mcp_sessions = 16
+# mcp_ready_wait_ms defaults to 3000 when mcp_only = true, otherwise 0
+# mcp_ready_wait_ms = 3000
+mcp_ready_retries = 1
+mcp_notify_timeout_ms = 5000
+# mcp_tool_window_ms = 50
+interrupt_cancel_ms = 1500
+compaction_max_block_reads = 8
+
+# Artifact retention and periodic background sweep bounds
+sweep_every_minutes = 60
+archive_after_days = 30
+spill_retention_hours = 24
+spill_max_files = 500
+spill_max_bytes = 67108864
+context_orphan_hours = 1
+context_max_dirs = 200
+context_max_bytes = 67108864
+tmp_retention_minutes = 60
+task_retention_days = 7
+task_max_entries = 500
+mcp_log_max_bytes = 5242880
+mcp_log_keep = 3
+
+# Optional startup capability probing
+probe_on_start = false
+# probe_timeout_ms = 15000
+# probe_image_timeout_ms = 15000
+
+# [acp.capabilities]
+# image_direct = false
+# safe_shutdown = true
+
+# Optional three-stage request trace snapshots (0700/0600).
+# redact defaults to false; set redact = true before sharing traces externally.
+# [acp.trace]
+# enabled = false
+# dir = "/path/to/state-dir/traces"
+# redact = false
+# max_entries = 200
+
+# DeepSeek Harness (`dsh --profile acp`) reasoning backend.
+# Set `enabled = true` while `upstream = "acp"` to host `acp` + `dsh` in a single molten process,
+# or set top-level `upstream = "dsh"` to run `dsh` as the sole reasoning backend.
+[dsh]
+enabled = false
+bin = "dsh"
+# Optional script path when launching via `bin = "node"`
+# entry_script = "/path/to/@deepseek-ai/dsh/lib/bin.js"
+dsh_profile = "acp"
+args = []
+# home = "/path/to/dsh-home"
+effort = "high"
+# ephemeral_effort = "low"
+# ephemeral_model = "deepseek-flash"
+provider = "deepseek-official"
+default_model = "deepseek-flash"
+models = [
+  "deepseek-flash",
+  "deepseek-v4-pro",
+]
+# Strip reverse-gateway provider families (`magpie`, `magpie-*`, `magpie_*`); `molten/*` is always stripped.
+exclude_providers = ["magpie"]
+# Generates `<state-dir>/dsh-molten.patch.yml` disabling all 15 built-in `tool-*` plugins + `workspace/hooks.json`.
+mcp_only = true
+# mcp_ready_wait_ms = 3000
+mcp_ready_retries = 1
+probe_on_start = false
+
+# [dsh.env]
+# DEEPSEEK_API_KEY = "CHANGE_ME"
+
+# [dsh.capabilities]
+# image_direct = false
+# safe_shutdown = true
+
+[claude]
+bin = "claude"
+args = []
+# cwd = "/path/to/repo"
+effort = "high"
+ephemeral_model = "claude-haiku-4-5"
+strict_mcp = true
+disable_native_tools = true
+permission_mode = "bypassPermissions"
+models = [
+  "claude-sonnet-4-6",
+  "claude-opus-4-7",
+  "claude-haiku-4-5",
+]
+
+[gemini_api]
+api_base = "https://generativelanguage.googleapis.com/v1beta"
+api_key_env = "GEMINI_API_KEY"
+timeout_ms = 300000

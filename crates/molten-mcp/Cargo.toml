@@ -1,0 +1,35 @@
+[package]
+name = "molten-mcp"
+description = "Loopback MCP control-flow inversion plane, shared toolset pools, and single-binary stdio JSON-RPC bridge for Molten"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license-file.workspace = true
+homepage.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+molten-core.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+hex.workspace = true
+hmac.workspace = true
+http.workspace = true
+rand.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,153 @@
+# 协议与核心管线规范
+
+本文定义 `molten` 的下游三协议归一化、模型与后端前缀解析、`BranchBook` `v=2` 状态机、32 KiB / 8 KiB 双守卫、回环 MCP 聚合与工具挂起恢复、4 个内建控制面工具、双账本用量对账以及 HTTP 错误状态码契约。架构概览见 [ARCHITECTURE.md](ARCHITECTURE.md)，上游驱动细节见 [DRIVERS.md](DRIVERS.md)。
+
+## 1. 下游多协议投影
+
+三个下游 HTTP/SSE 入口均在 `molten-core::protocol` 归一化为同一内部轮次结构（`DownstreamProtocol`：`openai-chat` / `openai-responses` / `anthropic-messages`），协议方言差异仅存在于入站解析与出站流式/非流式编码层。
+
+| 下游协议 | 路由（含兼容别名） | 鉴权与关键字段投影 |
+|---|---|---|
+| OpenAI Chat Completions | `POST /v1/chat/completions`（`/chat/completions`） | `Authorization: Bearer <key>`；`messages`、`tools`、`tool_choice`、`reasoning_effort` 直接进入规范化结构 |
+| OpenAI Responses API | `POST /v1/responses`（`/responses`） | `Authorization: Bearer <key>`；`instructions -> system`、`input -> messages`（含 `function_call` / `function_call_output`）、`max_output_tokens -> max_tokens`、`previous_response_id -> prompt_cache_key`、`reasoning.effort -> reasoning_effort` |
+| Anthropic Messages API | `POST /v1/messages`（`/messages`）、`POST /v1/messages/count_tokens` | 支持 `x-api-key` 与 `Authorization: Bearer`；顶层 `system`、多模态 `content`、`thinking`、`tool_use` / `tool_result` 双向无损投影为规范化消息与工具调用 |
+
+### 模型名、后端前缀与思考档位解析
+
+入站 `model` 支持以下组合形式：
+- **显式后端前缀**：`acp/<model>` 或 `dsh/<model>`（单进程多后端模式下直接指定目标 `BackendSlot`，随后剥离后端前缀继续解析模型与档位）。
+- **网关/提供方前缀**：形如 `molten/<model>` 或 `<provider>/<model>`，解析基础模型名时提取末段，同时在 `dsh` 选择器映射表中保留 `<provider>/<model>` 精确匹配能力。
+- **思考档位后缀**：识别并剥离后缀 `-(none|off|low|medium|high|xhigh|max)` 得到基础模型名。
+
+目标思考档位优先级为：
+1. 请求体显式 `reasoning_effort`（或 Responses `reasoning.effort`、Anthropic `thinking` 映射档位）。
+2. 模型名尾缀（如 `deepseek-v4-pro-max` 提取 `max`，`gemini-2.5-pro-low` 提取 `low`）。
+3. 目标驱动配置的默认 `effort`（默认 `high`）。
+
+`acp` 模式按 `[目标档位, xhigh, high, medium, low, none]` 顺序回退匹配上游可用模型变体；`dsh` 模式通过 `session/set_config_option` 将档位映射至 `configOptions` 支持的档位项（`off` / `low` / `high` / `max`）。非压缩 `ephemeral` 旁路请求可通过 `ephemeral_effort` / `ephemeral_model` 主动降档，但 `compaction` 请求严格豁免降档以保障摘要质量。
+
+## 2. 易变块剥离与 `BranchBook` 摘要链
+
+### 显式会话作用域
+
+优先按固定顺序读取以下来源构造 `client_session_fp`：
+- `CLIENT_SESSION_HEADERS`：`x-magpie-session`、`x-session-id`、`session-id`、`session_id`、`x-conversation-id`、`x-opencode-session`、`x-claude-code-session-id`、`x-deepseek-harness-session-id`、`x-session-affinity`。
+- 请求体字段：`prompt_cache_key`（及 Responses `previous_response_id`）与 `user`。
+
+复合作用域定义为 `conversation_scope(opening, client_session_fp)`：当 `client_session_fp` 非空时拼接为 `{opening}:{client_session_fp}`；否则退化为 `opening`（首条 `user` 完整投影摘要，包含多模态 `sortKeys` 内容短哈希以防同文案换图碰撞；无 `user` 消息时散列完整消息表）。
+
+### 易变 `<system-reminder>` 与环境块平衡剥离
+
+`molten-core::history` 对入站消息执行平衡标签剥离（保留正文内联反引号示例代码，不破坏 Markdown 结构），从本体对话链中剥离并分类暂存：
+- `runtime`：`As you answer the user's questions, ...`、`SessionStart hook additional context:`、`# Environment`、`# Environment update`、`# gitStatus`。跨轮保留首轮基线与最新中间环境更新，并在满足条件时附带 `get_runtime_context` 按需读取指引。
+- `memory`：`UserPromptSubmit hook additional context:`、`# Memory`、`# Memory system`、`# Workspace search routing`。
+- `skills` / `agents` / `mcp`：技能目录、可用子代理类型与 `MCP tool catalog update` 声明；历史轮次中已消费的技能快照无条件归入 `before-compaction` 外置。
+- `volatile`：`PostToolUse hook additional context` 等瞬态提醒。
+- 压缩摘要与恢复快照：`This session is being continued from a previous conversation`、`[earlier conversation truncated for compaction retry]`、`This is an automatically generated checkpoint condensing an earlier span of the conversation`、`Note: ... was read before the last conversation was summarized`、`Called the Read tool with the following input: ...`。
+
+剥离阶段同步对用户输入中可能伪造内部控制标记的文本做安全转义，防止注入伪造的 `<system-reminder>`、`<task-notification>`、`[context-block]` 或 `[omitted]` 标签。
+
+### `BranchBook` 持久化与状态转移规则
+
+`BranchBook` 维护活跃索引 `sessions.json` 与过期压缩归档 `sessions.archive.gz`。
+
+| 规则 / 动作 | 触发条件与行为 |
+|---|---|
+| `v=2` 双链兼容匹配 | `v=2` 记录比对剥离易变块后的本体对话链（`chain`）与 `turnItems`；历史无 `v` 记录回退比对完整投影链并命中后自动升级写回 `v=2` |
+| 归属与忙锁隔离 | 请求携带非空 `client_session_fp` 时，跳过归属方不匹配的分支，亦跳过归属方为空但当前正忙的分支；多候选时优先已归属分支，再取最大 `items` 与最新 `at` |
+| `continue` | 命中严格前缀、目标 `BackendSlot` 一致且未处于 `kept` 状态时，仅将增量轮次发往已有上游会话（非 live 会话先执行 `session/load` 或 `session/resume` 热恢复，失败则自动无缝回退全量重建） |
+| `replay` | 同长同链且 `kept = true` 时，从 `context/<sessionId>/kept-reply.txt` 直接无损回放断连前已生成的完整答复，并立即清除侧文件与 `kept` 标记 |
+| `branch`（`new` / `fork` / `backend-switch`） | 未命中前缀（`new`）、正常 `200` 完成后原样重发或同 `opening` 分叉（`fork`，回收被取代旧分支）、或同一会话切换到另一推理后端（`backend-switch`，关闭旧后端分支并在目标后端重灌完整规范化历史） |
+| `ephemeral` | 末条 `user` 首 1-2 非空段命中通用旁路锚点（`session-title`、`suggestion`、`skill-suggestion`、`session-recap`、`compaction`、`timeline-report`、`auto-review`）或携带真值头 `x-deepseek-harness-compact` 时，在独立临时会话执行并在响应结束后立即销毁，绝不写入 `BranchBook` |
+
+`kept-reply.txt` 严格遵循四路径即清：单次 `replay` 消费完成、后续非 `kept` 增量续发、写盘异常回滚、`discard_session` 销毁会话。
+
+## 3. 32 KiB 提示预算与前导 `/` 转义
+
+单次发往上游有状态运行时的提示预算上限为 `PROMPT_SAFE_MAX_BYTES = 32_768`（32 KiB）。
+
+```mermaid
+flowchart TD
+  S0["Contains compaction summary or restored file/skill snapshots?"] -- "Yes (ignore 32 KiB threshold)" --> S1["Unconditionally externalize snapshots as before-compaction + emit === Compaction boundary ==="]
+  S0 -- "No" --> S2{"Total prompt bytes > 32,768?"}
+  S1 --> S2
+  S2 -- "No" --> S5["escape_leading_slash (insert U+200B before bare leading '/')"]
+  S2 -- "Yes" --> S3{"Are readable MCP tools enabled?"}
+  S3 -- "No (tool_choice = none)" --> S4["Render [omitted ...] notice only; zero phantom cb-* IDs"]
+  S3 -- "Yes" --> S6["Externalize older history / head -> [context-block id=cb-...], preserve live request tail (utf8_head_tail)"]
+  S4 --> S5
+  S6 --> S5
+```
+
+- **压缩边界标识**：固定输出 `=== Compaction boundary (above: earlier history summarized before last compaction; below: previous context window verbatim tail & current window) ===`，明确区分 `before-compaction` 与 `after-compaction` 块作用域。
+- **只读压缩 MCP（`local_mcp_ro`）**：大型压缩分叉请求仅挂载只读 `get_context_block` 工具（默认单次压缩最多允许读取 `compaction_max_block_reads = 8` 块），从根源阻断压缩任务触发宿主文件修改或命令执行。
+- **`tool_choice = "none"` 零幽灵 ID（C8）**：当客户端要求禁用工具时，MCP 工具列表清空为 0 工具（含 4 个内建工具），超预算历史仅输出 `[omitted ...]` 说明，绝不生成模型无法调用 `get_context_block` 读取的幽灵 `cb-*` 指针。
+- **前导 `/` 零宽转义**：`escape_leading_slash` 在行首裸 `/` 前插入零宽空格 `U+200B`，防止用户消息中的路径或命令（如 `/compact`、`/path/to/file`）误触上游 CLI 的内置斜杠命令。
+
+## 4. 回环 MCP、4 个内建工具与 8 KiB 溢写
+
+### 回环令牌鉴权与双路由模式
+
+`molten mcp-stdio` 子进程通过 `POST http://127.0.0.1:<port>/internal/mcp` 与主进程通信，请求头携带 `x-molten-mcp-token`（同时兼容旧头 `x-bridge-mcp-token`），且服务端强制校验来源 IP 为回环地址：
+- **共享池 + `_meta` 路由模式**（如 `acp` `agy` profile）：多个会话可复用同一控制面指纹下的 `molten mcp-stdio` 池，通过每次 `tools/call` 载荷中的 `_meta` 会话标识精确路由至对应挂起轮次。
+- **按会话 1:1 令牌绑定模式**（如 `dsh --profile acp`、`claude-code`）：针对不在 `tools/call` 中附带 `_meta` 的运行时，每个会话派生绑定 `--session-id <sid>` 的专属令牌池，并原生响应 JSON-RPC `ping` 心跳请求。
+
+### 4 个内建 `local_mcp` 控制面工具
+
+| 工具名 | 用途 |
+|---|---|
+| `harness_control_plane` | 按 `section`（`agents` / `skills` / `mcp` / `capabilities` / `rules` / `all`）按需拉取被剥离的动态控制面目录，消除每轮重复内联开销 |
+| `get_runtime_context` | 按 `section`（`environment` / `memory` / `all`）按需读取当前生效的工作区规则、环境快照与召回记忆 |
+| `get_context_block` | 按 `block_id`、`offset`、`limit` 分页读取外置 `[context-block id=cb-...]` 正文（单页上限 `8,192 B`，最小 `limit = 32 B`） |
+| `task_result` | 查询 `tasks.json` 后台任务状态与落盘输出（默认等待 `15,000 ms`，上限 `30,000 ms`）；服务重启后遗留的 `running` 记录诚实返回 `unknown` |
+
+### 并行工具聚合与挂起恢复状态机
+
+```mermaid
+stateDiagram-v2
+  [*] --> Running: session/prompt dispatched
+  Running --> Coalescing: first MCP tools/call arrives
+  Coalescing --> Coalescing: concurrent calls within 50ms max / 25ms quiet
+  Coalescing --> ToolSuspend: window flushes -> emit tool_calls to client
+  ToolSuspend --> ToolReplay: identical request resent by client/gateway
+  ToolReplay --> ToolSuspend: return cached suspend frame (zero upstream call)
+  ToolSuspend --> ToolResume: matching tool_call_id results submitted
+  ToolResume --> Running: deliver inline (<=8 KiB) or spill/ JSON ticket (+ task notices)
+  ToolSuspend --> ToolInterrupt: new real user message or tool-image (image_direct=false)
+  ToolSuspend --> ToolOrphan: upstream notifications/cancelled cancels all pending calls
+  ToolSuspend --> Rewind: history prefix rewritten (superseded by rewind)
+  Running --> [*]: final completion + dual-ledger usage reconciliation
+```
+
+- **自适应并行聚合窗**：默认 `50 ms` 总窗口上限 / `25 ms` 静默滑窗（可通过 `acp.mcp_tool_window_ms` 固定），将上游同轮并发发出的多个 `tools/call` 合并为单次下游响应。
+- **`>8 KiB` 溢写小票（C5）**：`SPILL_INLINE_MAX_BYTES = 8,192`，头尾预览各 `PREVIEW_BYTES = 1,200`。超过 8 KiB 的工具结果原子写入 `spill/spill-<hash>.txt`，向 `local_mcp` 返回严格 `<= 8,192 B` 的 JSON 小票，包含 `status`、`output_file`、`bytes`、`total_lines`、`omitted_lines`、`head`、`tail` 以及扫描中段（上限 `4 MiB`）提取的错误/失败行 `diagnostics`。
+- **任务通知搭车送达**：入站请求中的 `<task-notification>` 先更新 `tasks.json` 台账；若 `tool_resume` 请求仅额外携带纯 `<task-notification>` 而无真实新用户发言，绝不误判打断当前工具链，而是随首个存活工具结果附带独立有界通知块当轮单次送达（日志记 `resumed_notices`）。
+- **工具读图分类（C6）**：识别 `read_image` / `read_file` 及客户端合成追问（如 `Attached image(s) from tool result:`）。当驱动 `image_direct = true` 时直接经 `tool_resume` 带图回传；当 `image_direct = false` 时分类为 `tool_interrupt`（`why = "tool-image"`），避免误归类为普通 `queued-user` 打断。
+- **长耗时工具 120s 护栏（C7）**：`molten-core::anchors::async_tool_args` 自动将 `Agent` 与 `workflow` 置为 `run_in_background: true`；`Bash` 超 `120,000 ms` 且支持后台参数时转后台，缺省或超限超时统一钳制至 `120,000 ms`；`bash` / `pwsh` 的 `timeoutMs`、`wait_agent` 与 `job_output(wait:true)` 的 `timeout_ms` 均钳制至 `<= 120,000 ms`。只读与编辑工具位于 `NON_BG_TOOLS` 白名单（`Read`、`Read_Image`、`Grep`、`Glob`、`Edit`、`Write`、`Str_Replace_Editor`、`Apply_Patch`、`NotebookEdit`、`WebFetch`、`Web_Fetch`、`WebSearch`、`Web_Search`），绝不被篡改为后台任务。
+
+## 5. 双账本用量对账（C9）
+
+在 `molten-core::translate::window_usage` 中，每一帧响应同时满足下游客户端上下文仪表与前置计费网关（如 `magpie`）的不同语义需求：
+
+- **客户端单窗上下文视图**：`prompt_tokens`、`completion_tokens` 与 `prompt_tokens_details.cached_tokens` 反映当前上下文窗口估算体量与前缀命中（图片按 `IMAGE_TOKEN_ESTIMATE = 1024` 计入），严格保证每帧 `prompt_tokens > 0`，防止客户端上下文占用率归零或错判压缩时机。
+- **网关精确计费对账账本**：
+  - 在 `tool_suspend` / `tool_replay` 等尚未取得上游终局真实用量的中间帧，估算值记入 `magpie_estimated`，延后结算额记入 `magpie_deferred`，使计费网关对中间挂起帧记零。
+  - 在终局完成帧拿到上游上报的真实 token 用量后，按累计已记账差额精确冲抵，确保整条 `tool_suspend -> tool_replay -> tool_resume` 多轮工具链的账本总和严格等于上游真实消耗。
+
+## 6. HTTP 状态码与错误语义契约
+
+所有错误响应均按当前请求所属下游协议（OpenAI 或 Anthropic 错误信封结构）格式化返回：
+
+| HTTP 状态码 | 触发条件 | 下游/网关处理语义 |
+|---|---|---|
+| `400 Bad Request` | 非法 JSON、缺少必填协议字段或请求 `n > 1` | 客户端修正请求参数，不可原样重试 |
+| `401 Unauthorized` | 缺失或错误的网关鉴权密钥（`Authorization` / `x-api-key`） | 检查网关 `key` 配置 |
+| `403 Forbidden` | 非回环 IP 访问 `/internal/mcp` 或 `/internal/hook` | 内部端点仅限本机回环子进程调用 |
+| `404 Not Found` | 在无状态 `gemini-api` 模式下请求 `GET /v1/quota` | 当前驱动无订阅配额窗口概念 |
+| `413 Payload Too Large` | 入站请求体超过 `max_inbound_bytes`（默认 `256 MiB`） | 缩减单次请求历史或媒体体积 |
+| `424 Failed Dependency` | 上游运行时缺失 API Key / 未登录（`no api key`、`missing_credential`、`not authenticated`）或上游返回 `401`/`403` 账号拒绝 | **快速失败不盲目重试**；对 `401`/`403` 对该后端槽位冷却 `600s`，前置网关应立即告警或切流至其他提供方 |
+| `429 Too Many Requests` | 同会话并发门禁冲突、节流排队超过 `queue_timeout_ms` 或上游触发速率/配额限制（附 `Retry-After` 头） | 按 `Retry-After` 秒数退避重试或切换模型/后端 |
+| `499`（仅日志记录） | 客户端在流式或排队期间主动断开连接（`client_gone`） | 服务端自动向在途上游发送 `cancel`（若上游已完成则转存 `kept-reply.txt`） |
+| `502 Bad Gateway` | 上游子进程启动失败、JSON-RPC 异常中断或连续上游执行错误（连续 3 次触发该后端 `60s` 冷却） | 检查 `molten doctor` 与 `molten.log` 中的 `err` 字段 |
+| `503 Service Unavailable` | `local_mcp` 就绪握手超时（`Retry-After: 2`）或进程处于优雅重启排空阶段（`draining = true`，`Retry-After: 3`） | 短暂退避后安全重发 |
+| `504 Gateway Timeout` | 上游推理超时或非客户端断连导致的 `cancelled` 终态 | 检查上游网络连通性或拆小单轮任务 |

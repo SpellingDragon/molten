@@ -1,0 +1,4773 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use chrono::{TimeZone, Utc};
+use http::StatusCode;
+use molten_core::anchors::{
+    InterruptedToolResultItem, SuspendedCallMeta, classify_read_image_followup, clean_single_line,
+    ephemeral_kind, format_interrupted_tool_results_summary, has_image_part,
+    pending_conflict_sample, post_suspend_user_messages, tool_text, utf8_truncate,
+};
+use molten_core::config::{CapabilitySnapshot, MoltenConfig, UpstreamKind};
+use molten_core::context_store::ContextStore;
+use molten_core::history::{
+    MediaBudgets, TurnBuildOptions, body_messages, build_turn, chain_of, client_session_of,
+    conversation_scope, extract_context_blocks, fingerprints, has_real_user_text, legacy_chain_of,
+    opening_of, runtime_of, split_runtime, text_fp,
+};
+use molten_core::protocol::{
+    DownstreamProtocol, ProtocolStreamEncoder, format_error_body, format_non_stream_reply,
+    format_non_stream_tool_calls,
+};
+use molten_core::session::{BranchBook, BranchRecord};
+use molten_core::spill::cleanup_spill_files;
+use molten_core::store::{
+    RequestLogger, cleanup_tmp_files, now_ms, read_json, rotate_file_if_needed, write_json_atomic,
+};
+use molten_core::tasks::{TaskLedger, parse_task_notification};
+use molten_core::trace::{TraceRecorder, compute_chain_divergence};
+use molten_core::translate::{
+    ModelEntry, ResolvedModel, acp_usage_value, delta_of, estimate_window_tokens,
+    resolve_ephemeral_model, resolve_model, strip_effort_suffix, window_usage,
+};
+use molten_drivers::gemini_api::{GeminiApiClient, convert_openai_to_gemini, extract_gemini_chunk};
+use molten_drivers::{DriverError, ReasoningDriver, SessionOpenOptions};
+use molten_mcp::pool::{
+    McpPoolManager, ParkedMcpCall, PoolHandle, RuntimeSlot, TurnEnqueueResult, TurnPoolHooks,
+};
+use molten_mcp::tools::{context_block_tool, control_plane_for, mcp_tools_for};
+use rand::Rng;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::task::JoinHandle;
+
+const RESUMED_NOTICE_BLOCK_MAX_BYTES: usize = 2048;
+const RESUMED_NOTICE_SUMMARY_MAX_BYTES: usize = 240;
+const MODEL_MISS_REFRESH_COOLDOWN_MS: i64 = 30_000;
+
+pub enum HttpOutcome {
+    Json {
+        status: StatusCode,
+        headers: Vec<(String, String)>,
+        body: Value,
+    },
+    Sse {
+        rx: mpsc::UnboundedReceiver<String>,
+    },
+}
+
+pub struct TurnSink {
+    pub protocol: DownstreamProtocol,
+    pub stream: bool,
+    pub rid: String,
+    pub created: i64,
+    pub shown_model: String,
+    encoder: ProtocolStreamEncoder,
+    head_tx: Option<oneshot::Sender<HttpOutcome>>,
+    sse_tx: Option<mpsc::UnboundedSender<String>>,
+    finished: bool,
+}
+
+impl TurnSink {
+    pub fn new(
+        protocol: DownstreamProtocol,
+        stream: bool,
+        rid: String,
+        created: i64,
+        shown_model: String,
+    ) -> (Arc<Mutex<Self>>, oneshot::Receiver<HttpOutcome>) {
+        let (head_tx, head_rx) = oneshot::channel();
+        let encoder = ProtocolStreamEncoder::new(protocol, &rid, created, &shown_model);
+        let sink = Arc::new(Mutex::new(Self {
+            protocol,
+            stream,
+            rid,
+            created,
+            shown_model,
+            encoder,
+            head_tx: Some(head_tx),
+            sse_tx: None,
+            finished: false,
+        }));
+        (sink, head_rx)
+    }
+
+    fn ensure_sse(&mut self) -> Option<&mpsc::UnboundedSender<String>> {
+        if self.sse_tx.is_none()
+            && let Some(tx) = self.head_tx.take()
+        {
+            let (sse_tx, sse_rx) = mpsc::unbounded_channel();
+            if tx.send(HttpOutcome::Sse { rx: sse_rx }).is_ok() {
+                self.sse_tx = Some(sse_tx);
+            }
+        }
+        self.sse_tx.as_ref()
+    }
+
+    pub fn send_reasoning(&mut self, reasoning: &str) {
+        if self.finished || !self.stream || reasoning.is_empty() {
+            return;
+        }
+        let frame = self.encoder.encode_reasoning(reasoning);
+        if !frame.is_empty()
+            && let Some(tx) = self.ensure_sse()
+        {
+            let _ = tx.send(frame);
+        }
+    }
+
+    pub fn send_text(&mut self, text: &str) {
+        if self.finished || !self.stream || text.is_empty() {
+            return;
+        }
+        let frame = self.encoder.encode_text(text);
+        if !frame.is_empty()
+            && let Some(tx) = self.ensure_sse()
+        {
+            let _ = tx.send(frame);
+        }
+    }
+
+    pub fn finish_reply(
+        &mut self,
+        full_text: &str,
+        unstreamed_tail: &str,
+        reasoning: Option<&str>,
+        usage: &Value,
+    ) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        if self.stream {
+            if !unstreamed_tail.is_empty() {
+                let tail_frame = self.encoder.encode_text(unstreamed_tail);
+                if !tail_frame.is_empty()
+                    && let Some(tx) = self.ensure_sse()
+                {
+                    let _ = tx.send(tail_frame);
+                }
+            }
+            let fin = self.encoder.encode_finish_stop(usage);
+            if let Some(tx) = self.ensure_sse() {
+                let _ = tx.send(fin);
+            }
+            self.sse_tx = None;
+        } else if let Some(tx) = self.head_tx.take() {
+            let body = format_non_stream_reply(
+                self.protocol,
+                &self.rid,
+                self.created,
+                &self.shown_model,
+                full_text,
+                reasoning,
+                usage,
+            );
+            let _ = tx.send(HttpOutcome::Json {
+                status: StatusCode::OK,
+                headers: Vec::new(),
+                body,
+            });
+        }
+    }
+
+    pub fn finish_tool_calls(&mut self, payload: &[Value], reasoning: Option<&str>, usage: &Value) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        if self.stream {
+            let frame = self.encoder.encode_tool_calls(payload, usage);
+            if let Some(tx) = self.ensure_sse() {
+                let _ = tx.send(frame);
+            }
+            self.sse_tx = None;
+        } else if let Some(tx) = self.head_tx.take() {
+            let body = format_non_stream_tool_calls(
+                self.protocol,
+                &self.rid,
+                self.created,
+                &self.shown_model,
+                payload,
+                reasoning,
+                usage,
+            );
+            let _ = tx.send(HttpOutcome::Json {
+                status: StatusCode::OK,
+                headers: Vec::new(),
+                body,
+            });
+        }
+    }
+
+    pub fn finish_error(
+        &mut self,
+        status: StatusCode,
+        code: &str,
+        message: &str,
+        headers: Vec<(String, String)>,
+    ) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        let body = format_error_body(self.protocol, status.as_u16(), code, message);
+        if let Some(tx) = self.head_tx.take() {
+            let _ = tx.send(HttpOutcome::Json {
+                status,
+                headers,
+                body,
+            });
+        } else if let Some(sse) = self.sse_tx.take() {
+            let _ = sse.send(format!("data: {body}\n\ndata: [DONE]\n\n"));
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ResumedNotice {
+    block_id: String,
+    pointer: String,
+    task_id: Option<String>,
+    agent_id: Option<String>,
+    status: Option<String>,
+    summary: String,
+}
+
+fn extract_resumed_notices(
+    messages: &[Value],
+    from_turn_items: usize,
+    delivered_ids: &HashSet<String>,
+) -> Vec<ResumedNotice> {
+    static PTR_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let ptr_re = PTR_RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)\[task-notification block=(tn-[a-z0-9_-]+)\]").unwrap()
+    });
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for m in post_suspend_user_messages(messages, from_turn_items) {
+        let raw = tool_text(m.get("content").unwrap_or(&Value::Null));
+        let split = split_runtime(&raw);
+        for blk in &split.blocks {
+            if blk.kind != "task-notice" || blk.block_id.is_empty() {
+                continue;
+            }
+            if delivered_ids.contains(&blk.block_id) || !seen.insert(blk.block_id.clone()) {
+                continue;
+            }
+            let parsed = parse_task_notification(&blk.raw);
+            let sum = parsed
+                .as_ref()
+                .map(|p| clean_single_line(&p.summary))
+                .unwrap_or_default();
+            out.push(ResumedNotice {
+                pointer: format!("[task-notification block={}]", blk.block_id),
+                block_id: blk.block_id.clone(),
+                task_id: parsed
+                    .as_ref()
+                    .map(|p| clean_single_line(&p.task_id))
+                    .filter(|s| !s.is_empty()),
+                agent_id: parsed
+                    .as_ref()
+                    .and_then(|p| p.agent_id.as_deref())
+                    .map(clean_single_line)
+                    .filter(|s| !s.is_empty()),
+                status: parsed
+                    .as_ref()
+                    .map(|p| clean_single_line(&p.status))
+                    .filter(|s| !s.is_empty()),
+                summary: if sum.is_empty() {
+                    String::new()
+                } else {
+                    utf8_truncate(&sum, RESUMED_NOTICE_SUMMARY_MAX_BYTES, "…")
+                },
+            });
+        }
+        for caps in ptr_re.captures_iter(&split.body) {
+            let bid = caps[1].to_string();
+            if delivered_ids.contains(&bid) || !seen.insert(bid.clone()) {
+                continue;
+            }
+            out.push(ResumedNotice {
+                pointer: format!("[task-notification block={bid}]"),
+                block_id: bid,
+                task_id: None,
+                agent_id: None,
+                status: None,
+                summary: String::new(),
+            });
+        }
+    }
+    out
+}
+
+fn format_resumed_notice_block(notices: &[ResumedNotice]) -> Option<Value> {
+    if notices.is_empty() {
+        return None;
+    }
+    let header = "[SYSTEM NOTIFICATION - BACKGROUND TASK EVENT]\nAutomated background-task completion/update event arrived while the tool ran (NOT user input):";
+    let footer = "Use local_mcp.task_result or local_mcp.get_context_block for full output. Do NOT wait for this background task to wake this turn again.";
+
+    let fmt_line = |n: &ResumedNotice, sum_cap: usize, inc_agent: bool| -> String {
+        let mut parts = Vec::new();
+        if let Some(tid) = &n.task_id {
+            parts.push(format!("task_id={tid}"));
+        }
+        if inc_agent && let Some(aid) = &n.agent_id {
+            parts.push(format!("agent_id={aid}"));
+        }
+        if let Some(st) = &n.status {
+            parts.push(format!("status={st}"));
+        }
+        parts.push(n.pointer.clone());
+        if sum_cap > 0 && !n.summary.is_empty() {
+            let s = utf8_truncate(&n.summary, sum_cap, "…");
+            if !s.is_empty() {
+                parts.push(format!("summary={s}"));
+            }
+        }
+        format!("- {}", parts.join(" "))
+    };
+
+    let render = |lines: &[String]| format!("{header}\n{}\n{footer}", lines.join("\n"));
+
+    let full_lines: Vec<String> = notices
+        .iter()
+        .map(|n| fmt_line(n, RESUMED_NOTICE_SUMMARY_MAX_BYTES, true))
+        .collect();
+    let full = render(&full_lines);
+    if full.len() <= RESUMED_NOTICE_BLOCK_MAX_BYTES {
+        return Some(json!({ "type": "text", "text": full }));
+    }
+
+    let bare_lines: Vec<String> = notices.iter().map(|n| fmt_line(n, 0, false)).collect();
+    let bare = render(&bare_lines);
+    if bare.len() <= RESUMED_NOTICE_BLOCK_MAX_BYTES {
+        return Some(json!({ "type": "text", "text": bare }));
+    }
+
+    let trunc = utf8_truncate(
+        &render(&[notices[0].pointer.clone()]),
+        RESUMED_NOTICE_BLOCK_MAX_BYTES,
+        "…",
+    );
+    Some(json!({ "type": "text", "text": trunc }))
+}
+
+pub fn quota_windows(usage: &Value) -> Value {
+    let mut out = Map::new();
+    let groups = usage
+        .get("command")
+        .and_then(|c| c.get("data"))
+        .and_then(|d| d.get("groups"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    for g in groups {
+        let name = g.get("name").and_then(Value::as_str).unwrap_or("");
+        let lower = name.to_ascii_lowercase();
+        let family = if lower.contains("gemini") {
+            "gemini".to_string()
+        } else if lower.contains("claude") {
+            "claude".to_string()
+        } else {
+            let cleaned: String = lower
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect();
+            if cleaned.is_empty() {
+                "group".to_string()
+            } else {
+                cleaned
+            }
+        };
+        if let Some(buckets) = g.get("buckets").and_then(Value::as_array) {
+            for b in buckets {
+                let win = b.get("window").and_then(Value::as_str).unwrap_or("");
+                let suffix = if win == "5h" {
+                    "5h".to_string()
+                } else {
+                    let mut chars = win.chars();
+                    match chars.next() {
+                        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                        None => String::new(),
+                    }
+                };
+                let key = format!("{family}{suffix}");
+                let rem = b
+                    .get("remaining_fraction")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1.0);
+                let used = ((1.0 - rem) * 10_000.0).round() / 10_000.0;
+                let mut entry = Map::new();
+                entry.insert("used".into(), json!(used));
+                if let Some(rt) = b.get("reset_time").and_then(Value::as_str) {
+                    entry.insert("reset".into(), json!(rt));
+                }
+                out.insert(key, Value::Object(entry));
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+#[derive(Debug, Clone)]
+struct CheckpointState {
+    items: usize,
+    turn_items: usize,
+    chain: String,
+}
+
+#[derive(Debug)]
+struct SuspendedState {
+    calls: Vec<Arc<ParkedMcpCall>>,
+    payload: Vec<Value>,
+    usage: Value,
+    request_turn_items: usize,
+    request_chain: String,
+    round: usize,
+}
+
+struct InterruptState {
+    messages: Vec<Value>,
+    system_messages: Vec<Value>,
+    control_plane: String,
+    control_plane_fp: String,
+    cp_hash: Option<String>,
+    runtime_hint: bool,
+    context_block_available: bool,
+    rid: String,
+    model_id: String,
+    calls_total: usize,
+    completed: usize,
+    cancelled: bool,
+    timer: Option<JoinHandle<()>>,
+    tool_results: Vec<InterruptedToolResultItem>,
+}
+
+struct ActiveTurnInner {
+    session_id: String,
+    branch_session_id: Option<String>,
+    backend_id: String,
+    scope: String,
+    opening: String,
+    client_session_fp: String,
+    model: String,
+    instructions_fp: String,
+    control_plane_fp: String,
+    gate_key: String,
+    gate_token: u64,
+    t0: i64,
+    sink: Option<Arc<Mutex<TurnSink>>>,
+    aborted: bool,
+    shutting_down: bool,
+    superseded: bool,
+    mcp_orphaned: bool,
+    finished: bool,
+    sent: bool,
+    pending: Vec<Arc<ParkedMcpCall>>,
+    window_timer: Option<JoinHandle<()>>,
+    window_deadline_ms: i64,
+    suspended: Option<SuspendedState>,
+    interrupt: Option<InterruptState>,
+    checkpoint: Option<CheckpointState>,
+    deferred_notices: Vec<String>,
+    delivered_notice_ids: HashSet<String>,
+    rounds: usize,
+    latest_count: usize,
+    latest_turn_items: usize,
+    latest_chain_tail: String,
+    window_tokens: u64,
+    thought: String,
+    base_log: Map<String, Value>,
+}
+
+#[derive(Default)]
+pub struct ClientAbort {
+    pub flag: Arc<AtomicBool>,
+    pub notify: Notify,
+}
+
+impl ClientAbort {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn is_aborted(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+
+    pub fn abort(&self) {
+        if !self.flag.swap(true, Ordering::AcqRel) {
+            self.notify.notify_waiters();
+        }
+    }
+}
+
+struct ActiveTurn {
+    inner: Mutex<ActiveTurnInner>,
+    aborted_flag: AtomicBool,
+    done_notify: Notify,
+    leg_done_notify: Notify,
+}
+
+#[derive(Clone)]
+struct GateEntry {
+    token: u64,
+    aborted: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CooldownFile {
+    until: i64,
+    reason: String,
+    at: i64,
+}
+
+pub struct BackendSlot {
+    pub id: String,
+    pub is_primary: bool,
+    pub driver: Arc<dyn ReasoningDriver>,
+    pub default_effort: String,
+    pub mcp_only: bool,
+    pub mcp_ready_wait_ms: u64,
+    pub mcp_ready_retries: usize,
+    models: Mutex<Vec<ModelEntry>>,
+    consecutive_failures: AtomicU64,
+    cooldown: Mutex<(i64, String)>,
+}
+
+impl BackendSlot {
+    fn from_driver(
+        cfg: &MoltenConfig,
+        dir: &std::path::Path,
+        driver: Arc<dyn ReasoningDriver>,
+        is_primary: bool,
+    ) -> Arc<Self> {
+        let id = driver.display_name().to_string();
+        let cd_path = if is_primary {
+            dir.join("cooldown.json")
+        } else {
+            dir.join(format!("cooldown-{id}.json"))
+        };
+        let saved_cd = read_json::<CooldownFile>(&cd_path)
+            .filter(|c| c.until > now_ms())
+            .map(|c| (c.until, c.reason))
+            .unwrap_or_else(|| (0, String::new()));
+
+        let (default_effort, mcp_only, mcp_ready_wait_ms, mcp_ready_retries) = match driver.kind() {
+            UpstreamKind::Dsh => (
+                cfg.dsh.effort.clone(),
+                cfg.dsh.mcp_only,
+                cfg.dsh.effective_mcp_ready_wait_ms(),
+                cfg.dsh.mcp_ready_retries,
+            ),
+            UpstreamKind::ClaudeCode => (cfg.claude.effort.clone(), cfg.claude.strict_mcp, 0, 0),
+            UpstreamKind::Acp | UpstreamKind::GeminiApi => (
+                cfg.acp.effort.clone(),
+                cfg.acp.mcp_only,
+                cfg.acp.effective_mcp_ready_wait_ms(),
+                cfg.acp.mcp_ready_retries,
+            ),
+        };
+
+        Arc::new(Self {
+            id,
+            is_primary,
+            driver,
+            default_effort,
+            mcp_only,
+            mcp_ready_wait_ms,
+            mcp_ready_retries,
+            models: Mutex::new(Vec::new()),
+            consecutive_failures: AtomicU64::new(0),
+            cooldown: Mutex::new(saved_cd),
+        })
+    }
+
+    pub fn get_models(&self) -> Vec<ModelEntry> {
+        self.models.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn set_models(&self, list: Vec<ModelEntry>) {
+        if let Ok(mut g) = self.models.lock() {
+            *g = list;
+        }
+    }
+
+    pub fn is_cooling_down(&self) -> Option<(i64, String)> {
+        let g = self.cooldown.lock().ok()?;
+        let now = now_ms();
+        (g.0 > now).then(|| (g.0 - now, g.1.clone()))
+    }
+
+    pub fn cool_down(&self, dir: &std::path::Path, ms: i64, reason: &str) {
+        let until = now_ms() + ms;
+        if let Ok(mut g) = self.cooldown.lock()
+            && until > g.0
+        {
+            *g = (until, reason.to_string());
+        }
+        let cd_path = if self.is_primary {
+            dir.join("cooldown.json")
+        } else {
+            dir.join(format!("cooldown-{}.json", self.id))
+        };
+        let _ = write_json_atomic(
+            &cd_path,
+            &CooldownFile {
+                until,
+                reason: reason.to_string(),
+                at: now_ms(),
+            },
+        );
+    }
+
+    pub fn record_success(&self) {
+        self.consecutive_failures.store(0, Ordering::Relaxed);
+    }
+
+    pub fn record_failure(&self, dir: &std::path::Path) {
+        let prev = self.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
+        if prev >= 3 {
+            self.cool_down(dir, 60_000, "upstream_errors");
+            self.consecutive_failures.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+pub struct TurnEngine {
+    pub cfg: MoltenConfig,
+    pub dir: PathBuf,
+    pub driver: Option<Arc<dyn ReasoningDriver>>,
+    pub backends: Vec<Arc<BackendSlot>>,
+    pub gemini_api: Option<GeminiApiClient>,
+    pub book: Arc<BranchBook>,
+    pub task_ledger: Arc<TaskLedger>,
+    pub context_store: Arc<ContextStore>,
+    pub mcp_pool: Option<Arc<McpPoolManager>>,
+    pub trace_recorder: Arc<TraceRecorder>,
+    pub logger: Arc<RequestLogger>,
+    shutting_down: AtomicBool,
+    next_gate_token: AtomicU64,
+    next_start_ms: Mutex<i64>,
+    consecutive_failures: AtomicU64,
+    cooldown: Mutex<(i64, String)>,
+    models: Mutex<Vec<ModelEntry>>,
+    last_miss_refresh_ms: AtomicU64,
+    opening_gates: Mutex<HashMap<String, GateEntry>>,
+    active_turns: Mutex<HashMap<String, Arc<ActiveTurn>>>,
+    turns_by_scope: Mutex<HashMap<String, Arc<ActiveTurn>>>,
+    session_backends: Mutex<HashMap<String, String>>,
+    busy_sessions: Mutex<HashSet<String>>,
+    busy_owners: Mutex<HashMap<String, String>>,
+    cleaning_sessions: Mutex<HashSet<String>>,
+    trace_chains: Mutex<HashMap<String, Vec<String>>>,
+    spill_stats_acc: Mutex<(usize, usize)>,
+    last_sweep: Mutex<Option<Value>>,
+    self_weak: std::sync::Weak<Self>,
+}
+
+impl TurnEngine {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        cfg: MoltenConfig,
+        dir: PathBuf,
+        driver: Option<Arc<dyn ReasoningDriver>>,
+        gemini_api: Option<GeminiApiClient>,
+        book: Arc<BranchBook>,
+        task_ledger: Arc<TaskLedger>,
+        context_store: Arc<ContextStore>,
+        mcp_pool: Option<Arc<McpPoolManager>>,
+        trace_recorder: Arc<TraceRecorder>,
+        logger: Arc<RequestLogger>,
+    ) -> Arc<Self> {
+        Self::new_with_secondary(
+            cfg,
+            dir,
+            driver,
+            Vec::new(),
+            gemini_api,
+            book,
+            task_ledger,
+            context_store,
+            mcp_pool,
+            trace_recorder,
+            logger,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_secondary(
+        cfg: MoltenConfig,
+        dir: PathBuf,
+        driver: Option<Arc<dyn ReasoningDriver>>,
+        secondary_drivers: Vec<Arc<dyn ReasoningDriver>>,
+        gemini_api: Option<GeminiApiClient>,
+        book: Arc<BranchBook>,
+        task_ledger: Arc<TaskLedger>,
+        context_store: Arc<ContextStore>,
+        mcp_pool: Option<Arc<McpPoolManager>>,
+        trace_recorder: Arc<TraceRecorder>,
+        logger: Arc<RequestLogger>,
+    ) -> Arc<Self> {
+        let saved_cd = read_json::<CooldownFile>(&dir.join("cooldown.json"))
+            .filter(|c| c.until > now_ms())
+            .map(|c| (c.until, c.reason))
+            .unwrap_or_else(|| (0, String::new()));
+
+        let mut backends = Vec::new();
+        if let Some(primary) = &driver {
+            backends.push(BackendSlot::from_driver(&cfg, &dir, primary.clone(), true));
+        }
+        for sec in secondary_drivers {
+            let is_prim = backends.is_empty();
+            backends.push(BackendSlot::from_driver(&cfg, &dir, sec, is_prim));
+        }
+
+        let mut initial_sess_backends = HashMap::new();
+        for b in book.all() {
+            if let Some(bid) = b.backend {
+                initial_sess_backends.insert(b.session_id, bid);
+            }
+        }
+
+        let primary_driver = driver.or_else(|| backends.first().map(|b| b.driver.clone()));
+        let pool_for_init = mcp_pool.clone();
+        let engine = Arc::new_cyclic(|weak| Self {
+            cfg,
+            dir,
+            driver: primary_driver,
+            backends,
+            gemini_api,
+            book,
+            task_ledger,
+            context_store,
+            mcp_pool: pool_for_init,
+            trace_recorder,
+            logger,
+            shutting_down: AtomicBool::new(false),
+            next_gate_token: AtomicU64::new(1),
+            next_start_ms: Mutex::new(0),
+            consecutive_failures: AtomicU64::new(0),
+            cooldown: Mutex::new(saved_cd),
+            models: Mutex::new(Vec::new()),
+            last_miss_refresh_ms: AtomicU64::new(0),
+            opening_gates: Mutex::new(HashMap::new()),
+            active_turns: Mutex::new(HashMap::new()),
+            turns_by_scope: Mutex::new(HashMap::new()),
+            session_backends: Mutex::new(initial_sess_backends),
+            busy_sessions: Mutex::new(HashSet::new()),
+            busy_owners: Mutex::new(HashMap::new()),
+            cleaning_sessions: Mutex::new(HashSet::new()),
+            trace_chains: Mutex::new(HashMap::new()),
+            spill_stats_acc: Mutex::new((0, 0)),
+            last_sweep: Mutex::new(None),
+            self_weak: weak.clone(),
+        });
+
+        if let Some(pool) = mcp_pool {
+            pool.set_hooks(engine.clone());
+        }
+        engine
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+    }
+
+    pub fn is_cooling_down(&self) -> Option<(i64, String)> {
+        if let Some(first) = self.backends.first() {
+            return first.is_cooling_down();
+        }
+        let g = self.cooldown.lock().ok()?;
+        let now = now_ms();
+        (g.0 > now).then(|| (g.0 - now, g.1.clone()))
+    }
+
+    pub fn cool_down(&self, ms: i64, reason: &str) {
+        if let Some(first) = self.backends.first() {
+            first.cool_down(&self.dir, ms, reason);
+            return;
+        }
+        let until = now_ms() + ms;
+        if let Ok(mut g) = self.cooldown.lock()
+            && until > g.0
+        {
+            *g = (until, reason.to_string());
+        }
+        let _ = write_json_atomic(
+            &self.dir.join("cooldown.json"),
+            &CooldownFile {
+                until,
+                reason: reason.to_string(),
+                at: now_ms(),
+            },
+        );
+    }
+
+    pub fn record_upstream_success(&self) {
+        if let Some(first) = self.backends.first() {
+            first.record_success();
+            return;
+        }
+        self.consecutive_failures.store(0, Ordering::Relaxed);
+    }
+
+    pub fn record_upstream_failure(&self) {
+        if let Some(first) = self.backends.first() {
+            first.record_failure(&self.dir);
+            return;
+        }
+        let prev = self.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
+        if prev >= 3 {
+            self.cool_down(60_000, "upstream_errors");
+            self.consecutive_failures.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn record_session_backend(&self, session_id: &str, backend_id: &str) {
+        if !session_id.is_empty()
+            && !backend_id.is_empty()
+            && let Ok(mut sb) = self.session_backends.lock()
+        {
+            sb.insert(session_id.to_string(), backend_id.to_string());
+        }
+    }
+
+    pub fn backend_by_id(&self, backend_id: &str) -> Option<Arc<BackendSlot>> {
+        self.backends
+            .iter()
+            .find(|b| b.id == backend_id)
+            .cloned()
+            .or_else(|| self.backends.first().cloned())
+    }
+
+    pub fn backend_for_session(&self, session_id: &str) -> Option<Arc<BackendSlot>> {
+        let bid = self
+            .session_backends
+            .lock()
+            .ok()
+            .and_then(|sb| sb.get(session_id).cloned());
+        match bid {
+            Some(id) => self.backend_by_id(&id),
+            None => self.backends.first().cloned(),
+        }
+    }
+
+    pub fn driver_for_session(&self, session_id: &str) -> Option<Arc<dyn ReasoningDriver>> {
+        self.backend_for_session(session_id)
+            .map(|b| b.driver.clone())
+            .or_else(|| self.driver.clone())
+    }
+
+    pub async fn reserve_start(&self) -> Result<(), ()> {
+        let now = now_ms();
+        let wait_ms = {
+            let mut g = self.next_start_ms.lock().expect("rate mutex");
+            let start = now.max(*g);
+            let jitter = if self.cfg.jitter_ms > 0 {
+                rand::thread_rng().gen_range(0..self.cfg.jitter_ms) as i64
+            } else {
+                0
+            };
+            *g = start + self.cfg.min_interval_ms as i64 + jitter;
+            let diff = start - now;
+            if diff > self.cfg.queue_timeout_ms as i64 {
+                return Err(());
+            }
+            diff
+        };
+        if wait_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(wait_ms as u64)).await;
+        }
+        Ok(())
+    }
+
+    pub fn get_models(&self) -> Vec<ModelEntry> {
+        if self.backends.is_empty() {
+            return self.models.lock().map(|g| g.clone()).unwrap_or_default();
+        }
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for slot in &self.backends {
+            for m in slot.get_models() {
+                if seen.insert(m.id.clone()) {
+                    out.push(m);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn get_models_by_backend(&self) -> Vec<(String, Vec<ModelEntry>)> {
+        self.backends
+            .iter()
+            .map(|slot| (slot.id.clone(), slot.get_models()))
+            .collect()
+    }
+
+    pub fn set_models(&self, list: Vec<ModelEntry>) {
+        if let Some(first) = self.backends.first() {
+            first.set_models(list);
+            return;
+        }
+        if let Ok(mut g) = self.models.lock() {
+            *g = list;
+        }
+    }
+
+    pub fn resolve_backend_model(
+        &self,
+        requested: &str,
+        explicit_effort: Option<&str>,
+    ) -> Option<(Arc<BackendSlot>, ResolvedModel)> {
+        let trimmed = requested.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let resolve_for_slot =
+            |slot: &Arc<BackendSlot>, candidate: &str| -> Option<ResolvedModel> {
+                let tail = candidate.rsplit('/').next().unwrap_or(candidate);
+                let (_, suffix) = strip_effort_suffix(tail);
+                let eff = explicit_effort
+                    .or(suffix)
+                    .or(Some(slot.default_effort.as_str()));
+                let mut m = resolve_model(&slot.get_models(), candidate, eff)?;
+                if slot.driver.kind() == UpstreamKind::Dsh
+                    && !m.effort.is_empty()
+                    && strip_effort_suffix(&m.id).1.is_none()
+                {
+                    m.id = format!("{}-{}", m.base, m.effort);
+                }
+                Some(m)
+            };
+        let stripped = trimmed.strip_prefix("molten/").unwrap_or(trimmed);
+        for slot in &self.backends {
+            let slash_prefix = format!("{}/", slot.id);
+            let colon_prefix = format!("{}:", slot.id);
+            if let Some(rest) = stripped
+                .strip_prefix(&slash_prefix)
+                .or_else(|| stripped.strip_prefix(&colon_prefix))
+            {
+                return resolve_for_slot(slot, rest).map(|m| (slot.clone(), m));
+            }
+        }
+        for slot in &self.backends {
+            if let Some(m) = resolve_for_slot(slot, stripped) {
+                return Some((slot.clone(), m));
+            }
+        }
+        None
+    }
+
+    pub async fn refresh_models(&self) -> Result<(), String> {
+        if !self.backends.is_empty() {
+            let mut errors = Vec::new();
+            for slot in &self.backends {
+                match slot.driver.list_models().await {
+                    Ok(fresh) if !fresh.is_empty() => {
+                        slot.set_models(fresh);
+                    }
+                    Ok(_) => errors.push(format!("{}: empty model list", slot.id)),
+                    Err(e) => errors.push(format!("{}: {e}", slot.id)),
+                }
+            }
+            if errors.is_empty() {
+                return Ok(());
+            }
+            return Err(errors.join("; "));
+        }
+        if let Some(api) = &self.gemini_api {
+            match api.list_models().await {
+                Ok(ids) if !ids.is_empty() => {
+                    let entries = ids
+                        .into_iter()
+                        .map(|id| ModelEntry {
+                            name: id.clone(),
+                            id,
+                        })
+                        .collect();
+                    self.set_models(entries);
+                    return Ok(());
+                }
+                Ok(_) => return Err("empty model list".to_string()),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Err("no upstream driver configured".to_string())
+    }
+
+    pub async fn ensure_driver_ready(self: &Arc<Self>) -> Result<Vec<ModelEntry>, DriverError> {
+        if self.backends.is_empty() {
+            return Ok(self.get_models());
+        }
+        for slot in &self.backends {
+            slot.driver.ensure_ready().await?;
+            if let Ok(list) = slot.driver.list_models().await
+                && !list.is_empty()
+            {
+                slot.set_models(list);
+                continue;
+            }
+            let opened = slot
+                .driver
+                .new_session(SessionOpenOptions::default())
+                .await?;
+            self.record_session_backend(&opened.session_id, &slot.id);
+            if !opened.models.is_empty() {
+                slot.set_models(opened.models);
+            }
+            self.discard_session(opened.session_id);
+        }
+        Ok(self.get_models())
+    }
+
+    pub fn discard_session(self: &Arc<Self>, session_id: String) {
+        if session_id.is_empty() {
+            return;
+        }
+        if let Ok(mut tc) = self.trace_chains.lock() {
+            tc.remove(&session_id);
+        }
+        self.context_store.delete_kept_reply(&session_id);
+        self.context_store.remove_context_dir(&session_id);
+        if let Some(pool) = &self.mcp_pool {
+            pool.detach_session_mcp(&session_id);
+        }
+        if let Ok(mut at) = self.active_turns.lock()
+            && let Some(turn) = at.remove(&session_id)
+        {
+            turn.done_notify.notify_waiters();
+        }
+        let driver_opt = self.driver_for_session(&session_id);
+        let should_clean = self
+            .cleaning_sessions
+            .lock()
+            .map(|mut c| c.insert(session_id.clone()))
+            .unwrap_or(false);
+        if !should_clean {
+            return;
+        }
+        let this = self.clone();
+        tokio::spawn(async move {
+            let mut cleaned = false;
+            if let Some(driver) = &driver_opt {
+                driver.close_session(&session_id, 10_000).await;
+                cleaned = driver.clean_saved_session(&session_id).await;
+            }
+            if let Ok(mut sb) = this.session_backends.lock() {
+                sb.remove(&session_id);
+            }
+            this.logger.record(json!({
+                "rid": "-",
+                "how": "session_discarded",
+                "status": 0,
+                "session": session_id,
+                "cleaned": cleaned,
+            }));
+            if let Ok(mut c) = this.cleaning_sessions.lock() {
+                c.remove(&session_id);
+            }
+        });
+    }
+
+    fn release_gate(&self, key: &str, token: u64) {
+        if key.is_empty() {
+            return;
+        }
+        if let Ok(mut gates) = self.opening_gates.lock()
+            && gates.get(key).is_some_and(|g| g.token == token)
+            && let Some(removed) = gates.remove(key)
+        {
+            removed.notify.notify_waiters();
+        }
+    }
+
+    async fn acquire_gate(
+        &self,
+        key: &str,
+        client_aborted: &Arc<AtomicBool>,
+    ) -> Result<(u64, Arc<AtomicBool>), &'static str> {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(self.cfg.abort_wait_ms);
+        loop {
+            let existing_opt = self
+                .opening_gates
+                .lock()
+                .ok()
+                .and_then(|g| g.get(key).cloned());
+            let Some(existing) = existing_opt else {
+                break;
+            };
+            if !existing.aborted.load(Ordering::Acquire) {
+                return Err("busy");
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err("busy");
+            }
+            if client_aborted.load(Ordering::Acquire) {
+                return Err("client_gone");
+            }
+            let notified = existing.notify.notified();
+            let _ = tokio::time::timeout((deadline - now).min(Duration::from_millis(50)), notified)
+                .await;
+        }
+        if client_aborted.load(Ordering::Acquire) {
+            return Err("client_gone");
+        }
+        let token = self.next_gate_token.fetch_add(1, Ordering::Relaxed);
+        let entry = GateEntry {
+            token,
+            aborted: client_aborted.clone(),
+            notify: Arc::new(Notify::new()),
+        };
+        if let Ok(mut gates) = self.opening_gates.lock() {
+            gates.insert(key.to_string(), entry.clone());
+        }
+        Ok((token, entry.aborted))
+    }
+
+    fn mcp_window_bounds(&self) -> (u64, u64) {
+        if let Some(explicit) = self.cfg.acp.mcp_tool_window_ms {
+            (explicit, explicit)
+        } else {
+            (50, 25)
+        }
+    }
+
+    fn schedule_window_flush(self: &Arc<Self>, turn: &Arc<ActiveTurn>) {
+        let (window_ms, quiet_ms) = self.mcp_window_bounds();
+        let mut inner = turn.inner.lock().expect("turn mutex");
+        if inner.sink.is_none() || inner.suspended.is_some() || inner.pending.is_empty() {
+            return;
+        }
+        let now = now_ms();
+        if inner.window_deadline_ms == 0 {
+            inner.window_deadline_ms = now + window_ms as i64;
+        }
+        if let Some(prev_timer) = inner.window_timer.take() {
+            prev_timer.abort();
+        }
+        let rem = (inner.window_deadline_ms - now).max(0) as u64;
+        let delay = quiet_ms.min(rem);
+        let this = self.clone();
+        let turn_weak = Arc::downgrade(turn);
+        inner.window_timer = Some(tokio::spawn(async move {
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            if let Some(t) = turn_weak.upgrade() {
+                this.suspend_turn(&t);
+            }
+        }));
+    }
+
+    fn suspend_turn(&self, turn: &Arc<ActiveTurn>) {
+        let (calls, payload, usage, sink_opt, gate_key, gate_token, log_val) = {
+            let mut inner = turn.inner.lock().expect("turn mutex");
+            if inner.sink.is_none() || inner.suspended.is_some() || inner.pending.is_empty() {
+                return;
+            }
+            if let Some(timer) = inner.window_timer.take() {
+                timer.abort();
+            }
+            inner.window_deadline_ms = 0;
+            let live_calls: Vec<Arc<ParkedMcpCall>> =
+                inner.pending.drain(..).filter(|c| c.is_live()).collect();
+            if live_calls.is_empty() {
+                return;
+            }
+            if inner.aborted || inner.superseded || inner.mcp_orphaned || inner.shutting_down {
+                let pool = self.mcp_pool.clone();
+                drop(inner);
+                if let Some(p) = pool {
+                    for c in live_calls {
+                        p.answer_call(&c, "turn was cancelled", true, Vec::new());
+                    }
+                }
+                return;
+            }
+            let payload: Vec<Value> = live_calls
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    json!({
+                        "index": i,
+                        "id": c.openai_id,
+                        "type": "function",
+                        "function": {
+                            "name": c.name,
+                            "arguments": c.args.to_string(),
+                        }
+                    })
+                })
+                .collect();
+            let thought = (!inner.thought.is_empty()).then_some(inner.thought.as_str());
+            let usage = window_usage(inner.window_tokens, None, None, thought, Some(&payload));
+            inner.checkpoint = Some(CheckpointState {
+                items: inner.latest_count,
+                turn_items: inner.latest_turn_items,
+                chain: inner.latest_chain_tail.clone(),
+            });
+            let round = inner.rounds;
+            let stream = inner
+                .sink
+                .as_ref()
+                .and_then(|s| s.lock().ok().map(|g| g.stream))
+                .unwrap_or(false);
+            let mut log_map = inner.base_log.clone();
+            log_map.insert("how".into(), json!("tool_suspend"));
+            log_map.insert("status".into(), json!(200));
+            log_map.insert("ms".into(), json!(now_ms() - inner.t0));
+            log_map.insert("stream".into(), json!(stream));
+            log_map.insert("round".into(), json!(round));
+            log_map.insert("calls".into(), json!(live_calls.len()));
+            log_map.insert("usage".into(), usage.clone());
+
+            inner.suspended = Some(SuspendedState {
+                calls: live_calls.clone(),
+                payload: payload.clone(),
+                usage: usage.clone(),
+                request_turn_items: inner.latest_turn_items,
+                request_chain: inner.latest_chain_tail.clone(),
+                round,
+            });
+            let sink_opt = inner.sink.take();
+            (
+                live_calls,
+                payload,
+                usage,
+                sink_opt,
+                inner.gate_key.clone(),
+                inner.gate_token,
+                Value::Object(log_map),
+            )
+        };
+        let _ = calls;
+        self.release_gate(&gate_key, gate_token);
+        turn.leg_done_notify.notify_waiters();
+        self.logger.record(log_val);
+        if let Some(sink_arc) = sink_opt
+            && let Ok(mut sink) = sink_arc.lock()
+        {
+            sink.finish_tool_calls(&payload, None, &usage);
+        }
+    }
+
+    fn orphan_suspended_turn(&self, turn: &Arc<ActiveTurn>) {
+        let (sid, branch_sid, scope, parked, model, round) = {
+            let mut inner = turn.inner.lock().expect("turn mutex");
+            if inner.mcp_orphaned || inner.superseded {
+                return;
+            }
+            inner.mcp_orphaned = true;
+            inner.aborted = true;
+            turn.aborted_flag.store(true, Ordering::Release);
+            if let Some(t) = inner.window_timer.take() {
+                t.abort();
+            }
+            let susp = inner.suspended.take();
+            let round = susp.as_ref().map(|s| s.round).unwrap_or(inner.rounds);
+            let mut parked = susp.map(|s| s.calls).unwrap_or_default();
+            parked.append(&mut inner.pending);
+            (
+                inner.session_id.clone(),
+                inner.branch_session_id.clone(),
+                inner.scope.clone(),
+                parked,
+                inner.model.clone(),
+                round,
+            )
+        };
+        if let Ok(mut at) = self.active_turns.lock()
+            && at.get(&sid).is_some_and(|t| Arc::ptr_eq(t, turn))
+        {
+            at.remove(&sid);
+        }
+        if let Ok(mut sc) = self.turns_by_scope.lock()
+            && sc.get(&scope).is_some_and(|t| Arc::ptr_eq(t, turn))
+        {
+            sc.remove(&scope);
+        }
+        if !sid.is_empty() {
+            self.book.drop_session(&sid);
+        }
+        if let Some(bsid) = branch_sid
+            && bsid != sid
+        {
+            self.book.drop_session(&bsid);
+        }
+        if let Some(pool) = &self.mcp_pool {
+            for call in parked {
+                pool.answer_call(&call, "suspended turn timed out", true, Vec::new());
+            }
+        }
+        if !sid.is_empty()
+            && let Some(driver) = self.driver_for_session(&sid)
+        {
+            driver.cancel(&sid);
+        }
+        self.logger.record(json!({
+            "rid": "-",
+            "model": model,
+            "how": "tool_orphan",
+            "status": 0,
+            "session": sid,
+            "round": round,
+        }));
+    }
+
+    fn supersede_suspended_turn(&self, turn: &Arc<ActiveTurn>, rid: &str, model_id: &str) {
+        let (sid, branch_sid, scope, parked, round) = {
+            let mut inner = turn.inner.lock().expect("turn mutex");
+            inner.superseded = true;
+            inner.aborted = true;
+            turn.aborted_flag.store(true, Ordering::Release);
+            if let Some(t) = inner.window_timer.take() {
+                t.abort();
+            }
+            let susp = inner.suspended.take();
+            let round = susp.as_ref().map(|s| s.round).unwrap_or(inner.rounds);
+            let mut parked = susp.map(|s| s.calls).unwrap_or_default();
+            parked.append(&mut inner.pending);
+            (
+                inner.session_id.clone(),
+                inner.branch_session_id.clone(),
+                inner.scope.clone(),
+                parked,
+                round,
+            )
+        };
+        if let Ok(mut at) = self.active_turns.lock()
+            && at.get(&sid).is_some_and(|t| Arc::ptr_eq(t, turn))
+        {
+            at.remove(&sid);
+        }
+        if let Ok(mut sc) = self.turns_by_scope.lock()
+            && sc.get(&scope).is_some_and(|t| Arc::ptr_eq(t, turn))
+        {
+            sc.remove(&scope);
+        }
+        if !sid.is_empty() {
+            self.book.drop_session(&sid);
+        }
+        if let Some(bsid) = branch_sid
+            && bsid != sid
+        {
+            self.book.drop_session(&bsid);
+        }
+        if let Some(pool) = &self.mcp_pool {
+            for call in parked {
+                pool.answer_call(
+                    &call,
+                    "turn superseded by rewound request",
+                    true,
+                    Vec::new(),
+                );
+            }
+        }
+        if !sid.is_empty()
+            && let Some(driver) = self.driver_for_session(&sid)
+        {
+            driver.cancel(&sid);
+        }
+        self.logger.record(json!({
+            "rid": rid,
+            "model": model_id,
+            "how": "tool_supersede",
+            "status": 0,
+            "session": sid,
+            "round": round,
+        }));
+    }
+
+    fn abort_active_turn(&self, turn: &Arc<ActiveTurn>) {
+        let (sid, pending) = {
+            let mut inner = turn.inner.lock().expect("turn mutex");
+            if inner.suspended.is_some() || inner.finished {
+                return;
+            }
+            inner.aborted = true;
+            turn.aborted_flag.store(true, Ordering::Release);
+            if let Some(t) = inner.window_timer.take() {
+                t.abort();
+            }
+            (
+                inner.session_id.clone(),
+                inner.pending.drain(..).collect::<Vec<_>>(),
+            )
+        };
+        if let Some(pool) = &self.mcp_pool {
+            for call in pending {
+                pool.answer_call(&call, "turn was cancelled", true, Vec::new());
+            }
+        }
+        if !sid.is_empty()
+            && let Some(driver) = self.driver_for_session(&sid)
+        {
+            driver.cancel(&sid);
+        }
+    }
+
+    fn spawn_leg_abort_watcher(
+        self: &Arc<Self>,
+        turn: Arc<ActiveTurn>,
+        client_abort: Arc<ClientAbort>,
+        leg_round: usize,
+    ) {
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let abort_fut = client_abort.notify.notified();
+            let done_fut = turn.leg_done_notify.notified();
+            tokio::pin!(abort_fut);
+            tokio::pin!(done_fut);
+            abort_fut.as_mut().enable();
+            done_fut.as_mut().enable();
+
+            let still_same_leg = |act: &ActiveTurn| {
+                let inner = act.inner.lock().expect("turn mutex");
+                !inner.finished && inner.suspended.is_none() && inner.rounds == leg_round
+            };
+
+            if client_abort.is_aborted() {
+                if still_same_leg(&turn) {
+                    engine.abort_active_turn(&turn);
+                }
+                return;
+            }
+            if !still_same_leg(&turn) {
+                return;
+            }
+
+            tokio::select! {
+                _ = abort_fut => {
+                    if still_same_leg(&turn) {
+                        engine.abort_active_turn(&turn);
+                    }
+                }
+                _ = done_fut => {}
+            }
+        });
+    }
+
+    fn cancel_interrupted_turn(&self, turn: &Arc<ActiveTurn>) {
+        let (sid, pending) = {
+            let mut inner = turn.inner.lock().expect("turn mutex");
+            let Some(intr) = inner.interrupt.as_mut() else {
+                return;
+            };
+            if intr.cancelled {
+                return;
+            }
+            intr.cancelled = true;
+            if let Some(timer) = intr.timer.take() {
+                timer.abort();
+            }
+            if let Some(wt) = inner.window_timer.take() {
+                wt.abort();
+            }
+            (
+                inner.session_id.clone(),
+                inner.pending.drain(..).collect::<Vec<_>>(),
+            )
+        };
+        if let Some(pool) = &self.mcp_pool {
+            for call in pending {
+                pool.answer_call(
+                    &call,
+                    "turn interrupted by a new user message",
+                    true,
+                    Vec::new(),
+                );
+            }
+        }
+        if !sid.is_empty()
+            && let Some(driver) = self.driver_for_session(&sid)
+        {
+            driver.cancel(&sid);
+        }
+    }
+
+    async fn open_stateful_session(
+        self: &Arc<Self>,
+        backend: &Arc<BackendSlot>,
+        body: &Value,
+        cp_snap: &molten_mcp::tools::ControlPlaneSnapshot,
+        model_id: &str,
+        resume_sid: Option<&str>,
+        aborted_flag: &AtomicBool,
+        rid: &str,
+    ) -> Result<String, DriverError> {
+        let driver = &backend.driver;
+        let mcp_pool = self
+            .mcp_pool
+            .as_ref()
+            .ok_or_else(|| DriverError::Rpc("no mcp pool".to_string()))?;
+        let ready_wait_ms = backend.mcp_ready_wait_ms;
+        let max_attempts = if resume_sid.is_some() {
+            1
+        } else {
+            1 + if ready_wait_ms > 0 {
+                backend.mcp_ready_retries
+            } else {
+                0
+            }
+        };
+        let tools = mcp_tools_for(body);
+        let per_session = driver.uses_per_session_mcp_pool();
+
+        for attempt in 1..=max_attempts {
+            if aborted_flag.load(Ordering::Acquire) {
+                return Err(DriverError::ClientGone);
+            }
+            let pool: PoolHandle =
+                mcp_pool.acquire_mcp_pool_for_backend(&backend.id, per_session, "harness", &tools);
+            if aborted_flag.load(Ordering::Acquire) {
+                mcp_pool.release_pending_attach(&pool.token);
+                return Err(DriverError::ClientGone);
+            }
+            let mcp_specs = mcp_pool.mcp_servers_for(&pool, resume_sid);
+            let mcp_vals: Vec<Value> = mcp_specs
+                .into_iter()
+                .filter_map(|s| serde_json::to_value(s).ok())
+                .collect();
+            let open_res = if let Some(rsid) = resume_sid {
+                driver
+                    .load_session(
+                        rsid,
+                        SessionOpenOptions {
+                            mcp_servers: mcp_vals,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+            } else {
+                driver
+                    .new_session(SessionOpenOptions {
+                        mcp_servers: mcp_vals,
+                        ..Default::default()
+                    })
+                    .await
+            };
+            let opened = match open_res {
+                Ok(s) => s,
+                Err(e) => {
+                    mcp_pool.release_pending_attach(&pool.token);
+                    return Err(e);
+                }
+            };
+
+            let sid = opened.session_id;
+            self.record_session_backend(&sid, &backend.id);
+            mcp_pool.attach_session_mcp(&sid, &pool.token, &tools, Some(cp_snap.clone()), None);
+            mcp_pool.release_pending_attach(&pool.token);
+            mcp_pool.mark_session_live(&sid);
+            if let Ok(mut b) = self.busy_sessions.lock() {
+                b.insert(sid.clone());
+            }
+            mcp_pool.touch_session_activity(&sid);
+            if backend.get_models().is_empty() && !opened.models.is_empty() {
+                backend.set_models(opened.models);
+            }
+
+            if aborted_flag.load(Ordering::Acquire) {
+                if let Ok(mut b) = self.busy_sessions.lock() {
+                    b.remove(&sid);
+                }
+                if resume_sid.is_some() {
+                    mcp_pool.release_live_session(&sid, "client_gone");
+                } else {
+                    self.discard_session(sid);
+                }
+                return Err(DriverError::ClientGone);
+            }
+
+            if ready_wait_ms > 0 && mcp_pool.get_pool_held_fp(&pool.token).is_none() {
+                let (ready, aborted, waited_ms) = mcp_pool
+                    .wait_for_mcp_ready(&pool.token, ready_wait_ms, aborted_flag)
+                    .await;
+                if aborted || aborted_flag.load(Ordering::Acquire) {
+                    if let Ok(mut b) = self.busy_sessions.lock() {
+                        b.remove(&sid);
+                    }
+                    if resume_sid.is_some() {
+                        mcp_pool.release_live_session(&sid, "client_gone");
+                    } else {
+                        self.discard_session(sid);
+                    }
+                    return Err(DriverError::ClientGone);
+                }
+                if !ready || mcp_pool.get_pool_held_fp(&pool.token).is_none() {
+                    if let Ok(mut b) = self.busy_sessions.lock() {
+                        b.remove(&sid);
+                    }
+                    if resume_sid.is_some() {
+                        mcp_pool.release_live_session(&sid, "mcp_not_ready");
+                        return Err(DriverError::McpNotReady(
+                            "local_mcp tools/list timed out on resume".to_string(),
+                        ));
+                    }
+                    self.discard_session(sid.clone());
+                    if attempt < max_attempts {
+                        self.logger.record(json!({
+                            "rid": rid,
+                            "model": model_id,
+                            "backend": backend.id,
+                            "how": "mcp_preload_retry",
+                            "status": 0,
+                            "session": sid,
+                            "attempt": attempt,
+                            "max_retries": backend.mcp_ready_retries,
+                            "wait_ms": ready_wait_ms,
+                        }));
+                        continue;
+                    }
+                    return Err(DriverError::McpNotReady(
+                        "local_mcp tools/list did not become ready".to_string(),
+                    ));
+                }
+                if waited_ms > 0 {
+                    self.logger.record(json!({
+                        "rid": rid,
+                        "model": model_id,
+                        "backend": backend.id,
+                        "how": "mcp_ready_delayed",
+                        "status": 0,
+                        "session": sid,
+                        "ms": waited_ms,
+                        "resume": resume_sid.is_some(),
+                    }));
+                }
+            }
+
+            if let Err(e) = driver.set_model(&sid, model_id).await {
+                if let Ok(mut b) = self.busy_sessions.lock() {
+                    b.remove(&sid);
+                }
+                if resume_sid.is_some() {
+                    mcp_pool.release_live_session(&sid, "set_model_failed");
+                } else {
+                    self.discard_session(sid);
+                }
+                return Err(e);
+            }
+
+            mcp_pool.evict_idle_mcp_sessions();
+            return Ok(sid);
+        }
+
+        Err(DriverError::McpNotReady(
+            "local_mcp tools/list did not become ready".to_string(),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_ephemeral(
+        self: &Arc<Self>,
+        backend: Arc<BackendSlot>,
+        protocol: DownstreamProtocol,
+        method: &str,
+        url_path: &str,
+        headers: &BTreeMap<String, String>,
+        body: Value,
+        rid: String,
+        t0: i64,
+        primary_model: ResolvedModel,
+        kind: &str,
+        client_aborted: Arc<AtomicBool>,
+    ) -> HttpOutcome {
+        let driver = backend.driver.clone();
+        let mcp_pool = self.mcp_pool.as_ref().unwrap().clone();
+        let models = backend.get_models();
+        let eph_model = resolve_ephemeral_model(&models, &primary_model, kind, &self.cfg.acp);
+        let stream = body.get("stream").and_then(Value::as_bool) == Some(true);
+        let created = now_ms() / 1000;
+        let requested = body
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&eph_model.id)
+            .to_string();
+        let budgets = MediaBudgets {
+            max_latest_images: self.cfg.max_latest_images,
+            max_image_bytes: self.cfg.max_image_bytes,
+            max_turn_media_bytes: self.cfg.max_turn_media_bytes,
+        };
+        let is_compaction = kind == "compaction";
+
+        let mut turn = build_turn(
+            &body,
+            &TurnBuildOptions {
+                first: true,
+                start: 0,
+                include_assistant: true,
+                control_plane: String::new(),
+                context_block_available: is_compaction,
+                use_compaction_budget: is_compaction,
+                ..Default::default()
+            },
+            &budgets,
+        )
+        .await;
+
+        if turn.blocks.is_empty() {
+            return HttpOutcome::Json {
+                status: StatusCode::BAD_REQUEST,
+                headers: Vec::new(),
+                body: format_error_body(
+                    protocol,
+                    400,
+                    "invalid_request_error",
+                    "no new message for the sub-agent",
+                ),
+            };
+        }
+
+        let (sink, rx) = TurnSink::new(protocol, stream, rid.clone(), created, requested);
+        let this = self.clone();
+        let kind_owned = kind.to_string();
+        let trace_inbound = this.trace_recorder.enabled().then(|| {
+            json!({
+                "method": method,
+                "url": url_path,
+                "headers": headers,
+                "body": body.clone(),
+            })
+        });
+
+        tokio::spawn(async move {
+            let window_tokens = estimate_window_tokens(&body);
+            let build_base =
+                |t: &molten_core::history::BuiltTurn, fallback: bool| -> Map<String, Value> {
+                    let mut m = Map::new();
+                    m.insert("rid".into(), json!(rid));
+                    m.insert("model".into(), json!(eph_model.id));
+                    if eph_model.id != primary_model.id {
+                        m.insert("requested_model".into(), json!(primary_model.id));
+                    }
+                    m.insert("how".into(), json!("ephemeral"));
+                    m.insert("why".into(), json!(kind_owned));
+                    m.insert("sent".into(), json!(t.stats.sent));
+                    m.insert("bytes".into(), json!(t.stats.bytes));
+                    m.insert("prompt_bytes".into(), json!(t.stats.bytes));
+                    m.insert("dropped_blocks".into(), json!(t.stats.dropped_blocks));
+                    if t.stats.prompt_oversize {
+                        m.insert("prompt_oversize".into(), json!(true));
+                    }
+                    if fallback {
+                        m.insert("compaction_mcp_fallback".into(), json!(true));
+                    }
+                    m
+                };
+            let mut base = build_base(&turn, false);
+            let use_compaction_mcp = is_compaction
+                && (!turn.stats.dropped_blocks.is_empty()
+                    || turn
+                        .extracted_blocks
+                        .iter()
+                        .any(|b| b.kind == "task-notice"));
+
+            if this.reserve_start().await.is_err() {
+                base.insert("status".into(), json!(429));
+                base.insert("ms".into(), json!(now_ms() - t0));
+                base.insert("err".into(), json!("queue timeout"));
+                this.logger.record(Value::Object(base));
+                if let Ok(mut s) = sink.lock() {
+                    s.finish_error(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "rate_limit_error",
+                        "queue timeout; retry shortly",
+                        vec![("retry-after".into(), "5".into())],
+                    );
+                }
+                return;
+            }
+
+            if client_aborted.load(Ordering::Acquire) {
+                base.insert("status".into(), json!(499));
+                base.insert("ms".into(), json!(now_ms() - t0));
+                base.insert("err".into(), json!("client_gone"));
+                this.logger.record(Value::Object(base));
+                return;
+            }
+
+            let open_inline = async {
+                let s = driver.new_session(SessionOpenOptions::default()).await?;
+                let sid = s.session_id;
+                this.record_session_backend(&sid, &backend.id);
+                if let Ok(mut b) = this.busy_sessions.lock() {
+                    b.insert(sid.clone());
+                }
+                mcp_pool.touch_session_activity(&sid);
+                mcp_pool.mark_session_live(&sid);
+                if backend.get_models().is_empty() && !s.models.is_empty() {
+                    backend.set_models(s.models);
+                }
+                driver.set_model(&sid, &eph_model.id).await?;
+                Ok::<String, DriverError>(sid)
+            };
+
+            let sid_res: Result<String, DriverError> = if use_compaction_mcp {
+                let comp_tools = vec![context_block_tool()];
+                let pool = mcp_pool.acquire_mcp_pool_for_backend(
+                    &backend.id,
+                    driver.uses_per_session_mcp_pool(),
+                    "compaction",
+                    &comp_tools,
+                );
+                let mcp_specs = mcp_pool.mcp_servers_for(&pool, None);
+                let mcp_vals: Vec<Value> = mcp_specs
+                    .into_iter()
+                    .filter_map(|s| serde_json::to_value(s).ok())
+                    .collect();
+                match driver
+                    .new_session(SessionOpenOptions {
+                        mcp_servers: mcp_vals,
+                        ..Default::default()
+                    })
+                    .await
+                {
+                    Ok(s) => {
+                        let sid = s.session_id;
+                        this.record_session_backend(&sid, &backend.id);
+                        if let Ok(mut b) = this.busy_sessions.lock() {
+                            b.insert(sid.clone());
+                        }
+                        mcp_pool.touch_session_activity(&sid);
+                        mcp_pool.mark_session_live(&sid);
+                        mcp_pool.attach_session_mcp(
+                            &sid,
+                            &pool.token,
+                            &comp_tools,
+                            None,
+                            Some(this.cfg.acp.compaction_max_block_reads),
+                        );
+                        mcp_pool.release_pending_attach(&pool.token);
+
+                        let ready_wait_ms = backend.mcp_ready_wait_ms;
+                        let mut preload_timed_out = false;
+                        if ready_wait_ms > 0 && mcp_pool.get_pool_held_fp(&pool.token).is_none() {
+                            let (ready, _, _) = mcp_pool
+                                .wait_for_mcp_ready(&pool.token, ready_wait_ms, &client_aborted)
+                                .await;
+                            if !ready || mcp_pool.get_pool_held_fp(&pool.token).is_none() {
+                                preload_timed_out = true;
+                            }
+                        }
+
+                        if preload_timed_out {
+                            if let Ok(mut b) = this.busy_sessions.lock() {
+                                b.remove(&sid);
+                            }
+                            this.discard_session(sid.clone());
+                            this.logger.record(json!({
+                                "rid": rid,
+                                "model": eph_model.id,
+                                "how": "compaction_mcp_fallback",
+                                "status": 0,
+                                "session": sid,
+                                "wait_ms": ready_wait_ms,
+                                "compaction_mcp_fallback": true,
+                            }));
+                            turn = build_turn(
+                                &body,
+                                &TurnBuildOptions {
+                                    first: true,
+                                    start: 0,
+                                    include_assistant: true,
+                                    control_plane: String::new(),
+                                    context_block_available: false,
+                                    use_compaction_budget: true,
+                                    ..Default::default()
+                                },
+                                &budgets,
+                            )
+                            .await;
+                            base = build_base(&turn, true);
+                            open_inline.await
+                        } else {
+                            let _ = this.context_store.persist_context_blocks(
+                                &sid,
+                                &turn.extracted_blocks,
+                                &rid,
+                            );
+                            match driver.set_model(&sid, &eph_model.id).await {
+                                Ok(()) => Ok(sid),
+                                Err(e) => {
+                                    if let Ok(mut b) = this.busy_sessions.lock() {
+                                        b.remove(&sid);
+                                    }
+                                    this.discard_session(sid);
+                                    Err(e)
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        mcp_pool.release_pending_attach(&pool.token);
+                        Err(e)
+                    }
+                }
+            } else {
+                open_inline.await
+            };
+
+            let sid = match sid_res {
+                Ok(s) => s,
+                Err(e) => {
+                    this.handle_driver_failure(&backend, &sink, &e, base, t0);
+                    return;
+                }
+            };
+
+            if let Some(inbound_val) = &trace_inbound {
+                let _ = this.trace_recorder.record(
+                    &rid,
+                    inbound_val,
+                    &json!({
+                        "how": "ephemeral",
+                        "why": kind_owned,
+                        "ephemeralKind": kind_owned,
+                        "capabilities": driver.capabilities(),
+                        "droppedBlocks": turn.stats.dropped_blocks,
+                    }),
+                    &json!({
+                        "sessionId": sid,
+                        "model": eph_model.id,
+                        "promptBlocks": turn.blocks,
+                        "mcpPoolKind": mcp_pool.get_pool_kind(&sid),
+                        "mcpTools": mcp_pool.get_session_tools(&sid).iter().filter_map(|t| t.get("name")).collect::<Vec<_>>(),
+                    }),
+                );
+            }
+
+            let acc = Arc::new(Mutex::new((String::new(), String::new(), String::new())));
+            let acc_cb = acc.clone();
+            let sink_cb = sink.clone();
+            let aborted_cb = client_aborted.clone();
+            let prompt_res = driver
+                .prompt(
+                    &sid,
+                    turn.blocks,
+                    0,
+                    Box::new(move |u| {
+                        if aborted_cb.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let Some(d) = delta_of(&u) else { return };
+                        if let Ok(mut a) = acc_cb.lock() {
+                            if let Some(r) = &d.reasoning {
+                                a.2.push_str(r);
+                                if let Ok(mut s) = sink_cb.lock() {
+                                    s.send_reasoning(r);
+                                }
+                            }
+                            if let Some(c) = &d.content {
+                                a.0.push_str(c);
+                                a.1.push_str(c);
+                                if let Ok(mut s) = sink_cb.lock() {
+                                    s.send_text(c);
+                                }
+                            }
+                        }
+                    }),
+                )
+                .await;
+
+            if let Ok(mut b) = this.busy_sessions.lock() {
+                b.remove(&sid);
+            }
+            this.discard_session(sid);
+            mcp_pool.evict_idle_mcp_sessions();
+
+            match prompt_res {
+                Ok(result) => {
+                    let (mut text, streamed, thought) =
+                        acc.lock().map(|g| g.clone()).unwrap_or_default();
+                    if text.is_empty() && !result.response.is_empty() {
+                        text = result.response;
+                    }
+                    if client_aborted.load(Ordering::Acquire) {
+                        base.insert("status".into(), json!(499));
+                        base.insert("ms".into(), json!(now_ms() - t0));
+                        base.insert("err".into(), json!("client_gone"));
+                        this.logger.record(Value::Object(base));
+                        return;
+                    }
+                    if text.trim().is_empty() {
+                        base.insert("status".into(), json!(502));
+                        base.insert("ms".into(), json!(now_ms() - t0));
+                        base.insert("err".into(), json!("empty"));
+                        this.logger.record(Value::Object(base));
+                        if let Ok(mut s) = sink.lock() {
+                            s.finish_error(
+                                StatusCode::BAD_GATEWAY,
+                                "api_error",
+                                "upstream harness returned no answer",
+                                Vec::new(),
+                            );
+                        }
+                        return;
+                    }
+                    let raw_acp_usage = result.usage.as_ref().map(acp_usage_value);
+                    let usage = window_usage(
+                        window_tokens,
+                        result.usage.as_ref(),
+                        Some(&text),
+                        (!thought.is_empty()).then_some(thought.as_str()),
+                        None,
+                    );
+                    backend.record_success();
+                    base.insert("backend".into(), json!(backend.id));
+                    base.insert("status".into(), json!(200));
+                    base.insert("ms".into(), json!(now_ms() - t0));
+                    base.insert("stream".into(), json!(stream));
+                    base.insert("usage".into(), usage.clone());
+                    if let Some(au) = raw_acp_usage {
+                        base.insert("acp_usage".into(), au);
+                    }
+                    this.logger.record(Value::Object(base));
+                    let rest = if text.len() > streamed.len() {
+                        &text[streamed.len()..]
+                    } else {
+                        ""
+                    };
+                    if let Ok(mut s) = sink.lock() {
+                        s.finish_reply(
+                            &text,
+                            rest,
+                            (!thought.is_empty()).then_some(thought.as_str()),
+                            &usage,
+                        );
+                    }
+                }
+                Err(e) => {
+                    this.handle_driver_failure(&backend, &sink, &e, base, t0);
+                }
+            }
+        });
+
+        rx.await.unwrap_or_else(|_| HttpOutcome::Json {
+            status: StatusCode::BAD_GATEWAY,
+            headers: Vec::new(),
+            body: format_error_body(protocol, 502, "api_error", "turn dropped"),
+        })
+    }
+
+    fn handle_driver_failure(
+        &self,
+        backend: &BackendSlot,
+        sink: &Arc<Mutex<TurnSink>>,
+        err: &DriverError,
+        mut base: Map<String, Value>,
+        t0: i64,
+    ) {
+        let ms = now_ms() - t0;
+        base.insert("backend".into(), json!(backend.id));
+        base.insert("ms".into(), json!(ms));
+        match err {
+            DriverError::ClientGone => {
+                base.insert("status".into(), json!(499));
+                base.insert("err".into(), json!("client_gone"));
+                self.logger.record(Value::Object(base));
+            }
+            DriverError::McpNotReady(msg) => {
+                base.insert("status".into(), json!(503));
+                base.insert("err".into(), json!(msg));
+                self.logger.record(Value::Object(base));
+                if let Ok(mut s) = sink.lock() {
+                    s.finish_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "api_error",
+                        &format!("local_mcp not ready; retry shortly: {msg}"),
+                        vec![("retry-after".into(), "2".into())],
+                    );
+                }
+            }
+            DriverError::Timeout(msg) => {
+                base.insert("status".into(), json!(504));
+                base.insert("err".into(), json!(msg));
+                self.logger.record(Value::Object(base));
+                if let Ok(mut s) = sink.lock() {
+                    s.finish_error(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "api_error",
+                        "upstream harness timed out",
+                        Vec::new(),
+                    );
+                }
+            }
+            _ => {
+                let msg = err.to_string();
+                let lower = msg.to_ascii_lowercase();
+                if lower.contains("quota")
+                    || lower.contains("429")
+                    || lower.contains("rate limit")
+                    || lower.contains("rate-limit")
+                    || lower.contains("resource exhausted")
+                {
+                    backend.cool_down(&self.dir, 60_000, "rate_limited");
+                    base.insert("status".into(), json!(429));
+                    base.insert("err".into(), json!(msg));
+                    self.logger.record(Value::Object(base));
+                    if let Ok(mut s) = sink.lock() {
+                        s.finish_error(
+                            StatusCode::TOO_MANY_REQUESTS,
+                            "rate_limit_error",
+                            &format!("upstream quota/rate limit: {msg}"),
+                            vec![("retry-after".into(), "60".into())],
+                        );
+                    }
+                    return;
+                }
+                if lower.contains("disabled")
+                    || lower.contains("403")
+                    || lower.contains("permission denied")
+                    || lower.contains("terms of service")
+                {
+                    backend.cool_down(&self.dir, 600_000, "forbidden");
+                    base.insert("status".into(), json!(424));
+                    base.insert("err".into(), json!(msg));
+                    self.logger.record(Value::Object(base));
+                    if let Ok(mut s) = sink.lock() {
+                        s.finish_error(
+                            StatusCode::FAILED_DEPENDENCY,
+                            "invalid_request_error",
+                            &format!("upstream refused the account: {msg}; stopped, not retried"),
+                            Vec::new(),
+                        );
+                    }
+                    return;
+                }
+                if lower.contains("no api key")
+                    || lower.contains("missing_credential")
+                    || lower.contains("missing api key")
+                    || lower.contains("not authenticated")
+                {
+                    base.insert("status".into(), json!(424));
+                    base.insert("err".into(), json!(msg));
+                    self.logger.record(Value::Object(base));
+                    if let Ok(mut s) = sink.lock() {
+                        s.finish_error(
+                            StatusCode::FAILED_DEPENDENCY,
+                            "invalid_request_error",
+                            &format!("upstream backend credential missing: {msg}"),
+                            Vec::new(),
+                        );
+                    }
+                    return;
+                }
+                backend.record_failure(&self.dir);
+                base.insert("status".into(), json!(502));
+                base.insert("err".into(), json!(msg));
+                self.logger.record(Value::Object(base));
+                if let Ok(mut s) = sink.lock() {
+                    s.finish_error(
+                        StatusCode::BAD_GATEWAY,
+                        "api_error",
+                        &format!("upstream harness failed: {msg}"),
+                        Vec::new(),
+                    );
+                }
+            }
+        }
+    }
+
+    pub async fn handle_inference_request(
+        self: &Arc<Self>,
+        protocol: DownstreamProtocol,
+        method: &str,
+        url_path: &str,
+        headers: BTreeMap<String, String>,
+        body: Value,
+        rid: String,
+        client_abort: Arc<ClientAbort>,
+    ) -> HttpOutcome {
+        let t0 = now_ms();
+        if body.get("n").and_then(Value::as_u64).is_some_and(|n| n > 1) {
+            return HttpOutcome::Json {
+                status: StatusCode::BAD_REQUEST,
+                headers: Vec::new(),
+                body: format_error_body(
+                    protocol,
+                    400,
+                    "invalid_request_error",
+                    "n>1 is not supported",
+                ),
+            };
+        }
+
+        if self.backends.is_empty() {
+            if let Some((rem_ms, reason)) = self.is_cooling_down() {
+                let wait_secs = ((rem_ms + 999) / 1000).max(1);
+                self.logger.record(json!({
+                    "rid": rid,
+                    "model": body.get("model"),
+                    "status": 429,
+                    "ms": now_ms() - t0,
+                    "err": format!("cooldown:{reason}"),
+                }));
+                return HttpOutcome::Json {
+                    status: StatusCode::TOO_MANY_REQUESTS,
+                    headers: vec![("retry-after".into(), wait_secs.to_string())],
+                    body: format_error_body(
+                        protocol,
+                        429,
+                        "rate_limit_error",
+                        &format!("cooling down ({reason})"),
+                    ),
+                };
+            }
+            return self
+                .handle_gemini_api_request(protocol, body, rid, t0, client_abort.flag.clone())
+                .await;
+        }
+
+        let messages = body
+            .get("messages")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let pre_blocks = extract_context_blocks(&messages);
+        if !pre_blocks.is_empty() {
+            self.task_ledger.ingest_blocks(&pre_blocks, None);
+        }
+
+        let requested = body
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let explicit_effort = body
+            .get("reasoning_effort")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                body.get("reasoning")
+                    .and_then(|r| r.get("effort"))
+                    .and_then(Value::as_str)
+            })
+            .map(ToOwned::to_owned);
+
+        let mut resolved = self.resolve_backend_model(&requested, explicit_effort.as_deref());
+        if resolved.is_none() && !requested.is_empty() {
+            let last_miss = self.last_miss_refresh_ms.load(Ordering::Relaxed) as i64;
+            if now_ms() - last_miss >= MODEL_MISS_REFRESH_COOLDOWN_MS {
+                self.last_miss_refresh_ms
+                    .store(now_ms() as u64, Ordering::Relaxed);
+                let _ = self.refresh_models().await;
+                resolved = self.resolve_backend_model(&requested, explicit_effort.as_deref());
+            }
+        }
+        let Some((backend_slot, m)) = resolved else {
+            if self.gemini_api.is_some() {
+                return self
+                    .handle_gemini_api_request(protocol, body, rid, t0, client_abort.flag.clone())
+                    .await;
+            }
+            return HttpOutcome::Json {
+                status: StatusCode::BAD_REQUEST,
+                headers: Vec::new(),
+                body: format_error_body(
+                    protocol,
+                    400,
+                    "invalid_request_error",
+                    &format!("unknown model {requested}"),
+                ),
+            };
+        };
+
+        if let Some((rem_ms, reason)) = backend_slot.is_cooling_down() {
+            let wait_secs = ((rem_ms + 999) / 1000).max(1);
+            self.logger.record(json!({
+                "rid": rid,
+                "backend": backend_slot.id,
+                "model": body.get("model"),
+                "status": 429,
+                "ms": now_ms() - t0,
+                "err": format!("cooldown:{reason}"),
+            }));
+            return HttpOutcome::Json {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                headers: vec![("retry-after".into(), wait_secs.to_string())],
+                body: format_error_body(
+                    protocol,
+                    429,
+                    "rate_limit_error",
+                    &format!("backend {} cooling down ({reason})", backend_slot.id),
+                ),
+            };
+        }
+
+        if let Some(eph_kind) = ephemeral_kind(&body, &headers) {
+            return self
+                .handle_ephemeral(
+                    backend_slot,
+                    protocol,
+                    method,
+                    url_path,
+                    &headers,
+                    body,
+                    rid,
+                    t0,
+                    m,
+                    eph_kind,
+                    client_abort.flag.clone(),
+                )
+                .await;
+        }
+
+        let client_sess = client_session_of(&headers, &body);
+        let client_session_fp = if client_sess.is_empty() {
+            String::new()
+        } else {
+            text_fp(&client_sess)
+        };
+        let opening = opening_of(&messages);
+        let gate_key = conversation_scope(&opening, &client_session_fp);
+
+        let (gate_token, _) = match self.acquire_gate(&gate_key, &client_abort.flag).await {
+            Ok(g) => g,
+            Err("client_gone") => {
+                self.logger.record(json!({
+                    "rid": rid,
+                    "backend": backend_slot.id,
+                    "model": m.id,
+                    "status": 499,
+                    "ms": now_ms() - t0,
+                    "err": "client_gone",
+                }));
+                return HttpOutcome::Json {
+                    status: StatusCode::BAD_REQUEST,
+                    headers: Vec::new(),
+                    body: format_error_body(protocol, 499, "invalid_request_error", "client gone"),
+                };
+            }
+            Err(_) => {
+                self.logger.record(json!({
+                    "rid": rid,
+                    "backend": backend_slot.id,
+                    "model": m.id,
+                    "status": 429,
+                    "ms": now_ms() - t0,
+                    "err": "busy",
+                }));
+                return HttpOutcome::Json {
+                    status: StatusCode::TOO_MANY_REQUESTS,
+                    headers: vec![("retry-after".into(), "2".into())],
+                    body: format_error_body(
+                        protocol,
+                        429,
+                        "rate_limit_error",
+                        "another request in the same session is still in flight; retry shortly",
+                    ),
+                };
+            }
+        };
+
+        self.handle_stateful_turn(
+            backend_slot,
+            protocol,
+            method,
+            url_path,
+            headers,
+            body,
+            messages,
+            rid,
+            t0,
+            m,
+            opening,
+            gate_key,
+            gate_token,
+            client_session_fp,
+            client_abort,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_stateful_turn(
+        self: &Arc<Self>,
+        backend_slot: Arc<BackendSlot>,
+        protocol: DownstreamProtocol,
+        method: &str,
+        url_path: &str,
+        headers: BTreeMap<String, String>,
+        body: Value,
+        messages: Vec<Value>,
+        rid: String,
+        t0: i64,
+        m: ResolvedModel,
+        opening: String,
+        gate_key: String,
+        gate_token: u64,
+        client_session_fp: String,
+        client_abort: Arc<ClientAbort>,
+    ) -> HttpOutcome {
+        let driver = backend_slot.driver.clone();
+        let mcp_pool = self.mcp_pool.as_ref().unwrap().clone();
+        let mcp_only = backend_slot.mcp_only;
+        let stream = body.get("stream").and_then(Value::as_bool) == Some(true);
+        let created = now_ms() / 1000;
+        let shown = body
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&m.id)
+            .to_string();
+
+        let dialogue_count = body_messages(&messages).len();
+        let fps = fingerprints(&messages);
+        let chain = chain_of(&fps);
+        let legacy_chain = legacy_chain_of(&messages);
+        let scope = conversation_scope(&opening, &client_session_fp);
+
+        let resolve_branch = || -> Option<BranchRecord> {
+            self.book.resolve(
+                &chain,
+                &legacy_chain,
+                &client_session_fp,
+                |sid| {
+                    self.active_turns
+                        .lock()
+                        .ok()
+                        .and_then(|at| {
+                            at.get(sid).and_then(|t| {
+                                t.inner.lock().ok().map(|i| i.client_session_fp.clone())
+                            })
+                        })
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            self.busy_owners
+                                .lock()
+                                .ok()
+                                .and_then(|bo| bo.get(sid).cloned())
+                        })
+                        .unwrap_or_default()
+                },
+                |sid| {
+                    self.busy_sessions
+                        .lock()
+                        .map(|b| b.contains(sid))
+                        .unwrap_or(false)
+                },
+            )
+        };
+
+        let mut branch = resolve_branch();
+        let runtime = runtime_of(&messages);
+        let context_block_available =
+            body.get("tool_choice").and_then(Value::as_str) != Some("none");
+        let runtime_hint = (!runtime.environment.is_empty() || !runtime.memory.is_empty())
+            && context_block_available;
+        let budgets = MediaBudgets {
+            max_latest_images: self.cfg.max_latest_images,
+            max_image_bytes: self.cfg.max_image_bytes,
+            max_turn_media_bytes: self.cfg.max_turn_media_bytes,
+        };
+
+        let find_active = |br: &Option<BranchRecord>| -> Option<Arc<ActiveTurn>> {
+            if let Some(b) = br
+                && let Some(t) = self
+                    .active_turns
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&b.session_id).cloned())
+            {
+                return Some(t);
+            }
+            self.turns_by_scope
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&scope).cloned())
+        };
+
+        let mut active = find_active(&branch);
+        if let Some(act) = &active {
+            let wait_abort = act
+                .inner
+                .lock()
+                .map(|i| i.suspended.is_none() && i.aborted && !i.finished)
+                .unwrap_or(false);
+            if wait_abort {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(self.cfg.abort_wait_ms),
+                    act.done_notify.notified(),
+                )
+                .await;
+                branch = resolve_branch();
+                active = find_active(&branch);
+            }
+        }
+
+        let entry_blocks = extract_context_blocks(&messages);
+        if !entry_blocks.is_empty() {
+            let active_sid = active
+                .as_ref()
+                .and_then(|a| a.inner.lock().ok().map(|i| i.session_id.clone()))
+                .or_else(|| branch.as_ref().map(|b| b.session_id.clone()));
+            self.task_ledger
+                .ingest_blocks(&entry_blocks, active_sid.as_deref());
+        }
+
+        let mut was_superseded = false;
+        if let Some(act) = active.clone() {
+            enum SuspendAction {
+                NotSuspended,
+                Replay {
+                    payload: Vec<Value>,
+                    usage: Value,
+                },
+                Conflict(Map<String, Value>),
+                Supersede,
+                Resume {
+                    rx: oneshot::Receiver<HttpOutcome>,
+                    notify_pool_tok: Option<(String, String)>,
+                    round: usize,
+                },
+            }
+
+            let action = {
+                let mut inner = act.inner.lock().expect("turn mutex");
+                if let Some(susp) = &inner.suspended {
+                    if dialogue_count == susp.request_turn_items
+                        && chain.get(dialogue_count) == Some(&susp.request_chain)
+                    {
+                        SuspendAction::Replay {
+                            payload: susp.payload.clone(),
+                            usage: susp.usage.clone(),
+                        }
+                    } else {
+                        let call_ids: HashSet<&str> =
+                            susp.calls.iter().map(|c| c.openai_id.as_str()).collect();
+                        let results: Vec<&Value> = messages
+                            .iter()
+                            .filter(|msg| {
+                                msg.get("role").and_then(Value::as_str) == Some("tool")
+                                    && msg
+                                        .get("tool_call_id")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|id| call_ids.contains(id))
+                            })
+                            .collect();
+
+                        if results.is_empty() {
+                            let same_timeline = susp.request_turn_items < dialogue_count
+                                && chain.get(susp.request_turn_items) == Some(&susp.request_chain);
+                            if same_timeline {
+                                let pnames: Vec<String> =
+                                    susp.calls.iter().map(|c| c.name.clone()).collect();
+                                let sample = pending_conflict_sample(
+                                    &headers,
+                                    &body,
+                                    &messages,
+                                    Some(&inner.session_id),
+                                    inner.rounds,
+                                    &pnames,
+                                    susp.request_turn_items,
+                                    dialogue_count,
+                                );
+                                SuspendAction::Conflict(sample)
+                            } else {
+                                SuspendAction::Supersede
+                            }
+                        } else {
+                            let sid = inner.session_id.clone();
+                            mcp_pool.touch_session_activity(&sid);
+                            if !entry_blocks.is_empty() {
+                                let _ = self.context_store.persist_context_blocks(
+                                    &sid,
+                                    &entry_blocks,
+                                    &rid,
+                                );
+                            }
+                            let resume_tok = mcp_pool.get_session_pool_token(&sid);
+                            let latest_cp = control_plane_for(&body, mcp_only);
+                            let mut latest_cp_hash = None;
+                            let mut notify_pool_tok = None;
+                            if let Some(tok) = &resume_tok {
+                                mcp_pool.set_runtime_context(
+                                    &sid,
+                                    RuntimeSlot {
+                                        environment: runtime.environment.clone(),
+                                        memory: runtime.memory.clone(),
+                                        rid: rid.clone(),
+                                        extracted_at: now_ms(),
+                                    },
+                                );
+                                let h =
+                                    mcp_pool.bind_session_mcp(&sid, tok, &body, latest_cp.clone());
+                                if let Some(held) = mcp_pool.get_pool_held_fp(tok)
+                                    && held != h
+                                {
+                                    notify_pool_tok = Some((tok.clone(), h.clone()));
+                                }
+                                latest_cp_hash = Some(h);
+                            }
+
+                            let req_turn_items = susp.request_turn_items;
+                            let extra_users: Vec<Value> =
+                                post_suspend_user_messages(&messages, req_turn_items)
+                                    .into_iter()
+                                    .filter(|msg| {
+                                        has_real_user_text(msg)
+                                            || has_image_part(
+                                                msg.get("content").unwrap_or(&Value::Null),
+                                            )
+                                    })
+                                    .collect();
+                            let resumed_notices = extract_resumed_notices(
+                                &messages,
+                                req_turn_items,
+                                &inner.delivered_notice_ids,
+                            );
+                            let call_metas: Vec<SuspendedCallMeta> = susp
+                                .calls
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, c)| SuspendedCallMeta {
+                                    index: idx,
+                                    name: c.name.clone(),
+                                    is_live: c.is_live(),
+                                })
+                                .collect();
+                            let read_img = classify_read_image_followup(
+                                &call_metas,
+                                &extra_users,
+                                budgets.max_latest_images,
+                                budgets.max_image_bytes,
+                                budgets.max_turn_media_bytes,
+                            );
+                            let caps = driver.capabilities();
+                            let direct_read_img = read_img.is_read_image
+                                && caps.image_direct
+                                && !read_img.direct_blocks.is_empty()
+                                && read_img.target_call_index.is_some();
+
+                            let (sink, rx) = TurnSink::new(
+                                protocol,
+                                stream,
+                                rid.clone(),
+                                created,
+                                shown.clone(),
+                            );
+                            inner.rounds += 1;
+                            inner.sink = Some(sink);
+                            inner.gate_key = gate_key.clone();
+                            inner.gate_token = gate_token;
+                            inner.latest_count = messages.len();
+                            inner.latest_turn_items = dialogue_count;
+                            inner.latest_chain_tail = chain.last().cloned().unwrap_or_default();
+                            inner.window_tokens = estimate_window_tokens(&body);
+                            inner.thought.clear();
+
+                            let susp_taken = inner.suspended.take().unwrap();
+                            let calls_len = susp_taken.calls.len();
+
+                            if !extra_users.is_empty() && !direct_read_img {
+                                let intr_why = if read_img.is_read_image {
+                                    "tool-image"
+                                } else {
+                                    "queued-user"
+                                };
+                                let chars: usize = extra_users
+                                    .iter()
+                                    .map(|msg| {
+                                        tool_text(msg.get("content").unwrap_or(&Value::Null)).len()
+                                    })
+                                    .sum();
+                                let intr_msgs =
+                                    post_suspend_user_messages(&messages, req_turn_items);
+                                let sys_msgs: Vec<Value> = messages
+                                    .iter()
+                                    .filter(|msg| {
+                                        let r =
+                                            msg.get("role").and_then(Value::as_str).unwrap_or("");
+                                        r == "system" || r == "developer"
+                                    })
+                                    .cloned()
+                                    .collect();
+                                inner.base_log.insert("rid".into(), json!(rid));
+                                inner.base_log.insert("how".into(), json!("tool_interrupt"));
+                                inner.base_log.insert("why".into(), json!(intr_why));
+                                inner.base_log.insert("start".into(), json!(req_turn_items));
+                                self.logger.record(json!({
+                                    "rid": rid,
+                                    "model": m.id,
+                                    "how": "tool_interrupt",
+                                    "why": intr_why,
+                                    "status": 0,
+                                    "ms": now_ms() - t0,
+                                    "stream": stream,
+                                    "round": inner.rounds,
+                                    "calls": calls_len,
+                                    "users": extra_users.len(),
+                                    "chars": chars,
+                                }));
+
+                                let this_intr = self.clone();
+                                let act_weak = Arc::downgrade(&act);
+                                let cancel_ms = self.cfg.acp.interrupt_cancel_ms;
+                                let timer = tokio::spawn(async move {
+                                    tokio::time::sleep(Duration::from_millis(cancel_ms)).await;
+                                    if let Some(a) = act_weak.upgrade() {
+                                        this_intr.cancel_interrupted_turn(&a);
+                                    }
+                                });
+                                inner.interrupt = Some(InterruptState {
+                                    messages: intr_msgs,
+                                    system_messages: sys_msgs,
+                                    control_plane: latest_cp.text,
+                                    control_plane_fp: latest_cp.fp,
+                                    cp_hash: latest_cp_hash,
+                                    runtime_hint,
+                                    context_block_available,
+                                    rid: rid.clone(),
+                                    model_id: m.id.clone(),
+                                    calls_total: calls_len,
+                                    completed: 0,
+                                    cancelled: false,
+                                    timer: Some(timer),
+                                    tool_results: Vec::new(),
+                                });
+                            }
+
+                            let notice_blk = if inner.interrupt.is_none() {
+                                format_resumed_notice_block(&resumed_notices)
+                            } else {
+                                None
+                            };
+                            let mut notice_delivered = false;
+
+                            for (c_idx, call) in susp_taken.calls.iter().enumerate() {
+                                let msg_opt = results
+                                    .iter()
+                                    .find(|x| {
+                                        x.get("tool_call_id").and_then(Value::as_str)
+                                            == Some(call.openai_id.as_str())
+                                    })
+                                    .copied();
+                                let raw_res = msg_opt
+                                    .map(|x| tool_text(x.get("content").unwrap_or(&Value::Null)))
+                                    .unwrap_or_else(|| "(no tool result)".to_string());
+                                let is_err = msg_opt.is_none()
+                                    || msg_opt
+                                        .and_then(|x| x.get("is_error"))
+                                        .and_then(Value::as_bool)
+                                        == Some(true);
+                                if !is_err {
+                                    self.task_ledger.register_handle(
+                                        &raw_res,
+                                        Some(&call.openai_id),
+                                        Some(&sid),
+                                        &call.name,
+                                    );
+                                }
+                                let mut extra_blks = Vec::new();
+                                if direct_read_img && read_img.target_call_index == Some(c_idx) {
+                                    for ib in &read_img.direct_blocks {
+                                        if let Ok(v) = serde_json::to_value(ib) {
+                                            extra_blks.push(v);
+                                        }
+                                    }
+                                }
+                                let attach_notice =
+                                    notice_blk.is_some() && !notice_delivered && call.is_live();
+                                if attach_notice && let Some(nb) = &notice_blk {
+                                    extra_blks.push(nb.clone());
+                                }
+                                let formatted =
+                                    mcp_pool.answer_call(call, &raw_res, is_err, extra_blks);
+                                if let Some(fmt) = &formatted
+                                    && fmt.spilled
+                                {
+                                    self.maybe_cleanup_spill(fmt.spill_bytes);
+                                }
+                                if attach_notice && formatted.is_some() {
+                                    notice_delivered = true;
+                                }
+                                if let Some(intr) = inner.interrupt.as_mut() {
+                                    intr.tool_results.push(InterruptedToolResultItem {
+                                        name: call.name.clone(),
+                                        call_id: call.openai_id.clone(),
+                                        is_error: is_err,
+                                        summary: formatted
+                                            .map(|f| f.text)
+                                            .unwrap_or_else(|| raw_res.clone()),
+                                    });
+                                }
+                            }
+
+                            if inner.interrupt.is_none() {
+                                if !resumed_notices.is_empty() {
+                                    if notice_delivered {
+                                        for n in &resumed_notices {
+                                            inner.delivered_notice_ids.insert(n.block_id.clone());
+                                        }
+                                    } else {
+                                        for n in &resumed_notices {
+                                            if !inner.deferred_notices.contains(&n.pointer) {
+                                                inner.deferred_notices.push(n.pointer.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                                let mut log_m = Map::new();
+                                log_m.insert("rid".into(), json!(rid));
+                                log_m.insert("model".into(), json!(m.id));
+                                log_m.insert("how".into(), json!("tool_resume"));
+                                if direct_read_img {
+                                    log_m.insert("why".into(), json!("tool-image"));
+                                    log_m.insert(
+                                        "images".into(),
+                                        json!(read_img.direct_blocks.len()),
+                                    );
+                                }
+                                if notice_delivered {
+                                    log_m.insert(
+                                        "resumed_notices".into(),
+                                        json!(resumed_notices.len()),
+                                    );
+                                }
+                                log_m.insert("status".into(), json!(200));
+                                log_m.insert("ms".into(), json!(now_ms() - t0));
+                                log_m.insert("stream".into(), json!(stream));
+                                log_m.insert("round".into(), json!(inner.rounds));
+                                log_m.insert("calls".into(), json!(calls_len));
+                                self.logger.record(Value::Object(log_m));
+                            } else {
+                                notify_pool_tok = None;
+                            }
+
+                            SuspendAction::Resume {
+                                rx,
+                                notify_pool_tok,
+                                round: inner.rounds,
+                            }
+                        }
+                    }
+                } else {
+                    SuspendAction::NotSuspended
+                }
+            };
+
+            match action {
+                SuspendAction::Replay { payload, usage } => {
+                    self.release_gate(&gate_key, gate_token);
+                    self.logger.record(json!({
+                        "rid": rid,
+                        "model": m.id,
+                        "how": "tool_replay",
+                        "status": 200,
+                        "ms": now_ms() - t0,
+                        "stream": stream,
+                        "usage": usage,
+                    }));
+                    let (sink, rx) = TurnSink::new(protocol, stream, rid, created, shown);
+                    if let Ok(mut s) = sink.lock() {
+                        s.finish_tool_calls(&payload, None, &usage);
+                    }
+                    return rx.await.unwrap();
+                }
+                SuspendAction::Conflict(mut sample) => {
+                    self.release_gate(&gate_key, gate_token);
+                    sample.insert("rid".into(), json!(rid));
+                    sample.insert("model".into(), json!(m.id));
+                    sample.insert("status".into(), json!(409));
+                    sample.insert("ms".into(), json!(now_ms() - t0));
+                    sample.insert("err".into(), json!("tool call pending"));
+                    self.logger.record(Value::Object(sample));
+                    return HttpOutcome::Json {
+                        status: StatusCode::CONFLICT,
+                        headers: Vec::new(),
+                        body: format_error_body(
+                            protocol,
+                            409,
+                            "invalid_request_error",
+                            "a tool call is pending; send its result first",
+                        ),
+                    };
+                }
+                SuspendAction::Supersede => {
+                    self.supersede_suspended_turn(&act, &rid, &m.id);
+                    was_superseded = true;
+                    branch = resolve_branch();
+                }
+                SuspendAction::Resume {
+                    rx,
+                    notify_pool_tok,
+                    round,
+                } => {
+                    self.spawn_leg_abort_watcher(act.clone(), client_abort, round);
+                    if let Some((tok, h)) = notify_pool_tok {
+                        let pool_cl = mcp_pool.clone();
+                        let rid_cl = rid.clone();
+                        let mid_cl = m.id.clone();
+                        tokio::spawn(async move {
+                            pool_cl
+                                .notify_control_plane(&tok, &h, &rid_cl, &mid_cl)
+                                .await;
+                        });
+                    }
+                    self.schedule_window_flush(&act);
+                    return rx.await.unwrap_or_else(|_| HttpOutcome::Json {
+                        status: StatusCode::BAD_GATEWAY,
+                        headers: Vec::new(),
+                        body: format_error_body(protocol, 502, "api_error", "resumed turn dropped"),
+                    });
+                }
+                SuspendAction::NotSuspended => {
+                    self.release_gate(&gate_key, gate_token);
+                    self.logger.record(json!({
+                        "rid": rid,
+                        "model": m.id,
+                        "status": 429,
+                        "ms": now_ms() - t0,
+                        "err": "turn still running",
+                    }));
+                    return HttpOutcome::Json {
+                        status: StatusCode::TOO_MANY_REQUESTS,
+                        headers: Vec::new(),
+                        body: format_error_body(
+                            protocol,
+                            429,
+                            "rate_limit_error",
+                            "the same turn is still running",
+                        ),
+                    };
+                }
+            }
+        }
+
+        let mut superseded_branch: Option<BranchRecord> = None;
+        let mut switched_backend = false;
+        if let Some(prev_b) = &branch {
+            let prev_bid = prev_b.backend.as_deref().unwrap_or_else(|| {
+                self.backends
+                    .first()
+                    .map(|s| s.id.as_str())
+                    .unwrap_or("acp")
+            });
+            if prev_bid != backend_slot.id {
+                superseded_branch = branch.take();
+                switched_backend = true;
+            }
+        }
+        let same_point = branch.as_ref().is_some_and(|b| {
+            if b.v == Some(2) {
+                b.turn_items == Some(dialogue_count)
+            } else {
+                b.items == messages.len()
+            }
+        });
+        if same_point && let Some(b) = branch.take() {
+            if b.kept == Some(true) && !b.reply.is_empty() {
+                let reply = self
+                    .context_store
+                    .read_kept_reply(&b.session_id)
+                    .unwrap_or_else(|| b.reply.clone());
+                self.context_store.delete_kept_reply(&b.session_id);
+                self.book.clear_kept(&b.session_id);
+                let replay_usage = b.usage.unwrap_or_else(|| {
+                    window_usage(
+                        estimate_window_tokens(&body),
+                        None,
+                        Some(&reply),
+                        None,
+                        None,
+                    )
+                });
+                self.release_gate(&gate_key, gate_token);
+                self.logger.record(json!({
+                    "rid": rid,
+                    "backend": backend_slot.id,
+                    "model": m.id,
+                    "how": "replay",
+                    "status": 200,
+                    "ms": now_ms() - t0,
+                    "stream": stream,
+                    "usage": replay_usage,
+                }));
+                let (sink, rx) = TurnSink::new(protocol, stream, rid, created, shown);
+                if let Ok(mut s) = sink.lock() {
+                    s.finish_reply(&reply, &reply, None, &replay_usage);
+                }
+                return rx.await.unwrap();
+            }
+            superseded_branch = Some(b);
+        }
+
+        let how = if branch.is_some() {
+            "continue"
+        } else {
+            "branch"
+        };
+        let start = match &branch {
+            Some(b) => {
+                if b.v == Some(2) {
+                    b.turn_items.unwrap_or(0)
+                } else {
+                    body_messages(&messages[..b.items.min(messages.len())]).len()
+                }
+            }
+            None => 0,
+        };
+        let all_branches = self.book.all();
+        let kin: Vec<&BranchRecord> = if branch.is_some() {
+            Vec::new()
+        } else {
+            all_branches
+                .iter()
+                .filter(|b| b.opening.as_deref() == Some(opening.as_str()))
+                .collect()
+        };
+        let why: Option<&'static str> = if branch.is_some() {
+            None
+        } else if switched_backend {
+            Some("backend-switch")
+        } else if !kin.is_empty() || was_superseded || superseded_branch.is_some() {
+            Some("fork")
+        } else {
+            Some("new")
+        };
+        let kin_items: Option<usize> = if !kin.is_empty() {
+            kin.iter().map(|b| b.items).max()
+        } else {
+            superseded_branch.as_ref().map(|b| b.items)
+        };
+
+        let saved_client_fp = if !client_session_fp.is_empty() {
+            client_session_fp.clone()
+        } else {
+            branch
+                .as_ref()
+                .and_then(|b| b.client_session_fp.clone())
+                .unwrap_or_default()
+        };
+
+        if let Some(b) = &branch {
+            if let Ok(mut bs) = self.busy_sessions.lock() {
+                bs.insert(b.session_id.clone());
+            }
+            if !saved_client_fp.is_empty()
+                && let Ok(mut bo) = self.busy_owners.lock()
+            {
+                bo.insert(b.session_id.clone(), saved_client_fp.clone());
+            }
+        }
+
+        let cp = control_plane_for(&body, mcp_only);
+        let session_reloaded = branch
+            .as_ref()
+            .is_some_and(|b| !mcp_pool.is_session_live(&b.session_id) && context_block_available);
+        let mut turn = build_turn(
+            &body,
+            &TurnBuildOptions {
+                first: branch.is_none(),
+                start,
+                include_assistant: branch.is_none(),
+                prev_instructions_fp: branch.as_ref().and_then(|b| b.instructions_fp.clone()),
+                control_plane: cp.text.clone(),
+                control_plane_fp: Some(cp.fp.clone()),
+                prev_control_plane_fp: branch.as_ref().and_then(|b| b.control_plane_fp.clone()),
+                runtime_hint,
+                session_reloaded,
+                deferred_notices: branch
+                    .as_ref()
+                    .and_then(|b| b.deferred_notices.clone())
+                    .unwrap_or_default(),
+                context_block_available,
+                ..Default::default()
+            },
+            &budgets,
+        )
+        .await;
+
+        if turn.blocks.is_empty() {
+            if let Some(b) = &branch {
+                if let Ok(mut bs) = self.busy_sessions.lock() {
+                    bs.remove(&b.session_id);
+                }
+                if let Ok(mut bo) = self.busy_owners.lock() {
+                    bo.remove(&b.session_id);
+                }
+            }
+            self.release_gate(&gate_key, gate_token);
+            return HttpOutcome::Json {
+                status: StatusCode::BAD_REQUEST,
+                headers: Vec::new(),
+                body: format_error_body(
+                    protocol,
+                    400,
+                    "invalid_request_error",
+                    "no new message for the sub-agent",
+                ),
+            };
+        }
+
+        let (sink, rx) = TurnSink::new(protocol, stream, rid.clone(), created, shown);
+        let trace_inbound = self.trace_recorder.enabled().then(|| {
+            json!({
+                "method": method,
+                "url": url_path,
+                "headers": headers,
+                "body": body.clone(),
+            })
+        });
+
+        let mut base_log = Map::new();
+        base_log.insert("rid".into(), json!(rid));
+        base_log.insert("backend".into(), json!(backend_slot.id));
+        base_log.insert("model".into(), json!(m.id));
+        base_log.insert("effort".into(), json!(m.effort));
+        base_log.insert("how".into(), json!(how));
+        base_log.insert("start".into(), json!(start));
+        base_log.insert("why".into(), json!(why));
+        base_log.insert("kin_items".into(), json!(kin_items));
+        base_log.insert(
+            "len_delta".into(),
+            json!(kin_items.map(|ki| messages.len() as isize - ki as isize)),
+        );
+        base_log.insert(
+            "session".into(),
+            json!(branch.as_ref().map(|b| b.session_id.as_str())),
+        );
+        base_log.insert("sent".into(), json!(turn.stats.sent));
+        base_log.insert("bytes".into(), json!(turn.stats.bytes));
+        base_log.insert("prompt_bytes".into(), json!(turn.stats.bytes));
+        base_log.insert("dropped_blocks".into(), json!(turn.stats.dropped_blocks));
+        if turn.stats.prompt_oversize {
+            base_log.insert("prompt_oversize".into(), json!(true));
+        }
+        base_log.insert("images".into(), json!(turn.stats.images));
+        base_log.insert("cp_tools".into(), json!(cp.counts.tools));
+        base_log.insert("cp_agents".into(), json!(cp.counts.agents));
+        base_log.insert("cp_skills".into(), json!(cp.counts.skills));
+
+        let active_turn = Arc::new(ActiveTurn {
+            inner: Mutex::new(ActiveTurnInner {
+                session_id: branch
+                    .as_ref()
+                    .map(|b| b.session_id.clone())
+                    .unwrap_or_default(),
+                branch_session_id: branch.as_ref().map(|b| b.session_id.clone()),
+                backend_id: backend_slot.id.clone(),
+                scope: scope.clone(),
+                opening: opening.clone(),
+                client_session_fp: saved_client_fp.clone(),
+                model: m.id.clone(),
+                instructions_fp: turn.instructions_fp.clone(),
+                control_plane_fp: cp.fp.clone(),
+                gate_key: gate_key.clone(),
+                gate_token,
+                t0,
+                sink: Some(sink.clone()),
+                aborted: false,
+                shutting_down: false,
+                superseded: false,
+                mcp_orphaned: false,
+                finished: false,
+                sent: false,
+                pending: Vec::new(),
+                window_timer: None,
+                window_deadline_ms: 0,
+                suspended: None,
+                interrupt: None,
+                checkpoint: None,
+                deferred_notices: Vec::new(),
+                delivered_notice_ids: HashSet::new(),
+                rounds: 0,
+                latest_count: messages.len(),
+                latest_turn_items: dialogue_count,
+                latest_chain_tail: chain.last().cloned().unwrap_or_default(),
+                window_tokens: estimate_window_tokens(&body),
+                thought: String::new(),
+                base_log,
+            }),
+            aborted_flag: AtomicBool::new(false),
+            done_notify: Notify::new(),
+            leg_done_notify: Notify::new(),
+        });
+
+        self.spawn_leg_abort_watcher(active_turn.clone(), client_abort.clone(), 0);
+
+        let this = self.clone();
+        let active_for_task = active_turn.clone();
+        tokio::spawn(async move {
+            let finish_turn = |engine: &Arc<TurnEngine>, act: &Arc<ActiveTurn>| {
+                let (sid, sc, gk, gt) = {
+                    let mut inner = act.inner.lock().expect("turn mutex");
+                    if let Some(wt) = inner.window_timer.take() {
+                        wt.abort();
+                    }
+                    inner.finished = true;
+                    inner.suspended = None;
+                    (
+                        inner.session_id.clone(),
+                        inner.scope.clone(),
+                        inner.gate_key.clone(),
+                        inner.gate_token,
+                    )
+                };
+                if !sid.is_empty() {
+                    if let Ok(mut bs) = engine.busy_sessions.lock() {
+                        bs.remove(&sid);
+                    }
+                    if let Ok(mut bo) = engine.busy_owners.lock() {
+                        bo.remove(&sid);
+                    }
+                    if let Ok(mut at) = engine.active_turns.lock()
+                        && at.get(&sid).is_some_and(|t| Arc::ptr_eq(t, act))
+                    {
+                        at.remove(&sid);
+                    }
+                }
+                if let Some(b) = &branch {
+                    if let Ok(mut bs) = engine.busy_sessions.lock() {
+                        bs.remove(&b.session_id);
+                    }
+                    if let Ok(mut bo) = engine.busy_owners.lock() {
+                        bo.remove(&b.session_id);
+                    }
+                }
+                if let Ok(mut ts) = engine.turns_by_scope.lock()
+                    && ts.get(&sc).is_some_and(|t| Arc::ptr_eq(t, act))
+                {
+                    ts.remove(&sc);
+                }
+                engine.release_gate(&gk, gt);
+                if let Some(pool) = &engine.mcp_pool {
+                    pool.evict_idle_mcp_sessions();
+                }
+                act.leg_done_notify.notify_waiters();
+                act.done_notify.notify_waiters();
+            };
+
+            if this.reserve_start().await.is_err() {
+                let mut b = active_for_task.inner.lock().unwrap().base_log.clone();
+                finish_turn(&this, &active_for_task);
+                b.insert("status".into(), json!(429));
+                b.insert("ms".into(), json!(now_ms() - t0));
+                b.insert("err".into(), json!("queue timeout"));
+                this.logger.record(Value::Object(b));
+                if let Ok(mut s) = sink.lock() {
+                    s.finish_error(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "rate_limit_error",
+                        "queue timeout; retry shortly",
+                        vec![("retry-after".into(), "5".into())],
+                    );
+                }
+                return;
+            }
+
+            if client_abort.is_aborted() {
+                let mut b = active_for_task.inner.lock().unwrap().base_log.clone();
+                finish_turn(&this, &active_for_task);
+                b.insert("status".into(), json!(499));
+                b.insert("ms".into(), json!(now_ms() - t0));
+                b.insert("err".into(), json!("client_gone"));
+                this.logger.record(Value::Object(b));
+                return;
+            }
+
+            let mut session_id = branch
+                .as_ref()
+                .map(|b| b.session_id.clone())
+                .unwrap_or_default();
+
+            let sess_setup: Result<(), DriverError> = async {
+                if session_id.is_empty() {
+                    session_id = this
+                        .open_stateful_session(
+                            &backend_slot,
+                            &body,
+                            &cp,
+                            &m.id,
+                            None,
+                            &active_for_task.aborted_flag,
+                            &rid,
+                        )
+                        .await?;
+                    active_for_task.inner.lock().unwrap().session_id = session_id.clone();
+                } else if !mcp_pool.is_session_live(&session_id) {
+                    match this
+                        .open_stateful_session(
+                            &backend_slot,
+                            &body,
+                            &cp,
+                            &m.id,
+                            Some(&session_id),
+                            &active_for_task.aborted_flag,
+                            &rid,
+                        )
+                        .await
+                    {
+                        Ok(loaded_sid) => {
+                            session_id = loaded_sid;
+                            let mut inner = active_for_task.inner.lock().unwrap();
+                            inner.session_id = session_id.clone();
+                            inner.base_log.insert("loaded".into(), json!(1));
+                        }
+                        Err(DriverError::ClientGone) => {
+                            mcp_pool.release_live_session(&session_id, "client_gone");
+                            return Err(DriverError::ClientGone);
+                        }
+                        Err(_) => {
+                            mcp_pool.release_live_session(&session_id, "resume_rebuild");
+                            turn = build_turn(
+                                &body,
+                                &TurnBuildOptions {
+                                    first: true,
+                                    start: 0,
+                                    include_assistant: true,
+                                    control_plane: cp.text.clone(),
+                                    control_plane_fp: Some(cp.fp.clone()),
+                                    runtime_hint,
+                                    context_block_available,
+                                    ..Default::default()
+                                },
+                                &budgets,
+                            )
+                            .await;
+                            session_id = this
+                                .open_stateful_session(
+                                    &backend_slot,
+                                    &body,
+                                    &cp,
+                                    &m.id,
+                                    None,
+                                    &active_for_task.aborted_flag,
+                                    &rid,
+                                )
+                                .await?;
+                            let mut inner = active_for_task.inner.lock().unwrap();
+                            inner.session_id = session_id.clone();
+                            inner.instructions_fp = turn.instructions_fp.clone();
+                            inner.control_plane_fp = cp.fp.clone();
+                            inner.base_log.insert("how".into(), json!("branch"));
+                            inner.base_log.insert("why".into(), json!("session-gone"));
+                            inner.base_log.insert("start".into(), json!(0));
+                            inner.base_log.insert("sent".into(), json!(turn.stats.sent));
+                            inner
+                                .base_log
+                                .insert("bytes".into(), json!(turn.stats.bytes));
+                            inner
+                                .base_log
+                                .insert("prompt_bytes".into(), json!(turn.stats.bytes));
+                            inner
+                                .base_log
+                                .insert("dropped_blocks".into(), json!(turn.stats.dropped_blocks));
+                        }
+                    }
+                } else {
+                    mcp_pool.touch_session_activity(&session_id);
+                    if branch.as_ref().is_some_and(|b| b.model != m.id) {
+                        driver.set_model(&session_id, &m.id).await?;
+                    }
+                }
+                Ok(())
+            }
+            .await;
+
+            if let Err(e) = sess_setup {
+                let b = active_for_task.inner.lock().unwrap().base_log.clone();
+                finish_turn(&this, &active_for_task);
+                this.handle_driver_failure(&backend_slot, &sink, &e, b, t0);
+                return;
+            }
+
+            if let Ok(mut at) = this.active_turns.lock() {
+                at.insert(session_id.clone(), active_for_task.clone());
+            }
+            if let Ok(mut ts) = this.turns_by_scope.lock() {
+                ts.insert(scope.clone(), active_for_task.clone());
+            }
+
+            if let Some(pool_tok) = mcp_pool.get_session_pool_token(&session_id) {
+                let hash = mcp_pool.bind_session_mcp(&session_id, &pool_tok, &body, cp.clone());
+                mcp_pool.set_runtime_context(
+                    &session_id,
+                    RuntimeSlot {
+                        environment: runtime.environment.clone(),
+                        memory: runtime.memory.clone(),
+                        rid: rid.clone(),
+                        extracted_at: now_ms(),
+                    },
+                );
+                if let Some(held) = mcp_pool.get_pool_held_fp(&pool_tok)
+                    && held != hash
+                {
+                    mcp_pool
+                        .notify_control_plane(&pool_tok, &hash, &rid, &m.id)
+                        .await;
+                }
+            }
+
+            let blocks_to_persist = if turn.extracted_blocks.is_empty() {
+                &entry_blocks
+            } else {
+                &turn.extracted_blocks
+            };
+            if let Some((_, written_bytes)) =
+                this.context_store
+                    .persist_context_blocks(&session_id, blocks_to_persist, &rid)
+                && this.context_store.should_trigger_cleanup(written_bytes)
+            {
+                let pinned = this.pinned_sessions();
+                let stats =
+                    this.context_store
+                        .cleanup_context_dirs(now_ms(), &this.book.all(), &pinned);
+                if stats.removed > 0 {
+                    this.logger.record(json!({
+                        "rid": "-",
+                        "how": "temp_cleaned",
+                        "status": 0,
+                        "spill": 0,
+                        "spill_bytes": 0,
+                        "context_orphans": stats.orphans_removed,
+                        "context_evicted": stats.evicted,
+                        "context_bytes": stats.bytes,
+                        "tmp": 0,
+                        "tasks": 0,
+                        "mcp_log_rotated": false,
+                    }));
+                }
+            }
+
+            {
+                let mut inner = active_for_task.inner.lock().unwrap();
+                inner.base_log.insert("session".into(), json!(session_id));
+                inner.sent = true;
+            }
+
+            if let Some(inbound_val) = &trace_inbound {
+                let kin_chain = branch.as_ref().and_then(|b| {
+                    this.trace_chains
+                        .lock()
+                        .ok()
+                        .and_then(|tc| tc.get(&b.session_id).cloned())
+                });
+                let div = compute_chain_divergence(&chain, kin_chain.as_deref());
+                if let Ok(mut tc) = this.trace_chains.lock() {
+                    tc.insert(session_id.clone(), chain.clone());
+                }
+                let _ = this.trace_recorder.record(
+                    &rid,
+                    inbound_val,
+                    &json!({
+                        "how": how,
+                        "why": why,
+                        "scope": scope,
+                        "opening": opening,
+                        "clientSessionFp": client_session_fp,
+                        "runtime": runtime,
+                        "capabilities": driver.capabilities(),
+                        "chain": chain,
+                        "matchedPrefix": div.matched_prefix,
+                        "divergenceIndex": div.divergence_index,
+                        "droppedBlocks": turn.stats.dropped_blocks,
+                    }),
+                    &json!({
+                        "sessionId": session_id,
+                        "model": m.id,
+                        "promptBlocks": turn.blocks,
+                        "mcpPoolKind": mcp_pool.get_pool_kind(&session_id),
+                        "mcpTools": mcp_pool.get_session_tools(&session_id).iter().filter_map(|t| t.get("name")).collect::<Vec<_>>(),
+                    }),
+                );
+            }
+
+            let acc = Arc::new(Mutex::new((
+                String::new(),
+                String::new(),
+                0usize,
+                Vec::<String>::new(),
+            )));
+            let make_cb = |engine: Arc<TurnEngine>,
+                           act: Arc<ActiveTurn>,
+                           acc_ref: Arc<Mutex<(String, String, usize, Vec<String>)>>|
+             -> molten_drivers::UpdateCallback {
+                Box::new(move |u: Value| {
+                    let mut should_cancel_intr = false;
+                    let mut skip = false;
+                    {
+                        let mut inner = act.inner.lock().expect("turn mutex");
+                        if let Some(intr) = inner.interrupt.as_mut()
+                            && !intr.cancelled
+                            && u.get("sessionUpdate").and_then(Value::as_str)
+                                == Some("tool_call_update")
+                        {
+                            let st = u.get("status").and_then(Value::as_str).unwrap_or("");
+                            if st == "completed" || st == "failed" {
+                                intr.completed += 1;
+                                if intr.completed >= intr.calls_total {
+                                    should_cancel_intr = true;
+                                }
+                            }
+                        }
+                        if inner.interrupt.is_some() || inner.superseded || inner.shutting_down {
+                            skip = true;
+                        }
+                    }
+                    if should_cancel_intr {
+                        engine.cancel_interrupted_turn(&act);
+                    }
+                    if skip {
+                        return;
+                    }
+                    let Some(d) = delta_of(&u) else { return };
+                    let sink_opt = {
+                        let mut inner = act.inner.lock().expect("turn mutex");
+                        if let Some(r) = &d.reasoning {
+                            inner.thought.push_str(r);
+                        }
+                        inner.sink.clone()
+                    };
+                    if let Ok(mut a) = acc_ref.lock() {
+                        if let Some(c) = &d.content {
+                            a.0.push_str(c);
+                            a.1.push_str(c);
+                        }
+                        if d.tool {
+                            a.2 += 1;
+                        }
+                        if let Some(f) = d.failed {
+                            a.3.push(f);
+                        }
+                    }
+                    if let Some(sink_arc) = sink_opt
+                        && let Ok(mut s) = sink_arc.lock()
+                    {
+                        if let Some(r) = &d.reasoning {
+                            s.send_reasoning(r);
+                        }
+                        if let Some(c) = &d.content {
+                            s.send_text(c);
+                        }
+                    }
+                })
+            };
+
+            let mut prompt_blocks = turn.blocks;
+            let mut prompt_res = driver
+                .prompt(
+                    &session_id,
+                    prompt_blocks,
+                    0,
+                    make_cb(this.clone(), active_for_task.clone(), acc.clone()),
+                )
+                .await;
+
+            loop {
+                let intr_opt = {
+                    let mut inner = active_for_task.inner.lock().unwrap();
+                    inner.interrupt.take()
+                };
+                let Some(mut intr) = intr_opt else {
+                    break;
+                };
+                if let Some(timer) = intr.timer.take() {
+                    timer.abort();
+                }
+                let pending_calls = {
+                    let mut inner = active_for_task.inner.lock().unwrap();
+                    if let Some(wt) = inner.window_timer.take() {
+                        wt.abort();
+                    }
+                    inner.pending.drain(..).collect::<Vec<_>>()
+                };
+                for c in pending_calls {
+                    mcp_pool.answer_call(
+                        &c,
+                        "turn interrupted by a new user message",
+                        true,
+                        Vec::new(),
+                    );
+                }
+                let aborted_or_gone = {
+                    let i = active_for_task.inner.lock().unwrap();
+                    i.aborted || i.superseded || i.mcp_orphaned
+                };
+                if aborted_or_gone {
+                    break;
+                }
+                if let Some(pool_tok) = mcp_pool.get_session_pool_token(&session_id)
+                    && let Some(cp_h) = &intr.cp_hash
+                    && mcp_pool.get_pool_held_fp(&pool_tok).as_ref() != Some(cp_h)
+                {
+                    mcp_pool
+                        .notify_control_plane(&pool_tok, cp_h, &intr.rid, &intr.model_id)
+                        .await;
+                }
+
+                let mut pending_deferred = {
+                    let mut inner = active_for_task.inner.lock().unwrap();
+                    std::mem::take(&mut inner.deferred_notices)
+                };
+                if intr.cancelled && intr.completed < intr.calls_total {
+                    let summary = format_interrupted_tool_results_summary(&intr.tool_results);
+                    if !summary.is_empty() {
+                        pending_deferred.push(summary);
+                    }
+                }
+                let prev_inst = active_for_task
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .instructions_fp
+                    .clone();
+                let prev_cp = active_for_task
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .control_plane_fp
+                    .clone();
+                let mut combined_msgs = intr.system_messages;
+                combined_msgs.extend(intr.messages);
+
+                let extra_turn = build_turn(
+                    &json!({ "messages": combined_msgs }),
+                    &TurnBuildOptions {
+                        first: false,
+                        start: 0,
+                        include_assistant: false,
+                        prev_instructions_fp: Some(prev_inst),
+                        control_plane: intr.control_plane,
+                        control_plane_fp: Some(intr.control_plane_fp.clone()),
+                        prev_control_plane_fp: Some(prev_cp),
+                        runtime_hint: intr.runtime_hint,
+                        deferred_notices: pending_deferred,
+                        context_block_available: intr.context_block_available,
+                        ..Default::default()
+                    },
+                    &budgets,
+                )
+                .await;
+
+                let _ = this.context_store.persist_context_blocks(
+                    &session_id,
+                    &extra_turn.extracted_blocks,
+                    &intr.rid,
+                );
+                if let Ok(mut a) = acc.lock() {
+                    *a = (String::new(), String::new(), 0, Vec::new());
+                }
+                {
+                    let mut inner = active_for_task.inner.lock().unwrap();
+                    inner.instructions_fp = extra_turn.instructions_fp;
+                    inner.control_plane_fp = intr.control_plane_fp;
+                    inner.thought.clear();
+                    inner
+                        .base_log
+                        .insert("sent".into(), json!(extra_turn.stats.sent));
+                    inner
+                        .base_log
+                        .insert("bytes".into(), json!(extra_turn.stats.bytes));
+                    inner
+                        .base_log
+                        .insert("prompt_bytes".into(), json!(extra_turn.stats.bytes));
+                    inner.base_log.insert(
+                        "dropped_blocks".into(),
+                        json!(extra_turn.stats.dropped_blocks),
+                    );
+                    inner
+                        .base_log
+                        .insert("images".into(), json!(extra_turn.stats.images));
+                }
+                prompt_blocks = extra_turn.blocks;
+                prompt_res = driver
+                    .prompt(
+                        &session_id,
+                        prompt_blocks,
+                        0,
+                        make_cb(this.clone(), active_for_task.clone(), acc.clone()),
+                    )
+                    .await;
+            }
+
+            let (is_superseded, is_orphaned, is_shutting_down, is_aborted) = {
+                let i = active_for_task.inner.lock().unwrap();
+                (i.superseded, i.mcp_orphaned, i.shutting_down, i.aborted)
+            };
+
+            if is_superseded {
+                let mut b = active_for_task.inner.lock().unwrap().base_log.clone();
+                this.discard_session(session_id);
+                finish_turn(&this, &active_for_task);
+                b.insert("status".into(), json!(0));
+                b.insert("ms".into(), json!(now_ms() - t0));
+                b.insert("err".into(), json!("superseded by rewind"));
+                this.logger.record(Value::Object(b));
+                return;
+            }
+            if is_orphaned {
+                let mut b = active_for_task.inner.lock().unwrap().base_log.clone();
+                this.discard_session(session_id);
+                finish_turn(&this, &active_for_task);
+                b.insert("status".into(), json!(0));
+                b.insert("ms".into(), json!(now_ms() - t0));
+                b.insert("err".into(), json!("mcp_call_cancelled"));
+                this.logger.record(Value::Object(b));
+                return;
+            }
+            if is_shutting_down {
+                finish_turn(&this, &active_for_task);
+                return;
+            }
+
+            let result = match prompt_res {
+                Ok(r) => r,
+                Err(e) => {
+                    let (cur_sink, mut b) = {
+                        let mut i = active_for_task.inner.lock().unwrap();
+                        (i.sink.take(), i.base_log.clone())
+                    };
+                    this.book.drop_session(&session_id);
+                    this.discard_session(session_id);
+                    finish_turn(&this, &active_for_task);
+                    if let Some(s_arc) = cur_sink {
+                        this.handle_driver_failure(&backend_slot, &s_arc, &e, b, t0);
+                    } else {
+                        b.insert("status".into(), json!(502));
+                        b.insert("ms".into(), json!(now_ms() - t0));
+                        b.insert("err".into(), json!(e.to_string()));
+                        this.logger.record(Value::Object(b));
+                    }
+                    return;
+                }
+            };
+
+            let (mut text, streamed, tools_count, failed_tools) =
+                acc.lock().map(|g| g.clone()).unwrap_or_default();
+            let answered = !text.trim().is_empty() || !result.response.trim().is_empty();
+
+            if result.stop_reason.as_deref() == Some("cancelled") {
+                let (cur_sink, mut b) = {
+                    let mut i = active_for_task.inner.lock().unwrap();
+                    (i.sink.take(), i.base_log.clone())
+                };
+                this.book.drop_session(&session_id);
+                this.discard_session(session_id);
+                finish_turn(&this, &active_for_task);
+                if is_aborted {
+                    b.insert("status".into(), json!(499));
+                    b.insert("ms".into(), json!(now_ms() - t0));
+                    b.insert("err".into(), json!("client_gone"));
+                    this.logger.record(Value::Object(b));
+                } else {
+                    b.insert("status".into(), json!(504));
+                    b.insert("ms".into(), json!(now_ms() - t0));
+                    b.insert("err".into(), json!("cancelled"));
+                    this.logger.record(Value::Object(b));
+                    if let Some(s_arc) = cur_sink
+                        && let Ok(mut s) = s_arc.lock()
+                    {
+                        s.finish_error(
+                            StatusCode::GATEWAY_TIMEOUT,
+                            "api_error",
+                            "the turn was cancelled",
+                            Vec::new(),
+                        );
+                    }
+                }
+                return;
+            }
+
+            if !failed_tools.is_empty() && !answered {
+                let joined = failed_tools.join(",");
+                let (cur_sink, mut b) = {
+                    let mut i = active_for_task.inner.lock().unwrap();
+                    (i.sink.take(), i.base_log.clone())
+                };
+                this.book.drop_session(&session_id);
+                this.discard_session(session_id);
+                finish_turn(&this, &active_for_task);
+                b.insert("status".into(), json!(422));
+                b.insert("ms".into(), json!(now_ms() - t0));
+                b.insert("err".into(), json!(format!("tool_failed:{joined}")));
+                this.logger.record(Value::Object(b));
+                if let Some(s_arc) = cur_sink
+                    && let Ok(mut s) = s_arc.lock()
+                {
+                    s.finish_error(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "invalid_request_error",
+                        &format!(
+                            "the sub-agent's tool calls failed: {}",
+                            failed_tools.join(", ")
+                        ),
+                        Vec::new(),
+                    );
+                }
+                return;
+            }
+
+            if !answered {
+                let (cur_sink, mut b) = {
+                    let mut i = active_for_task.inner.lock().unwrap();
+                    (i.sink.take(), i.base_log.clone())
+                };
+                this.book.drop_session(&session_id);
+                this.discard_session(session_id);
+                finish_turn(&this, &active_for_task);
+                b.insert("status".into(), json!(502));
+                b.insert("ms".into(), json!(now_ms() - t0));
+                b.insert("err".into(), json!("empty"));
+                this.logger.record(Value::Object(b));
+                if let Some(s_arc) = cur_sink
+                    && let Ok(mut s) = s_arc.lock()
+                {
+                    s.finish_error(
+                        StatusCode::BAD_GATEWAY,
+                        "api_error",
+                        "upstream harness returned no answer",
+                        Vec::new(),
+                    );
+                }
+                return;
+            }
+
+            if text.is_empty() && !result.response.is_empty() {
+                text = result.response;
+            }
+
+            let (
+                win_toks,
+                thought,
+                latest_count,
+                latest_turn_items,
+                latest_chain_tail,
+                inst_fp,
+                cp_fp,
+                def_notices,
+                rounds,
+                cur_sink,
+                mut b_log,
+                cur_aborted,
+            ) = {
+                let mut i = active_for_task.inner.lock().unwrap();
+                (
+                    i.window_tokens,
+                    i.thought.clone(),
+                    i.latest_count,
+                    i.latest_turn_items,
+                    i.latest_chain_tail.clone(),
+                    i.instructions_fp.clone(),
+                    i.control_plane_fp.clone(),
+                    i.deferred_notices.clone(),
+                    i.rounds,
+                    i.sink.take(),
+                    i.base_log.clone(),
+                    i.aborted,
+                )
+            };
+
+            let raw_acp_usage = result.usage.as_ref().map(acp_usage_value);
+            let usage = window_usage(
+                win_toks,
+                result.usage.as_ref(),
+                Some(&text),
+                (!thought.is_empty()).then_some(thought.as_str()),
+                None,
+            );
+
+            if let Some(prev_b) = &branch
+                && prev_b.session_id != session_id
+            {
+                this.context_store.delete_kept_reply(&prev_b.session_id);
+                this.book.drop_session(&prev_b.session_id);
+                this.discard_session(prev_b.session_id.clone());
+            }
+            if let Some(sup_b) = &superseded_branch
+                && sup_b.session_id != session_id
+            {
+                this.book.drop_session(&sup_b.session_id);
+                this.discard_session(sup_b.session_id.clone());
+            }
+
+            if cur_aborted {
+                this.context_store.write_kept_reply(&session_id, &text);
+            } else {
+                this.context_store.delete_kept_reply(&session_id);
+            }
+
+            if this.trace_recorder.enabled() {
+                let mut next_fps = fps.clone();
+                next_fps.extend(fingerprints(&[json!({
+                    "role": "assistant",
+                    "content": text,
+                })]));
+                if let Ok(mut tc) = this.trace_chains.lock() {
+                    tc.insert(session_id.clone(), chain_of(&next_fps));
+                }
+            }
+
+            mcp_pool.touch_session_activity(&session_id);
+            let reply_preview: String = text.chars().take(8000).collect();
+            this.book.put(BranchRecord {
+                session_id: session_id.clone(),
+                items: latest_count,
+                turn_items: Some(latest_turn_items),
+                v: Some(2),
+                chain: latest_chain_tail,
+                reply: reply_preview,
+                usage: Some(usage.clone()),
+                model: m.id.clone(),
+                backend: Some(backend_slot.id.clone()),
+                at: now_ms(),
+                instructions_fp: Some(inst_fp),
+                control_plane_fp: Some(cp_fp),
+                opening: Some(opening),
+                client_session_fp: (!saved_client_fp.is_empty()).then_some(saved_client_fp),
+                kept: cur_aborted.then_some(true),
+                deferred_notices: (!def_notices.is_empty()).then_some(def_notices),
+                archived_at: None,
+            });
+            backend_slot.record_success();
+            finish_turn(&this, &active_for_task);
+
+            if cur_aborted {
+                b_log.insert("status".into(), json!(499));
+                b_log.insert("ms".into(), json!(now_ms() - t0));
+                b_log.insert("err".into(), json!("client_gone"));
+                b_log.insert("kept".into(), json!(true));
+                b_log.insert("usage".into(), usage);
+                if let Some(au) = raw_acp_usage {
+                    b_log.insert("acp_usage".into(), au);
+                }
+                this.logger.record(Value::Object(b_log));
+                return;
+            }
+
+            let cur_stream = cur_sink
+                .as_ref()
+                .and_then(|s| s.lock().ok().map(|g| g.stream))
+                .unwrap_or(stream);
+            b_log.insert("status".into(), json!(200));
+            b_log.insert("ms".into(), json!(now_ms() - t0));
+            b_log.insert("stream".into(), json!(cur_stream));
+            b_log.insert("tools".into(), json!(tools_count));
+            b_log.insert("usage".into(), usage.clone());
+            if let Some(au) = raw_acp_usage {
+                b_log.insert("acp_usage".into(), au);
+            }
+            b_log.insert("rounds".into(), json!(rounds));
+            this.logger.record(Value::Object(b_log));
+
+            if let Some(s_arc) = cur_sink
+                && let Ok(mut s) = s_arc.lock()
+            {
+                let rest = if text.len() > streamed.len() {
+                    &text[streamed.len()..]
+                } else {
+                    ""
+                };
+                s.finish_reply(
+                    &text,
+                    rest,
+                    (!thought.is_empty()).then_some(thought.as_str()),
+                    &usage,
+                );
+            }
+        });
+
+        rx.await.unwrap_or_else(|_| HttpOutcome::Json {
+            status: StatusCode::BAD_GATEWAY,
+            headers: Vec::new(),
+            body: format_error_body(protocol, 502, "api_error", "turn dropped"),
+        })
+    }
+
+    async fn handle_gemini_api_request(
+        self: &Arc<Self>,
+        protocol: DownstreamProtocol,
+        body: Value,
+        rid: String,
+        t0: i64,
+        client_aborted: Arc<AtomicBool>,
+    ) -> HttpOutcome {
+        let Some(api) = self.gemini_api.clone() else {
+            return HttpOutcome::Json {
+                status: StatusCode::BAD_GATEWAY,
+                headers: Vec::new(),
+                body: format_error_body(
+                    protocol,
+                    502,
+                    "api_error",
+                    "gemini api client not configured",
+                ),
+            };
+        };
+        let mut h = Sha256::new();
+        h.update(
+            body.get("messages")
+                .map(Value::to_string)
+                .unwrap_or_default()
+                .as_bytes(),
+        );
+        let conv_key = hex::encode(h.finalize())[..16].to_string();
+        let (gate_token, _) = match self.acquire_gate(&conv_key, &client_aborted).await {
+            Ok(g) => g,
+            Err(_) => {
+                return HttpOutcome::Json {
+                    status: StatusCode::TOO_MANY_REQUESTS,
+                    headers: vec![("retry-after".into(), "2".into())],
+                    body: format_error_body(
+                        protocol,
+                        429,
+                        "rate_limit_error",
+                        "another request in the same session is still in flight; retry shortly",
+                    ),
+                };
+            }
+        };
+
+        let model = body
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let stream = body.get("stream").and_then(Value::as_bool) == Some(true);
+        let created = now_ms() / 1000;
+        let (sink, rx) = TurnSink::new(protocol, stream, rid.clone(), created, model.clone());
+        let this = self.clone();
+
+        tokio::spawn(async move {
+            let (gem_req, stats) =
+                convert_openai_to_gemini(api.http_client(), &body, &this.cfg).await;
+            if this.reserve_start().await.is_err() {
+                this.release_gate(&conv_key, gate_token);
+                if let Ok(mut s) = sink.lock() {
+                    s.finish_error(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "rate_limit_error",
+                        "queue timeout; retry shortly",
+                        vec![("retry-after".into(), "5".into())],
+                    );
+                }
+                return;
+            }
+
+            if stream {
+                let mut acc_text = String::new();
+                let mut acc_calls = Vec::new();
+                let mut last_usage = json!({
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "total_tokens": 0,
+                });
+                let res = api
+                    .stream_chunks(&model, &gem_req, |chunk| {
+                        let (txt, mut calls, u_opt) = extract_gemini_chunk(&chunk);
+                        if !txt.is_empty() {
+                            acc_text.push_str(&txt);
+                            if let Ok(mut s) = sink.lock() {
+                                s.send_text(&txt);
+                            }
+                        }
+                        acc_calls.append(&mut calls);
+                        if let Some(u) = u_opt {
+                            last_usage = u;
+                        }
+                    })
+                    .await;
+                this.release_gate(&conv_key, gate_token);
+                match res {
+                    Ok(()) => {
+                        this.record_upstream_success();
+                        this.logger.record(json!({
+                            "rid": rid,
+                            "model": model,
+                            "status": 200,
+                            "ms": now_ms() - t0,
+                            "stream": true,
+                            "in_bytes": stats.bytes,
+                            "clipped_media": stats.clipped_media,
+                            "clipped_turns": stats.clipped_turns,
+                        }));
+                        if let Ok(mut s) = sink.lock() {
+                            if !acc_calls.is_empty() {
+                                s.finish_tool_calls(&acc_calls, None, &last_usage);
+                            } else {
+                                s.finish_reply(&acc_text, "", None, &last_usage);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        this.handle_api_http_error(&sink, e, &rid, &model, t0, stats.bytes);
+                    }
+                }
+            } else {
+                let res = api.generate(&model, &gem_req).await;
+                this.release_gate(&conv_key, gate_token);
+                match res {
+                    Ok(chunk) => {
+                        let (txt, calls, u_opt) = extract_gemini_chunk(&chunk);
+                        let usage = u_opt.unwrap_or_else(|| {
+                            json!({
+                                "prompt_tokens": 0,
+                                "completion_tokens": 0,
+                                "total_tokens": 0,
+                            })
+                        });
+                        this.record_upstream_success();
+                        this.logger.record(json!({
+                            "rid": rid,
+                            "model": model,
+                            "status": 200,
+                            "ms": now_ms() - t0,
+                            "stream": false,
+                            "in_bytes": stats.bytes,
+                            "clipped_media": stats.clipped_media,
+                            "clipped_turns": stats.clipped_turns,
+                            "usage": usage,
+                        }));
+                        if let Ok(mut s) = sink.lock() {
+                            if !calls.is_empty() {
+                                s.finish_tool_calls(&calls, None, &usage);
+                            } else {
+                                s.finish_reply(&txt, "", None, &usage);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        this.handle_api_http_error(&sink, e, &rid, &model, t0, stats.bytes);
+                    }
+                }
+            }
+        });
+
+        rx.await.unwrap_or_else(|_| HttpOutcome::Json {
+            status: StatusCode::BAD_GATEWAY,
+            headers: Vec::new(),
+            body: format_error_body(protocol, 502, "api_error", "api turn dropped"),
+        })
+    }
+
+    fn handle_api_http_error(
+        &self,
+        sink: &Arc<Mutex<TurnSink>>,
+        err: DriverError,
+        rid: &str,
+        model: &str,
+        t0: i64,
+        in_bytes: usize,
+    ) {
+        let (status, message, retry_after_ms) = match err {
+            DriverError::UpstreamHttp {
+                status,
+                message,
+                retry_after_ms,
+            } => (status, message, retry_after_ms),
+            other => (0, other.to_string(), None),
+        };
+        self.logger.record(json!({
+            "rid": rid,
+            "model": model,
+            "status": status,
+            "ms": now_ms() - t0,
+            "err": message,
+            "in_bytes": in_bytes,
+        }));
+        let Ok(mut s) = sink.lock() else { return };
+        if status == 401 {
+            self.cool_down(600_000, "unauthorized");
+            s.finish_error(
+                StatusCode::FAILED_DEPENDENCY,
+                "invalid_request_error",
+                "upstream unauthorized; stopped, not retried",
+                Vec::new(),
+            );
+        } else if status == 403 {
+            self.cool_down(600_000, "forbidden");
+            s.finish_error(
+                StatusCode::FAILED_DEPENDENCY,
+                "invalid_request_error",
+                &format!("upstream forbidden: {message}; stopped, not retried"),
+                Vec::new(),
+            );
+        } else if status == 429 {
+            let cool = retry_after_ms
+                .unwrap_or(30_000)
+                .clamp(60_000, 7 * 24 * 3600 * 1000);
+            self.cool_down(cool as i64, "rate_limited");
+            let secs = cool.div_ceil(1000);
+            s.finish_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                &format!("upstream quota/rate limit: {message}"),
+                vec![("retry-after".into(), secs.to_string())],
+            );
+        } else {
+            self.record_upstream_failure();
+            s.finish_error(
+                StatusCode::BAD_GATEWAY,
+                "api_error",
+                &format!("upstream error: {message}"),
+                Vec::new(),
+            );
+        }
+    }
+
+    pub fn maybe_cleanup_spill(&self, bytes_written: usize) {
+        let should_run = if let Ok(mut acc) = self.spill_stats_acc.lock() {
+            acc.0 += 1;
+            acc.1 += bytes_written;
+            let f_trig = self
+                .cfg
+                .acp
+                .spill_max_files
+                .map(|m| 25.min(1.max(m / 2)))
+                .unwrap_or(25);
+            let b_trig = self
+                .cfg
+                .acp
+                .spill_max_bytes
+                .map(|m| (8 * 1024 * 1024).min(1.max((m / 2) as usize)))
+                .unwrap_or(8 * 1024 * 1024);
+            if acc.0 >= f_trig || acc.1 >= b_trig {
+                *acc = (0, 0);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if should_run {
+            let ttl_ms = self.cfg.acp.spill_retention_hours.map(|h| h * 3_600_000);
+            let stats = cleanup_spill_files(
+                &self.dir,
+                ttl_ms,
+                self.cfg.acp.spill_max_files,
+                self.cfg.acp.spill_max_bytes,
+                now_ms(),
+            );
+            if stats.removed > 0 {
+                self.logger.record(json!({
+                    "rid": "-",
+                    "how": "temp_cleaned",
+                    "status": 0,
+                    "spill": stats.removed,
+                    "spill_bytes": stats.bytes,
+                    "context_orphans": 0,
+                    "context_evicted": 0,
+                    "context_bytes": 0,
+                    "tmp": 0,
+                    "tasks": 0,
+                    "mcp_log_rotated": false,
+                }));
+            }
+        }
+    }
+
+    pub fn pinned_sessions(&self) -> HashSet<String> {
+        let mut pinned = HashSet::new();
+        if let Some(pool) = &self.mcp_pool {
+            for s in pool.get_health_stats().live {
+                pinned.insert(s);
+            }
+            for s in pool.get_session_ids() {
+                pinned.insert(s);
+            }
+        }
+        if let Ok(bs) = self.busy_sessions.lock() {
+            pinned.extend(bs.iter().cloned());
+        }
+        if let Ok(cs) = self.cleaning_sessions.lock() {
+            pinned.extend(cs.iter().cloned());
+        }
+        if let Ok(at) = self.active_turns.lock() {
+            for t in at.values() {
+                if let Ok(i) = t.inner.lock() {
+                    if !i.session_id.is_empty() {
+                        pinned.insert(i.session_id.clone());
+                    }
+                    if let Some(bsid) = &i.branch_session_id {
+                        pinned.insert(bsid.clone());
+                    }
+                }
+            }
+        }
+        pinned
+    }
+
+    pub fn sweep_runtime(self: &Arc<Self>) -> Option<Value> {
+        if self.backends.is_empty() {
+            return None;
+        }
+        let now = now_ms();
+        let idle_ms = (self.cfg.acp.archive_after_days * 86_400_000) as i64;
+        let mut archived = 0usize;
+        let mut kept = 0usize;
+
+        for b in self.book.all() {
+            let is_busy = self
+                .busy_sessions
+                .lock()
+                .map(|s| s.contains(&b.session_id))
+                .unwrap_or(false);
+            if is_busy || now - b.at < idle_ms {
+                kept += 1;
+                continue;
+            }
+            self.book.archive(&b.session_id);
+            self.discard_session(b.session_id.clone());
+            archived += 1;
+            self.logger.record(json!({
+                "rid": "-",
+                "model": b.model,
+                "how": "archived",
+                "status": 0,
+                "ms": 0,
+                "session": b.session_id,
+            }));
+        }
+
+        if let Ok(mut acc) = self.spill_stats_acc.lock() {
+            *acc = (0, 0);
+        }
+        let spill_stats = cleanup_spill_files(
+            &self.dir,
+            self.cfg.acp.spill_retention_hours.map(|h| h * 3_600_000),
+            self.cfg.acp.spill_max_files,
+            self.cfg.acp.spill_max_bytes,
+            now,
+        );
+        let pinned = self.pinned_sessions();
+        let ctx_stats = self
+            .context_store
+            .cleanup_context_dirs(now, &self.book.all(), &pinned);
+        let tmp_stats = cleanup_tmp_files(
+            &self.dir,
+            self.cfg.acp.tmp_retention_minutes.map(|m| m * 60_000),
+            now,
+        );
+        let task_stats = self.task_ledger.prune(
+            self.cfg.acp.task_retention_days.map(|d| d * 86_400_000),
+            self.cfg.acp.task_max_entries,
+            now,
+        );
+        let mcp_rotated = rotate_file_if_needed(
+            &self.dir.join("mcp.log"),
+            self.cfg.acp.mcp_log_max_bytes,
+            self.cfg.acp.mcp_log_keep,
+        );
+
+        if spill_stats.removed > 0
+            || ctx_stats.orphans_removed > 0
+            || ctx_stats.evicted > 0
+            || tmp_stats.removed > 0
+            || task_stats.removed > 0
+            || mcp_rotated
+        {
+            self.logger.record(json!({
+                "rid": "-",
+                "how": "temp_cleaned",
+                "status": 0,
+                "spill": spill_stats.removed,
+                "spill_bytes": spill_stats.bytes,
+                "context_orphans": ctx_stats.orphans_removed,
+                "context_evicted": ctx_stats.evicted,
+                "context_bytes": ctx_stats.bytes,
+                "tmp": tmp_stats.removed,
+                "tasks": task_stats.removed,
+                "mcp_log_rotated": mcp_rotated,
+            }));
+        }
+
+        let live = self
+            .mcp_pool
+            .as_ref()
+            .map(|p| p.get_health_stats().live_count)
+            .unwrap_or(0);
+        let at_iso = Utc
+            .timestamp_millis_opt(now)
+            .single()
+            .map(|dt| dt.to_rfc3339())
+            .unwrap_or_default();
+        let summary = json!({
+            "at": at_iso,
+            "live": live,
+            "archived": archived,
+            "kept": kept,
+            "temp": {
+                "spillRemoved": spill_stats.removed,
+                "spillBytesFreed": spill_stats.bytes,
+                "contextOrphansRemoved": ctx_stats.orphans_removed,
+                "contextEvicted": ctx_stats.evicted,
+                "contextBytesFreed": ctx_stats.bytes,
+                "tmpRemoved": tmp_stats.removed,
+                "tasksPruned": task_stats.removed,
+                "mcpLogRotated": mcp_rotated,
+            }
+        });
+        if let Ok(mut ls) = self.last_sweep.lock() {
+            *ls = Some(summary.clone());
+        }
+        Some(summary)
+    }
+
+    pub async fn shutdown(&self, signal_name: &str) {
+        if self.shutting_down.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let turns: Vec<Arc<ActiveTurn>> = self
+            .active_turns
+            .lock()
+            .map(|g| g.values().cloned().collect())
+            .unwrap_or_default();
+
+        let mut checkpoints = 0usize;
+        let mut sids_to_cancel = Vec::new();
+        for t in &turns {
+            let mut inner = t.inner.lock().unwrap();
+            if !inner.session_id.is_empty()
+                && inner.sent
+                && !inner.finished
+                && !inner.superseded
+                && !inner.mcp_orphaned
+                && let Some(cp) = &inner.checkpoint
+                && cp.turn_items > 0
+            {
+                let existing = self
+                    .book
+                    .all()
+                    .into_iter()
+                    .find(|b| b.session_id == inner.session_id);
+                let skip = existing.is_some_and(|ex| {
+                    if ex.v == Some(2) {
+                        ex.turn_items.unwrap_or(0) >= cp.turn_items
+                    } else {
+                        ex.items >= cp.items
+                    }
+                });
+                if !skip {
+                    if let Some(bsid) = &inner.branch_session_id
+                        && bsid != &inner.session_id
+                    {
+                        self.context_store.delete_kept_reply(bsid);
+                        self.book.drop_session(bsid);
+                    }
+                    self.book.put(BranchRecord {
+                        session_id: inner.session_id.clone(),
+                        items: cp.items,
+                        turn_items: Some(cp.turn_items),
+                        v: Some(2),
+                        chain: cp.chain.clone(),
+                        reply: String::new(),
+                        usage: None,
+                        model: inner.model.clone(),
+                        backend: Some(inner.backend_id.clone()),
+                        at: now_ms(),
+                        instructions_fp: Some(inner.instructions_fp.clone()),
+                        control_plane_fp: Some(inner.control_plane_fp.clone()),
+                        opening: Some(inner.opening.clone()),
+                        client_session_fp: (!inner.client_session_fp.is_empty())
+                            .then(|| inner.client_session_fp.clone()),
+                        kept: None,
+                        deferred_notices: (!inner.deferred_notices.is_empty())
+                            .then(|| inner.deferred_notices.clone()),
+                        archived_at: None,
+                    });
+                    checkpoints += 1;
+                }
+            }
+            inner.aborted = true;
+            inner.shutting_down = true;
+            t.aborted_flag.store(true, Ordering::Release);
+            if let Some(s_arc) = inner.sink.take()
+                && let Ok(mut s) = s_arc.lock()
+            {
+                s.finish_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "api_error",
+                    "molten is restarting; retry the request",
+                    vec![
+                        ("retry-after".into(), "3".into()),
+                        ("connection".into(), "close".into()),
+                    ],
+                );
+            }
+            if !inner.session_id.is_empty() {
+                sids_to_cancel.push(inner.session_id.clone());
+            }
+        }
+
+        self.logger.record(json!({
+            "rid": "-",
+            "how": "shutdown",
+            "status": 0,
+            "signal": signal_name,
+            "active": turns.len(),
+            "checkpoints": checkpoints,
+        }));
+
+        for sid in sids_to_cancel {
+            if let Some(driver) = self.driver_for_session(&sid) {
+                driver.cancel(&sid);
+            }
+        }
+        if let Some(pool) = &self.mcp_pool {
+            let _ =
+                tokio::time::timeout(Duration::from_millis(500), pool.shutdown_all_pools()).await;
+        }
+        for slot in &self.backends {
+            let _ = tokio::time::timeout(Duration::from_millis(500), slot.driver.shutdown()).await;
+        }
+    }
+
+    pub fn capabilities(&self) -> CapabilitySnapshot {
+        self.driver
+            .as_ref()
+            .map(|d| d.capabilities())
+            .unwrap_or_else(|| self.cfg.default_capabilities())
+    }
+
+    pub fn get_health_state(&self) -> Value {
+        let mode_str = self
+            .driver
+            .as_ref()
+            .map(|d| d.display_name())
+            .unwrap_or("gemini-api");
+        let models_count = self.get_models().len();
+        let cooling = if self.backends.is_empty() {
+            self.is_cooling_down().is_some()
+        } else {
+            self.backends.iter().all(|b| b.is_cooling_down().is_some())
+        };
+        let backend_entries: Vec<Value> = self
+            .backends
+            .iter()
+            .map(|b| {
+                json!({
+                    "id": b.id,
+                    "driver": b.driver.display_name(),
+                    "primary": b.is_primary,
+                    "models": b.get_models().len(),
+                    "cooling": b.is_cooling_down().is_some(),
+                    "mcpOnly": b.mcp_only,
+                    "capabilities": b.driver.capabilities(),
+                })
+            })
+            .collect();
+        let mut info = Map::new();
+        info.insert("ok".into(), json!(true));
+        info.insert("draining".into(), json!(self.is_shutting_down()));
+        info.insert("mode".into(), json!(mode_str));
+        info.insert("driver".into(), json!(self.cfg.upstream_kind().as_str()));
+        info.insert("backends".into(), Value::Array(backend_entries));
+        info.insert(
+            "protocols".into(),
+            json!(["openai-chat", "openai-responses", "anthropic-messages"]),
+        );
+        info.insert("models".into(), json!(models_count));
+        info.insert("cooling".into(), json!(cooling));
+
+        if let Some(pool) = &self.mcp_pool {
+            let ps = pool.get_health_stats();
+            let busy = self.busy_sessions.lock().map(|b| b.len()).unwrap_or(0);
+            let sweep = self.last_sweep.lock().ok().and_then(|s| s.clone());
+            info.insert("branches".into(), json!(self.book.size()));
+            info.insert("live".into(), json!(ps.live));
+            info.insert("liveCount".into(), json!(ps.live_count));
+            info.insert("busySessions".into(), json!(busy));
+            info.insert("mcpActiveCallbacks".into(), json!(ps.mcp_active_callbacks));
+            info.insert("mcpPools".into(), json!(ps.mcp_pools));
+            info.insert("mcpSessions".into(), json!(ps.mcp_sessions));
+            info.insert(
+                "mcpCompactionTokens".into(),
+                json!(ps.mcp_compaction_tokens),
+            );
+            info.insert("maxLiveMcpSessions".into(), json!(ps.max_live_mcp_sessions));
+            info.insert("mcpReadyGate".into(), json!(ps.mcp_ready_gate));
+            info.insert("sweep".into(), json!(sweep));
+            info.insert("mcpOnly".into(), json!(self.cfg.acp.mcp_only));
+        }
+        Value::Object(info)
+    }
+}
+
+impl TurnPoolHooks for TurnEngine {
+    fn is_session_busy(&self, session_id: &str) -> bool {
+        self.busy_sessions
+            .lock()
+            .map(|b| b.contains(session_id))
+            .unwrap_or(false)
+    }
+
+    fn has_active_turn(&self, session_id: &str) -> bool {
+        self.active_turns
+            .lock()
+            .map(|m| m.contains_key(session_id))
+            .unwrap_or(false)
+    }
+
+    fn active_waiting_sessions(&self, candidates: &[String]) -> Vec<String> {
+        let Ok(at) = self.active_turns.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for sid in candidates {
+            if let Some(t) = at.get(sid)
+                && let Ok(i) = t.inner.lock()
+                && !i.finished
+                && !i.aborted
+                && !i.superseded
+                && !i.mcp_orphaned
+            {
+                out.push(sid.clone());
+            }
+        }
+        out
+    }
+
+    fn enqueue_tool_call(&self, session_id: &str, call: Arc<ParkedMcpCall>) -> TurnEnqueueResult {
+        let turn_opt = self
+            .active_turns
+            .lock()
+            .ok()
+            .and_then(|m| m.get(session_id).cloned());
+        let Some(turn) = turn_opt else {
+            return TurnEnqueueResult::Rejected {
+                message: "no turn is waiting for a tool call on this session".to_string(),
+            };
+        };
+
+        let mut should_orphan = false;
+        let mut should_flush = false;
+        let res = {
+            let mut inner = turn.inner.lock().expect("turn mutex");
+            if inner.finished {
+                TurnEnqueueResult::Rejected {
+                    message: "no turn is waiting for a tool call on this session".to_string(),
+                }
+            } else if inner.aborted || inner.superseded || inner.mcp_orphaned {
+                TurnEnqueueResult::Rejected {
+                    message: "turn was cancelled".to_string(),
+                }
+            } else if inner.interrupt.is_some() {
+                TurnEnqueueResult::Rejected {
+                    message: "turn interrupted by a new user message".to_string(),
+                }
+            } else if inner
+                .suspended
+                .as_ref()
+                .is_some_and(|s| inner.sink.is_none() && s.calls.iter().all(|c| !c.is_live()))
+            {
+                should_orphan = true;
+                TurnEnqueueResult::Rejected {
+                    message: "turn was cancelled".to_string(),
+                }
+            } else {
+                let round = inner.rounds;
+                inner.pending.push(call);
+                should_flush = inner.sink.is_some() && inner.suspended.is_none();
+                TurnEnqueueResult::Accepted { round }
+            }
+        };
+
+        if should_orphan {
+            self.orphan_suspended_turn(&turn);
+        } else if should_flush && let Some(engine_arc) = self.self_weak.upgrade() {
+            engine_arc.schedule_window_flush(&turn);
+        }
+        res
+    }
+
+    fn cancel_tool_call(&self, session_id: &str, mcp_request_id: &str) -> bool {
+        let turn_opt = self
+            .active_turns
+            .lock()
+            .ok()
+            .and_then(|m| m.get(session_id).cloned());
+        let Some(turn) = turn_opt else {
+            return false;
+        };
+        let mut matched_calls = Vec::new();
+        let mut check_orphan = false;
+        {
+            let mut inner = turn.inner.lock().expect("turn mutex");
+            if inner.finished {
+                return false;
+            }
+            for c in &inner.pending {
+                if c.mcp_request_id.as_deref() == Some(mcp_request_id) {
+                    c.mark_cancelled();
+                    matched_calls.push(c.clone());
+                }
+            }
+            if let Some(susp) = &inner.suspended {
+                for c in &susp.calls {
+                    if c.mcp_request_id.as_deref() == Some(mcp_request_id) {
+                        c.mark_cancelled();
+                        matched_calls.push(c.clone());
+                    }
+                }
+            }
+            if matched_calls.is_empty() {
+                return false;
+            }
+            inner.pending.retain(|c| !c.is_cancelled());
+            if inner.pending.is_empty()
+                && let Some(wt) = inner.window_timer.take()
+            {
+                wt.abort();
+                inner.window_deadline_ms = 0;
+            }
+            if let Some(susp) = &inner.suspended
+                && inner.sink.is_none()
+                && inner.interrupt.is_none()
+                && !inner.aborted
+                && !inner.superseded
+                && !inner.mcp_orphaned
+                && susp.calls.iter().all(|c| !c.is_live())
+            {
+                check_orphan = true;
+            }
+        }
+        if let Some(pool) = &self.mcp_pool {
+            for c in &matched_calls {
+                pool.answer_call(c, "tool call cancelled by client", true, Vec::new());
+            }
+        }
+        if check_orphan {
+            self.orphan_suspended_turn(&turn);
+        }
+        true
+    }
+
+    fn on_call_disconnected(&self, session_id: &str, call: &Arc<ParkedMcpCall>) {
+        let turn_opt = self
+            .active_turns
+            .lock()
+            .ok()
+            .and_then(|m| m.get(session_id).cloned());
+        let Some(turn) = turn_opt else { return };
+        let mut inner = turn.inner.lock().expect("turn mutex");
+        inner
+            .pending
+            .retain(|c| !Arc::ptr_eq(c, call) && !c.is_cancelled());
+        if inner.pending.is_empty()
+            && let Some(wt) = inner.window_timer.take()
+        {
+            wt.abort();
+            inner.window_deadline_ms = 0;
+        }
+    }
+
+    fn close_driver_session(&self, session_id: String) {
+        if let Some(driver) = self.driver_for_session(&session_id) {
+            tokio::spawn(async move {
+                driver.close_session(&session_id, 10_000).await;
+            });
+        }
+    }
+}

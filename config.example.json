@@ -1,0 +1,78 @@
+{
+  "host": "127.0.0.1",
+  "port": 8318,
+  "key": "CHANGE_ME",
+  "minIntervalMs": 500,
+  "jitterMs": 250,
+  "queueTimeoutMs": 30000,
+  "abortWaitMs": 10000,
+  "maxInboundBytes": 268435456,
+  "maxBodyBytes": 4194304,
+  "maxContents": 200,
+  "maxLatestImages": 4,
+  "maxImageBytes": 8388608,
+  "maxTurnMediaBytes": 12582912,
+  "upstream": "acp",
+  "acp": {
+    "bin": "agy",
+    "args": ["--dangerously-skip-permissions"],
+    "effort": "high",
+    "mcpOnly": true,
+    "maxLiveMcpSessions": 16,
+    "mcpReadyRetries": 1,
+    "mcpNotifyTimeoutMs": 5000,
+    "interruptCancelMs": 1500,
+    "compactionMaxBlockReads": 8,
+    "sweepEveryMinutes": 60,
+    "archiveAfterDays": 30,
+    "spillRetentionHours": 24,
+    "spillMaxFiles": 500,
+    "spillMaxBytes": 67108864,
+    "contextOrphanHours": 1,
+    "contextMaxDirs": 200,
+    "contextMaxBytes": 67108864,
+    "tmpRetentionMinutes": 60,
+    "taskRetentionDays": 7,
+    "taskMaxEntries": 500,
+    "mcpLogMaxBytes": 5242880,
+    "mcpLogKeep": 3,
+    "probeOnStart": false
+  },
+  "dsh": {
+    "enabled": false,
+    "bin": "dsh",
+    "dshProfile": "acp",
+    "args": [],
+    "env": {},
+    "effort": "high",
+    "provider": "deepseek-official",
+    "defaultModel": "deepseek-flash",
+    "models": [
+      "deepseek-flash",
+      "deepseek-v4-pro"
+    ],
+    "excludeProviders": ["magpie"],
+    "mcpOnly": true,
+    "mcpReadyRetries": 1,
+    "probeOnStart": false
+  },
+  "claude": {
+    "bin": "claude",
+    "args": [],
+    "effort": "high",
+    "ephemeralModel": "claude-haiku-4-5",
+    "strictMcp": true,
+    "disableNativeTools": true,
+    "permissionMode": "bypassPermissions",
+    "models": [
+      "claude-sonnet-4-6",
+      "claude-opus-4-7",
+      "claude-haiku-4-5"
+    ]
+  },
+  "geminiApi": {
+    "apiBase": "https://generativelanguage.googleapis.com/v1beta",
+    "apiKeyEnv": "GEMINI_API_KEY",
+    "timeoutMs": 300000
+  }
+}

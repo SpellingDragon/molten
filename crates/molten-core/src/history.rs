@@ -1,0 +1,2641 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::LazyLock;
+use std::time::Duration;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use regex::{Captures, Regex};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+pub const PROMPT_SAFE_MAX_BYTES: usize = 32_768;
+
+pub const CLIENT_SESSION_HEADERS: &[&str] = &[
+    "x-magpie-session",
+    "x-session-id",
+    "session-id",
+    "session_id",
+    "x-conversation-id",
+    "x-opencode-session",
+    "x-claude-code-session-id",
+    "x-deepseek-harness-session-id",
+    "x-session-affinity",
+];
+
+const RUNTIME_HEADS: &[&str] = &[
+    "As you answer the user's questions, you can use the following context:",
+    "SessionStart hook additional context:",
+];
+const MEMORY_HEAD: &str = "UserPromptSubmit hook additional context:";
+const RESTORED_SKILLS_HEAD: &str =
+    "The following skills were invoked earlier in this session, before the conversation was";
+const AGENT_CAPABILITY_HEADS: &[&str] = &[
+    "Available agent types for the Agent tool:",
+    "New agent types available:",
+];
+const SKILL_CAPABILITY_HEADS: &[&str] =
+    &["The following skills are available for use with the Skill tool"];
+const MCP_CAPABILITY_HEADS: &[&str] = &["MCP lazy-loading is active.", "MCP tool catalog update."];
+const VOLATILE_HEADS: &[&str] = &["PostToolUse hook additional context"];
+
+const COMPACTION_BOUNDARY_LINE: &str = "=== Compaction boundary (above: earlier history summarized before last compaction; below: previous context window verbatim tail & current window) ===";
+const COMPACTION_CONTEXT_BLOCK_GUIDANCE: &str = "Compaction context index: externalized items use [context-block id=...] pointers. No host/workspace or side-effect tools exist here; only the built-in read-only local_mcp_ro.get_context_block pager is available to inspect key blocks within budget before returning plain text only.";
+
+static ANSI_CSI_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]").unwrap());
+static TAG_SANITIZE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)<\s*(/?)\s*(system-reminder|task-notification)\b").unwrap());
+static BRACKET_SANITIZE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\[\s*(context-block|task-notification|omitted)\b").unwrap());
+static ENV_HASH_HEAD_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^#\s*(Environment|Environment update|gitStatus)\b").unwrap());
+static MCP_HASH_HEAD_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^#\s*MCP tool catalog update\b").unwrap());
+static VOLATILE_HASH_HEAD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^#\s*(Workspace search routing|Memory system|Memory)\b").unwrap()
+});
+static RESTORED_READ_NOTE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^Note:\s+.+\bwas read before the last conversation was summarized\b").unwrap()
+});
+static COMPACTION_START_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|\n)(This session is being continued from a previous conversation\b|\[earlier conversation truncated for compaction retry\]|This is an automatically generated checkpoint condensing an earlier span of the conversation\b)").unwrap()
+});
+static TASK_NOTICE_PREAMBLE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\[SYSTEM NOTIFICATION - NOT USER INPUT\]\r?\nThis is an automated background-task event, NOT a message from the user\.\r?\nDo NOT interpret this as user acknowledgement, confirmation, or response to any pending question\.\s*(\[task-notification block=[a-z0-9_-]+\])").unwrap()
+});
+static TASK_ID_TAG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)<task-id>([^<\n]+)</task-id>").unwrap());
+static STATUS_TAG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)<status>([^<\n]+)</status>").unwrap());
+static TASK_NOTICE_PTR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\[task-notification block=[a-z0-9_-]+\]").unwrap());
+static INTERRUPTED_USER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^\[Request interrupted by user(?:\s+for\s+tool\s+use)?\]$").unwrap()
+});
+static SYNTHETIC_TOOL_IMAGE_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:\[(?:From the result of Read\b[^\]]*|Image from Read\b[^\]]*)\]|Attached image\(s\) from tool result:)$").unwrap()
+});
+static DATA_IMAGE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)^data:(image/[a-z0-9.+-]+);base64,(.+)$").unwrap());
+static RESTORED_CALL_READ_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"Called the Read tool with the following input:\s*\{[^\n]*?"(?:file_path|filePath|path)"\s*:\s*"([^"]+)""#).unwrap()
+});
+static RESTORED_NOTE_FILE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)Note:\s+([^\s]+)\s+was read before the last conversation was summarized")
+        .unwrap()
+});
+static COMPACTION_P1_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^\[earlier conversation truncated for compaction retry\]\s*").unwrap()
+});
+static COMPACTION_P2_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^This session is being continued from a previous conversation that ran out of context\.\s*(?:The summary below covers the earlier portion of the conversation\.\s*)?").unwrap()
+});
+static COMPACTION_P3_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context\.(?:\s*Treat the captured context as established background and build on it without restating it\.)?(?:\s*Continue the task directly from the messages that follow, without acknowledging this checkpoint\.)?\s*(?:<compacted-summary>\s*)?").unwrap()
+});
+static LEADING_SLASH_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\s*)/").unwrap());
+
+pub fn digest16(s: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(s.as_bytes());
+    let hex_str = hex::encode(h.finalize());
+    hex_str[..16].to_string()
+}
+
+pub fn text_fp(text: &str) -> String {
+    digest16(text)
+}
+
+fn utf8_head_bytes(s: &str, max_bytes: usize) -> &str {
+    if max_bytes == 0 || s.is_empty() {
+        return "";
+    }
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn utf8_tail_bytes(s: &str, max_bytes: usize) -> &str {
+    if max_bytes == 0 || s.is_empty() {
+        return "";
+    }
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut start = s.len() - max_bytes;
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
+fn utf8_head_tail(s: &str, max_bytes: usize) -> String {
+    if max_bytes == 0 {
+        return String::new();
+    }
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let est_marker = format!("\n…[truncated {} bytes]…\n", s.len());
+    if max_bytes <= est_marker.len() + 32 {
+        return utf8_tail_bytes(s, max_bytes).to_string();
+    }
+    let content_budget = max_bytes - est_marker.len();
+    let head_budget = (content_budget * 35) / 100;
+    let tail_budget = content_budget - head_budget;
+    let head = utf8_head_bytes(s, head_budget);
+    let tail = utf8_tail_bytes(s, tail_budget);
+    if head.len() + tail.len() >= s.len() {
+        return s.to_string();
+    }
+    let marker = format!(
+        "\n…[truncated {} bytes]…\n",
+        s.len() - head.len() - tail.len()
+    );
+    let out = format!("{head}{marker}{tail}");
+    if out.len() <= max_bytes {
+        out
+    } else {
+        utf8_tail_bytes(s, max_bytes).to_string()
+    }
+}
+
+fn preview_line(s: &str, max_bytes: usize) -> String {
+    let sample_end = s
+        .char_indices()
+        .nth(512.max(max_bytes * 4))
+        .map(|(i, _)| i)
+        .unwrap_or(s.len());
+    let collapsed = s[..sample_end]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    utf8_head_bytes(&collapsed, max_bytes).to_string()
+}
+
+fn sanitize_single_line(s: &str) -> String {
+    let no_ansi = ANSI_CSI_RE.replace_all(s, " ");
+    let no_ctrl: String = no_ansi
+        .chars()
+        .map(|c| {
+            let u = c as u32;
+            if u <= 0x08 || u == 0x0b || u == 0x0c || (0x0e..=0x1f).contains(&u) || u == 0x7f {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let s1 = TAG_SANITIZE_RE.replace_all(&no_ctrl, "($1$2");
+    let s2 = BRACKET_SANITIZE_RE.replace_all(&s1, "($1");
+    s2.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn join_head_tail_preview(head_str: &str, tail_str: &str, max_bytes: usize) -> String {
+    let sep = " … ";
+    if max_bytes <= sep.len() + 8 {
+        return utf8_head_bytes(head_str, max_bytes).to_string();
+    }
+    let avail = max_bytes - sep.len();
+    let head_budget = avail.div_ceil(2);
+    let tail_budget = avail - head_budget;
+    let head = utf8_head_bytes(head_str, head_budget).trim_end();
+    let tail = utf8_tail_bytes(tail_str, tail_budget).trim_start();
+    if tail.is_empty() {
+        return utf8_head_bytes(head_str, max_bytes).to_string();
+    }
+    if head.is_empty() {
+        return utf8_tail_bytes(tail_str, max_bytes).to_string();
+    }
+    let out = format!("{head}{sep}{tail}");
+    if out.len() <= max_bytes {
+        out
+    } else {
+        utf8_head_bytes(head_str, max_bytes).to_string()
+    }
+}
+
+fn head_tail_preview_line(s: &str, max_bytes: usize) -> String {
+    if max_bytes == 0 {
+        return String::new();
+    }
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.len() <= 4096 {
+        let clean = sanitize_single_line(trimmed);
+        if clean.is_empty() {
+            return String::new();
+        }
+        return if clean.len() <= max_bytes {
+            clean
+        } else {
+            join_head_tail_preview(&clean, &clean, max_bytes)
+        };
+    }
+    let head_raw = utf8_head_bytes(trimmed, 2048);
+    let tail_raw = utf8_tail_bytes(trimmed, 2048);
+    let head = sanitize_single_line(head_raw);
+    let tail = sanitize_single_line(tail_raw);
+    if head.is_empty() && tail.is_empty() {
+        return String::new();
+    }
+    if tail.is_empty() || head == tail {
+        return if head.len() <= max_bytes {
+            head
+        } else {
+            join_head_tail_preview(&head, &head, max_bytes)
+        };
+    }
+    if head.is_empty() {
+        return if tail.len() <= max_bytes {
+            tail
+        } else {
+            join_head_tail_preview(&tail, &tail, max_bytes)
+        };
+    }
+    join_head_tail_preview(&head, &tail, max_bytes)
+}
+
+fn is_text_part(p: &Value) -> bool {
+    let Some(obj) = p.as_object() else {
+        return false;
+    };
+    if !obj.get("text").is_some_and(Value::is_string) {
+        return false;
+    }
+    let ty = obj.get("type").and_then(Value::as_str).unwrap_or("");
+    ty.is_empty() || ty == "text" || ty == "input_text" || ty == "output_text"
+}
+
+pub fn text_of_content(content: &Value) -> String {
+    if let Some(s) = content.as_str() {
+        return s.to_string();
+    }
+    let Some(arr) = content.as_array() else {
+        return String::new();
+    };
+    arr.iter()
+        .filter(|p| is_text_part(p))
+        .filter_map(|p| p.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn canonical_json_str(raw: &str) -> String {
+    serde_json::from_str::<Value>(raw)
+        .ok()
+        .and_then(|v| serde_json::to_string(&v).ok())
+        .unwrap_or_else(|| raw.to_string())
+}
+
+fn is_multimodal_part_type(ty: &str) -> bool {
+    matches!(
+        ty,
+        "image_url" | "input_image" | "image" | "file" | "input_file" | "input_audio" | "audio"
+    )
+}
+
+fn part_text(p: &Value) -> String {
+    let Some(obj) = p.as_object() else {
+        return String::new();
+    };
+    if is_text_part(p) {
+        return obj
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+    }
+    let ty = obj.get("type").and_then(Value::as_str).unwrap_or("");
+    if ty == "tool_result" || ty == "tool_use" {
+        let inner = obj
+            .get("content")
+            .or_else(|| obj.get("input"))
+            .unwrap_or(&Value::Null);
+        return text_of_content(inner);
+    }
+    let tag = if ty.is_empty() { "part" } else { ty };
+    let has_payload = obj.iter().any(|(k, v)| k != "type" && !v.is_null());
+    if is_multimodal_part_type(ty) || has_payload {
+        let ser = serde_json::to_string(p).unwrap_or_default();
+        return format!("<{tag}:{}>", digest16(&ser));
+    }
+    format!("<{tag}>")
+}
+
+pub fn project(m: &Value) -> String {
+    let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+    let text = match m.get("content") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(arr)) => arr.iter().map(part_text).collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
+    };
+    let calls = m
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|call| {
+                    let func = call.get("function");
+                    let name = func
+                        .and_then(|f| f.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let args_raw = func
+                        .and_then(|f| f.get("arguments"))
+                        .map(|a| {
+                            a.as_str()
+                                .map(ToOwned::to_owned)
+                                .unwrap_or_else(|| a.to_string())
+                        })
+                        .unwrap_or_default();
+                    format!("{name}:{}", canonical_json_str(&args_raw))
+                })
+                .collect::<Vec<_>>()
+                .join("|")
+        })
+        .unwrap_or_default();
+    format!("{role}\0{text}\0{calls}")
+}
+
+fn find_tag(src: &str, tag: &str, from: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let mut pos = src.get(from..)?.find(tag).map(|i| from + i)?;
+    while pos < bytes.len() {
+        let quoted = pos > 0 && bytes[pos - 1] == b'`' && bytes.get(pos + tag.len()) == Some(&b'`');
+        if quoted {
+            let next_from = pos + tag.len();
+            pos = src.get(next_from..)?.find(tag).map(|i| next_from + i)?;
+            continue;
+        }
+        return Some(pos);
+    }
+    None
+}
+
+fn replace_balanced_tag<F>(src: &str, open_tag: &str, close_tag: &str, mut on_tag: F) -> String
+where
+    F: FnMut(&str, &str) -> String,
+{
+    let Some(first_open) = find_tag(src, open_tag, 0) else {
+        return src.to_string();
+    };
+    let mut next_open = Some(first_open);
+    let mut next_close = find_tag(src, close_tag, first_open + open_tag.len());
+    if next_close.is_none() {
+        return src.to_string();
+    }
+    let mut open_stack = Vec::new();
+    let mut outer: Vec<(usize, usize)> = Vec::new();
+    while let Some(c_pos) = next_close {
+        if let Some(o_pos) = next_open
+            && o_pos < c_pos
+        {
+            open_stack.push(o_pos);
+            let after = o_pos + open_tag.len();
+            next_open = find_tag(src, open_tag, after);
+            if c_pos < after {
+                next_close = find_tag(src, close_tag, after);
+            }
+        } else {
+            let end = c_pos + close_tag.len();
+            if let Some(start) = open_stack.pop() {
+                while outer.last().is_some_and(|&(s, _)| s > start) {
+                    outer.pop();
+                }
+                outer.push((start, end));
+            }
+            next_close = find_tag(src, close_tag, end);
+            if let Some(o_pos) = next_open
+                && o_pos < end
+            {
+                next_open = find_tag(src, open_tag, end);
+            }
+        }
+    }
+    if outer.is_empty() {
+        return src.to_string();
+    }
+    let mut out = String::with_capacity(src.len());
+    let mut pos = 0usize;
+    for (start, end) in outer {
+        if start > pos {
+            out.push_str(&src[pos..start]);
+        }
+        let whole = &src[start..end];
+        let inner = &src[start + open_tag.len()..end - close_tag.len()];
+        out.push_str(&on_tag(whole, inner));
+        pos = end;
+    }
+    if pos < src.len() {
+        out.push_str(&src[pos..]);
+    }
+    out
+}
+
+fn classify_reminder_head(head: &str, is_compaction_msg: bool) -> Option<&'static str> {
+    if head.starts_with(MEMORY_HEAD) {
+        return Some("memory");
+    }
+    if RUNTIME_HEADS.iter().any(|h| head.starts_with(h)) || ENV_HASH_HEAD_RE.is_match(head) {
+        return Some("environment");
+    }
+    if head.starts_with(RESTORED_SKILLS_HEAD) {
+        return Some("compaction-restored-skills");
+    }
+    if !is_compaction_msg && RESTORED_READ_NOTE_RE.is_match(head) {
+        return Some("compaction-restored-files");
+    }
+    if AGENT_CAPABILITY_HEADS.iter().any(|h| head.starts_with(h)) {
+        return Some("capability-agents");
+    }
+    if SKILL_CAPABILITY_HEADS.iter().any(|h| head.starts_with(h)) {
+        return Some("capability-skills");
+    }
+    if MCP_CAPABILITY_HEADS.iter().any(|h| head.starts_with(h)) || MCP_HASH_HEAD_RE.is_match(head) {
+        return Some("capability-mcp");
+    }
+    if VOLATILE_HEADS.iter().any(|h| head.starts_with(h)) || VOLATILE_HASH_HEAD_RE.is_match(head) {
+        return Some("volatile");
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtractedBlock {
+    pub block_id: String,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub bytes: usize,
+    #[serde(skip)]
+    pub raw: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RawCapabilities {
+    pub agents: Vec<String>,
+    pub skills: Vec<String>,
+    pub mcp: Vec<String>,
+    pub all: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SplitRuntimeResult {
+    pub body: String,
+    pub environment: String,
+    pub memory: String,
+    pub capabilities: RawCapabilities,
+    pub blocks: Vec<ExtractedBlock>,
+}
+
+pub fn split_runtime(src: &str) -> SplitRuntimeResult {
+    let mut environment = Vec::new();
+    let mut memory = Vec::new();
+    let mut capabilities = RawCapabilities::default();
+    let mut blocks = Vec::new();
+    let is_compaction_msg = COMPACTION_START_RE.is_match(src);
+
+    let after_reminders = replace_balanced_tag(
+        src,
+        "<system-reminder>",
+        "</system-reminder>",
+        |whole, inner| {
+            let head_sample = utf8_head_bytes(inner, 512).trim_start();
+            let head = head_sample.lines().next().unwrap_or("").trim();
+            let Some(kind) = classify_reminder_head(head, is_compaction_msg) else {
+                return whole.to_string();
+            };
+            match kind {
+                "memory" => memory.push(whole.to_string()),
+                "environment" => environment.push(whole.to_string()),
+                "capability-agents" => {
+                    capabilities.agents.push(whole.to_string());
+                    capabilities.all.push(whole.to_string());
+                }
+                "capability-skills" => {
+                    capabilities.skills.push(whole.to_string());
+                    capabilities.all.push(whole.to_string());
+                }
+                "capability-mcp" => {
+                    capabilities.mcp.push(whole.to_string());
+                    capabilities.all.push(whole.to_string());
+                }
+                _ => {}
+            }
+            let is_restored =
+                kind == "compaction-restored-skills" || kind == "compaction-restored-files";
+            blocks.push(ExtractedBlock {
+                block_id: format!("cb-{}", &digest16(whole)[..12]),
+                kind: if is_restored {
+                    kind.to_string()
+                } else {
+                    "system-reminder".to_string()
+                },
+                scope: Some(if is_restored {
+                    "before-compaction".to_string()
+                } else {
+                    "volatile".to_string()
+                }),
+                label: Some(preview_line(head, 80)),
+                bytes: whole.len(),
+                raw: whole.to_string(),
+            });
+            String::new()
+        },
+    );
+
+    let body_with_tasks = replace_balanced_tag(
+        &after_reminders,
+        "<task-notification>",
+        "</task-notification>",
+        |whole, _| {
+            let block_id = format!("tn-{}", &digest16(whole)[..12]);
+            let tid = TASK_ID_TAG_RE
+                .captures(whole)
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str().trim());
+            let st = STATUS_TAG_RE
+                .captures(whole)
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str().trim());
+            let task_label = match (tid, st) {
+                (Some(t), Some(s)) => format!("Task notification {t} ({s})"),
+                (Some(t), None) => format!("Task notification {t}"),
+                _ => "Background task notification".to_string(),
+            };
+            blocks.push(ExtractedBlock {
+                block_id: block_id.clone(),
+                kind: "task-notice".to_string(),
+                scope: Some("task".to_string()),
+                label: Some(utf8_head_bytes(&task_label, 80).to_string()),
+                bytes: whole.len(),
+                raw: whole.to_string(),
+            });
+            format!("[task-notification block={block_id}]")
+        },
+    );
+
+    let cleaned_body = if !blocks.is_empty() {
+        TASK_NOTICE_PREAMBLE_RE
+            .replace_all(&body_with_tasks, "$1")
+            .trim()
+            .to_string()
+    } else {
+        src.to_string()
+    };
+
+    SplitRuntimeResult {
+        body: cleaned_body,
+        environment: environment.join("\n\n"),
+        memory: memory.join("\n\n"),
+        capabilities,
+        blocks,
+    }
+}
+
+fn body_content(content: &Value) -> Value {
+    match content {
+        Value::String(s) => Value::String(split_runtime(s).body),
+        Value::Array(arr) => Value::Array(
+            arr.iter()
+                .map(|p| {
+                    if is_text_part(p)
+                        && let Some(obj) = p.as_object()
+                        && let Some(t) = obj.get("text").and_then(Value::as_str)
+                    {
+                        let mut next = obj.clone();
+                        next.insert("text".to_string(), Value::String(split_runtime(t).body));
+                        Value::Object(next)
+                    } else {
+                        p.clone()
+                    }
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+pub fn body_message(m: &Value) -> Value {
+    if m.get("role").and_then(Value::as_str) != Some("user") {
+        return m.clone();
+    }
+    let Some(obj) = m.as_object() else {
+        return m.clone();
+    };
+    let mut next = obj.clone();
+    if let Some(c) = obj.get("content") {
+        next.insert("content".to_string(), body_content(c));
+    }
+    Value::Object(next)
+}
+
+pub fn body_messages(messages: &[Value]) -> Vec<Value> {
+    messages
+        .iter()
+        .filter(|m| {
+            let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+            role != "system" && role != "developer"
+        })
+        .cloned()
+        .collect()
+}
+
+pub fn fingerprints(messages: &[Value]) -> Vec<String> {
+    body_messages(messages)
+        .iter()
+        .map(|m| digest16(&project(&body_message(m))))
+        .collect()
+}
+
+pub fn chain_of(fps: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(fps.len() + 1);
+    out.push(digest16(""));
+    for f in fps {
+        let prev = out.last().unwrap();
+        out.push(digest16(&format!("{prev}\0{f}")));
+    }
+    out
+}
+
+pub fn legacy_chain_of(messages: &[Value]) -> Vec<String> {
+    let fps: Vec<String> = messages.iter().map(|m| digest16(&project(m))).collect();
+    chain_of(&fps)
+}
+
+pub fn extract_context_blocks(messages: &[Value]) -> Vec<ExtractedBlock> {
+    let mut order = Vec::new();
+    let mut seen = HashMap::new();
+    for m in body_messages(messages) {
+        if m.get("role").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        match m.get("content") {
+            Some(Value::String(s)) => {
+                for blk in split_runtime(s).blocks {
+                    if !seen.contains_key(&blk.block_id) {
+                        order.push(blk.block_id.clone());
+                        seen.insert(blk.block_id.clone(), blk);
+                    }
+                }
+            }
+            Some(Value::Array(arr)) => {
+                for p in arr {
+                    if is_text_part(p)
+                        && let Some(t) = p.get("text").and_then(Value::as_str)
+                    {
+                        for blk in split_runtime(t).blocks {
+                            if !seen.contains_key(&blk.block_id) {
+                                order.push(blk.block_id.clone());
+                                seen.insert(blk.block_id.clone(), blk);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    order
+        .into_iter()
+        .filter_map(|id| seen.remove(&id))
+        .collect()
+}
+
+fn is_pure_system_reminder_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || !trimmed.contains("<system-reminder>") {
+        return false;
+    }
+    replace_balanced_tag(
+        trimmed,
+        "<system-reminder>",
+        "</system-reminder>",
+        |_, _| String::new(),
+    )
+    .trim()
+    .is_empty()
+}
+
+fn has_user_media_part(content: &Value) -> bool {
+    content.as_array().is_some_and(|arr| {
+        arr.iter().any(|p| {
+            p.get("type").and_then(Value::as_str).is_some_and(|t| {
+                matches!(
+                    t,
+                    "image_url"
+                        | "input_image"
+                        | "image"
+                        | "input_audio"
+                        | "audio"
+                        | "file"
+                        | "input_file"
+                )
+            })
+        })
+    })
+}
+
+fn strip_task_pointers(body: &str) -> String {
+    TASK_NOTICE_PTR_RE.replace_all(body, "").trim().to_string()
+}
+
+pub fn has_real_user_text(m: &Value) -> bool {
+    if m.get("role").and_then(Value::as_str) != Some("user") {
+        return false;
+    }
+    let content = m.get("content").unwrap_or(&Value::Null);
+    if has_user_media_part(content) {
+        return true;
+    }
+    let raw = text_of_content(content);
+    !strip_task_pointers(&split_runtime(&raw).body).is_empty()
+}
+
+fn is_synthetic_followup_user(
+    msg: &Value,
+    parsed: &SplitRuntimeResult,
+    prev_msg: Option<&Value>,
+) -> bool {
+    let plain = strip_task_pointers(&parsed.body);
+    let content = msg.get("content").unwrap_or(&Value::Null);
+    if has_user_media_part(content) {
+        if prev_msg.and_then(|p| p.get("role")).and_then(Value::as_str) != Some("tool") {
+            return false;
+        }
+        if plain.is_empty() {
+            return true;
+        }
+        let lines: Vec<&str> = plain
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        return !lines.is_empty()
+            && lines
+                .iter()
+                .all(|l| SYNTHETIC_TOOL_IMAGE_LINE_RE.is_match(l));
+    }
+    plain.is_empty() || INTERRUPTED_USER_RE.is_match(&plain)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RuntimeContext {
+    pub environment: String,
+    pub memory: String,
+}
+
+pub fn runtime_of(messages: &[Value]) -> RuntimeContext {
+    let users: Vec<(usize, &Value)> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.get("role").and_then(Value::as_str) == Some("user"))
+        .collect();
+    if users.is_empty() {
+        return RuntimeContext::default();
+    }
+    let parsed_users: Vec<SplitRuntimeResult> = users
+        .iter()
+        .map(|(_, m)| split_runtime(&text_of_content(m.get("content").unwrap_or(&Value::Null))))
+        .collect();
+
+    let head_env = parsed_users[0].environment.clone();
+    let mut latest_update_env = String::new();
+    for item in parsed_users.iter().skip(1).rev() {
+        if !item.environment.is_empty() {
+            latest_update_env = item.environment.clone();
+            break;
+        }
+    }
+
+    let mut memory = String::new();
+    for i in (0..users.len()).rev() {
+        if !parsed_users[i].memory.is_empty() {
+            memory = parsed_users[i].memory.clone();
+            break;
+        }
+        let (msg_idx, msg) = users[i];
+        let prev = (msg_idx > 0).then(|| &messages[msg_idx - 1]);
+        if !is_synthetic_followup_user(msg, &parsed_users[i], prev) {
+            break;
+        }
+    }
+
+    let mut envs = Vec::new();
+    if !head_env.is_empty() {
+        envs.push(head_env.clone());
+    }
+    if !latest_update_env.is_empty() && latest_update_env != head_env {
+        envs.push(latest_update_env);
+    }
+
+    RuntimeContext {
+        environment: envs.join("\n\n"),
+        memory,
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CapabilitiesCatalog {
+    pub agents: String,
+    pub skills: String,
+    pub mcp: String,
+    pub all: String,
+}
+
+pub fn capabilities_of(messages: &[Value]) -> CapabilitiesCatalog {
+    let mut seen_agents = HashSet::new();
+    let mut seen_skills = HashSet::new();
+    let mut seen_mcp = HashSet::new();
+    let mut seen_all = HashSet::new();
+    let mut out_agents = Vec::new();
+    let mut out_skills = Vec::new();
+    let mut out_mcp = Vec::new();
+    let mut out_all = Vec::new();
+
+    let mut ingest = |caps: RawCapabilities| {
+        for blk in caps.agents {
+            if seen_agents.insert(blk.clone()) {
+                out_agents.push(blk);
+            }
+        }
+        for blk in caps.skills {
+            if seen_skills.insert(blk.clone()) {
+                out_skills.push(blk);
+            }
+        }
+        for blk in caps.mcp {
+            if seen_mcp.insert(blk.clone()) {
+                out_mcp.push(blk);
+            }
+        }
+        for blk in caps.all {
+            if seen_all.insert(blk.clone()) {
+                out_all.push(blk);
+            }
+        }
+    };
+
+    for m in body_messages(messages) {
+        if m.get("role").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        match m.get("content") {
+            Some(Value::String(s)) => ingest(split_runtime(s).capabilities),
+            Some(Value::Array(arr)) => {
+                for p in arr {
+                    if is_text_part(p)
+                        && let Some(t) = p.get("text").and_then(Value::as_str)
+                    {
+                        ingest(split_runtime(t).capabilities);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    CapabilitiesCatalog {
+        agents: out_agents.join("\n\n"),
+        skills: out_skills.join("\n\n"),
+        mcp: out_mcp.join("\n\n"),
+        all: out_all.join("\n\n"),
+    }
+}
+
+pub fn opening_of(messages: &[Value]) -> String {
+    if let Some(first_user) = messages
+        .iter()
+        .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+    {
+        digest16(&project(first_user))
+    } else {
+        let joined = messages
+            .iter()
+            .map(project)
+            .collect::<Vec<_>>()
+            .join("\x01");
+        digest16(&joined)
+    }
+}
+
+pub fn client_session_of(headers: &BTreeMap<String, String>, body: &Value) -> String {
+    for &h in CLIENT_SESSION_HEADERS {
+        if let Some(val) = headers.get(h) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.chars().take(128).collect();
+            }
+        }
+    }
+    for key in ["prompt_cache_key", "promptCacheKey", "user"] {
+        if let Some(v) = body.get(key).and_then(Value::as_str) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return trimmed.chars().take(128).collect();
+            }
+        }
+    }
+    String::new()
+}
+
+pub fn conversation_scope(opening: &str, client_session_fp: &str) -> String {
+    if client_session_fp.is_empty() {
+        opening.to_string()
+    } else {
+        format!("{opening}:{client_session_fp}")
+    }
+}
+
+pub fn escape_leading_slash(text: &str) -> String {
+    if LEADING_SLASH_RE.is_match(text) {
+        LEADING_SLASH_RE
+            .replace(text, |caps: &Captures| format!("{}\u{200b}/", &caps[1]))
+            .into_owned()
+    } else {
+        text.to_string()
+    }
+}
+
+fn clip_chars(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count > max_chars {
+        let prefix: String = s.chars().take(max_chars).collect();
+        format!("{prefix}…(truncated)")
+    } else {
+        s.to_string()
+    }
+}
+
+fn describe_action(name: &str, args: &Value) -> String {
+    let n = name.to_ascii_lowercase();
+    let get_str = |keys: &[&str]| -> String {
+        for &k in keys {
+            if let Some(s) = args.get(k).and_then(Value::as_str)
+                && !s.is_empty()
+            {
+                return s.to_string();
+            }
+        }
+        String::new()
+    };
+
+    if ["bash", "shell", "command", "terminal", "exec"]
+        .iter()
+        .any(|k| n.contains(k))
+    {
+        let cmd = get_str(&["command", "cmd", "script", "input"]);
+        return format!("You ran: `{}`", clip_chars(&cmd, 300));
+    }
+    if ["read", "cat", "view", "open"]
+        .iter()
+        .any(|k| n.contains(k))
+    {
+        let p = get_str(&["file_path", "filePath", "path", "file", "uri"]);
+        return format!("You read {}", if p.is_empty() { "a file" } else { &p });
+    }
+    if n.contains("glob") {
+        let pat = clip_chars(&get_str(&["pattern"]), 120);
+        let p = get_str(&["path"]);
+        let suffix = if p.is_empty() {
+            String::new()
+        } else {
+            format!(" in {p}")
+        };
+        return format!("You listed files matching `{pat}`{suffix}");
+    }
+    if ["grep", "search", "find"].iter().any(|k| n.contains(k)) {
+        let pat = clip_chars(&get_str(&["pattern", "query"]), 120);
+        let p = get_str(&["path"]);
+        let suffix = if p.is_empty() {
+            String::new()
+        } else {
+            format!(" in {p}")
+        };
+        return format!("You searched for `{pat}`{suffix}");
+    }
+    if ["write", "edit", "replace", "patch", "create"]
+        .iter()
+        .any(|k| n.contains(k))
+    {
+        let p = get_str(&["file_path", "filePath", "path", "file"]);
+        return format!("You edited {}", if p.is_empty() { "a file" } else { &p });
+    }
+    if ["list", "ls", "dir"].iter().any(|k| n.contains(k)) {
+        let p = get_str(&["path", "dir"]);
+        return format!(
+            "You listed {}",
+            if p.is_empty() { "a directory" } else { &p }
+        );
+    }
+    if ["web", "fetch", "http"].iter().any(|k| n.contains(k)) {
+        let u = get_str(&["url", "uri"]);
+        return format!("You fetched {}", if u.is_empty() { "a page" } else { &u });
+    }
+    "You performed an action".to_string()
+}
+
+fn is_restored_artifact_head(head: &str) -> bool {
+    head.starts_with("Called the Read tool with the following input:")
+        || head.starts_with("Result of calling the Read tool:")
+        || RESTORED_READ_NOTE_RE.is_match(head)
+        || head.starts_with(RESTORED_SKILLS_HEAD)
+}
+
+fn summarize_restored_artifacts(raw: &str) -> String {
+    let mut files = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_file = |p: &str| {
+        let trimmed = p.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let base = trimmed.rsplit('/').next().unwrap_or(trimmed);
+        if seen.insert(base.to_string()) {
+            files.push(base.to_string());
+        }
+    };
+    for caps in RESTORED_CALL_READ_RE.captures_iter(raw) {
+        if let Some(m) = caps.get(1) {
+            push_file(m.as_str());
+        }
+    }
+    for caps in RESTORED_NOTE_FILE_RE.captures_iter(raw) {
+        if let Some(m) = caps.get(1) {
+            push_file(m.as_str());
+        }
+    }
+    let has_skills = raw
+        .to_ascii_lowercase()
+        .contains("the following skills were invoked earlier in this session");
+    let mut parts = Vec::new();
+    if !files.is_empty() {
+        let shown = files.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+        let trail = if files.len() > 5 { ", …" } else { "" };
+        let plural = if files.len() == 1 { "" } else { "s" };
+        parts.push(format!("{} file{plural}: {shown}{trail}", files.len()));
+    }
+    if has_skills {
+        parts.push("invoked skills".to_string());
+    }
+    if parts.is_empty() {
+        "Pre-compaction restored context".to_string()
+    } else {
+        format!("Pre-compaction restored context ({})", parts.join("; "))
+    }
+}
+
+fn compaction_summary_preview(summary_raw: &str, max_bytes: usize) -> String {
+    let sample = utf8_head_bytes(summary_raw, 2048).trim();
+    let s1 = COMPACTION_P1_RE.replace(sample, "");
+    let s2 = COMPACTION_P2_RE.replace(&s1, "");
+    let s3 = COMPACTION_P3_RE.replace(&s2, "");
+    let target = if s3.trim().is_empty() {
+        summary_raw
+    } else {
+        &s3
+    };
+    preview_line(target, max_bytes)
+}
+
+struct SplitCompaction {
+    summary_raw: String,
+    restored_raw: String,
+    restored_label: String,
+}
+
+fn split_compaction_message(src: &str) -> Option<SplitCompaction> {
+    let mut match_pos: Option<usize> = None;
+    for m in COMPACTION_START_RE.find_iter(src) {
+        let start = if m.as_str().starts_with('\n') {
+            m.start() + 1
+        } else {
+            m.start()
+        };
+        let before = src[..start].trim();
+        if before.is_empty() {
+            match_pos = Some(start);
+            break;
+        }
+        if before.starts_with("<system-reminder>") && before.ends_with("</system-reminder>") {
+            let first_inner = before["<system-reminder>".len()..]
+                .trim_start()
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim();
+            if is_restored_artifact_head(first_inner) {
+                match_pos = Some(start);
+            }
+        }
+    }
+    let pos = match_pos?;
+    let prefix = src[..pos].trim();
+    let mut restored_chunks = Vec::new();
+    if !prefix.is_empty() {
+        restored_chunks.push(prefix.to_string());
+    }
+    let summary = replace_balanced_tag(
+        src[pos..].trim(),
+        "<system-reminder>",
+        "</system-reminder>",
+        |whole, inner| {
+            let head = inner.trim_start().lines().next().unwrap_or("").trim();
+            if !is_restored_artifact_head(head) {
+                return whole.to_string();
+            }
+            restored_chunks.push(whole.to_string());
+            String::new()
+        },
+    )
+    .trim()
+    .to_string();
+
+    let restored_raw = restored_chunks.join("\n\n");
+    let restored_label = if restored_raw.is_empty() {
+        String::new()
+    } else {
+        summarize_restored_artifacts(&restored_raw)
+    };
+    Some(SplitCompaction {
+        summary_raw: if summary.is_empty() {
+            src.to_string()
+        } else {
+            summary
+        },
+        restored_raw,
+        restored_label,
+    })
+}
+
+#[derive(Debug, Clone)]
+struct CandidateImage {
+    mime_type: String,
+    data: String,
+    bytes: usize,
+}
+
+fn parse_data_image(url: &str) -> Option<CandidateImage> {
+    let caps = DATA_IMAGE_RE.captures(url.trim())?;
+    let mime = caps.get(1)?.as_str().to_ascii_lowercase();
+    let data: String = caps
+        .get(2)?
+        .as_str()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    if data.is_empty() {
+        return None;
+    }
+    let bytes = (data.len() * 3) / 4;
+    Some(CandidateImage {
+        mime_type: mime,
+        data,
+        bytes,
+    })
+}
+
+async fn fetch_remote_image(url: &str, max_bytes: usize) -> Option<CandidateImage> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .build()
+        .ok()?;
+    let res = client.get(url).send().await.ok()?;
+    if !res.status().is_success() {
+        return None;
+    }
+    let ct = res
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(
+        ct.as_str(),
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    ) {
+        return None;
+    }
+    let bytes = res.bytes().await.ok()?;
+    if bytes.is_empty() || bytes.len() > max_bytes {
+        return None;
+    }
+    Some(CandidateImage {
+        mime_type: ct,
+        data: BASE64_STD.encode(&bytes),
+        bytes: bytes.len(),
+    })
+}
+
+async fn take_media(
+    content: &Value,
+    candidates: &mut Vec<CandidateImage>,
+    budgets: &MediaBudgets,
+) -> (Vec<usize>, Vec<String>) {
+    let mut marks = Vec::new();
+    let mut notes = Vec::new();
+    let Some(arr) = content.as_array() else {
+        return (marks, notes);
+    };
+    for part in arr {
+        let Some(obj) = part.as_object() else {
+            continue;
+        };
+        let ty = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        match ty {
+            "image_url" | "input_image" | "image" => {
+                let url_opt = obj
+                    .get("image_url")
+                    .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(Value::as_str)))
+                    .or_else(|| obj.get("url").and_then(Value::as_str));
+                let mut img = url_opt.and_then(parse_data_image);
+                if img.is_none()
+                    && let Some(src) = obj.get("source")
+                    && src.get("type").and_then(Value::as_str) == Some("base64")
+                    && let (Some(mime), Some(d)) = (
+                        src.get("media_type").and_then(Value::as_str),
+                        src.get("data").and_then(Value::as_str),
+                    )
+                {
+                    let clean: String = d.chars().filter(|c| !c.is_whitespace()).collect();
+                    if !clean.is_empty() {
+                        img = Some(CandidateImage {
+                            mime_type: mime.to_ascii_lowercase(),
+                            bytes: (clean.len() * 3) / 4,
+                            data: clean,
+                        });
+                    }
+                }
+                if img.is_none()
+                    && let Some(u) = url_opt
+                    && (u.starts_with("http://") || u.starts_with("https://"))
+                {
+                    img = fetch_remote_image(u, budgets.max_image_bytes).await;
+                }
+                if let Some(valid) = img {
+                    marks.push(candidates.len());
+                    candidates.push(valid);
+                } else {
+                    notes.push("(an image in this message could not be passed)".to_string());
+                }
+            }
+            "input_audio" | "audio" => {
+                notes.push("(an audio clip in this message could not be passed)".to_string());
+            }
+            "file" | "input_file" => {
+                notes.push("(a file in this message could not be passed)".to_string());
+            }
+            _ => {}
+        }
+    }
+    (marks, notes)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MediaBudgets {
+    pub max_latest_images: usize,
+    pub max_image_bytes: usize,
+    pub max_turn_media_bytes: usize,
+}
+
+impl Default for MediaBudgets {
+    fn default() -> Self {
+        Self {
+            max_latest_images: 4,
+            max_image_bytes: 8 * 1024 * 1024,
+            max_turn_media_bytes: 12 * 1024 * 1024,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum PromptBlock {
+    Text {
+        text: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Image {
+        mime_type: String,
+        data: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DroppedBlockMeta {
+    pub block_id: String,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    pub bytes: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TurnBuildStats {
+    pub sent: usize,
+    pub images: usize,
+    pub bytes: usize,
+    pub dropped_blocks: Vec<DroppedBlockMeta>,
+    pub prompt_oversize: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct BuiltTurn {
+    pub blocks: Vec<PromptBlock>,
+    pub stats: TurnBuildStats,
+    pub instructions_fp: String,
+    pub control_plane_fp: String,
+    pub extracted_blocks: Vec<ExtractedBlock>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TurnBuildOptions {
+    pub first: bool,
+    pub start: usize,
+    pub include_assistant: bool,
+    pub prev_instructions_fp: Option<String>,
+    pub control_plane: String,
+    pub control_plane_fp: Option<String>,
+    pub prev_control_plane_fp: Option<String>,
+    pub runtime_hint: bool,
+    pub session_reloaded: bool,
+    pub deferred_notices: Vec<String>,
+    pub context_block_available: bool,
+    pub compaction_budget: Option<usize>,
+    pub use_compaction_budget: bool,
+}
+
+impl Default for TurnBuildOptions {
+    fn default() -> Self {
+        Self {
+            first: true,
+            start: 0,
+            include_assistant: true,
+            prev_instructions_fp: None,
+            control_plane: String::new(),
+            control_plane_fp: None,
+            prev_control_plane_fp: None,
+            runtime_hint: false,
+            session_reloaded: false,
+            deferred_notices: Vec::new(),
+            context_block_available: true,
+            compaction_budget: None,
+            use_compaction_budget: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LineEntry {
+    kind: String,
+    scope: Option<String>,
+    text: String,
+    raw_text: String,
+    action: String,
+    raw_result: String,
+    restored_label: String,
+    img_idx: Option<usize>,
+    pure_reminder: bool,
+    is_live_request: bool,
+    compact_text: Option<String>,
+    has_preview: bool,
+}
+
+impl LineEntry {
+    fn simple(kind: &str, scope: Option<String>, text: String) -> Self {
+        Self {
+            kind: kind.to_string(),
+            scope,
+            text,
+            raw_text: String::new(),
+            action: String::new(),
+            raw_result: String::new(),
+            restored_label: String::new(),
+            img_idx: None,
+            pure_reminder: false,
+            is_live_request: false,
+            compact_text: None,
+            has_preview: false,
+        }
+    }
+}
+
+fn summarize_fold_actions(items: &[LineEntry], max_bytes: usize) -> String {
+    let mut order: Vec<String> = Vec::new();
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for item in items {
+        let act = sanitize_single_line(if item.action.is_empty() {
+            "Tool result"
+        } else {
+            &item.action
+        });
+        if act.is_empty() {
+            continue;
+        }
+        if !counts.contains_key(&act) {
+            order.push(act.clone());
+        }
+        *counts.entry(act).or_insert(0) += 1;
+    }
+    if order.is_empty() {
+        return String::new();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    for (i, act) in order.iter().enumerate() {
+        let n = counts[act];
+        let suffix = if n > 1 {
+            format!(" (×{n})")
+        } else {
+            String::new()
+        };
+        let remaining = order.len() - i - 1;
+        let more_note = if remaining > 0 {
+            format!("; +{remaining} more")
+        } else {
+            String::new()
+        };
+        let sep_len = if parts.is_empty() { 0 } else { 2 };
+        let item_budget = 16.max(
+            64.min(
+                max_bytes
+                    .saturating_sub(used)
+                    .saturating_sub(suffix.len())
+                    .saturating_sub(sep_len),
+            ),
+        );
+        let clipped = utf8_head_bytes(act, item_budget);
+        let entry = if clipped.len() < act.len() && item_budget >= 20 {
+            format!("{}…{suffix}", utf8_head_bytes(act, item_budget - 3))
+        } else {
+            format!("{clipped}{suffix}")
+        };
+        let next_bytes = used + sep_len + entry.len();
+        if next_bytes + more_note.len() > max_bytes {
+            if parts.is_empty() {
+                return utf8_head_bytes(&entry, max_bytes).to_string();
+            }
+            return format!("{}; +{} more", parts.join("; "), order.len() - i);
+        }
+        parts.push(entry);
+        used = next_bytes;
+    }
+    parts.join("; ")
+}
+
+pub async fn build_turn(
+    body: &Value,
+    opts: &TurnBuildOptions,
+    budgets: &MediaBudgets,
+) -> BuiltTurn {
+    let messages = body
+        .get("messages")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let all_body = body_messages(messages);
+    let delta: Vec<Value> = all_body.into_iter().skip(opts.start).collect();
+    let mut stats = TurnBuildStats {
+        sent: delta.len(),
+        ..Default::default()
+    };
+    let mut candidates: Vec<CandidateImage> = Vec::new();
+    let mut entries: Vec<LineEntry> = Vec::new();
+    let mut user_idx: Vec<usize> = Vec::new();
+    let mut calls: HashMap<String, (String, bool, usize, Option<String>)> = HashMap::new();
+    let mut has_compaction = false;
+
+    let instructions = messages
+        .iter()
+        .filter(|m| {
+            let r = m.get("role").and_then(Value::as_str).unwrap_or("");
+            r == "system" || r == "developer"
+        })
+        .map(|m| text_of_content(m.get("content").unwrap_or(&Value::Null)))
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let instructions_fp = text_fp(&instructions);
+
+    if !opts.deferred_notices.is_empty() {
+        entries.push(LineEntry::simple(
+            "note",
+            None,
+            opts.deferred_notices.join("\n"),
+        ));
+    }
+
+    for raw in &delta {
+        let role = raw.get("role").and_then(Value::as_str).unwrap_or("");
+        let msg = if role == "user" {
+            body_message(raw)
+        } else {
+            raw.clone()
+        };
+        if role == "assistant" {
+            if !opts.include_assistant {
+                continue;
+            }
+            let t = text_of_content(msg.get("content").unwrap_or(&Value::Null));
+            let scope = has_compaction.then(|| "after-compaction".to_string());
+            if !t.is_empty() {
+                let mut e = LineEntry::simple("assistant", scope.clone(), format!("You: {t}"));
+                e.raw_text = t;
+                entries.push(e);
+            }
+            if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
+                for call in tcs {
+                    let Some(name) = call
+                        .get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let args_raw = call
+                        .get("function")
+                        .and_then(|f| f.get("arguments"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("{}");
+                    let args_val = serde_json::from_str::<Value>(args_raw).unwrap_or(json!({}));
+                    let action = describe_action(name, &args_val);
+                    let mut e = LineEntry::simple(
+                        "tool",
+                        scope.clone(),
+                        format!("{action} (no result recorded)"),
+                    );
+                    e.action = action.clone();
+                    let at = entries.len();
+                    entries.push(e);
+                    if let Some(cid) = call.get("id").and_then(Value::as_str) {
+                        calls.insert(cid.to_string(), (action, false, at, scope.clone()));
+                    }
+                }
+            }
+            continue;
+        }
+        if role == "tool" {
+            let content = msg.get("content").unwrap_or(&Value::Null);
+            let (marks, notes) = take_media(content, &mut candidates, budgets).await;
+            let text = text_of_content(content);
+            let scope = has_compaction.then(|| "after-compaction".to_string());
+            let tcid = msg
+                .get("tool_call_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if let Some((action, used, at, known_scope)) = calls.get_mut(tcid)
+                && !*used
+            {
+                *used = true;
+                let merged_scope = known_scope.clone().or_else(|| scope.clone());
+                let rendered = if text.is_empty() {
+                    format!("{action} → (no text result)")
+                } else {
+                    format!("{action} → result:\n{text}")
+                };
+                let mut e = LineEntry::simple("tool", merged_scope, rendered);
+                e.action = action.clone();
+                e.raw_result = text;
+                entries[*at] = e;
+            } else {
+                let shown = if text.is_empty() {
+                    "(no text result)"
+                } else {
+                    &text
+                };
+                let mut e =
+                    LineEntry::simple("tool", scope.clone(), format!("Tool result: {shown}"));
+                e.action = "Tool result".to_string();
+                e.raw_result = text;
+                entries.push(e);
+            }
+            for idx in marks {
+                let mut img_e = LineEntry::simple("img", scope.clone(), String::new());
+                img_e.img_idx = Some(idx);
+                entries.push(img_e);
+            }
+            for note in notes {
+                entries.push(LineEntry::simple("note", scope.clone(), note));
+            }
+            continue;
+        }
+        if role != "user" {
+            continue;
+        }
+        let content = msg.get("content").unwrap_or(&Value::Null);
+        let (marks, notes) = take_media(content, &mut candidates, budgets).await;
+        let text = text_of_content(content);
+        let compacted = if opts.include_assistant
+            && opts.start == 0
+            && !has_compaction
+            && user_idx.is_empty()
+        {
+            split_compaction_message(&text)
+        } else {
+            None
+        };
+        if let Some(comp) = compacted {
+            has_compaction = true;
+            user_idx.push(entries.len());
+            let mut sum_e = LineEntry::simple(
+                "compaction-summary",
+                Some("before-compaction".to_string()),
+                format!(
+                    "User (compaction summary of earlier history): {}",
+                    comp.summary_raw
+                ),
+            );
+            sum_e.raw_text = comp.summary_raw;
+            entries.push(sum_e);
+            if !comp.restored_raw.is_empty() {
+                let mut rest_e = LineEntry::simple(
+                    "restored",
+                    Some("before-compaction".to_string()),
+                    format!("[{}]\n{}", comp.restored_label, comp.restored_raw),
+                );
+                rest_e.raw_text = comp.restored_raw;
+                rest_e.restored_label = comp.restored_label;
+                entries.push(rest_e);
+            }
+            for idx in marks {
+                let mut img_e =
+                    LineEntry::simple("img", Some("before-compaction".to_string()), String::new());
+                img_e.img_idx = Some(idx);
+                entries.push(img_e);
+            }
+            for note in notes {
+                entries.push(LineEntry::simple(
+                    "note",
+                    Some("before-compaction".to_string()),
+                    note,
+                ));
+            }
+            continue;
+        }
+
+        let scope = has_compaction.then(|| "after-compaction".to_string());
+        let has_media = !marks.is_empty() || !notes.is_empty();
+        user_idx.push(entries.len());
+        let mut user_e = LineEntry::simple(
+            "user",
+            scope.clone(),
+            if opts.include_assistant {
+                format!("User: {text}")
+            } else {
+                text.clone()
+            },
+        );
+        user_e.raw_text = text.clone();
+        user_e.pure_reminder = !has_media && is_pure_system_reminder_text(&text);
+        entries.push(user_e);
+        for idx in marks {
+            let mut img_e = LineEntry::simple("img", scope.clone(), String::new());
+            img_e.img_idx = Some(idx);
+            entries.push(img_e);
+        }
+        for note in notes {
+            entries.push(LineEntry::simple("note", scope.clone(), note));
+        }
+    }
+
+    let mut chosen = HashSet::new();
+    let mut left_images = budgets.max_latest_images;
+    let mut left_bytes = budgets.max_turn_media_bytes;
+    for (idx, c) in candidates.iter().enumerate().rev() {
+        if left_images > 0 && c.bytes <= left_bytes {
+            chosen.insert(idx);
+            left_images -= 1;
+            left_bytes -= c.bytes;
+        }
+    }
+
+    let user_set: HashSet<usize> = user_idx.into_iter().collect();
+    let mut line_items: Vec<LineEntry> = Vec::new();
+    let mut line_user_idx: Vec<usize> = Vec::new();
+    for (i, e) in entries.into_iter().enumerate() {
+        if e.kind != "img" {
+            if user_set.contains(&i) {
+                line_user_idx.push(line_items.len());
+            }
+            line_items.push(e);
+            continue;
+        }
+        if let Some(c_idx) = e.img_idx
+            && !chosen.contains(&c_idx)
+        {
+            if user_set.contains(&i) {
+                line_user_idx.push(line_items.len());
+            }
+            line_items.push(LineEntry::simple(
+                "note",
+                e.scope,
+                "(an image in this message could not be passed)".to_string(),
+            ));
+        }
+    }
+
+    let mut image_blocks = Vec::new();
+    for (idx, c) in candidates.into_iter().enumerate() {
+        if chosen.contains(&idx) {
+            image_blocks.push(PromptBlock::Image {
+                mime_type: c.mime_type,
+                data: c.data,
+            });
+        }
+    }
+    stats.images = image_blocks.len();
+
+    if !line_user_idx.is_empty() {
+        let mut live_pos = *line_user_idx.last().unwrap();
+        for &u_pos in line_user_idx.iter().rev() {
+            if !line_items[u_pos].pure_reminder {
+                live_pos = u_pos;
+                break;
+            }
+        }
+        line_items[live_pos].is_live_request = true;
+    }
+
+    if has_compaction {
+        let mut after_pre_idx = 0usize;
+        while after_pre_idx < line_items.len()
+            && line_items[after_pre_idx].scope.as_deref() == Some("before-compaction")
+        {
+            after_pre_idx += 1;
+        }
+        let live_at = line_items.iter().position(|x| x.is_live_request);
+        let has_post_compaction_history = match live_at {
+            Some(la) => {
+                (la > after_pre_idx && after_pre_idx > 0)
+                    || (la < after_pre_idx && after_pre_idx < line_items.len())
+            }
+            None => false,
+        };
+        if has_post_compaction_history {
+            line_items.insert(
+                after_pre_idx,
+                LineEntry::simple("boundary", None, COMPACTION_BOUNDARY_LINE.to_string()),
+            );
+            for u in &mut line_user_idx {
+                if *u >= after_pre_idx {
+                    *u += 1;
+                }
+            }
+        }
+    }
+
+    let live_at_for_sep = line_items.iter().position(|x| x.is_live_request);
+    if let Some(la) = live_at_for_sep
+        && la > 0
+        && (opts.include_assistant || line_user_idx.len() >= 2)
+    {
+        for &u_pos in &line_user_idx {
+            if line_items[u_pos].kind != "compaction-summary"
+                && !line_items[u_pos].text.starts_with("User: ")
+            {
+                line_items[u_pos].text = format!("User: {}", line_items[u_pos].text);
+            }
+        }
+        line_items.splice(
+            la..la,
+            [
+                LineEntry::simple("sep", None, "---".to_string()),
+                LineEntry::simple("sep", None, String::new()),
+                LineEntry::simple("sep", None, "Current request:".to_string()),
+            ],
+        );
+    }
+
+    let cp_text = opts.control_plane.as_str();
+    let cp_fp = opts
+        .control_plane_fp
+        .clone()
+        .unwrap_or_else(|| text_fp(cp_text));
+    let mut head: Vec<String> = Vec::new();
+    if !instructions.is_empty()
+        && (opts.first
+            || opts
+                .prev_instructions_fp
+                .as_deref()
+                .is_some_and(|prev| prev != instructions_fp))
+    {
+        head.push(if opts.first {
+            format!("Instructions:\n{instructions}")
+        } else {
+            format!("The user's instructions have been updated:\n{instructions}")
+        });
+    }
+    if !cp_text.is_empty()
+        && (opts.first
+            || opts
+                .prev_control_plane_fp
+                .as_deref()
+                .is_some_and(|prev| prev != cp_fp))
+    {
+        head.push(if opts.first {
+            format!("Harness control plane:\n{cp_text}")
+        } else {
+            format!("The harness's tools have changed:\n{cp_text}")
+        });
+    }
+    if opts.runtime_hint {
+        head.push(
+            "Runtime context (date, environment, project rules, recalled memory) is not inlined. Call local_mcp.get_runtime_context with {\"section\":\"environment\"} to read the currently effective project rules before acting; {\"section\":\"memory\"} returns recalled memory and {\"section\":\"all\"} (default) returns everything.".to_string(),
+        );
+    }
+    if opts.session_reloaded {
+        head.push(
+            "Session reloaded: the local MCP server name suffix may have changed after reload. Always use the current local_mcp_* server name listed under <mcp_servers>, and never reuse an older local_mcp_* server name from earlier tool calls.".to_string(),
+        );
+    }
+    let show_continue = opts.include_assistant
+        && match live_at_for_sep {
+            Some(la) => la > 0 || (la == 0 && has_compaction && line_items.len() > 1),
+            None => line_items.len() > 1,
+        };
+    if show_continue {
+        head.push(
+            "Continue the conversation below. Everything before the separator line is history; the final section is the user's current request.".to_string(),
+        );
+    }
+    if has_compaction && opts.include_assistant {
+        if opts.context_block_available {
+            head.push(
+                "History layout: items above the compaction boundary (scope=before-compaction) are earlier history already summarized before the last compaction plus optional pre-compaction file caches; items between the compaction boundary and 'Current request:' (scope=after-compaction) are the verbatim tail from the previous context window and recent turns. Treat post-boundary turns as the authoritative latest state. Do not fetch before-compaction file caches (compaction-restored-files), volatile reminders, or older context-blocks via local_mcp.get_context_block unless the current request specifically needs an exact omitted detail (if a compaction-summary pointer is truncated, you may fetch it when earlier decisions or context are needed).".to_string(),
+            );
+        } else {
+            head.push(
+                "History layout: items above the compaction boundary are earlier history already summarized before the last compaction; items below it are the verbatim tail from the previous context window and recent turns.".to_string(),
+            );
+        }
+    }
+    let mut head_text = head.join("\n\n");
+
+    let assemble = |ht: &str, items: &[LineEntry]| -> String {
+        let body_text = items
+            .iter()
+            .map(|x| x.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if ht.is_empty() {
+            body_text
+        } else if body_text.is_empty() {
+            ht.to_string()
+        } else {
+            format!("{ht}\n\n{body_text}")
+        }
+    };
+
+    struct BlockCollector {
+        extracted_order: Vec<String>,
+        extracted_map: HashMap<String, ExtractedBlock>,
+        dropped_blocks: Vec<DroppedBlockMeta>,
+        context_block_available: bool,
+    }
+
+    impl BlockCollector {
+        fn add(
+            &mut self,
+            raw: &str,
+            kind: &str,
+            scope: Option<&str>,
+            label: Option<&str>,
+        ) -> (String, usize) {
+            let raw_bytes = raw.len();
+            let block_id = format!("cb-{}", &digest16(raw)[..12]);
+            if self.context_block_available && !self.extracted_map.contains_key(&block_id) {
+                self.extracted_order.push(block_id.clone());
+                self.extracted_map.insert(
+                    block_id.clone(),
+                    ExtractedBlock {
+                        block_id: block_id.clone(),
+                        kind: kind.to_string(),
+                        scope: scope.map(ToOwned::to_owned),
+                        label: label.map(|l| preview_line(l, 120)),
+                        bytes: raw_bytes,
+                        raw: raw.to_string(),
+                    },
+                );
+            }
+            self.dropped_blocks.push(DroppedBlockMeta {
+                block_id: block_id.clone(),
+                kind: kind.to_string(),
+                scope: scope.map(ToOwned::to_owned),
+                bytes: raw_bytes,
+            });
+            (block_id, raw_bytes)
+        }
+    }
+
+    let initial_extracted = extract_context_blocks(messages);
+    let extracted_order: Vec<String> = initial_extracted
+        .iter()
+        .map(|b| b.block_id.clone())
+        .collect();
+    let extracted_map: HashMap<String, ExtractedBlock> = initial_extracted
+        .into_iter()
+        .map(|b| (b.block_id.clone(), b))
+        .collect();
+    let mut collector = BlockCollector {
+        extracted_order,
+        extracted_map,
+        dropped_blocks: Vec::new(),
+        context_block_available: opts.context_block_available,
+    };
+    let mut prompt_oversize = false;
+    let mut text = assemble(&head_text, &line_items);
+
+    let format_ptr =
+        |block_id: &str, kind: &str, scope: Option<&str>, raw_bytes: usize, note: Option<&str>| {
+            if !opts.context_block_available {
+                let sc = scope.map(|s| format!(" ({s})")).unwrap_or_default();
+                format!("[omitted {kind}{sc}, {raw_bytes} bytes]")
+            } else {
+                let sc = scope.map(|s| format!(" scope={s}")).unwrap_or_default();
+                let nt = note.map(|n| format!(" — {n}")).unwrap_or_default();
+                format!("[context-block id={block_id} kind={kind}{sc} bytes={raw_bytes}{nt}]")
+            }
+        };
+
+    let mut restored_spilled = false;
+    for item in &mut line_items {
+        if item.kind != "restored" || item.is_live_request {
+            continue;
+        }
+        let raw = if item.raw_text.is_empty() {
+            item.text.clone()
+        } else {
+            item.raw_text.clone()
+        };
+        let label = if item.restored_label.is_empty() {
+            "Pre-compaction restored context".to_string()
+        } else {
+            item.restored_label.clone()
+        };
+        let (block_id, raw_bytes) = collector.add(
+            &raw,
+            "compaction-restored-files",
+            Some("before-compaction"),
+            Some(&label),
+        );
+        item.text = if opts.context_block_available {
+            let ptr = format_ptr(
+                &block_id,
+                "compaction-restored-files",
+                Some("before-compaction"),
+                raw_bytes,
+                Some("stale pre-compaction cache; prefer Read on current files"),
+            );
+            format!("{label} → {ptr}")
+        } else {
+            format!("{label} → [omitted, {raw_bytes} bytes]")
+        };
+        restored_spilled = true;
+    }
+    if restored_spilled {
+        text = assemble(&head_text, &line_items);
+    }
+
+    let use_compaction_budget = opts.use_compaction_budget || opts.compaction_budget.is_some();
+    let raw_max_bytes = opts
+        .compaction_budget
+        .filter(|&b| b > 0)
+        .map(|b| b.min(PROMPT_SAFE_MAX_BYTES))
+        .unwrap_or(PROMPT_SAFE_MAX_BYTES);
+    let initial_slash_reserve = if LEADING_SLASH_RE.is_match(&text) && raw_max_bytes >= 4 {
+        3
+    } else {
+        0
+    };
+    let max_bytes = raw_max_bytes - initial_slash_reserve;
+
+    let is_compaction_indexed = use_compaction_budget && opts.context_block_available;
+    let has_task_notice_block = collector
+        .extracted_map
+        .values()
+        .any(|b| b.kind == "task-notice");
+    let base_head_text = head_text.clone();
+    let mut guidance_injected = false;
+    let was_under_budget_before_guidance = text.len() <= max_bytes;
+
+    if is_compaction_indexed {
+        let g_len = COMPACTION_CONTEXT_BLOCK_GUIDANCE.len();
+        if (!collector.dropped_blocks.is_empty()
+            || has_task_notice_block
+            || !was_under_budget_before_guidance)
+            && max_bytes >= g_len + 128
+        {
+            head_text = if head_text.is_empty() {
+                COMPACTION_CONTEXT_BLOCK_GUIDANCE.to_string()
+            } else {
+                format!("{head_text}\n\n{COMPACTION_CONTEXT_BLOCK_GUIDANCE}")
+            };
+            guidance_injected = true;
+            text = assemble(&head_text, &line_items);
+        }
+    }
+
+    if text.len() > max_bytes {
+        if !has_compaction
+            && opts.include_assistant
+            && opts.context_block_available
+            && !is_compaction_indexed
+        {
+            let spill_hint = "Some older history items below are externalized as [context-block id=...] pointers while the most recent turns stay inline. Only call local_mcp.get_context_block when the current request specifically needs an exact omitted detail.";
+            head_text = if head_text.is_empty() {
+                spill_hint.to_string()
+            } else {
+                format!("{head_text}\n\n{spill_hint}")
+            };
+            text = assemble(&head_text, &line_items);
+        }
+
+        let spill_tool_item = |item: &mut LineEntry,
+                               action_limit: usize,
+                               only_if_smaller: bool,
+                               include_preview: bool,
+                               col: &mut BlockCollector|
+         -> bool {
+            let raw = if !item.raw_result.is_empty() && item.raw_result.len() >= item.action.len() {
+                item.raw_result.clone()
+            } else {
+                item.text.clone()
+            };
+            let act_src = if item.action.is_empty() {
+                "Tool result"
+            } else {
+                &item.action
+            };
+            let safe_action = if is_compaction_indexed {
+                utf8_head_bytes(&sanitize_single_line(act_src), action_limit).to_string()
+            } else {
+                preview_line(act_src, action_limit)
+            };
+            let scope_str = item.scope.clone().unwrap_or_else(|| {
+                if has_compaction {
+                    "after-compaction".to_string()
+                } else {
+                    "earlier-history".to_string()
+                }
+            });
+            let raw_bytes = raw.len();
+            let block_id = format!("cb-{}", &digest16(&raw)[..12]);
+            let ptr = format_ptr(
+                &block_id,
+                "history-spill",
+                Some(&scope_str),
+                raw_bytes,
+                None,
+            );
+            let compact_text = format!("{safe_action} → {ptr}");
+            let mut next_text = compact_text.clone();
+            let mut has_preview = false;
+            if include_preview && is_compaction_indexed && !item.raw_result.is_empty() {
+                let preview = head_tail_preview_line(&item.raw_result, 120);
+                if !preview.is_empty() {
+                    let with_preview = format!("{safe_action} | preview: {preview} → {ptr}");
+                    if !only_if_smaller || with_preview.len() < item.text.len() {
+                        next_text = with_preview;
+                        has_preview = true;
+                    } else {
+                        return false;
+                    }
+                }
+            }
+            if only_if_smaller && next_text.len() >= item.text.len() {
+                return false;
+            }
+            col.add(&raw, "history-spill", Some(&scope_str), Some(&safe_action));
+            item.text = next_text;
+            if is_compaction_indexed {
+                item.compact_text = Some(compact_text);
+                item.has_preview = has_preview;
+            }
+            true
+        };
+
+        let mut total_bytes: usize;
+        let mut needs_assemble = false;
+
+        if use_compaction_budget {
+            let mut tool_entries: Vec<(usize, usize)> = line_items
+                .iter()
+                .enumerate()
+                .filter(|(_, it)| it.kind == "tool" && !it.is_live_request)
+                .map(|(i, it)| (i, it.text.len()))
+                .collect();
+            tool_entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let mut tools_spilled = false;
+            for (idx, _) in tool_entries {
+                if spill_tool_item(
+                    &mut line_items[idx],
+                    80,
+                    true,
+                    is_compaction_indexed,
+                    &mut collector,
+                ) {
+                    tools_spilled = true;
+                }
+            }
+            if tools_spilled {
+                text = assemble(&head_text, &line_items);
+            }
+
+            let build_tools_fold_note = |fold_items: &[LineEntry],
+                                         scope: &str,
+                                         col: &mut BlockCollector|
+             -> Option<LineEntry> {
+                let seg_raw = fold_items
+                    .iter()
+                    .map(|x| x.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                let raw_bytes = seg_raw.len();
+                let block_id = format!("cb-{}", &digest16(&seg_raw)[..12]);
+                let ptr = format_ptr(&block_id, "history-fold", Some(scope), raw_bytes, None);
+                let compact_summary = format!("Tools omitted ({} items) → {ptr}", fold_items.len());
+                if compact_summary.len() >= raw_bytes {
+                    return None;
+                }
+                let mut summary_text = compact_summary.clone();
+                let mut label = format!("Tools omitted ({} items)", fold_items.len());
+                if is_compaction_indexed {
+                    let act_sum = summarize_fold_actions(fold_items, 160);
+                    if !act_sum.is_empty() {
+                        let with_actions = format!(
+                            "Tools omitted ({} items; {act_sum}) → {ptr}",
+                            fold_items.len()
+                        );
+                        if with_actions.len() < raw_bytes {
+                            summary_text = with_actions;
+                        }
+                        label = format!("Tools omitted ({} items; {act_sum})", fold_items.len());
+                    }
+                }
+                col.add(&seg_raw, "history-fold", Some(scope), Some(&label));
+                let mut note =
+                    LineEntry::simple("note", Some(scope.to_string()), summary_text.clone());
+                if is_compaction_indexed && summary_text != compact_summary {
+                    note.compact_text = Some(compact_summary);
+                }
+                Some(note)
+            };
+
+            if text.len() > max_bytes {
+                let mut i = 0usize;
+                while i < line_items.len() && text.len() > max_bytes {
+                    if line_items[i].kind != "tool" || line_items[i].is_live_request {
+                        i += 1;
+                        continue;
+                    }
+                    let seg_scope = line_items[i].scope.clone().unwrap_or_else(|| {
+                        if has_compaction {
+                            "after-compaction".to_string()
+                        } else {
+                            "earlier-history".to_string()
+                        }
+                    });
+                    let mut j = i + 1;
+                    while j < line_items.len() {
+                        if line_items[j].kind != "tool" || line_items[j].is_live_request {
+                            break;
+                        }
+                        let next_sc = line_items[j].scope.clone().unwrap_or_else(|| {
+                            if has_compaction {
+                                "after-compaction".to_string()
+                            } else {
+                                "earlier-history".to_string()
+                            }
+                        });
+                        if next_sc != seg_scope {
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if j - i >= 2
+                        && let Some(note) =
+                            build_tools_fold_note(&line_items[i..j], &seg_scope, &mut collector)
+                    {
+                        line_items.splice(i..j, [note]);
+                        text = assemble(&head_text, &line_items);
+                        i += 1;
+                        continue;
+                    }
+                    i = j;
+                }
+            }
+
+            if is_compaction_indexed && text.len() > max_bytes {
+                let mut preview_cands: Vec<(usize, usize)> = line_items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, it)| {
+                        if it.kind == "tool" && !it.is_live_request && it.has_preview {
+                            let ct = it.compact_text.as_ref()?;
+                            let saved = it.text.len().saturating_sub(ct.len());
+                            (saved > 0).then_some((i, saved))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                preview_cands.sort_by(|a, b| b.1.cmp(&a.1));
+                for (idx, _) in preview_cands {
+                    if text.len() <= max_bytes {
+                        break;
+                    }
+                    if let Some(ct) = line_items[idx].compact_text.clone() {
+                        line_items[idx].text = ct;
+                        line_items[idx].has_preview = false;
+                        text = assemble(&head_text, &line_items);
+                    }
+                }
+            }
+
+            if is_compaction_indexed && guidance_injected {
+                let has_addressable = !collector.dropped_blocks.is_empty() || has_task_notice_block;
+                let should_drop = !has_addressable
+                    || (text.len() > max_bytes
+                        && (was_under_budget_before_guidance
+                            || (opts.compaction_budget.is_some() && max_bytes < 4096)));
+                if should_drop {
+                    head_text = base_head_text;
+                    text = assemble(&head_text, &line_items);
+                }
+            }
+            total_bytes = text.len();
+        } else {
+            total_bytes = text.len();
+            for item in &mut line_items {
+                if total_bytes <= max_bytes {
+                    break;
+                }
+                if item.kind != "tool" || item.is_live_request || item.text.len() <= 256 {
+                    continue;
+                }
+                let old_len = item.text.len();
+                spill_tool_item(item, 160, false, false, &mut collector);
+                total_bytes = total_bytes + item.text.len() - old_len;
+                needs_assemble = true;
+            }
+        }
+
+        for item in &mut line_items {
+            if total_bytes <= max_bytes {
+                break;
+            }
+            if item.is_live_request
+                || matches!(item.kind.as_str(), "sep" | "boundary" | "restored" | "tool")
+                || item.text.len() <= 256
+            {
+                continue;
+            }
+            let old_len = item.text.len();
+            if item.kind == "compaction-summary" {
+                let raw = if item.raw_text.is_empty() {
+                    item.text.clone()
+                } else {
+                    item.raw_text.clone()
+                };
+                let preview = compaction_summary_preview(&raw, 160);
+                let (block_id, raw_bytes) = collector.add(
+                    &raw,
+                    "compaction-summary",
+                    Some("before-compaction"),
+                    Some(&format!("Compaction summary: {preview}")),
+                );
+                let ptr = format_ptr(
+                    &block_id,
+                    "compaction-summary",
+                    Some("before-compaction"),
+                    raw_bytes,
+                    Some(
+                        "truncated compaction summary; call local_mcp.get_context_block if earlier context is needed",
+                    ),
+                );
+                let inline_prefix = "User (compaction summary of earlier history):\n";
+                let base_text = format!("{inline_prefix}{ptr}");
+                let projected_without = total_bytes - old_len + base_text.len() + 1;
+                if max_bytes > projected_without && max_bytes - projected_without >= 512 {
+                    let avail = max_bytes - projected_without;
+                    item.text = format!("{inline_prefix}{}\n{ptr}", utf8_head_tail(&raw, avail));
+                } else {
+                    item.text =
+                        format!("User (compaction summary of earlier history): {preview} {ptr}");
+                }
+            } else {
+                let raw = if item.raw_text.is_empty() {
+                    item.text.clone()
+                } else {
+                    item.raw_text.clone()
+                };
+                let head40 = preview_line(&raw, 40);
+                let prefix = if item.kind == "assistant" {
+                    "You: "
+                } else if item.text.starts_with("User: ") {
+                    "User: "
+                } else {
+                    ""
+                };
+                let scope_str = item.scope.clone().unwrap_or_else(|| {
+                    if has_compaction {
+                        "after-compaction".to_string()
+                    } else {
+                        "earlier-history".to_string()
+                    }
+                });
+                let (block_id, raw_bytes) = collector.add(
+                    &raw,
+                    "history-spill",
+                    Some(&scope_str),
+                    Some(&format!("{prefix}{head40}")),
+                );
+                let ptr = format_ptr(
+                    &block_id,
+                    "history-spill",
+                    Some(&scope_str),
+                    raw_bytes,
+                    None,
+                );
+                item.text = format!("{prefix}{head40} {ptr}");
+            }
+            total_bytes = total_bytes + item.text.len() - old_len;
+            needs_assemble = true;
+        }
+        if needs_assemble {
+            text = assemble(&head_text, &line_items);
+        }
+
+        const OVERSIZE_LIVE_MIN_BUDGET: usize = 8192;
+        let mut live_idx = line_items.iter().position(|x| x.is_live_request);
+        let live_target_reserve = |idx: Option<usize>, items: &[LineEntry]| -> usize {
+            let Some(i) = idx else { return 0 };
+            let len = items[i].text.len();
+            if len <= max_bytes {
+                len
+            } else {
+                OVERSIZE_LIVE_MIN_BUDGET.min(max_bytes / 2)
+            }
+        };
+        let overhead_without_live =
+            |idx: Option<usize>, ht: &str, items: &mut [LineEntry]| -> usize {
+                let Some(i) = idx else {
+                    return assemble(ht, items).len();
+                };
+                let saved = std::mem::replace(&mut items[i].text, "x".to_string());
+                let bytes = assemble(ht, items).len().saturating_sub(1);
+                items[i].text = saved;
+                bytes
+            };
+        let need_non_live_shrink =
+            |cur_text: &str, idx: Option<usize>, ht: &str, items: &mut [LineEntry]| -> bool {
+                cur_text.len() > max_bytes
+                    && overhead_without_live(idx, ht, items) + live_target_reserve(idx, items)
+                        > max_bytes
+            };
+
+        let fold_range = |fold_start: usize,
+                          fold_end: usize,
+                          scope: &str,
+                          heading: &str,
+                          label_prefix: &str,
+                          ht: &str,
+                          items: &mut Vec<LineEntry>,
+                          cur_live: &mut Option<usize>,
+                          cur_text: &mut String,
+                          col: &mut BlockCollector| {
+            let total = fold_end.saturating_sub(fold_start);
+            if total == 0 {
+                return;
+            }
+            let base_overhead = overhead_without_live(*cur_live, ht, items);
+            let reserve = live_target_reserve(*cur_live, items);
+            let mut fold_count = 0usize;
+            let mut folded_bytes = 0usize;
+            while fold_count < total {
+                folded_bytes +=
+                    items[fold_start + fold_count].text.len() + if fold_count > 0 { 2 } else { 0 };
+                fold_count += 1;
+                if base_overhead.saturating_sub(folded_bytes) + 180 + reserve <= max_bytes {
+                    break;
+                }
+            }
+            let folded_raw = items[fold_start..fold_start + fold_count]
+                .iter()
+                .map(|x| x.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let (block_id, raw_bytes) = col.add(
+                &folded_raw,
+                "history-fold",
+                Some(scope),
+                Some(&format!("{label_prefix} ({fold_count} items)")),
+            );
+            let ptr = format_ptr(&block_id, "history-fold", Some(scope), raw_bytes, None);
+            items.splice(
+                fold_start..fold_start + fold_count,
+                [LineEntry::simple(
+                    "note",
+                    Some(scope.to_string()),
+                    format!("{heading} ({fold_count} items) → {ptr}"),
+                )],
+            );
+            *cur_live = items.iter().position(|x| x.is_live_request);
+            *cur_text = assemble(ht, items);
+        };
+
+        if need_non_live_shrink(&text, live_idx, &head_text, &mut line_items) {
+            let hist_end = match live_idx {
+                Some(li) if li >= 3 && line_items[li - 1].kind == "sep" => li - 3,
+                Some(li) => li,
+                None => line_items.len(),
+            };
+            if hist_end > 0 {
+                let boundary_idx = if has_compaction {
+                    line_items[..hist_end]
+                        .iter()
+                        .position(|x| x.kind == "boundary")
+                } else {
+                    None
+                };
+                if let Some(bi) = boundary_idx
+                    && bi + 1 < hist_end
+                {
+                    fold_range(
+                        bi + 1,
+                        hist_end,
+                        "after-compaction",
+                        "Earlier turns in current window folded",
+                        "Earlier turns in current window",
+                        &head_text,
+                        &mut line_items,
+                        &mut live_idx,
+                        &mut text,
+                        &mut collector,
+                    );
+                }
+                if need_non_live_shrink(&text, live_idx, &head_text, &mut line_items) {
+                    let fallback_end = match live_idx {
+                        Some(li) if li >= 3 && line_items[li - 1].kind == "sep" => li - 3,
+                        Some(li) => li,
+                        None => line_items.len(),
+                    };
+                    fold_range(
+                        0,
+                        fallback_end,
+                        if has_compaction {
+                            "before-compaction"
+                        } else {
+                            "earlier-history"
+                        },
+                        "Earlier history externalized",
+                        "Earlier history",
+                        &head_text,
+                        &mut line_items,
+                        &mut live_idx,
+                        &mut text,
+                        &mut collector,
+                    );
+                }
+            }
+        }
+
+        if !head_text.is_empty()
+            && need_non_live_shrink(&text, live_idx, &head_text, &mut line_items)
+        {
+            let raw_head = head_text.clone();
+            let (block_id, raw_bytes) = collector.add(
+                &raw_head,
+                "prompt-head",
+                Some("system"),
+                Some("System instructions and harness control plane header"),
+            );
+            let head_suffix = format!(
+                "\n{}",
+                format_ptr(
+                    &block_id,
+                    "prompt-head",
+                    Some("system"),
+                    raw_bytes,
+                    Some("system instructions/tools header, not conversation history"),
+                )
+            );
+            let min_overhead = overhead_without_live(live_idx, &head_suffix, &mut line_items);
+            let head_budget = max_bytes
+                .saturating_sub(min_overhead)
+                .saturating_sub(live_target_reserve(live_idx, &line_items));
+            head_text = format!("{}{head_suffix}", utf8_head_bytes(&raw_head, head_budget));
+            text = assemble(&head_text, &line_items);
+        }
+
+        if text.len() > max_bytes
+            && let Some(li) = live_idx
+        {
+            let raw = if line_items[li].raw_text.is_empty() {
+                line_items[li].text.clone()
+            } else {
+                line_items[li].raw_text.clone()
+            };
+            let is_summary_live = line_items[li].kind == "compaction-summary";
+            let live_kind = if is_summary_live {
+                "compaction-summary"
+            } else {
+                "history-spill"
+            };
+            let live_scope = if is_summary_live {
+                "before-compaction".to_string()
+            } else {
+                line_items[li].scope.clone().unwrap_or_else(|| {
+                    if has_compaction {
+                        "after-compaction".to_string()
+                    } else {
+                        "current-request".to_string()
+                    }
+                })
+            };
+            let lbl = if is_summary_live {
+                format!(
+                    "Compaction summary: {}",
+                    compaction_summary_preview(&raw, 100)
+                )
+            } else {
+                format!("Live user message: {}", preview_line(&raw, 80))
+            };
+            let (block_id, raw_bytes) =
+                collector.add(&raw, live_kind, Some(&live_scope), Some(&lbl));
+            prompt_oversize = true;
+            let prefix = if is_summary_live {
+                "User (compaction summary of earlier history): "
+            } else if line_items[li].text.starts_with("User: ") {
+                "User: "
+            } else {
+                ""
+            };
+            let suffix = if opts.context_block_available {
+                format!(
+                    "\n[context-block id={block_id} kind={live_kind} scope={live_scope} bytes={raw_bytes} warning=prompt_oversize]"
+                )
+            } else {
+                format!(
+                    "\n[omitted {live_kind} ({live_scope}), {raw_bytes} bytes, warning=prompt_oversize]"
+                )
+            };
+            line_items[li].text = format!("{prefix}{suffix}");
+            let overhead = assemble(&head_text, &line_items).len();
+            let budget = max_bytes.saturating_sub(overhead);
+            line_items[li].text = format!("{prefix}{}{suffix}", utf8_head_tail(&raw, budget));
+            text = assemble(&head_text, &line_items);
+        }
+
+        if text.len() > max_bytes {
+            text = utf8_head_tail(&text, max_bytes);
+            prompt_oversize = true;
+        }
+    }
+
+    text = escape_leading_slash(&text);
+    if text.len() > raw_max_bytes {
+        text = utf8_head_tail(&text, raw_max_bytes);
+        prompt_oversize = true;
+    }
+
+    stats.bytes = text.len();
+    stats.dropped_blocks = collector.dropped_blocks;
+    stats.prompt_oversize = prompt_oversize;
+
+    let mut blocks = Vec::with_capacity(1 + image_blocks.len());
+    if !text.is_empty() {
+        blocks.push(PromptBlock::Text { text });
+    }
+    blocks.extend(image_blocks);
+
+    let extracted_blocks: Vec<ExtractedBlock> = collector
+        .extracted_order
+        .into_iter()
+        .filter_map(|id| collector.extracted_map.remove(&id))
+        .collect();
+
+    BuiltTurn {
+        blocks,
+        stats,
+        instructions_fp,
+        control_plane_fp: cp_fp,
+        extracted_blocks,
+    }
+}

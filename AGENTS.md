@@ -1,0 +1,113 @@
+# AGENTS.md
+
+本文件面向人类贡献者与编码 Agent，定义 `molten` 的架构不变量、5-crate 工作区边界、CI 离线契约核对矩阵（C1-C10）、新下游客户端（Harness）校准 PR 流程，以及新上游 `ReasoningDriver` 的接入规范。
+
+## 1. 核心架构原则
+
+- **单一规范化协议投影**：`molten` 对下游接受 OpenAI Chat Completions、OpenAI Responses 与 Anthropic Messages 三种协议，但所有入口均在 `molten-core::protocol` 投影为同一规范化轮次表示；后续易变块剥离、摘要链计算、预算外置、工具回环与双账本用量对账均只针对该单一表示实现。
+- **零客户端名路由层**：禁止新增按客户端品牌名称、`User-Agent` 或特定 SDK 名称硬编码分发的路由层或注册表模块（如 `harnesses.rs`）。各客户端的压缩指令、标题/建议/评审/报告旁路、工具读图合成追问与长耗时工具参数差异，一律提炼为 `molten-core::anchors` 与 `molten-core::history` 中的可泛化结构化协议锚点接入通用管线。
+- **分平面控制流反转（推理在上游，执行面留客户端）**：上游运行时仅承担推理与规划，严禁绕过客户端直接改动工作区：
+  - `acp` 驱动默认开启 `mcp_only = true`，写入 `<state-dir>/workspace/.agents/hooks.json`，由 `molten hook-gate` 拦截 `PreToolUse` 并回连 `POST /internal/hook`（仅放行 `call_mcp_tool`、`mcp_*` 与路径反穿越校验通过的 `/antigravity-cli/mcp/<server>/<file>` schema 读取）。
+  - `dsh` 驱动（`dsh --profile acp`）默认开启 `mcp_only = true`，启动前自动生成 `<state-dir>/dsh-molten.patch.yml` 禁用全部 15 个内置 `tool-*` 原生插件并写入 `<state-dir>/workspace/hooks.json`，同时为不携带每次调用 `_meta` 的 MCP 客户端提供按会话 1:1 绑定的回环令牌池。
+  - `claude-code` 驱动默认强制 `--tools ""` 与 `--strict-mcp-config --mcp-config <loopback.json>` 关闭全部原生工具。
+  - 所有宿主工具调用一律经 `molten mcp-stdio`（`POST /internal/mcp` + `x-molten-mcp-token`）挂起并交还下游客户端执行。
+- **单进程多后端隔离与防环**：当主后端（如 `acp`）与副后端（`[dsh] enabled = true`）同进程并存时，每个后端运行在独立的 `BackendSlot` 中，各自维护模型目录、冷却状态（`cooldown-<id>.json`）与 MCP 会话池；同一会话跨后端切模必须触发 `why = "backend-switch"` 全量历史迁移，禁止把增量轮次误发给未持有前序上下文的另一后端；模型发现层必须剔除 `exclude_providers` 前缀族（`magpie`、`magpie-*`、`magpie_*`）与 `molten/*` 自引用模型以阻断网关路由环路；上游缺失凭据或账号拒绝统一快速失败为 HTTP `424 Failed Dependency`。
+- **模块化 5-crate 单向依赖**：严格保持 `molten-core`（纯协议/状态/策略内核）-> `molten-mcp`（回环 MCP 与控制面）-> `molten-drivers`（上游驱动适配器）-> `molten-server`（HTTP/SSE 传输与 `TurnEngine` 调度）-> `molten-cli`（CLI 与自举入口）的单向依赖拓扑，禁止将 HTTP 监听或子进程管理回流进 `molten-core`。
+- **显式会话作用域隔离**：所有主分支匹配与并发门禁均由复合作用域 `conversation_scope(opening, client_session_fp)` 界定。优先按顺序读取 `CLIENT_SESSION_HEADERS`（`x-magpie-session`、`x-session-id`、`session-id`、`session_id`、`x-conversation-id`、`x-opencode-session`、`x-claude-code-session-id`、`x-deepseek-harness-session-id`、`x-session-affinity`）、`prompt_cache_key`（含 Responses `previous_response_id`）与 `body.user`。当未携带任何显式会话键且两窗口首条 `user` 字节完全一致时，按协议边界视为同一作用域，不得凭启发式猜测拆窗。
+
+## 2. 客户端（Harness）校准 6 步 Pull Request 流程
+
+当目标编码客户端的请求形态未被现有通用结构锚点完整覆盖时，按以下 6 步提交适配：
+
+### Step 1：采集并脱敏报文特征
+
+使用独立临时状态目录（`MOLTEN_DIR`）与临时端口启动隔离 `molten` 实例，必要时开启 `[acp.trace]`（外发前必须设 `redact = true`）采集入站报文、归一化链分歧与出站 blocks。重点记录：
+- 下游协议入口（Chat Completions / Responses / Messages）与显式会话键来源。
+- `system` / `developer` 指令更新方式与易变 `<system-reminder>` 标签结构。
+- 旁路请求特征（标题、建议、压缩分叉、自动评审、进度报告等）及其首 1-2 段结构锚点。
+- 压缩摘要边界格式、工具读图合成追问格式与长耗时工具名/超时参数名。
+
+### Step 2：在通用管线补充结构化锚点
+
+只在 `crates/molten-core` 中以通用结构特征实现校准（严禁按客户端名分支）：
+- 易变块平衡剥离、历史技能外置与压缩边界识别：`crates/molten-core/src/history.rs`。
+- 旁路段首分类、`read_image` 追问识别与长耗时工具 `async_tool_args` 120s 钳制/后台化：`crates/molten-core/src/anchors.rs`。
+- 多协议入站/出站字段投影：`crates/molten-core/src/protocol.rs`。
+
+### Step 3：补充离线契约与回归测试
+
+为目标客户端在契约测试集（`crates/molten-cli/tests/contracts.rs`，由 `cargo test --test contracts` 驱动）中补充离线回归用例，覆盖 C1-C10 适用项：
+- 主对话首轮建分支、全量客户端工具 + 4 内建工具暴露、跨轮续接（含易变块翻新与 `system` 增量更新）。
+- 全部旁路请求 `ephemeral` 隔离以及普通对话引用旁路短语的反例防误伤。
+- 压缩摘要边界与超过 32 KiB 历史外置。
+- 工具挂起/重放/恢复与超过 8 KiB 工具结果溢写小票。
+- 若存在工具读图追问，覆盖 `image_direct = true / false` 两分支。
+- 若存在编排或长耗时命令工具，覆盖 120s 钳制/自动后台化与 `NON_BG_TOOLS` 只读/编辑白名单。
+
+### Step 4：编写客户端文档并登记索引
+
+1. 新建 `docs/harnesses/<id>.md`，必须包含以下精确 6 个二级标题、至少一个 `mermaid` 代码块，且禁止任何 ASCII/Unicode 框线图或 emoji：
+   - `## 1. 接入方式`
+   - `## 2. 请求特征`
+   - `## 3. 桥的处理链路`
+   - `## 4. 校准点`
+   - `## 5. 验证`
+   - `## 6. 已知限制`
+2. 在 [docs/harnesses/README.md](docs/harnesses/README.md) 的对照表中登记 `(<id>.md)` 相对链接（C1 会校验索引链接与 `docs/harnesses/*.md` 文件集合严格 1:1 相等）。
+3. 若改动涉及通用协议、驱动或运维字段，同步更新 [docs/PROTOCOLS.md](docs/PROTOCOLS.md)、[docs/DRIVERS.md](docs/DRIVERS.md)、[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 或 [docs/OPERATIONS.md](docs/OPERATIONS.md)。
+
+### Step 5：运行完整本地门禁
+
+提交 PR 前必须在本机离线通过以下全部校验命令：
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo test --test contracts
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+```
+
+### Step 6：提交 Pull Request
+
+PR 描述应包含：
+- 目标客户端名称、版本号及脱敏后的报文特征摘要。
+- 新增与修改文件列表（含 `docs/harnesses/<id>.md`、`docs/harnesses/README.md` 与契约测试改动）。
+- 上述本地门禁命令的通过结果。
+- 如执行了真实上游联调，附脱敏后的观测记录（主分支复用、旁路隔离、工具回环、用量对账）。
+- 自查确认无个人绝对路径、真实密钥、Cookie、原始对话日志或临时状态文件。
+
+## 3. 核心特性核对矩阵（C1-C10）
+
+| 编号 | 核对特性 | 关键断言 |
+|---|---|---|
+| C1 | 文档注册、契约完整性与仓库卫生 | 必需开源文件齐全；`LICENSE` 含 `MITNC-1.0` 与 SPDX 标识；`config.example.{toml,json}` 可无损解析且端口一致；`docs/harnesses/<id>.md` 与 `docs/harnesses/README.md` 严格 1:1 对应且每篇具备固定 6 节与 `mermaid` 图；全仓零个人路径、零泄露密钥模式、零 emoji，Markdown 零 ASCII/Unicode 框线符 |
+| C2 | 首轮建分支、全量 MCP 暴露与跨轮续接 | 主会话创建单分支；`mcp_list` 含全部客户端工具 + 4 内建工具（`harness_control_plane`、`get_runtime_context`、`get_context_block`、`task_result`）；首轮无误插历史分隔符；运行时指引按条件开关；易变块翻新与 `system` 增量更新仍命中 `continue` |
+| C3 | 旁路隔离与引用防误伤 | 标题、建议、技能建议、任务摘要、压缩分叉、`timeline-report`、`auto-review` 及 `x-deepseek-harness-compact` 真值头全部分流至 `ephemeral` 会话并即销；大压缩仅挂只读 `get_context_block`；主分支零污染；普通对话引用旁路短语仍走主分支 |
+| C4 | 压缩检查点与 32 KiB 外置边界 | 压缩摘要归类为 `compaction-summary` 并生成 `=== Compaction boundary`；恢复文件快照与历史技能无条件外置；超 32 KiB 旧历史外置为 `[context-block id=cb-...]`；当前真实用户请求完整保活内联 |
+| C5 | 工具挂起/重放/恢复与 >8 KiB 溢写 | `tool_suspend` 聚合返回工具调用；同报文重发走 `tool_replay` 不重复请求上游；>8 KiB 工具输出原子落盘 `spill/` 并经 `tool_resume` 回传含头尾预览与 `diagnostics` 的有界 JSON 小票 |
+| C6 | 工具读图直通与降级分类 | `image_direct = true` 走 `tool_resume` 带图直通；`image_direct = false` 精确分类为 `tool_interrupt`（`why=tool-image`），不误判为 `queued-user` |
+| C7 | 长耗时工具 120s 护栏与只读白名单 | `Agent` / `workflow` 自动置后台执行；长 `Bash` / `pwsh` / `wait_agent` / `job_output(wait:true)` 超时钳制至 `<= 120,000 ms`；只读与编辑工具均处于 `NON_BG_TOOLS` 白名单 |
+| C8 | `tool_choice = "none"` 静默与零幽灵 `cb-*` | MCP 工具表为空（0 工具，含内建工具一并隐藏）；超长历史仅渲染 `[omitted ...]` 占位，绝不输出模型无法读取的幽灵 `cb-*` 块 ID |
+| C9 | 单轮与工具链双账本用量对账 | 每帧客户端 `window_usage` 满足 `prompt_tokens > 0`；中间挂起/重放帧对计费账本记零；终局帧通过 `magpie_estimated` / `magpie_deferred` 差额冲抵，整链累计精确等于上游真实 token 用量 |
+| C10 | 单进程双后端并存与 `dsh --profile acp` 验收 | `/health` 暴露 `backends[]` 多后端明细；`/v1/models` 合并 `acp` + `dsh` 模型并剔除 `exclude_providers` 前缀族与 `molten/*` 自环；支持裸模型名、`<backend>/<model>` 与档位后缀路由；无 `_meta` 的 MCP `tools/call` 与 `ping` 经按会话 1:1 令牌池真实子进程回环成功；同一 `X-Session-Id` 跨后端切模触发 `why=backend-switch` 迁移；冷却池按后端严格隔离 |
+
+## 4. 在 `crates/molten-drivers` 实现新 `ReasoningDriver`
+
+新增上游推理运行时（非下游编码客户端）时，按以下契约在 `crates/molten-drivers` 扩展：
+
+1. **配置定义**：在 `crates/molten-core/src/config.rs` 的 `UpstreamKind` 枚举与 `MoltenConfig` 中增加驱动标识、别名与配置结构（提供 `Default`、`snake_case` / `camelCase` serde alias 与 fail-closed `validate` 校验）。
+2. **驱动实现**：在 `crates/molten-drivers` 实现 `ReasoningDriver` 异步 trait（遵守工作区 `unsafe_code = "deny"`；仅允许Unix进程组 `proc_group` 受控封装）：
+   - 管理子进程组生命周期、优雅关闭与 `cancel` 取消信号。
+   - 实现会话创建、热恢复（`load_session`）或无状态请求转换，并按需声明 `uses_per_session_mcp_pool()`。
+   - 上报准确的能力快照（`image_direct`、`safe_shutdown`）与上游真实 token 用量以支撑 C6 与 C9。
+   - 若上游运行时具备原生工具，必须提供默认开启的原生工具封锁路径（CLI 参数禁用、配置补丁或 `PreToolUse` 钩子门禁）。
+3. **注册、并存与自检**：在 `molten-server` 后端构造逻辑中注册 `BackendSlot`，处理上游缺凭据 `424` 映射与防环过滤，并在 `molten-cli` 的 `doctor` / `status` 中补齐可执行文件或凭据探测项。
+4. **验证与文档**：补充离线伪上游测试（覆盖建连、续接、流式输出、取消、错误映射及回环 MCP 工具挂起恢复），并同步更新 `config.example.toml`、`config.example.json`、[docs/DRIVERS.md](docs/DRIVERS.md) 与 [docs/OPERATIONS.md](docs/OPERATIONS.md)。
+
+## 5. 仓库硬约束
+
+- 工作区强制启用 `unsafe_code = "deny"`、`clippy::dbg_macro = "warn"`、`clippy::todo = "warn"`，CI 以 `-D warnings` 执行 Clippy 与 Rustdoc 校验。
+- 禁止在任何文档、测试夹具或代码注释中写入个人机器绝对路径、真实密钥、会话令牌或生产对话日志。
+- 禁止在未经用户明确授权的情况下重启本机正在服务的 `molten` 守护进程；开发联调与测试一律使用独立临时 `MOLTEN_DIR` 与临时回环端口。
+- 严守开源文档卫生：零 emoji、零徽章墙、零 ASCII/Unicode 框线图（所有结构与时序图统一使用 `mermaid`）。
