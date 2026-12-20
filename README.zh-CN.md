@@ -1,12 +1,14 @@
 # ![molten](assets/readme/icon-36.png) molten
 
-[English](README.md) | **简体中文** | [架构设计](docs/ARCHITECTURE.md) | [协议管线](docs/PROTOCOLS.md) | [上游驱动](docs/DRIVERS.md) | [运维配置](docs/OPERATIONS.md) | [客户端接入](docs/harnesses/README.md)
+[English](README.md) | **简体中文** | [官方网站](https://spellingdragon.github.io/molten/?lang=zh) | [快速开始](#快速开始) | [信任与安全边界](#信任与安全合规边界) | [架构设计](docs/ARCHITECTURE.md) | [协议管线](docs/PROTOCOLS.md) | [上游驱动](docs/DRIVERS.md) | [运维配置](docs/OPERATIONS.md) | [客户端接入](docs/harnesses/README.md)
 
 基于 Rust 2024 的分平面 Agent 互操作内核：如同 LSP 解耦了编辑器与语言分析器，将**工作区执行宿主（Coding Harness）**与**有状态推理运行时（Stateful Reasoning Runtime）**彻底正交解耦。
 
 > **100% 保留你顺手的编码 IDE、自定义 Skills、项目记忆与本地审批沙箱——在底层自由接入、热切换并组合任意有状态推理运行时。**
 >
 > `< 10 MB` 单一自举 Rust 二进制 · 零 Node.js 运行时依赖 · 官方 **ACP + stdio MCP + Hooks** 标准契约 · `30 KB -> 200 B` 有状态前缀增量续接
+
+![molten 四阶段实时会话与遥测回放](assets/readme/live-demo.gif)
 
 ---
 
@@ -107,22 +109,100 @@
 
 ---
 
+## 信任与安全合规边界
+
+| 安全与合规承诺 | `molten` 的工程落点 |
+|---|---|
+| **零私有协议逆向** | 100% 基于官方公开的 **ACP stdio、stream-json、stdio MCP 与 Hooks** 标准接口驱动本机已安装的官方 CLI（`agy acp`、`dsh --profile acp`、`claude -p`、`gemini --experimental-acp`、`codebuddy --acp`），绝不伪造私有客户端指纹或逆向未公开鉴权端点。 |
+| **凭据始终留在官方 CLI 内部** | 上游登录态与 OAuth 令牌完全由官方 CLI 自行管理；`molten` 绝不抓取或外传令牌，默认仅绑定本地回环 `127.0.0.1` 并强制常量时间 `0600` 网关密钥鉴权。 |
+| **空隔离目录 + 原生工具物理锁死** | 上游进程在空隔离目录 `<state-dir>/workspace` 内启动，并通过 `PreToolUse` `molten hook-gate`、自动禁用 15 个内置工具插件的 `dsh-molten.patch.yml` 或 `--tools "" --strict-mcp-config` 物理封锁原生工具；彻底告别 `--yolo` 越权改盘，100% 副作用经回环 MCP 回到你的本地 IDE 沙箱审批执行。 |
+| **内存安全与全链路本地可审计** | 全 5-crate Rust 2024 工作区强制启用 `unsafe_code = "deny"` 并通过 `C1-C10` 离线契约门禁；每一轮摘要命中、旁路分流与字节削减均实时记入本地 `~/.config/molten/requests.jsonl` 及可选 `traces/`。 |
+
+---
+
 ## 快速开始
 
-环境要求为 Rust `stable`（`edition = "2024"`，MSRV `1.85`，见 `rust-toolchain.toml`）：
+### 1. 安装 `molten`
+
+**macOS / Linux（预编译二进制 SHA-256 校验安装，无对应预编译包时自动回退 `cargo` 构建）：**
 
 ```sh
-cargo build --release -p molten
-
-mkdir -p ~/.config/molten
-cp config.example.toml ~/.config/molten/config.toml
-
-./target/release/molten set-key --generate-gateway-key   # 以 0600 权限原子生成 molten_<hex> 密钥
-./target/release/molten doctor                           # 校验主副后端二进制、配置与钩子写盘权限
-./target/release/molten serve                            # 默认监听回环 127.0.0.1:8318
+curl -fsSL https://raw.githubusercontent.com/SpellingDragon/molten/main/scripts/install.sh | sh
 ```
 
-### 单进程双后端同驻（`acp` + `dsh --profile acp`）与 `magpie` 接入
+**Windows PowerShell：**
+
+```powershell
+irm https://raw.githubusercontent.com/SpellingDragon/molten/main/scripts/install.ps1 | iex
+```
+
+**通过 Cargo 或本地源码构建（需 Rust `stable`，MSRV `1.85`）：**
+
+```sh
+cargo install --git https://github.com/SpellingDragon/molten.git --locked molten
+# 或在本地克隆目录执行：cargo build --release -p molten
+```
+
+### 2. 初始化网关密钥、自检并启动守护进程
+
+```sh
+mkdir -p ~/.config/molten
+[ -f ~/.config/molten/config.toml ] || cp config.example.toml ~/.config/molten/config.toml
+
+molten set-key --generate-gateway-key   # 以 0600 权限原子生成 molten_<hex> 密钥
+molten doctor                           # 校验主副后端二进制、配置与钩子写盘权限
+molten serve                            # 默认监听本地回环 127.0.0.1:8318
+```
+
+### 3. 30 秒接入主力编码客户端
+
+**Claude Code（`POST /v1/messages`）：**
+
+```sh
+ANTHROPIC_BASE_URL="http://127.0.0.1:8318" \
+ANTHROPIC_API_KEY="molten_CHANGE_ME" \
+claude --model gemini-3.1-pro-high
+```
+
+**Codex CLI（`POST /v1/responses`）：**
+
+```sh
+OPENAI_BASE_URL="http://127.0.0.1:8318/v1" \
+OPENAI_API_KEY="molten_CHANGE_ME" \
+codex -m gemini-3.1-pro-high
+```
+
+**Qoder Desktop（`~/.qoder/settings.json` -> `POST /v1/chat/completions`）：**
+
+```json
+{
+  "models": {
+    "customModels": [
+      {
+        "name": "molten / Gemini 3.1 Pro (ACP)",
+        "model": "gemini-3.1-pro-high",
+        "protocol": "openai",
+        "baseUrl": "http://127.0.0.1:8318/v1",
+        "apiKey": "molten_CHANGE_ME"
+      }
+    ]
+  }
+}
+```
+
+**DeepSeek Harness（`~/.dsh/profiles/default/cordis.patch.yml`）：**
+
+```yaml
+providers:
+  molten:
+    api: openai-completions
+    baseUrl: http://127.0.0.1:8318/v1
+    apiKey: molten_CHANGE_ME
+    models:
+      - id: gemini-3.1-pro-high
+```
+
+### 4. 单进程双后端同驻（`acp` + `dsh --profile acp`）与 `magpie` 接入
 
 在 `~/.config/molten/config.toml` 中开启 `[dsh]`（例如绑定 `8319` 与既有 `8318` 服务并存）：
 
@@ -157,6 +237,19 @@ magpie provider add molten \
   'header.X-Session-Id=${sessionId}' \
   balance=http://127.0.0.1:8319/v1/quota \
   'balance.path=(1 - geminiWeekly.used) %'
+```
+
+---
+
+## 可复现实时会话遥测证据
+
+每一轮前缀摘要命中、旁路分流隔离、工具聚合挂起与跨后端热迁移，均可通过 `molten status` 与 `~/.config/molten/requests.jsonl` 在本机直接核验：
+
+```json
+{"turn":1,"sid":"sess_7f3","backend":"acp","model":"gemini-3.1-pro-high","how":"branch","inBytes":30318,"promptBytes":4306,"toolsCoalesced":2,"status":200}
+{"turn":"aux","sid":"sess_7f3","backend":"acp","how":"ephemeral","why":"session-title","effort":"low","status":200}
+{"turn":2,"sid":"sess_7f3","backend":"acp","model":"gemini-3.1-pro-high","how":"continue","inBytes":31940,"promptBytes":198,"savedPct":"99.4%","status":200}
+{"turn":9,"sid":"sess_7f3","backend":"dsh","model":"deepseek-v4-pro","how":"branch","why":"backend-switch","fromBackend":"acp","status":200}
 ```
 
 ---

@@ -29,6 +29,9 @@ jobs:
           - target: aarch64-apple-darwin
             os: macos-latest
             archive: tar.gz
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             archive: zip
@@ -67,7 +70,7 @@ jobs:
           stage="${BIN_NAME}-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir -p "dist/${stage}"
           cp "target/${{ matrix.target }}/release/${BIN_NAME}" "dist/${stage}/"
-          cp LICENSE README.md config.example.toml config.example.json "dist/${stage}/"
+          cp LICENSE README.md README.zh-CN.md config.example.toml config.example.json "dist/${stage}/"
           tar -C dist -czf "dist/${stage}.tar.gz" "${stage}"
           rm -rf "dist/${stage}"
           if command -v sha256sum >/dev/null 2>&1; then
@@ -84,7 +87,7 @@ jobs:
           $stageDir = Join-Path "dist" $stage
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/$env:BIN_NAME.exe" $stageDir
-          Copy-Item LICENSE, README.md, config.example.toml, config.example.json $stageDir
+          Copy-Item LICENSE, README.md, README.zh-CN.md, config.example.toml, config.example.json $stageDir
           $zipPath = Join-Path "dist" "$stage.zip"
           Compress-Archive -Path $stageDir -DestinationPath $zipPath
           Remove-Item -Recurse -Force $stageDir

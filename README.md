@@ -1,12 +1,14 @@
 # ![molten](assets/readme/icon-36.png) molten
 
-**English** | [简体中文](README.zh-CN.md) | [Architecture](docs/ARCHITECTURE.md) | [Protocols](docs/PROTOCOLS.md) | [Drivers](docs/DRIVERS.md) | [Operations](docs/OPERATIONS.md) | [Harnesses](docs/harnesses/README.md)
+**English** | [简体中文](README.zh-CN.md) | [Website](https://spellingdragon.github.io/molten/) | [Quick Start](#quick-start) | [Trust Boundary](#trust--security-boundary) | [Architecture](docs/ARCHITECTURE.md) | [Protocols](docs/PROTOCOLS.md) | [Drivers](docs/DRIVERS.md) | [Operations](docs/OPERATIONS.md) | [Harnesses](docs/harnesses/README.md)
 
 Split-plane agent runtime plane in Rust 2024: decouple **workspace execution harnesses** from **stateful reasoning runtimes** — just as LSP decoupled editors from language analyzers.
 
 > **Keep your favorite coding IDE, skills, memory, and approval sandbox — plug in, hot-swap, and compose any stateful reasoning runtime underneath.**
 >
 > `< 10 MB` single Rust binary · Zero Node.js dependency · Official **ACP + stdio MCP + Hooks** contracts · `30 KB -> 200 B` stateful prefix continuation
+
+![molten 4-stage live session and telemetry walkthrough](assets/readme/live-demo.gif)
 
 ---
 
@@ -107,22 +109,100 @@ A single `molten` process can co-host `agy acp` and `dsh --profile acp` on one l
 
 ---
 
+## Trust & Security Boundary
+
+| Guarantee | How `molten` Enforces It |
+|---|---|
+| **Zero Reverse-Engineering** | Drives official local CLI binaries (`agy acp`, `dsh --profile acp`, `claude -p`, `gemini --experimental-acp`, `codebuddy --acp`) exclusively over documented **ACP stdio, stream-json, stdio MCP, and Hooks** interfaces — never spoofing private client fingerprints or undocumented endpoints. |
+| **Credentials Stay in Official CLIs** | Upstream login sessions and OAuth tokens remain inside their vendor CLIs; `molten` never scrapes keychains or exfiltrates tokens, binds loopback `127.0.0.1` by default, and enforces constant-time `0600` gateway key authentication. |
+| **Empty Workspace + Physical Tool Lockdown** | Upstream CLIs spawn inside an empty `<state-dir>/workspace` directory with built-in file/shell tools physically locked (`PreToolUse` `molten hook-gate`, auto-generated 15-plugin `dsh-molten.patch.yml`, or `--tools "" --strict-mcp-config`). Zero `--yolo` host bypasses; 100% of side effects return to your IDE sandbox. |
+| **Memory-Safe & Locally Auditable** | Built across a 5-crate Rust 2024 workspace with `unsafe_code = "deny"`, verified by offline contract suites (`C1-C10`), and locally auditable turn-by-turn via `~/.config/molten/requests.jsonl` and optional `traces/`. |
+
+---
+
 ## Quick Start
 
-Requires Rust `stable` (`edition = "2024"`, MSRV `1.85`; see `rust-toolchain.toml`):
+### 1. Install `molten`
+
+**macOS / Linux (prebuilt SHA-256 verified archive, with automatic `cargo` fallback):**
 
 ```sh
-cargo build --release -p molten
-
-mkdir -p ~/.config/molten
-cp config.example.toml ~/.config/molten/config.toml
-
-./target/release/molten set-key --generate-gateway-key   # writes atomic 0600 molten_<hex> key
-./target/release/molten doctor                           # verifies binaries, config & hook permissions
-./target/release/molten serve                            # binds 127.0.0.1:8318 by default
+curl -fsSL https://raw.githubusercontent.com/SpellingDragon/molten/main/scripts/install.sh | sh
 ```
 
-### Dual-Backend Co-Hosting (`acp` + `dsh --profile acp`) & `magpie` Wiring
+**Windows PowerShell:**
+
+```powershell
+irm https://raw.githubusercontent.com/SpellingDragon/molten/main/scripts/install.ps1 | iex
+```
+
+**From Cargo or Local Checkout (Rust `stable`, MSRV `1.85`):**
+
+```sh
+cargo install --git https://github.com/SpellingDragon/molten.git --locked molten
+# Or from a local clone: cargo build --release -p molten
+```
+
+### 2. Initialize Gateway Key, Verify Readiness & Start Server
+
+```sh
+mkdir -p ~/.config/molten
+[ -f ~/.config/molten/config.toml ] || cp config.example.toml ~/.config/molten/config.toml
+
+molten set-key --generate-gateway-key   # writes atomic 0600 molten_<hex> key
+molten doctor                           # verifies binaries, config & hook permissions
+molten serve                            # binds 127.0.0.1:8318 by default
+```
+
+### 3. Connect Your Coding Harness in 30 Seconds
+
+**Claude Code (`POST /v1/messages`):**
+
+```sh
+ANTHROPIC_BASE_URL="http://127.0.0.1:8318" \
+ANTHROPIC_API_KEY="molten_CHANGE_ME" \
+claude --model gemini-3.1-pro-high
+```
+
+**Codex CLI (`POST /v1/responses`):**
+
+```sh
+OPENAI_BASE_URL="http://127.0.0.1:8318/v1" \
+OPENAI_API_KEY="molten_CHANGE_ME" \
+codex -m gemini-3.1-pro-high
+```
+
+**Qoder Desktop (`~/.qoder/settings.json` -> `POST /v1/chat/completions`):**
+
+```json
+{
+  "models": {
+    "customModels": [
+      {
+        "name": "molten / Gemini 3.1 Pro (ACP)",
+        "model": "gemini-3.1-pro-high",
+        "protocol": "openai",
+        "baseUrl": "http://127.0.0.1:8318/v1",
+        "apiKey": "molten_CHANGE_ME"
+      }
+    ]
+  }
+}
+```
+
+**DeepSeek Harness (`~/.dsh/profiles/default/cordis.patch.yml`):**
+
+```yaml
+providers:
+  molten:
+    api: openai-completions
+    baseUrl: http://127.0.0.1:8318/v1
+    apiKey: molten_CHANGE_ME
+    models:
+      - id: gemini-3.1-pro-high
+```
+
+### 4. Dual-Backend Co-Hosting (`acp` + `dsh --profile acp`) & `magpie` Wiring
 
 Enable `[dsh]` alongside `upstream = "acp"` in `~/.config/molten/config.toml` (for example on port `8319`):
 
@@ -157,6 +237,19 @@ magpie provider add molten \
   'header.X-Session-Id=${sessionId}' \
   balance=http://127.0.0.1:8319/v1/quota \
   'balance.path=(1 - geminiWeekly.used) %'
+```
+
+---
+
+## Live Session Telemetry Proof
+
+Every prefix match, side-channel isolation, tool cycle, and mid-session backend migration is observable locally via `molten status` and `~/.config/molten/requests.jsonl`:
+
+```json
+{"turn":1,"sid":"sess_7f3","backend":"acp","model":"gemini-3.1-pro-high","how":"branch","inBytes":30318,"promptBytes":4306,"toolsCoalesced":2,"status":200}
+{"turn":"aux","sid":"sess_7f3","backend":"acp","how":"ephemeral","why":"session-title","effort":"low","status":200}
+{"turn":2,"sid":"sess_7f3","backend":"acp","model":"gemini-3.1-pro-high","how":"continue","inBytes":31940,"promptBytes":198,"savedPct":"99.4%","status":200}
+{"turn":9,"sid":"sess_7f3","backend":"dsh","model":"deepseek-v4-pro","how":"branch","why":"backend-switch","fromBackend":"acp","status":200}
 ```
 
 ---
