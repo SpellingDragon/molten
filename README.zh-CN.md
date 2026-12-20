@@ -1,130 +1,143 @@
 # ![molten](assets/readme/icon-36.png) molten
 
-[English](README.md) | **简体中文** | [官方网站](https://spellingdragon.github.io/molten/?lang=zh) | [快速开始](#快速开始) | [信任与安全边界](#信任与安全合规边界) | [架构设计](docs/ARCHITECTURE.md) | [协议管线](docs/PROTOCOLS.md) | [上游驱动](docs/DRIVERS.md) | [运维配置](docs/OPERATIONS.md) | [客户端接入](docs/harnesses/README.md)
+[English](README.md) | **简体中文** | [官方网站](https://spellingdragon.github.io/molten/?lang=zh) | [三端解耦愿景](#超越工具拼接三平面微内核独占的五大前沿图景) | [标准契约与零信任架构](#官方标准扩展-abi-与零信任安全架构) | [60 秒接入](#60-秒安装与挂载) | [架构白皮书](docs/ARCHITECTURE.md) | [协议管线](docs/PROTOCOLS.md) | [上游驱动](docs/DRIVERS.md) | [运维配置](docs/OPERATIONS.md) | [客户端接入](docs/harnesses/README.md)
 
-基于 Rust 2024 的分平面 Agent 互操作内核：如同 LSP 解耦了编辑器与语言分析器，将**工作区执行宿主（Coding Harness）**与**有状态推理运行时（Stateful Reasoning Runtime）**彻底正交解耦。
+**基于 Rust 2024 的三平面认知与系统调用微内核（Tri-Plane Cognitive & Syscall Microkernel）**——围绕统一的**因果共享内存**与**系统调用总线**，将 **控制端（Control）· 推理端（Reasoning）· 边缘执行端（Edge Execution）** 彻底空间解耦，终结 AI Agent 的“单机 DOS 单体时代”。
 
-> **100% 保留你顺手的编码 IDE、自定义 Skills、项目记忆与本地审批沙箱——在底层自由接入、热切换并组合任意有状态推理运行时。**
+> **手里握着一个控制端下达意图与集中审批，算力母机调度异构原生 RL 大脑池，`< 10 MB` 零凭据静态二进制边缘 Agent 撒向任意服务器、容器与设备——三端异地自由组合，一端统御全域边缘。**
 >
-> `< 10 MB` 单一自举 Rust 二进制 · 零 Node.js 运行时依赖 · 官方 **ACP + stdio MCP + Hooks** 标准契约 · `30 KB -> 200 B` 有状态前缀增量续接
+> `< 10 MB` 单一自举静态二进制 · `unsafe_code = "deny"` · 100% 官方 **ACP + stdio MCP + Hooks** 标准契约 · `30 KB -> 200 B` 因果摘要增量续接
 
-![molten 四阶段实时会话与遥测回放](assets/readme/live-demo.gif)
+![molten 四阶段实时会话与系统调用遥测回放](assets/readme/live-demo.gif)
 
 ---
 
-## 为什么需要 `molten`？——直击 AI 编码四大日常痛点
+## 终结 AI Agent 的“DOS 单体时代”
 
-![为什么需要 molten — 打破 AI 编码工具垂直烟囱](assets/readme/problem-pain-points.zh-CN.png)
+![打破 AI 编码工具垂直单体烟囱](assets/readme/problem-pain-points.zh-CN.png)
 
-| 开发者日常痛点 | 传统方案为何受阻 | `molten` 的分平面解法 |
+当下的 AI 编码工具仍停留在 **1980 年代的“DOS 单任务程序”架构**：会话记忆、有损压缩、本地读写工具与某一家推理循环被 1:1 焊死在单个终端或 IDE 窗口的私有内存里。与此同时，顶尖 Agent 能力早已不再通过“无状态裸模型 API”交付——各实验室均在交付 **RL 端到端联合训练的（模型 + 原生推理 Harness）有状态整体**（`agy`、`claude`、`codex`、`dsh`）；用传统无状态 API 强行将异构模型塞进外部客户端提示词模板，会造成严重的原生分布失配（**Harness Mismatch**）。
+
+| 单体时代的结构性死结 | 粗糙代理与工具拼接为何失效 | `molten` 微内核的系统级解法 |
 |---|---|---|
-| **1. 宿主与大脑 1:1 锁死** | 你在 **Qoder**、**Claude Code**、**Codex** 或 **`dsh`** 中沉淀了大量自定义 Skills、长期记忆、Diff 审查视图与权限规则；一旦想换其他有状态推理运行时，整套工作流就得推倒重来。 | **M-to-N 跨宿主无感“借脑”**：完整保留既有工作台 UI 与本地工具集，底层通过标准 HTTP 无缝对接 **`agy acp`**、**`dsh --profile acp`**、**`claude` CLI** 或 **Gemini `v1beta`**。 |
-| **2. 双工具脑裂与脆弱伪造 XML** | 直接调用上游 Agent CLI 往往被迫开启 `--yolo` / `--dangerously-skip-permissions`，任由上游绕过 IDE 私自改盘；而粗糙桥接靠提示词拼接伪造 XML 模拟工具，极易幻觉参数并中途崩流。 | **100% 客户端沙箱工具反转**：通过官方 Hooks、动态补丁与启动参数物理锁死上游原生读写/Shell 工具，挂载真 stdio MCP（`molten mcp-stdio`）将全部 `tools/call` 原路交回本地 IDE 审批沙箱执行。 |
-| **3. 每轮 30 KB 无状态重传税** | 编码客户端每轮 HTTP 请求都会重发全量对话历史并夹带 `24-30 KiB` 动态 `<system-reminder>` 噪音；同时后台起标题、输入补全与压缩请求会直接污染甚至冲毁上游有状态会话。 | **`30 KB -> 200 B` 状态化瘦身**：凭 `v=2` 前缀摘要链精准命中热会话并仅传百字节级增量；超大工具日志自动转为带报错定位的 `8 KiB` 诊断小票；旁路请求自动分流至即用即销的 `ephemeral` 会话。 |
-| **4. 任务中途限流与切换死胡同** | 复杂问题调试到第 40 轮突遇配额冷却，或想从慢速深度规划模型切到高速编码模型批量改码，传统模式下切换模型即意味着上下文清零重来。 | **单端口多后端同驻与无损热切**：单进程同端口共驻 `agy acp` 与 `dsh --profile acp`，同一 `X-Session-Id` 下中途切换模型时自动完成全量规范化历史热迁移（`backend-switch`），零中断接力。 |
+| **外壳与大脑 1:1 焊死** | Diff 审查、自定义 Skills 与权限体系沉淀在 **Qoder**、**Claude Code**、**Codex** 或 **`dsh`** 中，而最强有状态推理栈锁在各厂商官方 CLI 内；换外壳丢工作流，调裸 API 则丢原生 RL 循环。 | **原生推理栈正交挂载**：100% 保留上层控制外壳交互与工具沙箱，底层让每个模型**运行在各自厂商出厂 RL 对齐的原生有状态运行时内**（`agy acp`、`dsh --profile acp`、`claude` CLI、Gemini `v1beta`）。 |
+| **双主循环相撞与 `--yolo` 裸奔** | 直接调上游 Agent CLI 被迫开启 `--yolo` / `--dangerously-skip-permissions` 绕过 IDE 私自改盘；靠提示词注入伪造 XML 模拟工具则极易幻觉参数并中途崩流。 | **系统调用级控制流反转**：物理锁死上游全部内置宿主工具（`hook-gate` / 15 插件禁用补丁 / `--tools ""`），通过真 stdio MCP（`tool_suspend` <-> `tool_resume`）将 100% 副作用交回本地审批沙箱执行。 |
+| **30 KB 重传税与压缩失忆症** | 客户端每轮 HTTP 请求均重传全量历史并夹带 `24-30 KiB` 易变 `<system-reminder>` 噪音，击碎热缓存并加速触发不可逆有损压缩，导致早期接口契约与报错栈永久丢失。 | **因果摘要链与 `cb-*` 虚拟内存分页**：将动态目录剥离为 4 个零延迟内核 MCP 工具，凭 `v=2` 前缀摘要链命中热会话仅发 `~200 B` 增量，超限历史与长日志无损外置为 `32 KiB` `cb-*` 页与 `8 KiB` `spill-*` 小票。 |
+| **单厂商配额断电与状态撕裂** | 数小时的长周期重构或多角色团队任务极易撞上单一运行时的 5 小时 / 周配额冷却墙，在途上下文被困死在故障进程内。 | **多槽位隔离共驻与会话热迁移**：单进程单端口隔离托管多路异构有状态运行时，内置独立冷却账本、`~100ms` HTTP `424` 缺凭据快败，以及同一 `X-Session-Id` 下的 `backend-switch` 全量历史热迁移。 |
 
 ---
 
-## 四大高频落地场景
+## 官方标准扩展 ABI 与零信任安全架构
 
-![molten 四大高频落地场景](assets/readme/scenarios-showcase.zh-CN.png)
+`molten` 严格构建在厂商公开的扩展协议与最小权限隔离边界之上：
 
-1. **场景 01 · 主力编码宿主无感“借脑”（`Qoder` / `Claude Code` / `Codex` <-> `agy acp` / `dsh`）**
-   继续使用熟悉的 **Qoder Desktop**（保留完整 Diff 预览、`.qoder` Skills、记忆召回与交互式权限审批）或 **Claude Code / Codex**，同时将长上下文规划与多步推理委派给本机有状态 **`agy acp`** 或 **`dsh --profile acp`**。每一次 `Read`、`Edit`、`Bash` 与 `Agent` 调用均在上游安全挂起，回到你的本地工作区宿主内完成执行。
-2. **场景 02 · 同会话“架构师 -> 突击手”热切接力与配额容灾**
-   在同一连续会话（同一 `X-Session-Id`）的第 1-8 轮使用旗舰推理模型（`agy acp` Opus / Carbon / Orchestrator）完成跨模块架构拆解，第 9-40 轮直接在客户端下拉框切至高吞吐编码模型（`dsh --profile acp` DeepSeek V4 Pro / Flash 或 Helium）快速批量落地；遇到单一运行时配额冷却时亦可秒级无损切备。
-3. **场景 03 · 本机多客户端与 `magpie` 统一控制面**
-   以单个 `< 10 MB` 的 `launchd` / `systemd` `molten` 常驻进程同时暴露 **OpenAI Chat Completions**（`/v1/chat/completions`）、**OpenAI Responses**（`/v1/responses`）、**Anthropic Messages**（`/v1/messages`）与实时 **`/v1/quota`** 配额接口，一站式支撑工作站上的全部编码客户端与 `magpie` 网关，内置双账本 Token 精确冲抵与 `magpie*` / `molten/*` 双向防自环。
-4. **场景 04 · 多 Worktree 并行编排安全底座（[Orca](https://github.com/stablyai/orca) + `molten`）**
-   上层使用 [Orca](https://github.com/stablyai/orca) 桌面/移动端工作台并行监管 10+ 个 Git Worktree 分支，下层让各工作树内的编码客户端经由 `molten` 路由——既享受多分支并行推进体验，又通过客户端沙箱 MCP 反转彻底告别 `--yolo` 裸奔写盘与每轮 30 KB 重复提示词开销。
+| 架构与安全基石 | 微内核工程落点 |
+|---|---|
+| **100% 官方公开扩展 ABI** | 完全基于公开的 **ACP over stdio**（`agy acp`、`dsh --profile acp`）、CLI **`stream-json`**（`claude -p`）、标准 **stdio MCP（`JSON-RPC 2.0`）** 与官方 **`PreToolUse` Hooks** 契约调度运行时。 |
+| **凭据原生驻留与零密钥边缘** | 登录态始终保留在推理母机上的官方 CLI 内部；`molten` 默认仅绑定本地回环 `127.0.0.1` 并执行常量时间 `0600` 密钥鉴权，分布式边缘执行节点无需落盘任何 API Key 或账号令牌。 |
+| **Fail-Closed 原生工具物理锁死** | 上游进程在空隔离目录 `<state-dir>/workspace` 内启动，并通过静态自举 `molten hook-gate`、自动禁用 15 个内置工具插件的 `dsh-molten.patch.yml` 或 `--tools "" --strict-mcp-config` 物理封锁原生宿主工具，100% 副作用经系统调用总线回受控沙箱执行。 |
+| **内存安全与确定性契约验证** | 全 5-crate Rust 2024 工作区强制启用 `unsafe_code = "deny"`，由 `BranchBook` `v=2` 确定性因果摘要链、`C1-C10` 离线契约门禁与本地 `requests.jsonl` 逐轮审计台账保障状态一致性。 |
 
 ---
 
-## 工作原理：分平面架构与三大核心机制
+## 超越工具拼接：三平面微内核独占的五大前沿图景
 
-![molten 分平面架构](assets/readme/hero-architecture.png)
+![终结 AI Agent 的 DOS 单体时代：走向有状态认知与系统调用微内核](assets/readme/microkernel-vision.zh-CN.png)
 
-当前主流 AI 编码工具普遍将工作区工具链、审批交互与单一推理循环紧耦合为封闭垂直烟囱。`molten` 编译为单一自举静态二进制（零 Node.js 运行时依赖），通过**官方 ACP、stdio MCP 与 Hooks** 契约在任意下游编码宿主（**Qoder**、**`dsh`**、**Claude Code**、**Codex**、自定义 SDK 或 **`magpie`**）与任意有状态推理运行时（**`agy acp`**、**`dsh --profile acp`**、**`claude` CLI** 及 **Gemini `v1beta` API**）之间建立 **M-to-N 开放互操作平面**——让长上下文规划与会话状态留在上游运行时，同时将 100% 的文件修改、Shell 执行与权限审批反转回工作区宿主平面。
+为什么靠外部拼凑**“成熟客户端（如 `dsh` / Qoder）+ HTTP 路由网关（`magpie` / LiteLLM）+ 外挂 MCP 服务 + 工作树管理器（Orca）”**无法通向下一代 Agent 架构？
 
-### 1. 原生回环 MCP 工具反转
+因为**外部工具之间的边界在物理上是断裂的**：HTTP 网关看得见报文却插手不了工具执行闭环；外挂 MCP 能增加新工具却接管不了客户端内置的 `Read`/`Edit`/`Bash` 与历史 `messages[]`；工作树容器管得住终端窗口却跨不过不同厂商私有的会话内存。
 
-不同于以提示词注入 XML 模拟工具或靠拒批权限强发 `session/cancel` 截流的桥接实现，`molten` 通过官方 Hooks/补丁封锁上游原生工具并挂载真实 stdio MCP 服务（`molten mcp-stdio`）。并发结构化 `tools/call` 在 `50ms` 窗口内聚合并挂起交还客户端执行（`tool_suspend`），执行完毕后原位唤醒（`tool_resume`），同时支持面向无 `_meta` 客户端的按会话 1:1 令牌绑定与 `ping` 心跳。详见 [协议管线 ->](docs/PROTOCOLS.md)。
+`molten` 永久驻留在**规范化因果状态树（`BranchBook` + `ContextStore`）**与**每一次工具系统调用（`tool_suspend` <-> `tool_resume`）**的唯一闭环交汇点上。从 `v0.1` 已跑通的单机分平面闭环出发，它将架构推向彻底的**“控制 · 推理 · 边缘执行”三端空间解耦（Tri-Plane Spatial Disaggregation）**，打开了五项任何松散工具拼接均无法企及的系统级图景：
 
-![原生回环 MCP 工具反转](assets/readme/feature-loopback-mcp.png)
+- **控制 · 推理 · 边缘执行三端完全异地解耦，一端统御全域边缘 Agent** *(v0.1 已落地单机分平面闭环 -> 演进跨端 mTLS 三平面网格)*
+  传统单体 CLI 把“人在哪控制、大脑在哪思考、手脚在哪改盘”强行焊死在同一台机器上；即便远程 SSH 工作树工具，也依然把完整 CLI、账号凭据与 `--yolo` 无沙箱写盘一并塞进远端机器。`molten` 让三者彻底分布在不同物理端点上：
+  1. **控制端（随身轻量）**：握在手里的桌面 Qoder IDE、终端 `dsh` / Claude Code，或通勤途中的手机 / IM 控台，只管下发意图、审阅汇总 Diff 与签发权限。
+  2. **推理端（可信算力母机）**：所有绑定桌面登录态或系统钥匙串的一方运行时（`agy`、`dsh` 桌面账号、`claude`、`codex`）与内网私有 GPU 安静驻留在可信母机/堡垒机，账号凭据零出境，热会话保持 `30 KB -> 200 B` 增量续接。
+  3. **边缘执行端（`< 10 MB` 零凭据边缘 Agent 集群）**：`molten` 单一零依赖 Rust 静态二进制直接投放到远端 Linux CUDA 训练机、云端临时 Docker/Firecracker 沙箱集群、Windows 构建机、K8s 排障 Pod 乃至 ARM64/IoT 边缘设备，**边缘节点零 API Key、零账号令牌落盘**，经加密隧道注册命名空间系统调用（`linux_cuda.*`、`win_msvc.*`、`k8s_ro.*`、`sandbox_N.*`）——**让你坐在一个控制端前，即可在单一因果会话内跨全网边缘节点协同读日志、改代码、跑异构编译并集中审批一切高危动作**。
+- **共享因果内存的“异构原生 RL 推理 Worker”专长混编** *(v0.1 已落地多槽位共驻 -> 演进并行分片异构 Worker 调度)*
+  启动 N 个同质 CLI 副本只会放大同一家族模型的关联思维盲区（Correlated Blind Spots），并瞬间撞穿单一订阅的 5 小时 / 周配额墙；而在单一客户端内靠无状态 API 混调不同模型，又会让模型因脱离出厂 RL 原生循环而显著降智。`molten` 将**真正异构的原生推理 Worker 池**汇聚在同一套 `cb-*` 因果内存之上：由前沿规划 Worker（`agy` Opus / Carbon）把控跨模块契约，由多个高吞吐突击 Worker（`dsh` DeepSeek V4 Pro / `codex`）在各自原生 RL 循环内并行驱动多路边缘沙箱分片改码，由跨家族审查 Worker（`claude`）独立交叉挑刺，并将涉密模块定向分派至内网私有 GPU Worker。
+- **把多脑对抗下沉到系统调用层（落盘前异构双脑内生自愈与死循环破局）** *(微内核演进路线)*
+  无需修改 Qoder、Claude Code、Codex 等闭源客户端一行代码：当主推理 Worker 经 `mcp-stdio` 发出高危 `Edit` / `Bash` 时，**客户端当前 HTTP 请求尚未结束、本地或边缘磁盘尚未被改脏、用户审批窗尚未弹出**。内核直接在总线层挂起调用，调度共享同一份 `cb-*` 内存页的跨家族验证 Worker 做毫秒级并发与契约挑刺，发现漏洞直接从 `mcp-stdio` 原路打回主脑**在当轮热上下文内自愈重写**；遇到连续多轮重复同一编译/测试报错的认知死循环时，直接在当前分支节点将热工作集切给异构推理栈破局。
+- **剥离会话与单一窗口的绑定（`tmux` 式跨宿主热接管与多窗口防冲突总线）** *(微内核演进路线)*
+  将会话的权威生命体（`BranchBook`、`ContextStore`、热驻留 `BackendSlot` 与后台 `TaskLedger`）锚定在 `molten` 内核中，让上层客户端退化为可随时 `Attach / Detach` 的交互外壳。在工位 **Qoder Desktop** 审完前 40 轮图形化 Diff，出门切到手机控台或终端 **`dsh` / Claude Code**（跨 OpenAI <-> Anthropic 协议）即可毫秒续接同一热推理进程；多窗口或多边缘任务并发修改同一目标时，系统调用总线在落盘前直接拦截同行写冲突并实时广播接口契约。
+- **终结压缩失忆症（`L1-L3` 认知虚拟内存 MMU）与零信任“盲态编码”（`$VAULT`）** *(v0.1 已落地初代分页 -> 演进完整三级存储、快照联动与对称保险箱)*
+  在已落地的 `cb-*` / `spill-*` 外置寻址基础上构建分层 **Cognitive MMU**（极薄 L1 活跃窗 + L2 因果决策索引 + L3 全量无损原始快照，跨越任意客户端有损压缩与切脑边界做毫秒级随机回读），并与边缘工作区快照（`git` / `jj` / CoW）原子绑定实现认知-磁盘**同进同退**；同时在 `tool_resume` 入脑前将真密钥、内网拓扑与敏感数据置换为不透明句柄（`$MOLTEN_VAULT_01`），在 `tool_suspend` 落盘边缘前按策略原位还原并阻断公网外泄。
 
-### 2. 有状态上下文瘦身（`30 KB -> 200 B`）
+---
 
-编码客户端在每轮无状态 HTTP 请求中均会重传完整历史并附带 `~24-30 KiB` 易变 `system-reminder` 包装块。`molten` 将动态目录剥离为 4 个零延迟按需读取的内建 MCP 工具，凭 `v=2` 前缀摘要链匹配热会话仅发送百字节级增量，通过分页 `cb-*` 外置块将单次提示严格约束在 `32 KiB` 以内，并将超大工具输出转为带报错行定位的 `8 KiB` 诊断溢写小票。详见 [架构与双守卫 ->](docs/ARCHITECTURE.md)。
+## 已落地内核架构与核心原语（`v0.1` Live）
 
-![有状态上下文瘦身](assets/readme/feature-context-slim.png)
+![molten 分平面微内核架构](assets/readme/hero-architecture.png)
 
-### 3. 单进程多后端同驻与会话热切
+### 以真实回环 MCP 反转工具系统调用面
 
-单个 `molten` 进程可在同一本地端口共驻托管 `agy acp` 与 `dsh --profile acp`。同一 `X-Session-Id` 会话中途切换模型时自动完成全量规范化历史热迁移（`backend-switch`），各后端独立隔离冷却池与会话令牌，自动剔除网关反向路由条目（`magpie*` 与 `molten/*`），并在缺失上游凭据时以 `~100ms` 快速返回 HTTP `424`。详见 [驱动与双后端指南 ->](docs/DRIVERS.md)。
+彻底摒弃以提示词拼接 XML 模拟工具或靠拒批权限强发 `session/cancel` 截流的脆弱做法，`molten` 通过官方 Hooks 与动态补丁封锁上游原生工具，挂载真实 stdio JSON-RPC 2.0 MCP 服务（`molten mcp-stdio`）。并发结构化 `tools/call` 在 `50ms` 窗口内聚合并挂起交还客户端沙箱执行（`tool_suspend`），执行完毕后原位唤醒（`tool_resume`），同时支持面向无 `_meta` 客户端的按会话 1:1 令牌绑定与 `ping` 心跳。完整状态机见 [docs/PROTOCOLS.md](docs/PROTOCOLS.md)。
 
-![单进程多后端同驻与热切](assets/readme/feature-dual-backend.png)
+![原生回环 MCP 系统调用反转](assets/readme/feature-loopback-mcp.png)
 
-### 其他运行时保障
+### 以因果摘要链与分页外置消除每轮重传税（`30 KB -> 200 B`）
 
-- **旁路请求隔离**：标题生成、输入建议、自动评审与只读上下文压缩凭段首结构锚点自动分流至即用即销的 `ephemeral` 会话，零污染主对话分支。
-- **长耗时任务护栏**：子代理与超 `120s` 命令自动转入持久化后台任务台账，避开上游 `180s` 同步 MCP 超时死线。
-- **断连与排空韧性**：客户端断连时已完成的上游答复自动留存供单次无损重放；`SIGTERM` 排空前自动将最新在途检查点写入会话索引。
-- **双账本 Token 结算**：每帧保持下游客户端单窗上下文水位正常显示，同时在终局帧与 `magpie` 等聚合网关精确冲抵至上游真实消耗。
+无状态编码客户端每轮 HTTP 请求均会重发完整历史并夹带 `~24-30 KiB` 易变 `<system-reminder>` 包装块。`molten` 将动态目录剥离为 4 个零延迟按需读取的内建内核工具（`get_context_block`、`get_runtime_context`、`harness_control_plane`、`task_result`），凭 `v=2` 前缀摘要链匹配热会话仅发送百字节级增量，通过分页 `cb-*` 外置块将单次提示严格约束在 `32 KiB` 以内，并将超大工具输出转为带报错行号索引的 `8 KiB` 诊断溢写小票。完整双守卫规范见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+
+![有状态上下文瘦身与初代认知虚拟内存](assets/readme/feature-context-slim.png)
+
+### 在单进程隔离槽位间热调度异构原生推理栈
+
+单个 `< 10 MB` 的 `molten` 进程可在同一本地端口隔离共驻 `agy acp` 与 `dsh --profile acp`。同一 `X-Session-Id` 会话中途切换模型时自动完成全量规范化历史热迁移（`why = "backend-switch"`），各 `BackendSlot` 独立隔离冷却账本与会话令牌，自动剔除聚合网关反向自环路由（`magpie*` 与 `molten/*`），并在缺失上游凭据时以 `~100ms` 快速返回 HTTP `424`。驱动机制见 [docs/DRIVERS.md](docs/DRIVERS.md)。
+
+![单进程多后端共驻与无损热切](assets/readme/feature-dual-backend.png)
+
+### 内建生产级旁路隔离、长任务账本与双账本结算
+
+- **结构锚定 `ephemeral` 旁路隔离**：标题生成、输入建议、自动评审、时间线报告与只读上下文压缩凭段首结构锚点自动分流至即用即销的 `ephemeral` 会话，零污染主因果分支。
+- **超 `120s` 异步系统调用台账**：子代理（`Agent`、`workflow`）与长耗时编译测试自动晋升入持久化后台 `TaskLedger`，彻底避开上游 `180s` 同步 MCP 超时死线，并在后续轮次按预算搭车送达 `<task-notification>`。
+- **断连无损重放与 `SIGTERM` 检查点排空**：客户端意外断连时已完成的上游答复自动留存供单次无损重放；收到 `SIGTERM` 排空前自动将最新在途检查点持久化入会话索引。
+- **双账本 Token 精确冲抵**：每帧维持下游客户端单窗上下文水位正常显示，同时在终局帧与 `magpie` 等聚合层精确冲抵至上游真实消耗。
 
 ---
 
 ## 生态架构范式对比
 
-| 对比维度 | 单体垂直编码 Agent（传统单一运行时 CLI / IDE） | 多 Agent 工作台与工作树容器（[Orca](https://github.com/stablyai/orca)） | 多提供方本地 Agent 网关（[Liftgate](https://github.com/acking-you/liftgate)） | **`molten`（分平面 Agent 互操作内核）** |
+| 对比维度 | 单体垂直编码 Agent（单一运行时 CLI / IDE） | 多工作树 Agent 工作台（[Orca](https://github.com/stablyai/orca)） | 一体化本地 Agent 网关（[Liftgate](https://github.com/acking-you/liftgate)） | **`molten`（有状态认知与系统调用微内核）** |
 |---|---|---|---|---|
-| **架构范式** | 1-to-1 垂直烟囱（UI、宿主工具与单一推理循环紧耦合） | **1-to-N 桌面/移动端 Agent IDE**：在 Structured Chat 或 PTY Git Worktree 内编排 30+ 自包含 CLI（`Claude`、`Codex`、`agy`、`dsh --profile acp`、`Qoder CLI`） | **M-to-N 本地网关**（捆绑 CLI 启动器、路由图与内置 Web 仪表盘） | **M-to-N 无头单二进制 Rust 运行时平面**（`<10 MB`，执行平面与推理平面正交解耦） |
-| **协议与凭据契约** | 单一厂商私有或内置会话栈 | 本机官方 CLI 进程与登录态（辅以状态栏配额轮询） | 本机官方 CLI 进程（`agy acp`、`codex app-server`、`pi --mode rpc`） | **官方 ACP / CLI + 官方 stdio MCP / Hooks 标准扩展契约** |
-| **跨宿主“借脑”组合** | 不支持（绑定单一推理栈） | **非设计目标** — 各 CLI 在 Orca 内仍运行各自原生的完整 Agent 闭环，而非将一个运行时的推理引擎嫁接给另一宿主的工具/记忆栈 | 支持 | **核心能力 — 完整保留 Qoder、`dsh`、Claude Code、Codex 或自有 SDK 的工具、Skills、记忆与 UI，底层自由组合与切换推理运行时** |
-| **执行平面与沙箱边界** | 单进程本地宿主工具直跑 | **上游 CLI 在工作树内直接运行原生读写/Shell 工具**（新建会话默认预填 `--dangerously-skip-permissions` / `--yolo`，依赖 Worktree 检出目录隔离） | 归下游客户端，但 ACP 工具路由常退化为**提示词注入 XML 模拟** | **物理锁死上游原生工具（`hook-gate` / `patch` / `--tools ""`）；100% 走真 stdio `local_mcp` `tool_suspend` / `tool_resume` 回客户端沙箱审批** |
-| **跨运行时交接与旁路治理** | 仅单一运行时 | 显式 UI 操作（`Hand off to agent`、`/fork`、`/btw` 并行侧聊标签页） | 路由图故障转移与提示词/工具集蒸馏 | **HTTP 协议层透明跨后端热迁移（`backend-switch`）、`v=2` 前缀增量续接（`30 KB -> 200 B`）与结构锚定 `ephemeral` 自动旁路隔离** |
+| **系统抽象层级** | 1-to-1 DOS 式垂直单体（UI、宿主工具与单一推理紧耦合） | **1-to-N 桌面/移动端工作台**：在 Structured Chat 或 PTY Git Worktree 内编排 30+ 自包含 CLI | **M-to-N 本地网关**（捆绑 CLI 启动器、路由图与内置 Web 仪表盘） | **无头单二进制 Rust 微内核**（`<10 MB`，同时执掌因果状态 DAG 与回环系统调用总线） |
+| **协议与安全基石** | 单一厂商私有内置会话栈 | 本机官方 CLI 进程与登录态 | 本机官方 CLI 进程（`agy acp`、`codex app-server`、`pi --mode rpc`） | **100% 官方 ACP / CLI + 官方 stdio MCP / Hooks 扩展 ABI；边缘执行节点零密钥落盘** |
+| **原生推理栈保真度** | 绑定单一推理栈 | 各标签页运行各自独立闭环（不跨宿主嫁接推理内核） | 支持多提供方接入 | **核心能力 — 让每个模型运行在出厂 RL 原生推理栈内，同时 100% 保留上层宿主 UI、Skills 与审批沙箱** |
+| **系统调用与沙箱边界** | 单进程本地宿主工具直跑 | 上游 CLI 在工作树内直接跑原生读写/Shell（新建会话默认预填 `--yolo` / 跳过权限参数） | 归下游客户端，但 ACP 工具路由常退化为**提示词注入 XML 模拟** | **物理锁死上游原生工具（`hook-gate` / 15 插件补丁 / `--tools ""`）；100% 走真 stdio `local_mcp` `tool_suspend` / `tool_resume`** |
+| **记忆治理与跨栈连续性** | 单一运行时；触发客户端有损压缩即失忆 | 显式 UI 动作（`Hand off to agent`、`/fork`、`/btw` 侧聊标签页） | 路由图故障转移与提示词/工具集蒸馏 | **协议透明 `backend-switch`、`v=2` 摘要增量（`30 KB -> 200 B`）、可寻址 `cb-*` / `spill-*` 认知内存页与 `ephemeral` 自动旁路** |
 
-**定位边界与正交组合：**
-- **[Orca](https://github.com/stablyai/orca)** 面向需要统一桌面/手机工作台来并行管理多 Git Worktree、远程主机与独立 CLI Worker 的场景。
-- **[Liftgate](https://github.com/acking-you/liftgate)** 面向需要一体化 CLI 启动器、多实例路由图与内置 Web 面板的场景。
-- **`molten`** 面向坚守既有编码宿主或网关管线、要求严格执行面反转与原生结构化 MCP 保真度的场景；且可位于 [Orca](https://github.com/stablyai/orca) 下层正交叠合（在 Orca 的 Worktree 终端内运行接入 `molten` 的编码客户端，同时获得 Orca 的工作树/移动端编排与 `molten` 的跨运行时借脑及增量上下文瘦身）。完整六维对照见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+**生态正交叠合关系：**
+- **[Orca](https://github.com/stablyai/orca)** 适合作为上层桌面/移动端可视化工作台，并行监管多 Git Worktree 分支与远端节点。
+- **[Liftgate](https://github.com/acking-you/liftgate)** 适合需要一体化 CLI 启动器与内置 Web 路由监控面板的场景。
+- **`molten`** 位于更底层的**无头认知与系统调用微内核层**——且可直接叠合在 [Orca](https://github.com/stablyai/orca) 下层运行（在 Orca 的并行 Worktree 终端内运行挂载 `molten` 的控制端，同时兼得 Orca 的多工作树视图编排与 `molten` 的零 `--yolo` 系统调用沙箱、`30 KB -> 200 B` 增量记忆及跨运行时热迁移）。
 
 ---
 
-## 支持的编码客户端与推理运行时
+## 支持的控制外壳与原生推理运行时
 
-| 下游客户端 / 聚合网关 | 接入路由 | 已校准能力 |
+| 上层控制外壳 / 聚合层 | 接入协议方言 | 已校准微内核能力 |
 |---|---|---|
-| **[Qoder](docs/harnesses/qoder.md)** | `POST /v1/chat/completions` | 嵌套提醒与历史技能剥离、只读压缩分叉、`Agent` / 长 `Bash` 自动后台化 |
-| **[DeepSeek Harness (`dsh`)](docs/harnesses/dsh.md)** | `POST /v1/chat/completions` | 原生 `x-deepseek-harness-session-id`、尾随提醒锚定、`workflow` 与 `read_image` 分流 |
-| **Claude Code 与 Anthropic SDK** | `POST /v1/messages` | `system`、`thinking`、`tool_use` / `tool_result` 与多模态无损投影（`x-api-key` 或 `Bearer`） |
-| **Codex 与 OpenAI Responses** | `POST /v1/responses` | `instructions`、`previous_response_id` 亲和、`reasoning.effort` 与函数调用归一化 |
-| **`magpie` 聚合网关** | 三协议全兼容 + `/v1/quota` | 双账本精确结算、HTTP `424` 缺凭据快败、`exclude_providers` + `molten/*` 双向防自环 |
+| **[Qoder Desktop](docs/harnesses/qoder.md)** | `POST /v1/chat/completions` | 多层嵌套提醒与历史技能外置、只读压缩分叉、`Agent` / 长 `Bash` 自动后台台账化 |
+| **[DeepSeek Harness (`dsh`)](docs/harnesses/dsh.md)** | `POST /v1/chat/completions` | 原生 `x-deepseek-harness-session-id` 亲和、尾随提醒动态锚定、`workflow` 与 `read_image` 多模态分流 |
+| **Claude Code 与 Anthropic SDK** | `POST /v1/messages` | `system`、`thinking`、`tool_use` / `tool_result` 与多模态图像无损投影（`x-api-key` 或 `Bearer`） |
+| **Codex CLI 与 OpenAI Responses** | `POST /v1/responses` | `instructions`、`previous_response_id` 亲和、`reasoning.effort` 与函数调用归一化 |
+| **`magpie` 聚合网关** | 三协议全兼容 + `/v1/quota` | 双账本精确结算、`~100ms` HTTP `424` 缺凭据快败、`exclude_providers` + `molten/*` 双向防自环 |
 
-| 上游驱动（`upstream`） | 官方推理运行时 | 原生工具封锁机制 |
+| 底层 `ReasoningDriver` | 官方原生推理运行时 | 原生工具物理封锁机制 |
 |---|---|---|
-| **`acp`**（别名 `agy`） | `agy acp`、`gemini --experimental-acp`、`codebuddy --acp` | 隔离目录 `.agents/hooks.json` 挂载 `PreToolUse` `molten hook-gate` |
-| **`dsh`**（别名 `deepseek-harness`） | `dsh --profile acp`（独立运行或 `[dsh] enabled = true` 同驻） | 自动生成 `dsh-molten.patch.yml` 禁用全部 15 个内置 `tool-*` 插件 + `hooks.json` |
-| **`claude-code`**（别名 `claude`） | `claude -p --output-format stream-json` | 启动参数强制 `--tools ""` + `--strict-mcp-config` |
-| **`gemini-api`**（别名 `apikey`） | Google Generative Language `v1beta` REST / SSE | 无状态直连回退通道，内置请求体与媒体预算裁剪 |
+| **`acp`**（别名 `agy`） | `agy acp`、`gemini --experimental-acp`、`codebuddy --acp` | 空隔离目录 `<state-dir>/workspace/.agents/hooks.json` 挂载 `PreToolUse` `molten hook-gate` |
+| **`dsh`**（别名 `deepseek-harness`） | `dsh --profile acp`（独立主后端或 `[dsh] enabled = true` 同驻） | 自动生成 `dsh-molten.patch.yml` 禁用全部 15 个内置 `tool-*` 插件 + `hooks.json` + 1:1 会话令牌池 |
+| **`claude-code`**（别名 `claude`） | `claude -p --output-format stream-json` | 进程启动参数强制 `--tools ""` + `--strict-mcp-config` |
+| **`gemini-api`**（别名 `apikey`） | Google Generative Language `v1beta` REST / SSE | 无状态有界容灾通道，内建请求体与多模态媒体预算裁剪 |
 
 ---
 
-## 信任与安全合规边界
+## 60 秒安装与挂载
 
-| 安全与合规承诺 | `molten` 的工程落点 |
-|---|---|
-| **零私有协议逆向** | 100% 基于官方公开的 **ACP stdio、stream-json、stdio MCP 与 Hooks** 标准接口驱动本机已安装的官方 CLI（`agy acp`、`dsh --profile acp`、`claude -p`、`gemini --experimental-acp`、`codebuddy --acp`），绝不伪造私有客户端指纹或逆向未公开鉴权端点。 |
-| **凭据始终留在官方 CLI 内部** | 上游登录态与 OAuth 令牌完全由官方 CLI 自行管理；`molten` 绝不抓取或外传令牌，默认仅绑定本地回环 `127.0.0.1` 并强制常量时间 `0600` 网关密钥鉴权。 |
-| **空隔离目录 + 原生工具物理锁死** | 上游进程在空隔离目录 `<state-dir>/workspace` 内启动，并通过 `PreToolUse` `molten hook-gate`、自动禁用 15 个内置工具插件的 `dsh-molten.patch.yml` 或 `--tools "" --strict-mcp-config` 物理封锁原生工具；彻底告别 `--yolo` 越权改盘，100% 副作用经回环 MCP 回到你的本地 IDE 沙箱审批执行。 |
-| **内存安全与全链路本地可审计** | 全 5-crate Rust 2024 工作区强制启用 `unsafe_code = "deny"` 并通过 `C1-C10` 离线契约门禁；每一轮摘要命中、旁路分流与字节削减均实时记入本地 `~/.config/molten/requests.jsonl` 及可选 `traces/`。 |
+### 获取单文件二进制
 
----
-
-## 快速开始
-
-### 1. 安装 `molten`
-
-**macOS / Linux（预编译二进制 SHA-256 校验安装，无对应预编译包时自动回退 `cargo` 构建）：**
+**macOS / Linux（预编译归档 SHA-256 强制校验，无对应预编译包时自动回退 `cargo` 源码构建）：**
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/SpellingDragon/molten/main/scripts/install.sh | sh
@@ -136,25 +149,25 @@ curl -fsSL https://raw.githubusercontent.com/SpellingDragon/molten/main/scripts/
 irm https://raw.githubusercontent.com/SpellingDragon/molten/main/scripts/install.ps1 | iex
 ```
 
-**通过 Cargo 或本地源码构建（需 Rust `stable`，MSRV `1.85`）：**
+**通过 Cargo 或本地仓库构建（需 Rust `stable` 2024，MSRV `1.85`）：**
 
 ```sh
 cargo install --git https://github.com/SpellingDragon/molten.git --locked molten
 # 或在本地克隆目录执行：cargo build --release -p molten
 ```
 
-### 2. 初始化网关密钥、自检并启动守护进程
+### 初始化本地内核密钥与自检启动
 
 ```sh
 mkdir -p ~/.config/molten
 [ -f ~/.config/molten/config.toml ] || cp config.example.toml ~/.config/molten/config.toml
 
 molten set-key --generate-gateway-key   # 以 0600 权限原子生成 molten_<hex> 密钥
-molten doctor                           # 校验主副后端二进制、配置与钩子写盘权限
-molten serve                            # 默认监听本地回环 127.0.0.1:8318
+molten doctor                           # 核验运行时二进制、0700/0600 权限与钩子封锁状态
+molten serve                            # 默认仅绑定本地回环 127.0.0.1:8318
 ```
 
-### 3. 30 秒接入主力编码客户端
+### 挂载上层控制外壳
 
 **Claude Code（`POST /v1/messages`）：**
 
@@ -202,9 +215,9 @@ providers:
       - id: gemini-3.1-pro-high
 ```
 
-### 4. 单进程双后端同驻（`acp` + `dsh --profile acp`）与 `magpie` 接入
+### 单进程共驻异构原生推理栈（`acp` + `dsh --profile acp`）
 
-在 `~/.config/molten/config.toml` 中开启 `[dsh]`（例如绑定 `8319` 与既有 `8318` 服务并存）：
+在 `~/.config/molten/config.toml` 中开启 `[dsh]` 同驻槽位（例如监听 `8319` 端口）：
 
 ```toml
 host = "127.0.0.1"
@@ -226,24 +239,31 @@ exclude_providers = ["magpie"]
 mcp_only = true
 ```
 
-注册至 `magpie`：
+---
 
-```sh
-magpie provider add molten \
-  url=http://127.0.0.1:8319/v1 \
-  responses=http://127.0.0.1:8319/v1 \
-  anthropic=http://127.0.0.1:8319 \
-  key=molten_CHANGE_ME \
-  'header.X-Session-Id=${sessionId}' \
-  balance=http://127.0.0.1:8319/v1/quota \
-  'balance.path=(1 - geminiWeekly.used) %'
-```
+## 权威基准独立消融实测
+
+为评估分平面控制流反转在真实编码任务中的**效果无损性**与**效率收益**，我们固定同一编码宿主（**Qoder CLI 1.1.112**）与同一底层模型（**DeepSeek-Flash / DeepSeek-V4.1-Flash，`high` 推理强度**），在 **16 道未改动的公开权威真题**上完成了原生与接入 `molten` 的双组独立消融——涵盖 **Aider Polyglot**（`Aider-AI/polyglot-benchmark@7e0611e77b54`，10 道 Rust/Go/Python 工程题）与 **Terminal-Bench 2.1**（`harbor-framework/terminal-bench-2-1@12b7565679ce`，6 道 Hugging Face Harness Leaderboard 同源终端工程题，共 32 次真机任务执行 + 30 次 `-r` 二轮会话续接探针）：
+
+| 评测指标 | Qoder + 原生 DeepSeek-Flash | Qoder + `molten` + `dsh --profile acp` | 差异与归因 |
+| :--- | ---: | ---: | :--- |
+| **综合任务通过率（Pass@1，16 题）** | **16/16 (100.0%)** | **16/16 (100.0%)** | **+0.0 pp**（Polyglot 10/10，TB-2.1 6/6） |
+| **Turn-1 任务中位耗时** | `24.02 s` | **`21.20 s`** | **`-11.7%`**（10 道 Polyglot 总耗时 `203.6 s` vs `228.4 s`） |
+| **Turn-1 任务平均耗时** | `50.62 s` | `58.35 s` | `+7.73 s`（受 `cancel-async-tasks` 单题自测后台任务长尾影响） |
+| **热步骤中位延迟** | `2.43 s` | **`1.49 s`** | **`-38.7%`**（受益于有状态 `dsh` 热会话续接） |
+| **冷启动首事件中位延迟** | `4.63 s` | `4.78 s` | `+0.15 s`（ACP 首次握手几乎零感知） |
+| **Turn-1 线上传输瘦身（16 题合计）** | 每轮无状态重传全量历史 | **`42.64 MB -> 327.3 KB`** | **`-99.23%`**（控制面外置 + 0 字节 `tool_resume`） |
+| **Turn-2 续接前缀瘦身（`-r` 恢复）** | 整段会话全量重传 | **均值 `186.4 KB -> 716 B`** | **`-99.62%`**（15 个续接会话全部命中 `how="continue"`） |
+| **回环 `tool_resume` 中位开销** | n/a | **`4.0 ms`** | `168` 次回环 MCP 调用，**`0` 次宿主越权逃逸** |
+| **单题平均工具调用次数** | `5.75`（`Read` 12 次） | `10.50`（`Read` 50 次） | 超 `8 KiB` 源文件触发 `spill/` 分页护栏带来分段读取（`get_runtime_context` 额外开销为 `0`） |
+
+> **复现路径与非饱和二阶套件说明**：完整逐题明细与原始审计数据保存在 [benches/results/REPORT.md](benches/results/REPORT.md) 与 [benches/results/latest-ablation.json](benches/results/latest-ablation.json)（执行 `python3 benches/harness_ablation.py` 即可一键复跑）。由于 16 题基线在 `DeepSeek-V4.1-Flash` 上双组均达 `100%` 存在天花板效应，仓库已同步就绪二阶非饱和硬核套件 [benches/frontier_hard_ablation.py](benches/frontier_hard_ablation.py)（6 道 2026.12 `Terminal-Bench Frontier` 官方 Docker 判分题 + 2 道 `TB-2.1 Hard` 题，输出 `ctrf.json` 逐用例细分通过率），详见 [benches/README.md](benches/README.md)。
 
 ---
 
-## 可复现实时会话遥测证据
+## 可复现系统调用与因果内存遥测
 
-每一轮前缀摘要命中、旁路分流隔离、工具聚合挂起与跨后端热迁移，均可通过 `molten status` 与 `~/.config/molten/requests.jsonl` 在本机直接核验：
+每一轮前缀摘要续接、旁路分流隔离、工具聚合挂起及同会话跨运行时热迁移，均可通过 `molten status` 与 `~/.config/molten/requests.jsonl` 在本机直接核验：
 
 ```json
 {"turn":1,"sid":"sess_7f3","backend":"acp","model":"gemini-3.1-pro-high","how":"branch","inBytes":30318,"promptBytes":4306,"toolsCoalesced":2,"status":200}
@@ -254,14 +274,14 @@ magpie provider add molten \
 
 ---
 
-## 文档索引与校验
+## 技术规范与离线契约门禁
 
-- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — 分平面模型、`BackendSlot` 隔离、5-crate 拓扑、状态布局、核心不变量与竞品六维架构对比。
-- **[docs/PROTOCOLS.md](docs/PROTOCOLS.md)** — 三协议投影、`BranchBook` `v=2` 摘要链、`32 KiB / 8 KiB` 双守卫、MCP 状态机与 HTTP 状态码契约。
-- **[docs/DRIVERS.md](docs/DRIVERS.md)** — `acp`、`dsh`、`claude-code`、`gemini-api` 驱动内部机制、跨后端热迁移与驱动扩展契约。
-- **[docs/OPERATIONS.md](docs/OPERATIONS.md)** — CLI 参数、全量 TOML/JSON 默认值、`/health` 结构、日志字典与故障排查。
-- **[docs/harnesses/README.md](docs/harnesses/README.md)** — 下游编码客户端协议特征与结构锚点校准（[Qoder](docs/harnesses/qoder.md) · [dsh](docs/harnesses/dsh.md)）。
-- **[AGENTS.md](AGENTS.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)** — 6 步客户端校准 PR 流程、`C1-C10` 离线契约测试集（`cargo test --workspace && cargo test --test contracts`）与安全策略。
+- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — 微内核理论命题、分平面控制流反转、`BackendSlot` 隔离、5-crate 依赖拓扑、系统不变量、六维生态对照与四大前沿演进蓝图。
+- **[docs/PROTOCOLS.md](docs/PROTOCOLS.md)** — 三协议规范化投影、`BranchBook` `v=2` 因果摘要链、`32 KiB / 8 KiB` 分页双守卫、MCP 状态机与 HTTP 状态码契约。
+- **[docs/DRIVERS.md](docs/DRIVERS.md)** — `acp`、`dsh`、`claude-code`、`gemini-api` 驱动内部机制、跨后端热迁移与 `ReasoningDriver` 扩展契约。
+- **[docs/OPERATIONS.md](docs/OPERATIONS.md)** — CLI 参数、全量 TOML/JSON 默认值、`/health` 诊断结构、审计日志字典与运维手册。
+- **[docs/harnesses/README.md](docs/harnesses/README.md)** — 上层控制客户端协议特征与结构锚点校准规范（[Qoder](docs/harnesses/qoder.md) · [dsh](docs/harnesses/dsh.md)）。
+- **[AGENTS.md](AGENTS.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)** — 核心架构红线、`C1-C10` 离线契约测试集（`cargo test --workspace && cargo test --test contracts`）与本地零信任安全策略。
 
 ## 许可证
 

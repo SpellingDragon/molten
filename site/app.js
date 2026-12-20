@@ -14,8 +14,8 @@
   };
 
   var TITLES = {
-    en: "molten — Split-Plane Agent Interoperability Kernel",
-    zh: "molten — 分平面 Agent 互操作内核"
+    en: "molten — Tri-Plane Cognitive & Syscall Microkernel for AI Agents",
+    zh: "molten — 面向 AI Agent 的三平面认知与系统调用微内核"
   };
 
   function detectInitialLang() {
@@ -99,7 +99,6 @@
   document.addEventListener("DOMContentLoaded", function () {
     applyLang(detectInitialLang());
 
-    // Language switch buttons
     var langBtns = document.querySelectorAll("[data-set-lang]");
     for (var i = 0; i < langBtns.length; i++) {
       langBtns[i].addEventListener("click", function (e) {
@@ -107,7 +106,6 @@
       });
     }
 
-    // Install OS tabs
     var currentOs = "unix";
     var osBtns = document.querySelectorAll("[data-install-tab]");
     var cmdTextEl = document.getElementById("install-cmd-text");
@@ -135,9 +133,8 @@
       });
     }
 
-    // Hero visual showcase tabs
     var mediaBtns = document.querySelectorAll("[data-showcase-tab]");
-    var mediaImgs = document.querySelectorAll("[data-showcase-img]");
+    var mediaPanes = document.querySelectorAll("[data-showcase-pane]");
     for (var m = 0; m < mediaBtns.length; m++) {
       mediaBtns[m].addEventListener("click", function (e) {
         var target = e.currentTarget.getAttribute("data-showcase-tab");
@@ -147,18 +144,17 @@
             mediaBtns[n].getAttribute("data-showcase-tab") === target
           );
         }
-        for (var p = 0; p < mediaImgs.length; p++) {
-          var match = mediaImgs[p].getAttribute("data-showcase-img") === target;
+        for (var p = 0; p < mediaPanes.length; p++) {
+          var match = mediaPanes[p].getAttribute("data-showcase-pane") === target;
           if (match) {
-            mediaImgs[p].removeAttribute("hidden");
+            mediaPanes[p].removeAttribute("hidden");
           } else {
-            mediaImgs[p].setAttribute("hidden", "");
+            mediaPanes[p].setAttribute("hidden", "");
           }
         }
       });
     }
 
-    // Client wiring tabs
     var wireBtns = document.querySelectorAll("[data-wire-tab]");
     var wirePanels = document.querySelectorAll("[data-wire-panel]");
     for (var w = 0; w < wireBtns.length; w++) {
@@ -180,7 +176,6 @@
       });
     }
 
-    // Per-snippet copy buttons
     var snippetBtns = document.querySelectorAll("[data-copy-target]");
     for (var s = 0; s < snippetBtns.length; s++) {
       snippetBtns[s].addEventListener("click", function (e) {

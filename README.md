@@ -1,130 +1,143 @@
 # ![molten](assets/readme/icon-36.png) molten
 
-**English** | [简体中文](README.zh-CN.md) | [Website](https://spellingdragon.github.io/molten/) | [Quick Start](#quick-start) | [Trust Boundary](#trust--security-boundary) | [Architecture](docs/ARCHITECTURE.md) | [Protocols](docs/PROTOCOLS.md) | [Drivers](docs/DRIVERS.md) | [Operations](docs/OPERATIONS.md) | [Harnesses](docs/harnesses/README.md)
+**English** | [简体中文](README.zh-CN.md) | [Official Website](https://spellingdragon.github.io/molten/) | [Tri-Plane Vision](#beyond-tool-composition--the-tri-plane-microkernel-horizon) | [Official ABI & Zero-Trust](#official-extension-abi--zero-trust-architecture) | [Quick Start](#install-and-wire-in-60-seconds) | [Architecture](docs/ARCHITECTURE.md) | [Protocols](docs/PROTOCOLS.md) | [Drivers](docs/DRIVERS.md) | [Operations](docs/OPERATIONS.md) | [Harnesses](docs/harnesses/README.md)
 
-Split-plane agent runtime plane in Rust 2024: decouple **workspace execution harnesses** from **stateful reasoning runtimes** — just as LSP decoupled editors from language analyzers.
+**Tri-Plane Cognitive & Syscall Microkernel for AI Agents in Rust 2024** — moving AI engineering out of the monolithic "DOS Single-Task Era" by disaggregating **Control**, **Reasoning**, and **Edge Execution** across independent endpoints around one shared causal memory and syscall bus.
 
-> **Keep your favorite coding IDE, skills, memory, and approval sandbox — plug in, hot-swap, and compose any stateful reasoning runtime underneath.**
+> **Control from one console in your hand, reason on a trusted pool of heterogeneous native-RL runtimes, and execute across an entire fleet of `< 10 MB` zero-credential edge agents.**
 >
-> `< 10 MB` single Rust binary · Zero Node.js dependency · Official **ACP + stdio MCP + Hooks** contracts · `30 KB -> 200 B` stateful prefix continuation
+> `< 10 MB` self-bootstrapping static Rust binary · `unsafe_code = "deny"` · 100% Official **ACP + stdio MCP + Hooks** ABI · `30 KB -> 200 B` causal digest continuation
 
-![molten 4-stage live session and telemetry walkthrough](assets/readme/live-demo.gif)
+![molten 4-stage live session and syscall telemetry walkthrough](assets/readme/live-demo.gif)
 
 ---
 
-## Why `molten`? — Four Daily Pain Points in AI Coding
+## Ending the "DOS Monolith Era" of AI Agents
 
-![Why molten — Breaking Vertical AI Coding Silos](assets/readme/problem-pain-points.png)
+![Ending Vertical AI Coding Silos](assets/readme/problem-pain-points.png)
 
-| Daily Bottleneck | What Breaks Today | How `molten` Solves It |
+Today's AI coding agents are architected like **1980s DOS programs**: an agent's working memory, lossy compaction logic, workspace tool execution, and a single vendor's reasoning loop are welded 1:1 inside one terminal or IDE window. Meanwhile, frontier capability is no longer delivered as raw stateless token APIs — labs now ship **end-to-end RL co-trained `(Model + Native Reasoning Harness)` systems** (`agy`, `claude`, `codex`, `dsh`), where stripping away the native harness via stateless API wrappers causes severe distribution mismatch (**Harness Mismatch**).
+
+| Structural Deadlock in Today's Stack | Why Naive Proxies & Tool Glue Fail | How the `molten` Microkernel Resolves It |
 |---|---|---|
-| **1. 1:1 Silo Lock-In** | Your custom skills, project memory, diff review UI, and permission rules live inside **Qoder**, **Claude Code**, **Codex**, or **`dsh`** — switching to another stateful reasoning runtime forces you to abandon your entire workspace setup. | **M-to-N Brain Grafting**: Keep 100% of your daily harness UX and local toolset while routing reasoning over standard HTTP to **`agy acp`**, **`dsh --profile acp`**, **`claude` CLI**, or **Gemini `v1beta`**. |
-| **2. Dual-Tool Split-Brain & Fake XML** | Running an upstream agent CLI directly often requires `--yolo` / `--dangerously-skip-permissions`, letting it edit disk behind your IDE's back; naive bridges instead inject fake XML tool prompts that hallucinate schemas and abort streams mid-turn. | **100% Sandboxed Loopback MCP**: Upstream native tools are physically locked (`hook-gate` / runtime patch / `--tools ""`), while `molten mcp-stdio` routes real structured `tools/call` requests back into your client's approval sandbox. |
-| **3. 30 KB Stateless Replay Tax** | Coding clients resend full message history plus `24-30 KiB` of volatile `<system-reminder>` blocks on every HTTP turn, while background title, autocomplete, and compaction requests overwrite stateful upstream sessions. | **`30 KB -> 200 B` Stateful Diet**: `v=2` prefix digest chains match warm upstream sessions to send hundred-byte incremental deltas, convert huge tool logs into `8 KiB` spill tickets, and isolate background forks into disposable `ephemeral` sessions. |
-| **4. Mid-Task Dead-Ends** | Hitting a quota cooldown at Turn 40 of a deep debugging session — or wanting to switch from a heavy architect model to a fast coding specialist — normally wipes your working context clean. | **Single-Port Multi-Backend Hot-Swap**: Co-host `agy acp` and `dsh --profile acp` in one process; switching models under the same `X-Session-Id` automatically migrates normalized conversation history with zero context loss. |
+| **Monolithic Session & Harness Lock-In** | Your diffs, skills, and permissions live inside **Qoder**, **Claude Code**, **Codex**, or **`dsh`**, while frontier stateful runtimes live inside vendor CLIs. Switching surfaces or forcing foreign models into one client's prompt template either abandons your workspace or lobotomizes native RL loops. | **Native-Harness Orthogonal Grafting**: Preserve 100% of your control surface while each upstream model executes inside **its own vendor's RL-aligned stateful runtime** (`agy acp`, `dsh --profile acp`, `claude` CLI, Gemini `v1beta`). |
+| **Dual-Loop Collision & `--yolo` Escapes** | Spawning an upstream agent CLI directly demands `--yolo` / `--dangerously-skip-permissions` (letting it mutate disk behind your IDE's back); prompt-injected fake XML bridges hallucinate schemas and crash mid-stream. | **Syscall-Level Control-Flow Inversion**: Physically lock all upstream built-in host tools (`hook-gate` / 15-plugin runtime patch / `--tools ""`) and route 100% of side effects through real stdio MCP (`tool_suspend` <-> `tool_resume`) back into your local approval sandbox. |
+| **Stateless Replay Tax & Compaction Amnesia** | Clients re-transmit `24-30 KiB` of volatile `<system-reminder>` wrappers plus full chat history every HTTP turn, shattering upstream session caches until irreversible client compaction wipes out early constraints and stack traces. | **Causal Digest Chains & Addressable `cb-*` Pages**: Strip volatile catalogs into 4 zero-latency kernel MCP tools, match warm branches via `v=2` prefix digests to send `~200 B` deltas, and page history/outputs into lossless `32 KiB` `cb-*` blocks and `8 KiB` `spill-*` tickets. |
+| **Single-Vendor Quota Walls & Context Rupture** | Multi-hour autonomous sessions and multi-agent workflows hit 5-hour or weekly runtime cooldowns mid-refactor, stranding your in-flight context inside one dead process. | **Isolated `BackendSlot` Co-Hosting & Live Migration**: Co-host heterogeneous stateful runtimes on one local port with independent cooldown ledgers, `~100ms` HTTP `424` fast-fails, and transparent mid-session `backend-switch` history migration under the same `X-Session-Id`. |
 
 ---
 
-## Four Real-World Scenarios
+## Official Extension ABI & Zero-Trust Architecture
 
-![molten Real-World Workflows](assets/readme/scenarios-showcase.png)
+`molten` is engineered from the ground up on documented, vendor-sanctioned extension protocols and strict process/capability isolation:
 
-1. **Daily IDE Brain Grafting (`Qoder` / `Claude Code` / `Codex` <-> `agy acp` / `dsh`)**
-   Stay inside **Qoder Desktop** (with full diff previews, `.qoder` skills, recalled memory, and interactive tool approvals) or **Claude Code / Codex**, while delegating multi-step reasoning to local stateful **`agy acp`** or **`dsh --profile acp`** sessions. Every `Read`, `Edit`, `Bash`, and `Agent` call suspends upstream and executes locally inside your workspace harness.
-2. **Mid-Conversation "Architect -> Sprinter" Relay & Live Quota Failover**
-   Use a frontier reasoning model (`agy acp` Opus / Carbon / Orchestrator) for Turns 1-8 to map out a cross-crate refactor, then switch your model dropdown mid-chat under the same `X-Session-Id` to a high-throughput coder (`dsh --profile acp` DeepSeek V4 Pro / Flash or Helium) for Turns 9-40 — or seamlessly fail over when one runtime enters quota cooldown.
-3. **Unified Local Control Plane Behind `magpie` & Multi-Client Setups**
-   Run one `< 10 MB` `launchd` / `systemd` `molten` daemon exposing **OpenAI Chat Completions** (`/v1/chat/completions`), **OpenAI Responses** (`/v1/responses`), **Anthropic Messages** (`/v1/messages`), and real-time **`/v1/quota`** telemetry simultaneously to every coding client on your workstation, with dual-ledger token settlement and bidirectional `magpie*` / `molten/*` loop immunity.
-4. **Safe Execution Layer Underneath Parallel Worktree IDEs ([Orca](https://github.com/stablyai/orca) + `molten`)**
-   Supervise 10+ parallel git worktree branches from [Orca](https://github.com/stablyai/orca)'s desktop or mobile UI while routing each worktree's harness through `molten` — combining parallel branch orchestration with strict client-sandbox MCP governance (no `--yolo` host bypasses) and `30 KB -> 200 B` warm prefix continuation across every branch.
+| Security & ABI Pillar | Kernel Enforcement Mechanism |
+|---|---|
+| **100% Official Extension Contracts** | Drives official runtime binaries (`agy acp`, `dsh --profile acp`, `claude -p`, `gemini --experimental-acp`, `codebuddy --acp`) exclusively through documented **ACP over stdio, CLI `stream-json`, stdio MCP (`JSON-RPC 2.0`), and `PreToolUse` Hooks**. |
+| **Native Credential Isolation** | Upstream sessions and credentials remain strictly inside their official runtime CLIs on the reasoning host; `molten` binds loopback `127.0.0.1` by default with constant-time `0600` local key authentication, and distributed edge nodes require zero stored API keys. |
+| **Fail-Closed Syscall Lockdown** | Upstream runtimes spawn inside an empty `<state-dir>/workspace` with built-in host tools physically disabled (`molten hook-gate`, auto-generated 15-plugin `dsh-molten.patch.yml`, or `--tools "" --strict-mcp-config`). 100% of file and shell mutations execute inside controlled sandboxes. |
+| **Memory-Safe & Deterministically Verified** | Built across a 5-crate Rust 2024 workspace with `unsafe_code = "deny"`, deterministic `BranchBook` `v=2` digest DAG invariants, `C1-C10` offline contract suites, and turn-by-turn `requests.jsonl` auditability. |
 
 ---
 
-## How It Works — Split-Plane Architecture & Core Mechanisms
+## Beyond Tool Composition — The Tri-Plane Microkernel Horizon
 
-![molten split-plane architecture](assets/readme/hero-architecture.png)
+![From Monolithic DOS Agents to a Stateful Cognitive and Syscall Microkernel](assets/readme/microkernel-vision.png)
 
-Today's AI coding tools fuse workspace tools, approval UX, and reasoning loops into closed vertical silos. `molten` compiles to a single self-bootstrapping Rust binary (zero Node.js dependency) that establishes an open **M-to-N interoperability layer** between any coding harness (**Qoder**, **`dsh`**, **Claude Code**, **Codex**, custom SDKs, or **`magpie`**) and any stateful reasoning runtime (**`agy acp`**, **`dsh --profile acp`**, **`claude` CLI**, and **Gemini `v1beta` API**) over official **ACP, stdio MCP, and Hooks** contracts — keeping long-context reasoning state upstream while inverting 100% of file, shell, and approval execution back to the workspace plane.
+Why can't you assemble the future of AI engineering by combining **an existing client (`dsh` / Qoder) + an HTTP router (`magpie` / LiteLLM) + external MCP servers + a worktree manager (Orca)**?
 
-### 1. Native Loopback-MCP Tool Inversion
+Because **external tool boundaries are structurally severed**: an HTTP router sees packets but cannot intercept the tool execution loop; an external MCP server adds extra tools but cannot intercept a client's built-in `Read`/`Edit`/`Bash` or rewrite historical `messages[]`; a worktree wrapper manages terminal windows but cannot cross private vendor session memory.
 
-Instead of simulating tool calls with prompt-injected XML or aborting streams via permission denials, `molten` locks upstream native tools through official Hooks/patches and mounts a real stdio MCP server (`molten mcp-stdio`). Parallel structured `tools/call` requests coalesce in a `50ms` window (`tool_suspend`), execute inside the downstream harness, and resume in place (`tool_resume`) — including 1:1 per-session token binding and `ping` support for `_meta`-less clients. See [protocol pipeline ->](docs/PROTOCOLS.md).
+By sitting permanently at the **single closed-loop choke point** where **Canonical Causal Memory (`BranchBook` + `ContextStore`)** meets **Every Tool Syscall (`tool_suspend` <-> `tool_resume`)**, `molten` transforms local split-plane inversion (`v0.1` shipped) into full **Tri-Plane Spatial Disaggregation (`Control × Reasoning × Edge Execution`)** — unlocking five capabilities that no external tool combination can physically build:
 
-![Native loopback MCP tool inversion](assets/readme/feature-loopback-mcp.png)
+- **Disaggregate Control, Reasoning, and Edge Execution — Command Every Edge Agent from One Console** *(v0.1 Local Split-Plane Shipped -> Distributed mTLS Tri-Plane Mesh on Roadmap)*
+  Monolithic CLIs weld human UI, credentials, reasoning, and disk access onto one machine; even remote-SSH worktree wrappers still install full CLIs, copy credentials, and run `--yolo` directly on every remote box. `molten` splits **Control**, **Reasoning**, and **Execution** onto three completely independent endpoints:
+  1. **Control Endpoint (Anywhere in Your Hand)**: Issue intent and approve diffs from **one unified console** — Qoder Desktop at your desk, `dsh` / Claude Code in a terminal, or a thin mobile/IM controller on the go.
+  2. **Reasoning Bastion (Trusted Compute Hub)**: Keep desktop-authenticated runtimes (`agy`, `dsh` desktop account, `claude`, `codex`) and crown-jewel OAuth credentials locked on one trusted workstation or inference server with warm `30 KB -> 200 B` sessions.
+  3. **Edge Execution Fleet (`< 10 MB` Zero-Credential Edge Agents)**: Drop `molten`'s zero-dependency static Rust binary onto remote Linux CUDA servers, ephemeral Docker/Firecracker sandboxes, Windows MSVC build nodes, staging K8s pods, or ARM64/IoT edge hosts with **zero API keys on disk** — letting **one Control Endpoint orchestrate, cross-compile, and govern every Edge Agent simultaneously** across namespaced syscalls (`linux_cuda.*`, `win_msvc.*`, `k8s_ro.*`, `sandbox_N.*`).
+- **Orchestrate Heterogeneous Native-RL Cognitive Workers on Shared Causal Memory** *(v0.1 Multi-Slot Shipped -> Parallel Sharded Worker Orchestration on Roadmap)*
+  Spawning N homogeneous clones of one CLI multiplies correlated reasoning blind spots and slams straight into single-vendor 5-hour/weekly quota walls; calling multiple models via stateless APIs inside one client strips away their native RL loops. `molten` pools **genuinely heterogeneous native Reasoning Workers** onto one shared `cb-*` causal memory store — pairing Frontier Architect Workers (`agy` Opus / Carbon) for system invariants, High-Throughput Sprinter Workers (`dsh` DeepSeek V4 Pro / `codex`) for parallel multi-file implementation across edge sandboxes, Cross-Family Verifier Workers (`claude`) for independent critique, and Air-Gapped Intranet GPU Workers for confidential modules, with every worker thinking inside **100% of its vendor's native RL-aligned loop**.
+- **Heal Faulty Patches Below the Syscall Horizon (Pre-Disk Multi-Brain Verification Gate)** *(Kernel Roadmap)*
+  Without modifying a single line of closed-source client code (Qoder, Claude Code, Codex), intercept high-risk `Edit` / `Bash` syscalls on `molten`'s internal `mcp-stdio` bus *while the client's HTTP request is still open, before any local or edge disk is touched, and before an approval popup interrupts the developer*. Dispatch a cross-family Verifier Worker (sharing the exact `cb-*` working set) to challenge concurrency/contract invariants, returning defects directly over `mcp-stdio` so the primary brain **self-heals within the same turn** — or automatically transplant a deadlocked working set onto another runtime after repeated identical test failures.
+- **Detach Session Life from Single UI Shells (`tmux`-Style Live Attach & Multi-Window Conflict Bus)** *(Kernel Roadmap)*
+  Anchor authoritative session state (`BranchBook`, `ContextStore`, warm `BackendSlot`, and running `TaskLedger`) inside `molten` rather than inside one frontend window. Drive Turns 1-40 in **Qoder Desktop** with visual diff review, detach, and seamlessly `Attach` from **`dsh` CLI**, **Claude Code** (across OpenAI <-> Anthropic protocol dialects), or a mobile approval console without dropping the warm reasoning process — while preventing concurrent windows and edge workers on the same repo from clobbering overlapping lines pre-disk.
+- **Eliminate Compaction Amnesia (`L1-L3` Cognitive MMU) & Code in Zero-Knowledge Blindfold Mode (`$VAULT`)** *(v0.1 Paging Shipped -> Full L1-L3, Snapshot Lockstep & Symmetric Vault on Roadmap)*
+  Expand `molten`'s shipped `cb-*` / `spill-*` externalization into a hierarchical **Cognitive MMU** (lean L1 active window, L2 causal decision index, L3 lossless raw snapshots surviving arbitrary client compactions and brain switches) paired atomically with Git/`jj`/CoW workspace snapshots; and tokenize `.env` secrets, internal IPs, and PII on `tool_resume` (`$MOLTEN_VAULT_01`) while policy-rehydrating on `tool_suspend`, enabling zero-plaintext cloud reasoning across unmodified IDEs and distributed edge nodes.
 
-### 2. Stateful Context Diet (`30 KB -> 200 B`)
+---
 
-Coding harnesses resend full history plus `~24-30 KiB` of volatile `system-reminder` wrappers on every stateless HTTP turn. `molten` extracts dynamic catalogs into 4 zero-latency built-in MCP tools, matches warm upstream sessions via `v=2` prefix digest chains to transmit hundred-byte incremental deltas, bounds prompts to `32 KiB` via paged `cb-*` blocks, and converts oversized tool logs into `8 KiB` diagnostic spill tickets. See [architecture & guards ->](docs/ARCHITECTURE.md).
+## Shipped Kernel Architecture & Mechanisms (`v0.1` Live)
 
-![Stateful context diet](assets/readme/feature-context-slim.png)
+![molten split-plane microkernel architecture](assets/readme/hero-architecture.png)
 
-### 3. Single-Process Multi-Backend Hot-Swap
+### Invert the Execution Plane via Real Loopback MCP
 
-A single `molten` process can co-host `agy acp` and `dsh --profile acp` on one local port. Switching models mid-conversation under the same `X-Session-Id` triggers automatic full-history migration (`backend-switch`), while isolating per-backend cooldowns and session tokens, filtering recursive gateway routes (`magpie*` and `molten/*`), and returning `~100ms` HTTP `424` fast-fails on missing upstream credentials. See [driver & co-hosting guide ->](docs/DRIVERS.md).
+Instead of prompt-injecting brittle XML tool simulations or aborting streams via permission denials, `molten` locks upstream native tools through official Hooks/patches and mounts a real stdio JSON-RPC 2.0 MCP server (`molten mcp-stdio`). Parallel structured `tools/call` requests coalesce within a `50ms` window (`tool_suspend`), execute inside the downstream workspace sandbox, and wake the suspended upstream turn in place (`tool_resume`) — including 1:1 per-session token binding and `ping` heartbeats for `_meta`-less clients. Full state machine: [docs/PROTOCOLS.md](docs/PROTOCOLS.md).
+
+![Native loopback MCP syscall inversion](assets/readme/feature-loopback-mcp.png)
+
+### Reclaim Context Bandwidth via Causal Digest Chains (`30 KB -> 200 B`)
+
+Stateless coding harnesses re-send full history plus `~24-30 KiB` of volatile `<system-reminder>` wrappers every turn. `molten` extracts dynamic catalogs into 4 zero-latency kernel MCP tools (`get_context_block`, `get_runtime_context`, `harness_control_plane`, `task_result`), matches warm upstream sessions via `v=2` prefix digest chains to transmit hundred-byte incremental deltas, bounds prompts to `32 KiB` via paged `cb-*` blocks, and converts oversized tool logs into `8 KiB` line-indexed diagnostic spill tickets. Full invariants: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+![Stateful context diet and initial Cognitive MMU](assets/readme/feature-context-slim.png)
+
+### Schedule Heterogeneous Native Runtimes in One Process
+
+A single `< 10 MB` `molten` daemon co-hosts `agy acp` and `dsh --profile acp` across isolated `BackendSlot`s on one port. Switching models mid-conversation under the same `X-Session-Id` triggers automatic full-history canonical migration (`why = "backend-switch"`), while isolating per-backend cooldown ledgers and session tokens, filtering recursive aggregator routes (`magpie*` and `molten/*`), and returning `~100ms` HTTP `424` fast-fails on missing upstream credentials. Driver internals: [docs/DRIVERS.md](docs/DRIVERS.md).
 
 ![Single-process multi-backend hot-swap](assets/readme/feature-dual-backend.png)
 
-### Additional Runtime Guarantees
+### Enforce Production Resilience & Side-Channel Isolation
 
-- **Side-channel isolation**: Title generation, input suggestions, auto-reviews, and read-only compaction forks route automatically via structural head anchors to disposable `ephemeral` sessions without polluting active conversation branches.
-- **Long-task guardrails**: Sub-agents and `>120s` shell commands convert automatically into a persistent background task ledger, avoiding upstream `180s` synchronous MCP timeouts.
-- **Disconnect & drain resilience**: Completed upstream replies persist for single-shot lossless replay across client disconnects, and `SIGTERM` checkpoints in-flight turns before draining.
-- **Dual-ledger token settlement**: Preserves positive single-window context meters on every client frame while reconciling exact upstream token deltas on final frames for aggregators such as `magpie`.
+- **Anchor-driven `ephemeral` isolation**: Title generation, input suggestions, auto-reviews, timeline reports, and read-only compaction forks route automatically via structural head anchors to disposable `ephemeral` sessions without polluting active causal branches.
+- **Asynchronous `>120s` syscall ledger**: Sub-agents (`Agent`, `workflow`) and long-running shell builds promote automatically into a persistent `TaskLedger`, eliminating upstream `180s` synchronous MCP timeouts and piggybacking bounded `<task-notification>` frames on subsequent turns.
+- **Disconnect replay & graceful `SIGTERM` checkpointing**: Completed upstream replies persist for single-shot lossless replay across client disconnects, and `SIGTERM` checkpoints in-flight turns before draining.
+- **Dual-ledger token reconciliation**: Preserves positive single-window context meters on every client frame while reconciling exact upstream token deltas on terminal frames for gateways such as `magpie`.
 
 ---
 
 ## Ecosystem Architecture Comparison
 
-| Dimension | Monolithic Agent Silos (Single-Runtime CLIs / IDEs) | Multi-Agent IDE & Worktree Containers ([Orca](https://github.com/stablyai/orca)) | Multi-Provider Agent Gateways ([Liftgate](https://github.com/acking-you/liftgate)) | **`molten` (Split-Plane Agent Interoperability Kernel)** |
+| Dimension | Monolithic Agent Silos (Single-Runtime CLIs / IDEs) | Multi-Agent Worktree IDEs ([Orca](https://github.com/stablyai/orca)) | Integrated Agent Gateways ([Liftgate](https://github.com/acking-you/liftgate)) | **`molten` (Stateful Cognitive & Syscall Microkernel)** |
 |---|---|---|---|---|
-| **Architectural Paradigm** | 1-to-1 vertical stack fusing UI, workspace tools, and one reasoning runtime | **1-to-N Desktop/Mobile Agent IDE**: supervises 30+ self-contained CLI agents (`Claude`, `Codex`, `agy`, `dsh --profile acp`, `Qoder CLI`) across Structured Chat & PTY git worktrees | **M-to-N Local Gateway** bundled with CLI launcher, route graphs & web dashboard | **M-to-N Headless Rust Runtime Plane** (`<10 MB` single binary; orthogonal execution & reasoning planes) |
-| **Protocol & Auth Contract** | Vendor-specific native runtime | Official CLI processes & machine logins (with status-bar quota polling) | Official CLI processes (`agy acp`, `codex app-server`, `pi --mode rpc`) | **Official ACP / CLI + official stdio MCP / Hooks contracts** |
-| **Cross-Harness Brain Grafting** | None (locked to one runtime) | **Not targeted** — each CLI runs its own self-contained agent loop (`agy` runs `agy` tools; `Qoder CLI` runs in PTY) rather than grafting one runtime's reasoning onto another harness's toolset | Supported | **First-class — preserves Qoder, `dsh`, Claude Code, Codex, or custom SDK tools, skills, memory, and UI while composing reasoning runtimes underneath** |
-| **Execution Plane & Sandbox Boundary** | Single-process host tools | **Upstream CLI executes native file/shell tools directly** in the worktree (new launches pre-fill `--dangerously-skip-permissions` / `--yolo`; git worktree checkout isolation) | Client-side, though ACP tool routing often falls back to **prompt-injected XML simulation** | **Upstream native tools physically locked (`hook-gate` / `patch` / `--tools ""`); 100% structured stdio `local_mcp` `tool_suspend` / `tool_resume` in client sandbox** |
-| **Cross-Runtime Handoff & Side-Channels** | Single runtime only | Explicit UI actions (`Hand off to agent`, `/fork`, `/btw` parallel side-chat tabs) | Route-graph failover & prompt/tool-hub distillation | **Protocol-transparent mid-session `backend-switch`, `v=2` prefix continuation (`30 KB -> 200 B`), and anchor-driven `ephemeral` side-channels** |
+| **System Abstraction** | 1-to-1 vertical DOS monolith fusing UI, local tools, and one runtime | **1-to-N Desktop/Mobile Workspace**: supervises 30+ standalone CLI processes across Structured Chat & PTY git worktrees | **M-to-N Local Gateway** bundled with CLI launcher, route graphs & web dashboard | **Headless Rust Microkernel** (`<10 MB` single binary) owning the causal state DAG and loopback syscall bus across orthogonal planes |
+| **Protocol & Auth ABI** | Vendor-specific private session stack | Official CLI processes & machine logins | Official CLI processes (`agy acp`, `codex app-server`, `pi --mode rpc`) | **100% official ACP / CLI + official stdio MCP / Hooks extension ABI; zero credentials needed on edge nodes** |
+| **Native-Harness Preservation** | Locked to one vendor runtime | Self-contained per tab (`agy` runs `agy` loop & tools; no cross-harness grafting) | Supported across providers | **First-class — runs each model inside its own RL-native runtime while preserving Qoder, `dsh`, Claude Code, or Codex UX, skills & sandbox** |
+| **Syscall & Sandbox Boundary** | Single-process host tools | Upstream CLI executes native file/shell tools directly in worktree (pre-fills `--yolo` / skip-permissions) | Client-side, though ACP tool routing often degrades to **prompt-injected XML simulation** | **Upstream native tools physically locked (`hook-gate` / 15-plugin patch / `--tools ""`); 100% structured stdio `local_mcp` `tool_suspend` / `tool_resume`** |
+| **Memory & Cross-Runtime Continuity** | Single runtime; lossy client compaction | Explicit UI actions (`Hand off to agent`, `/fork`, `/btw` side tabs) | Route-graph failover & prompt/tool-hub distillation | **Transparent `backend-switch`, `v=2` digest deltas (`30 KB -> 200 B`), addressable `cb-*` / `spill-*` memory pages, and `ephemeral` side-channels** |
 
-**Positioning & Composability:**
-- **[Orca](https://github.com/stablyai/orca)** provides a full desktop/mobile Agent IDE for supervising parallel git worktrees, remote hosts, and standalone CLI workers.
-- **[Liftgate](https://github.com/acking-you/liftgate)** provides an integrated CLI launcher, multi-instance route graph, and web dashboard across subscription CLIs.
-- **`molten`** provides headless split-plane execution governance and native structured MCP tool inversion for any existing harness — and composes orthogonally *underneath* [Orca](https://github.com/stablyai/orca) (running a `molten`-backed harness inside an Orca worktree combines Orca's worktree/mobile supervision with `molten`'s cross-runtime brain grafting and incremental context diet). Full 6-dimension breakdown: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+**Orthogonal Stacking in Practice:**
+- **[Orca](https://github.com/stablyai/orca)** excels as a visual desktop/mobile supervisor for parallel git worktrees and remote hosts.
+- **[Liftgate](https://github.com/acking-you/liftgate)** excels when you want an all-in-one CLI launcher and built-in web dashboard.
+- **`molten`** operates one layer deeper as the **headless cognitive and syscall microkernel** — and stacks cleanly *underneath* [Orca](https://github.com/stablyai/orca) (running `molten`-backed harnesses inside Orca worktree tabs combines Orca's multi-branch UI with `molten`'s zero-`--yolo` syscall sandbox, `30 KB -> 200 B` causal memory diet, and mid-session cross-runtime hot-swap).
 
 ---
 
-## Supported Harnesses & Runtimes
+## Supported Control Surfaces & Reasoning Runtimes
 
-| Downstream Harness / Gateway | Ingress Route | Calibrated Capabilities |
+| Control Surface / Gateway | Ingress Dialect | Calibrated Microkernel Capabilities |
 |---|---|---|
-| **[Qoder](docs/harnesses/qoder.md)** | `POST /v1/chat/completions` | Nested reminder & historical skill stripping, read-only compaction fork, `Agent` / `Bash` backgrounding |
-| **[DeepSeek Harness (`dsh`)](docs/harnesses/dsh.md)** | `POST /v1/chat/completions` | Native `x-deepseek-harness-session-id`, trailing-reminder live anchoring, `workflow` & `read_image` routing |
+| **[Qoder Desktop](docs/harnesses/qoder.md)** | `POST /v1/chat/completions` | Nested reminder & historical skill externalization, read-only compaction fork, `Agent` / long `Bash` auto-backgrounding |
+| **[DeepSeek Harness (`dsh`)](docs/harnesses/dsh.md)** | `POST /v1/chat/completions` | Native `x-deepseek-harness-session-id` affinity, trailing-reminder live anchoring, `workflow` & multimodal `read_image` routing |
 | **Claude Code & Anthropic SDKs** | `POST /v1/messages` | Lossless `system`, `thinking`, `tool_use` / `tool_result`, and multimodal projection (`x-api-key` or `Bearer`) |
-| **Codex & OpenAI Responses** | `POST /v1/responses` | `instructions`, `previous_response_id` affinity, `reasoning.effort`, and function-call normalization |
-| **`magpie` Gateway** | All 3 protocols + `/v1/quota` | Dual-ledger token settlement, HTTP `424` credential fast-fail, `exclude_providers` + `molten/*` loop immunity |
+| **Codex CLI & OpenAI Responses** | `POST /v1/responses` | `instructions`, `previous_response_id` affinity, `reasoning.effort`, and function-call normalization |
+| **`magpie` Aggregator** | All 3 protocols + `/v1/quota` | Dual-ledger token settlement, `~100ms` HTTP `424` credential fast-fail, `exclude_providers` + `molten/*` loop immunity |
 
-| Upstream Driver (`upstream`) | Official Runtime | Native Tool Lockdown |
+| Upstream `ReasoningDriver` | Official Native Runtime | Physical Native-Tool Lockdown |
 |---|---|---|
-| **`acp`** (alias `agy`) | `agy acp`, `gemini --experimental-acp`, `codebuddy --acp` | `PreToolUse` `molten hook-gate` via isolated `.agents/hooks.json` |
-| **`dsh`** (alias `deepseek-harness`) | `dsh --profile acp` (standalone or co-hosted via `[dsh] enabled = true`) | Auto-generated `dsh-molten.patch.yml` disabling all 15 built-in `tool-*` plugins + `hooks.json` |
-| **`claude-code`** (alias `claude`) | `claude -p --output-format stream-json` | Launch flags `--tools ""` + `--strict-mcp-config` |
-| **`gemini-api`** (alias `apikey`) | Google Generative Language `v1beta` REST / SSE | Stateless direct API with payload and media budget clipping |
+| **`acp`** (alias `agy`) | `agy acp`, `gemini --experimental-acp`, `codebuddy --acp` | `PreToolUse` `molten hook-gate` inside isolated `<state-dir>/workspace/.agents/hooks.json` |
+| **`dsh`** (alias `deepseek-harness`) | `dsh --profile acp` (primary or co-hosted via `[dsh] enabled = true`) | Auto-generated `dsh-molten.patch.yml` disabling all 15 built-in `tool-*` plugins + `hooks.json` + 1:1 session MCP token pool |
+| **`claude-code`** (alias `claude`) | `claude -p --output-format stream-json` | Process launch flags `--tools ""` + `--strict-mcp-config` |
+| **`gemini-api`** (alias `apikey`) | Google Generative Language `v1beta` REST / SSE | Stateless bounded fallback channel with payload & media budget clipping |
 
 ---
 
-## Trust & Security Boundary
+## Install and Wire in 60 Seconds
 
-| Guarantee | How `molten` Enforces It |
-|---|---|
-| **Zero Reverse-Engineering** | Drives official local CLI binaries (`agy acp`, `dsh --profile acp`, `claude -p`, `gemini --experimental-acp`, `codebuddy --acp`) exclusively over documented **ACP stdio, stream-json, stdio MCP, and Hooks** interfaces — never spoofing private client fingerprints or undocumented endpoints. |
-| **Credentials Stay in Official CLIs** | Upstream login sessions and OAuth tokens remain inside their vendor CLIs; `molten` never scrapes keychains or exfiltrates tokens, binds loopback `127.0.0.1` by default, and enforces constant-time `0600` gateway key authentication. |
-| **Empty Workspace + Physical Tool Lockdown** | Upstream CLIs spawn inside an empty `<state-dir>/workspace` directory with built-in file/shell tools physically locked (`PreToolUse` `molten hook-gate`, auto-generated 15-plugin `dsh-molten.patch.yml`, or `--tools "" --strict-mcp-config`). Zero `--yolo` host bypasses; 100% of side effects return to your IDE sandbox. |
-| **Memory-Safe & Locally Auditable** | Built across a 5-crate Rust 2024 workspace with `unsafe_code = "deny"`, verified by offline contract suites (`C1-C10`), and locally auditable turn-by-turn via `~/.config/molten/requests.jsonl` and optional `traces/`. |
+### Install the Single Binary
 
----
-
-## Quick Start
-
-### 1. Install `molten`
-
-**macOS / Linux (prebuilt SHA-256 verified archive, with automatic `cargo` fallback):**
+**macOS / Linux (SHA-256 verified prebuilt binary, with automatic `cargo` source fallback):**
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/SpellingDragon/molten/main/scripts/install.sh | sh
@@ -136,25 +149,25 @@ curl -fsSL https://raw.githubusercontent.com/SpellingDragon/molten/main/scripts/
 irm https://raw.githubusercontent.com/SpellingDragon/molten/main/scripts/install.ps1 | iex
 ```
 
-**From Cargo or Local Checkout (Rust `stable`, MSRV `1.85`):**
+**Cargo / Local Source Checkout (Rust `stable` 2024, MSRV `1.85`):**
 
 ```sh
 cargo install --git https://github.com/SpellingDragon/molten.git --locked molten
-# Or from a local clone: cargo build --release -p molten
+# Or inside a local clone: cargo build --release -p molten
 ```
 
-### 2. Initialize Gateway Key, Verify Readiness & Start Server
+### Bootstrap Local Kernel & Verify Readiness
 
 ```sh
 mkdir -p ~/.config/molten
 [ -f ~/.config/molten/config.toml ] || cp config.example.toml ~/.config/molten/config.toml
 
 molten set-key --generate-gateway-key   # writes atomic 0600 molten_<hex> key
-molten doctor                           # verifies binaries, config & hook permissions
-molten serve                            # binds 127.0.0.1:8318 by default
+molten doctor                           # verifies runtimes, 0700/0600 permissions & hook lockdown
+molten serve                            # binds loopback 127.0.0.1:8318 by default
 ```
 
-### 3. Connect Your Coding Harness in 30 Seconds
+### Attach Your Control Surface
 
 **Claude Code (`POST /v1/messages`):**
 
@@ -202,7 +215,7 @@ providers:
       - id: gemini-3.1-pro-high
 ```
 
-### 4. Dual-Backend Co-Hosting (`acp` + `dsh --profile acp`) & `magpie` Wiring
+### Co-Host Heterogeneous Runtimes (`acp` + `dsh --profile acp`)
 
 Enable `[dsh]` alongside `upstream = "acp"` in `~/.config/molten/config.toml` (for example on port `8319`):
 
@@ -226,24 +239,31 @@ exclude_providers = ["magpie"]
 mcp_only = true
 ```
 
-Register with `magpie`:
+---
 
-```sh
-magpie provider add molten \
-  url=http://127.0.0.1:8319/v1 \
-  responses=http://127.0.0.1:8319/v1 \
-  anthropic=http://127.0.0.1:8319 \
-  key=molten_CHANGE_ME \
-  'header.X-Session-Id=${sessionId}' \
-  balance=http://127.0.0.1:8319/v1/quota \
-  'balance.path=(1 - geminiWeekly.used) %'
-```
+## Controlled Harness Ablation Benchmark
+
+To evaluate real-world coding effectiveness and efficiency under split-plane control-flow inversion, we ran a controlled pairwise ablation fixing both the downstream coding harness (**Qoder CLI 1.1.112**) and the base model (**DeepSeek-Flash / DeepSeek-V4.1-Flash, `high` effort**) across **16 unmodified tasks** from **Aider Polyglot** (`Aider-AI/polyglot-benchmark@7e0611e77b54`, 10 Rust/Go/Python tasks) and **Terminal-Bench 2.1** (`harbor-framework/terminal-bench-2-1@12b7565679ce`, 6 software-engineering/Git/interpreter tasks from the Hugging Face Harness Leaderboard suite; 32 live agent runs + 30 `-r` Turn-2 session continuation probes):
+
+| Metric | Qoder + Native DeepSeek-Flash | Qoder + `molten` + `dsh --profile acp` | Delta / Observation |
+| :--- | ---: | ---: | :--- |
+| **Overall Pass@1 (16 tasks)** | **16/16 (100.0%)** | **16/16 (100.0%)** | **+0.0 pp** (10/10 Polyglot, 6/6 TB-2.1) |
+| **Median Task Wall-Clock (Turn 1)** | `24.02 s` | **`21.20 s`** | **`-11.7%`** (`203.6 s` vs `228.4 s` across 10 Polyglot tasks) |
+| **Mean Task Wall-Clock (Turn 1)** | `50.62 s` | `58.35 s` | `+7.73 s` (1 tail outlier on `cancel-async-tasks` self-test) |
+| **Median Hot Step Latency** | `2.43 s` | **`1.49 s`** | **`-38.7%`** via warm stateful `dsh` session |
+| **Cold First-Event Median** | `4.63 s` | `4.78 s` | `+0.15 s` negligible ACP cold-boot parity |
+| **Turn-1 Wire Diet (16 tasks)** | Stateless resend every round | **`42.64 MB -> 327.3 KB`** | **`-99.23%`** via MCP externalization + 0-byte `tool_resume` |
+| **Turn-2 Resume Prefix Diet (`-r`)** | Full transcript resend | **`186.4 KB -> 716 B` avg** | **`-99.62%`** across 15 resumed sessions (`how="continue"`) |
+| **Loopback `tool_resume` Overhead** | n/a | **`4.0 ms` median** | `168` loopback MCP calls, **`0` host sandbox escapes** |
+| **Avg Tool Calls / Task** | `5.75` (`12` Reads) | `10.50` (`50` Reads) | Extra `Read` pagination when files exceed the `8 KiB` `spill/` guard (`0` wasted `get_runtime_context` calls) |
+
+> **Reproducibility & Non-Saturated Tier-2 Note**: Full per-task audit records live in [benches/results/REPORT.md](benches/results/REPORT.md) and [benches/results/latest-ablation.json](benches/results/latest-ablation.json) (rerun locally via `python3 benches/harness_ablation.py`). Because both arms saturate the 16-task baseline at `100%`, a harder non-saturated Tier-2 suite ([benches/frontier_hard_ablation.py](benches/frontier_hard_ablation.py), combining 6 Dec 2026 `Terminal-Bench Frontier` Docker-verified tasks + 2 `Terminal-Bench 2.1 Hard` tasks with granular `ctrf.json` sub-test scoring) is staged in [benches/README.md](benches/README.md) for deep stress testing on demand.
 
 ---
 
-## Live Session Telemetry Proof
+## Verifiable Syscall & Causal Memory Telemetry
 
-Every prefix match, side-channel isolation, tool cycle, and mid-session backend migration is observable locally via `molten status` and `~/.config/molten/requests.jsonl`:
+Every digest continuation, side-channel isolation, coalesced syscall cycle, and mid-session runtime migration is auditable locally via `molten status` and `~/.config/molten/requests.jsonl`:
 
 ```json
 {"turn":1,"sid":"sess_7f3","backend":"acp","model":"gemini-3.1-pro-high","how":"branch","inBytes":30318,"promptBytes":4306,"toolsCoalesced":2,"status":200}
@@ -254,14 +274,14 @@ Every prefix match, side-channel isolation, tool cycle, and mid-session backend 
 
 ---
 
-## Documentation & Verification
+## Specifications & Offline Contract Verification
 
-- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — Split-plane model, `BackendSlot` isolation, 5-crate DAG, state layout, invariants, and 6-dimension competitor comparison.
-- **[docs/PROTOCOLS.md](docs/PROTOCOLS.md)** — Tri-protocol projection, `BranchBook` `v=2` digest chain, `32 KiB / 8 KiB` guards, MCP state machine, and HTTP status contract.
-- **[docs/DRIVERS.md](docs/DRIVERS.md)** — Lifecycle internals for `acp`, `dsh`, `claude-code`, `gemini-api`, cross-backend migration, and driver extension contract.
-- **[docs/OPERATIONS.md](docs/OPERATIONS.md)** — CLI flags, full TOML/JSON defaults, `/health` schema, structured log dictionary, and troubleshooting.
-- **[docs/harnesses/README.md](docs/harnesses/README.md)** — Downstream harness profiles and structural anchor calibration ([Qoder](docs/harnesses/qoder.md) · [dsh](docs/harnesses/dsh.md)).
-- **[AGENTS.md](AGENTS.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)** — 6-step harness calibration PR workflow, `C1-C10` offline contract suite (`cargo test --workspace && cargo test --test contracts`), and security policy.
+- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — Microkernel thesis, split-plane control-flow inversion, `BackendSlot` isolation, 5-crate DAG, invariants, 6-dimension ecosystem comparison, and the 4-pillar microkernel evolution blueprint.
+- **[docs/PROTOCOLS.md](docs/PROTOCOLS.md)** — Tri-protocol canonical projection, `BranchBook` `v=2` digest chain, `32 KiB / 8 KiB` paging guards, MCP syscall state machine, and HTTP status contract.
+- **[docs/DRIVERS.md](docs/DRIVERS.md)** — Lifecycle internals for `acp`, `dsh`, `claude-code`, `gemini-api`, cross-runtime migration, and `ReasoningDriver` extension contract.
+- **[docs/OPERATIONS.md](docs/OPERATIONS.md)** — CLI reference, full TOML/JSON schema, `/health` telemetry, structured audit dictionary, and operational runbooks.
+- **[docs/harnesses/README.md](docs/harnesses/README.md)** — Control-surface calibration profiles and structural anchor specifications ([Qoder](docs/harnesses/qoder.md) · [dsh](docs/harnesses/dsh.md)).
+- **[AGENTS.md](AGENTS.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)** — Architectural invariants, `C1-C10` offline contract suite (`cargo test --workspace && cargo test --test contracts`), and local zero-trust security policy.
 
 ## License
 
