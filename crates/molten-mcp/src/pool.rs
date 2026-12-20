@@ -1625,3 +1625,60 @@ impl McpPoolManager {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn teardown_idle_pool_bumps_generation_and_token() {
+        let tmp = tempdir().expect("tempdir");
+        let dir = tmp.path();
+        let logger = Arc::new(RequestLogger::new(dir));
+        let task_ledger = Arc::new(TaskLedger::new(dir));
+        let context_store = Arc::new(ContextStore::new(
+            dir,
+            Some(3_600_000),
+            Some(50),
+            Some(32 * 1024 * 1024),
+        ));
+        let book = Arc::new(BranchBook::new(dir));
+        let mgr = McpPoolManager::new(
+            McpPoolManagerConfig {
+                dir: dir.to_path_buf(),
+                exe_path: PathBuf::from("/bin/true"),
+                max_live_mcp_sessions: 16,
+                mcp_ready_wait_ms: 0,
+                mcp_ready_retries: 0,
+                mcp_shutdown_timeout_ms: 50,
+                mcp_notify_timeout_ms: 100,
+                compaction_max_block_reads: 8,
+                safe_shutdown: true,
+            },
+            logger,
+            task_ledger,
+            context_store,
+            book,
+        );
+        let tools = vec![json!({"name": "Bash"})];
+        let h1 = mgr.acquire_mcp_pool_for_backend("acp", false, "harness", &tools);
+        let sid = "sess-1";
+        mgr.mark_session_live(sid);
+        mgr.attach_session_mcp(sid, &h1.token, &tools, None, None);
+        {
+            let mut st = mgr.state.lock().unwrap();
+            st.pools_by_token.get_mut(&h1.token).unwrap().callback =
+                Some("http://127.0.0.1:1/notify".to_string());
+        }
+        mgr.release_pending_attach(&h1.token);
+        mgr.detach_session_mcp(sid);
+        assert!(!mgr.is_session_live(sid));
+
+        let h2 = mgr.acquire_mcp_pool_for_backend("acp", false, "harness", &tools);
+        assert_ne!(
+            h1.token, h2.token,
+            "idle teardown with safe_shutdown must still bump generation to avoid reusing token"
+        );
+    }
+}

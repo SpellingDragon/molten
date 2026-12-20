@@ -242,10 +242,19 @@ struct MockHarnessDriver {
     cancelled_sessions: Mutex<Vec<String>>,
     prompts: Mutex<Vec<RecordedPrompt>>,
     script: Mutex<PromptScript>,
+    fail_set_model: bool,
 }
 
 impl MockHarnessDriver {
     fn new(image_direct: bool, script: PromptScript) -> Arc<Self> {
+        Self::new_inner(image_direct, script, false)
+    }
+
+    fn new_with_set_model_error(image_direct: bool, script: PromptScript) -> Arc<Self> {
+        Self::new_inner(image_direct, script, true)
+    }
+
+    fn new_inner(image_direct: bool, script: PromptScript, fail_set_model: bool) -> Arc<Self> {
         let mut snap = MoltenConfig::default().default_capabilities();
         snap.image_direct = image_direct;
         snap.fallback.image_direct = !image_direct;
@@ -257,6 +266,7 @@ impl MockHarnessDriver {
             cancelled_sessions: Mutex::new(Vec::new()),
             prompts: Mutex::new(Vec::new()),
             script: Mutex::new(script),
+            fail_set_model,
         })
     }
 
@@ -349,6 +359,11 @@ impl ReasoningDriver for MockHarnessDriver {
     }
 
     async fn set_model(&self, _session_id: &str, _model_id: &str) -> Result<(), DriverError> {
+        if self.fail_set_model {
+            return Err(DriverError::Rpc(
+                "Unknown config option: reasoning_effort".to_string(),
+            ));
+        }
         Ok(())
     }
 
@@ -410,6 +425,14 @@ struct TestGateway {
 
 impl TestGateway {
     async fn start(image_direct: bool, script: PromptScript) -> Self {
+        Self::start_inner(image_direct, script, false).await
+    }
+
+    async fn start_with_failing_set_model(script: PromptScript) -> Self {
+        Self::start_inner(false, script, true).await
+    }
+
+    async fn start_inner(image_direct: bool, script: PromptScript, fail_set_model: bool) -> Self {
         let tmp = tempdir().expect("tempdir");
         let state_dir = tmp.path().to_path_buf();
         let key = "molten_test_contract_gateway_key".to_string();
@@ -458,7 +481,11 @@ impl TestGateway {
         );
         mcp_pool.set_port(addr.port());
 
-        let driver = MockHarnessDriver::new(image_direct, script);
+        let driver = if fail_set_model {
+            MockHarnessDriver::new_with_set_model_error(image_direct, script)
+        } else {
+            MockHarnessDriver::new(image_direct, script)
+        };
         let dyn_driver: Arc<dyn ReasoningDriver> = driver.clone();
         let engine = TurnEngine::new(
             cfg,
@@ -928,6 +955,55 @@ async fn c3_ephemeral_isolation_compaction_readonly_mcp_and_quote_immunity() {
         last_prompt.session_id, main_sid,
         "normal message quoting side-channel phrase mid-sentence must continue on main branch"
     );
+
+    gw.stop().await;
+}
+
+#[tokio::test]
+async fn c3b_ephemeral_set_model_failure_cleans_busy_and_live_sessions() {
+    let script: PromptScript = Arc::new(|_, _, _| {
+        Box::pin(async {
+            Ok(PromptOutcome {
+                response: "unexpected".into(),
+                stop_reason: Some("end_turn".into()),
+                usage: None,
+                image_direct_supported: None,
+            })
+        })
+    });
+    let mut gw = TestGateway::start_with_failing_set_model(script).await;
+    let client = reqwest::Client::new();
+
+    let res = client
+        .post(gw.url("/v1/chat/completions"))
+        .header("authorization", format!("Bearer {}", gw.key))
+        .header("x-session-id", "c3b-eph-fail")
+        .json(&json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [{ "role": "user", "content": "Create a concise title for an AI coding-assistant session based on the transcript." }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 502);
+
+    let health: Value = client
+        .get(gw.url("/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        health["busySessions"], 0,
+        "failed ephemeral session setup must not leak busySessions: {health}"
+    );
+    assert_eq!(
+        health["liveCount"], 0,
+        "failed ephemeral session setup must not leak live sessions: {health}"
+    );
+    assert_eq!(gw.driver.prompt_count(), 0);
 
     gw.stop().await;
 }
