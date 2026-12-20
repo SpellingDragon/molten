@@ -867,7 +867,7 @@ impl TurnEngine {
             .or_else(|| self.driver.clone())
     }
 
-    pub async fn reserve_start(&self) -> Result<(), ()> {
+    pub async fn reserve_start(&self) -> bool {
         let now = now_ms();
         let wait_ms = {
             let mut g = self.next_start_ms.lock().expect("rate mutex");
@@ -880,14 +880,14 @@ impl TurnEngine {
             *g = start + self.cfg.min_interval_ms as i64 + jitter;
             let diff = start - now;
             if diff > self.cfg.queue_timeout_ms as i64 {
-                return Err(());
+                return false;
             }
             diff
         };
         if wait_ms > 0 {
             tokio::time::sleep(Duration::from_millis(wait_ms as u64)).await;
         }
-        Ok(())
+        true
     }
 
     pub fn get_models(&self) -> Vec<ModelEntry> {
@@ -1399,10 +1399,7 @@ impl TurnEngine {
             if let Some(t) = inner.window_timer.take() {
                 t.abort();
             }
-            (
-                inner.session_id.clone(),
-                inner.pending.drain(..).collect::<Vec<_>>(),
-            )
+            (inner.session_id.clone(), std::mem::take(&mut inner.pending))
         };
         if let Some(pool) = &self.mcp_pool {
             for call in pending {
@@ -1473,10 +1470,7 @@ impl TurnEngine {
             if let Some(wt) = inner.window_timer.take() {
                 wt.abort();
             }
-            (
-                inner.session_id.clone(),
-                inner.pending.drain(..).collect::<Vec<_>>(),
-            )
+            (inner.session_id.clone(), std::mem::take(&mut inner.pending))
         };
         if let Some(pool) = &self.mcp_pool {
             for call in pending {
@@ -1774,7 +1768,7 @@ impl TurnEngine {
                         .iter()
                         .any(|b| b.kind == "task-notice"));
 
-            if this.reserve_start().await.is_err() {
+            if !this.reserve_start().await {
                 base.insert("status".into(), json!(429));
                 base.insert("ms".into(), json!(now_ms() - t0));
                 base.insert("err".into(), json!("queue timeout"));
@@ -3249,7 +3243,7 @@ impl TurnEngine {
                 act.done_notify.notify_waiters();
             };
 
-            if this.reserve_start().await.is_err() {
+            if !this.reserve_start().await {
                 let mut b = active_for_task.inner.lock().unwrap().base_log.clone();
                 finish_turn(&this, &active_for_task);
                 b.insert("status".into(), json!(429));
@@ -3581,7 +3575,7 @@ impl TurnEngine {
                     if let Some(wt) = inner.window_timer.take() {
                         wt.abort();
                     }
-                    inner.pending.drain(..).collect::<Vec<_>>()
+                    std::mem::take(&mut inner.pending)
                 };
                 for c in pending_calls {
                     mcp_pool.answer_call(
@@ -4042,7 +4036,7 @@ impl TurnEngine {
         tokio::spawn(async move {
             let (gem_req, stats) =
                 convert_openai_to_gemini(api.http_client(), &body, &this.cfg).await;
-            if this.reserve_start().await.is_err() {
+            if !this.reserve_start().await {
                 this.release_gate(&conv_key, gate_token);
                 if let Ok(mut s) = sink.lock() {
                     s.finish_error(

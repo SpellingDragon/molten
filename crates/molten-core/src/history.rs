@@ -2255,7 +2255,7 @@ pub async fn build_turn(
                         }
                     })
                     .collect();
-                preview_cands.sort_by(|a, b| b.1.cmp(&a.1));
+                preview_cands.sort_by_key(|a| std::cmp::Reverse(a.1));
                 for (idx, _) in preview_cands {
                     if text.len() <= max_bytes {
                         break;

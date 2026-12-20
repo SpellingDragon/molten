@@ -14,7 +14,6 @@ edition = "2024"
 rust-version = "1.85"
 authors = ["SpellingDragon <weiye_peng@foxmail.com>"]
 license-file = "LICENSE"
-homepage = "https://github.com/SpellingDragon/molten"
 repository = "https://github.com/SpellingDragon/molten"
 keywords = ["ai-agents", "mcp", "acp", "coding-agent", "interoperability"]
 categories = ["command-line-utilities", "development-tools", "network-programming", "web-programming::http-server"]
