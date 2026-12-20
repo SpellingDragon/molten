@@ -130,6 +130,11 @@ molten doctor [--config <path>] [--dir <dir>] [--json]
 | `probe_on_start` | `false` | 启动时是否主动建临时会话探测 `dsh` 动态模型目录 |
 | `capabilities` | `null` | 针对 `dsh` 后端的独立能力覆写 |
 
+凭据解析口径：
+
+- **API Key 路由**：默认 `provider = "deepseek-official"`，`dsh` 按自身规则从继承环境（如 `DEEPSEEK_API_KEY`）、`$DSH_HOME/.credentials.yaml` 与 `.env` 解析官方 API Key。
+- **桌面端账号路由**：若本机 `dsh` 桌面端已登录 DeepSeek Account，可将 `home` 指向该桌面端使用的 `DSH_HOME` 并设置 `provider = "deepseek-account"`、`default_model = "deepseek-flash"`，直接复用桌面端已存储的账号凭据，无需配置 `DEEPSEEK_API_KEY`；`profiles/acp` 不存在时会按 `dsh` 内置模板自动初始化。
+
 ### `[claude]` 段（alias `[claude_code]`）
 
 | 字段 | 默认值 | 说明 |
@@ -243,8 +248,8 @@ molten doctor [--config <path>] [--dir <dir>] [--json]
 ### 常见状态码排障
 
 - **`424 Failed Dependency`（`upstream backend credential missing` / `upstream refused the account`）**：
-  - 含义：目标后端未登录或缺少上游 API Key（例如调用 `dsh/deepseek-flash` 但运行环境中未设置 `DEEPSEEK_API_KEY`，或 `agy` 登录态失效）。
-  - 处置：在 `[dsh.env]` 或服务启动环境中补齐上游凭据，或重新登录对应上游 CLI；若触发了 `401`/`403` 600 秒保护冷却，修复凭据后可删除 `<state-dir>/cooldown-<backend>.json` 立即恢复。
+  - 含义：目标后端未登录或缺少上游 API Key（例如 `dsh` 使用 `deepseek-official` 路由但运行环境中未设置 `DEEPSEEK_API_KEY`，或 `agy` 登录态失效）。
+  - 处置：在 `[dsh.env]` 或服务启动环境中补齐上游凭据；若本机 `dsh` 桌面端已登录 DeepSeek Account，可改用上文 `provider = "deepseek-account"` 与对应桌面端 `home`。也可重新登录对应上游 CLI；若触发了 `401`/`403` 600 秒保护冷却，修复凭据后可删除 `<state-dir>/cooldown-<backend>.json` 立即恢复。
 - **`503 Service Unavailable`（`Retry-After: 2`）**：
   - 含义：上游子进程首次拉起较慢，`local_mcp` 未在 `mcp_ready_wait_ms` 内完成 `tools/list` 握手。
   - 处置：冷启动机器可适当调大 `mcp_ready_wait_ms`（如 `5000`）或 `mcp_ready_retries`（如 `2`）。

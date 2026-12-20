@@ -55,14 +55,14 @@ Unix 平台通过 `setsid` 将上游 CLI 放入独立进程组，超时或服务
 ```
 
 - 支持直接调用全局 `dsh` 二进制，或令 `bin = "node"` 并通过 `entry_script` 指定 `@deepseek-ai/dsh/lib/bin.js` 入口脚本。
-- 默认注入环境变量 `DSH_PERMISSION_MODE=danger-full-access`（避免无头 stdio 子进程卡在交互式终端确认），可选通过 `dsh.home` 覆写 `DSH_HOME`，并合并 `dsh.env` 自定义环境变量。
+- 默认注入环境变量 `DSH_PERMISSION_MODE=danger-full-access`（避免无头 stdio 子进程卡在交互式终端确认），可选通过 `dsh.home` 覆写 `DSH_HOME`，并合并 `dsh.env` 自定义环境变量。`provider` 支持 `deepseek-official`（官方 API Key 路由）与 `deepseek-account`（复用本机 `dsh` 桌面端已登录的 DeepSeek Account 凭据，无需 `DEEPSEEK_API_KEY`；配合 `home` 指向桌面端 `DSH_HOME`）。
 - **双层原生工具封锁（`mcp_only = true`）**：
   1. 启动前在 `<state-dir>/dsh-molten.patch.yml` 原子生成 Cordis 补丁文件，显式禁用 `dsh` 内置的全部 15 个原生 `tool-*` 插件（文件读写、编辑、Shell、Glob/Grep、Web、子代理与工作流执行插件），并写入 `provider` 与 `default_model` 默认路由。
   2. 同时在隔离工作区写入 `<state-dir>/workspace/hooks.json`，挂载 `molten hook-gate` 作为纵深防御门禁。
 
 ### `configOptions` 模型/档位发现、防环过滤与会话回环
 
-- **动态模型与档位协议**：`dsh --profile acp` 在 `session/new` 或 `session/resume` 响应的 `configOptions` 数组中返回可用模型（`value` 形如 JSON 二元组 `["deepseek-official", "deepseek-v4-pro"]`）与思考档位选项（`off`、`low`、`high`、`max`）。切模与切档通过 ACP `session/set_config_option` 完成；若上游未返回动态目录则回退使用 `dsh.models` 静态种子列表。
+- **动态模型与档位协议**：`dsh --profile acp` 在 `session/new` 或 `session/resume` 响应的 `configOptions` 数组中返回可用模型（`value` 形如 JSON 二元组 `["deepseek-account", "deepseek-flash"]` 或 `["deepseek-official", "deepseek-v4-pro"]`）与思考档位选项（`off`、`low`、`high`、`max`）。切模与切档通过 ACP `session/set_config_option` 完成；若上游未返回动态目录则回退使用 `dsh.models` 静态种子列表。
 - **防环过滤（Anti-Loop）**：当本机前置网关（如 `magpie`）将已注册的提供方与 `molten/*` 模型写回共享配置（如 `cordinate` / `dsh` 配置）时，`dsh` 的 `configOptions` 会重新上报这些条目。`molten` 在摄入模型目录时自动执行双重过滤：
   1. 剔除提供方名称匹配 `exclude_providers`（默认 `["magpie"]`）及其连字符/下划线前缀族（`magpie-*`、`magpie_*`）的全部条目。
   2. 无条件剔除模型 ID 以 `molten/` 开头的自引用条目。
