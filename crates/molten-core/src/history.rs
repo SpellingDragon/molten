@@ -796,6 +796,29 @@ pub struct RuntimeContext {
     pub memory: String,
 }
 
+pub fn extract_workspace_dir(env_text: &str) -> Option<String> {
+    for raw_line in env_text.lines() {
+        let line = raw_line.trim().trim_start_matches('-').trim();
+        for prefix in ["Primary working directory:", "Working directory:"] {
+            if let Some(rest) = line.strip_prefix(prefix) {
+                let dir = rest.trim();
+                if !dir.is_empty() {
+                    return Some(dir.to_string());
+                }
+            }
+        }
+    }
+    if let Some(start) = env_text.find("<cwd>")
+        && let Some(end_rel) = env_text[start + 5..].find("</cwd>")
+    {
+        let dir = env_text[start + 5..start + 5 + end_rel].trim();
+        if !dir.is_empty() {
+            return Some(dir.to_string());
+        }
+    }
+    None
+}
+
 pub fn runtime_of(messages: &[Value]) -> RuntimeContext {
     let users: Vec<(usize, &Value)> = messages
         .iter()
@@ -1855,9 +1878,15 @@ pub async fn build_turn(
         });
     }
     if opts.runtime_hint {
-        head.push(
-            "Runtime context (date, environment, project rules, recalled memory) is not inlined. Call local_mcp.get_runtime_context with {\"section\":\"environment\"} to read the currently effective project rules before acting; {\"section\":\"memory\"} returns recalled memory and {\"section\":\"all\"} (default) returns everything.".to_string(),
-        );
+        let base_notice = "Runtime context (date, environment, project rules, recalled memory) is not inlined. Call local_mcp.get_runtime_context with {\"section\":\"environment\"} to read the currently effective project rules before acting; {\"section\":\"memory\"} returns recalled memory and {\"section\":\"all\"} (default) returns everything.";
+        let runtime_env = runtime_of(messages).environment;
+        if let Some(ws_dir) = extract_workspace_dir(&runtime_env) {
+            head.push(format!(
+                "Downstream harness working directory: {ws_dir} (resolve all project file paths under this directory, not the upstream runtime's empty scratch workspace).\n{base_notice}"
+            ));
+        } else {
+            head.push(base_notice.to_string());
+        }
     }
     if opts.session_reloaded {
         head.push(

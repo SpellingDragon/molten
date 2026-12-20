@@ -13,8 +13,14 @@ use sha2::{Digest, Sha256};
 use crate::store::write_bytes_atomic_0600;
 
 pub const SPILL_INLINE_MAX_BYTES: usize = 8192;
+pub const SPILL_READ_INLINE_MAX_BYTES: usize = 32_768;
 pub const PREVIEW_BYTES: usize = 1200;
 const MAX_DIAGNOSTIC_SCAN_BYTES: u64 = 4 * 1024 * 1024;
+
+static FILE_READ_TOOLS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:Read|Read_File|ReadFile|View_File|ViewFile)$")
+        .expect("valid file read tools regex")
+});
 
 static DIAGNOSTIC_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:\berror(?:\[E\d+\])?:|\bFAIL(?:ED|URE)?\b|\bAssertionError\b|\b(?:Type|Reference|Syntax|Range|Runtime)Error:|\bpanic:|\bTraceback \(most recent call last\)|\bfatal:|[\u{2715}\u{2716}]\s)")
@@ -311,6 +317,14 @@ pub fn extract_middle_diagnostics(
 
 pub fn is_non_background_tool(tool_name: &str) -> bool {
     NON_BG_TOOLS_RE.is_match(tool_name.trim())
+}
+
+pub fn inline_max_bytes_for_tool(tool_name: &str) -> usize {
+    if FILE_READ_TOOLS_RE.is_match(tool_name.trim()) {
+        SPILL_READ_INLINE_MAX_BYTES
+    } else {
+        SPILL_INLINE_MAX_BYTES
+    }
 }
 
 fn strip_trailing_system_reminders(src: &str) -> String {
@@ -626,8 +640,9 @@ pub fn format_tool_output(
         };
     }
 
+    let inline_max_bytes = inline_max_bytes_for_tool(tool_name);
     let bytes = raw_text.as_bytes();
-    if bytes.len() <= SPILL_INLINE_MAX_BYTES {
+    if bytes.len() <= inline_max_bytes {
         return FormattedToolOutput {
             text: raw_text.to_string(),
             background: None,
@@ -648,7 +663,9 @@ pub fn format_tool_output(
         .omitted_lines
         .map(|om| extract_middle_diagnostics(raw_text, om, 12, 220))
         .unwrap_or_default();
-    let hint = "Output exceeded 8192 bytes and was saved to output_file. Use Read with offset/limit on output_file to inspect sections.";
+    let hint = format!(
+        "Output exceeded {inline_max_bytes} bytes and was saved to output_file. Use Read with offset/limit on output_file to inspect sections."
+    );
 
     match write_bytes_atomic_0600(&output_file, bytes) {
         Ok(()) => {

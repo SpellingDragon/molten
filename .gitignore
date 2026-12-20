@@ -17,3 +17,5 @@ requests.jsonl
 /workspace/
 .env
 .env.*
+__pycache__/
+*.py[cod]

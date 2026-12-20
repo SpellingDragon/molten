@@ -7,7 +7,7 @@ use molten_core::config::{MoltenConfig, UpstreamKind};
 use molten_core::context_store::ContextStore;
 use molten_core::history::{
     MediaBudgets, PromptBlock, TurnBuildOptions, build_turn, chain_of, extract_context_blocks,
-    fingerprints, legacy_chain_of, runtime_of,
+    extract_workspace_dir, fingerprints, legacy_chain_of, runtime_of,
 };
 use molten_core::hook_gate::{hook_decision, is_allowed_mcp_schema_read};
 use molten_core::protocol::{
@@ -15,7 +15,9 @@ use molten_core::protocol::{
     format_non_stream_tool_calls, normalize_inbound_request,
 };
 use molten_core::session::{BranchBook, BranchRecord, read_archive};
-use molten_core::spill::{SPILL_INLINE_MAX_BYTES, format_tool_output, is_non_background_tool};
+use molten_core::spill::{
+    SPILL_INLINE_MAX_BYTES, SPILL_READ_INLINE_MAX_BYTES, format_tool_output, is_non_background_tool,
+};
 use molten_core::tasks::{TaskLedger, parse_task_notification};
 use molten_core::trace::redact_trace_payload;
 use molten_core::translate::{
@@ -303,6 +305,28 @@ fn context_store_and_spill_tickets_bound_large_outputs() {
     assert_eq!(receipt["status"], "spilled");
     let spill_path = receipt["output_file"].as_str().expect("output_file");
     assert!(std::path::Path::new(spill_path).exists());
+
+    let medium_source = "pub fn sample_line() -> usize { 42 }\n".repeat(600);
+    assert!(medium_source.len() > SPILL_INLINE_MAX_BYTES);
+    assert!(medium_source.len() <= SPILL_READ_INLINE_MAX_BYTES);
+    let read_inline = format_tool_output(&medium_source, tmp.path(), "Read", false);
+    assert!(!read_inline.spilled);
+    assert_eq!(read_inline.text, medium_source);
+
+    let oversized_source = "pub fn sample_line() -> usize { 42 }\n".repeat(1200);
+    assert!(oversized_source.len() > SPILL_READ_INLINE_MAX_BYTES);
+    let read_spilled = format_tool_output(&oversized_source, tmp.path(), "Read", false);
+    assert!(read_spilled.spilled);
+    assert!(read_spilled.text.len() <= SPILL_INLINE_MAX_BYTES);
+    let read_receipt: Value =
+        serde_json::from_str(&read_spilled.text).expect("valid read spill receipt");
+    assert_eq!(read_receipt["status"], "spilled");
+    assert!(
+        read_receipt["hint"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&SPILL_READ_INLINE_MAX_BYTES.to_string())
+    );
 }
 
 #[tokio::test]
@@ -559,9 +583,13 @@ fn dual_ledger_usage_session_book_tasks_and_trace_redaction() {
 
     let runtime = runtime_of(&[json!({
         "role": "user",
-        "content": "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# Environment\nos=darwin\n</system-reminder>\nQuestion"
+        "content": "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# Environment\n- Primary working directory: /tmp/bench-ws\nos=darwin\n</system-reminder>\nQuestion"
     })]);
     assert!(runtime.environment.contains("os=darwin"));
+    assert_eq!(
+        extract_workspace_dir(&runtime.environment).as_deref(),
+        Some("/tmp/bench-ws")
+    );
     assert_eq!(extract_context_blocks(&msgs).len(), 0);
 
     let ledger = TaskLedger::new(tmp.path());
