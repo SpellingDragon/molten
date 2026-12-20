@@ -1804,7 +1804,13 @@ impl TurnEngine {
                 if backend.get_models().is_empty() && !s.models.is_empty() {
                     backend.set_models(s.models);
                 }
-                driver.set_model(&sid, &eph_model.id).await?;
+                if let Err(e) = driver.set_model(&sid, &eph_model.id).await {
+                    if let Ok(mut b) = this.busy_sessions.lock() {
+                        b.remove(&sid);
+                    }
+                    this.discard_session(sid);
+                    return Err(e);
+                }
                 Ok::<String, DriverError>(sid)
             };
 

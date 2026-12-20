@@ -512,13 +512,14 @@ impl McpPoolManager {
         let generation = pool.generation;
         st.pools_by_token.remove(token);
         st.backend_by_token.remove(token);
+        if !key.is_empty() {
+            st.generation_by_key.insert(key, generation + 1);
+        }
         self.ready_notify.notify_waiters();
-        if let Some(cb) = callback {
-            if self.is_safe_shutdown() {
-                self.spawn_shutdown_callback(token.to_string(), cb);
-            } else {
-                st.generation_by_key.insert(key, generation + 1);
-            }
+        if let Some(cb) = callback
+            && self.is_safe_shutdown()
+        {
+            self.spawn_shutdown_callback(token.to_string(), cb);
         }
     }
 

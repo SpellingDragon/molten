@@ -57,6 +57,8 @@ const DSH_DISABLED_NATIVE_TOOL_PLUGINS: &[&str] = &[
 #[derive(Debug, Clone, Default)]
 struct SessionConfigState {
     uses_config_options: bool,
+    model_config_id: Option<String>,
+    effort_config_id: Option<String>,
     current_model_value: Option<String>,
     current_effort_value: Option<String>,
     effort_values: Vec<String>,
@@ -634,10 +636,7 @@ impl AcpHarnessDriver {
     }
 
     fn ingest_config_options(&self, session_id: &str, cfg_opts: &[Value]) -> Vec<ModelEntry> {
-        let mut state = SessionConfigState {
-            uses_config_options: true,
-            ..Default::default()
-        };
+        let mut state = SessionConfigState::default();
         let mut discovered = Vec::new();
         let mut seen = HashSet::new();
 
@@ -645,6 +644,10 @@ impl AcpHarnessDriver {
             let opt_id = opt.get("id").and_then(Value::as_str).unwrap_or("");
             let category = opt.get("category").and_then(Value::as_str).unwrap_or("");
             if opt_id == "model" || category == "model" {
+                state.uses_config_options = true;
+                if !opt_id.is_empty() {
+                    state.model_config_id = Some(opt_id.to_string());
+                }
                 state.current_model_value = opt
                     .get("currentValue")
                     .and_then(Value::as_str)
@@ -669,6 +672,9 @@ impl AcpHarnessDriver {
                     }
                 }
             } else if opt_id == "reasoning_effort" || category == "thought_level" {
+                if !opt_id.is_empty() {
+                    state.effort_config_id = Some(opt_id.to_string());
+                }
                 state.current_effort_value = opt
                     .get("currentValue")
                     .and_then(Value::as_str)
@@ -1181,6 +1187,10 @@ impl ReasoningDriver for Arc<AcpHarnessDriver> {
             let tail = model_id.rsplit('/').next().unwrap_or(model_id);
             let (base, suffix) = strip_effort_suffix(tail);
             let desired_effort = suffix.unwrap_or(&self.default_effort);
+            let model_config_id = sess_state
+                .as_ref()
+                .and_then(|s| s.model_config_id.as_deref())
+                .unwrap_or("model");
             if let Some(selector) = self.resolve_selector_for_model(model_id, base) {
                 let already_selected = sess_state
                     .as_ref()
@@ -1192,7 +1202,7 @@ impl ReasoningDriver for Arc<AcpHarnessDriver> {
                             "session/set_config_option",
                             json!({
                                 "sessionId": session_id,
-                                "configId": "model",
+                                "configId": model_config_id,
                                 "value": selector,
                             }),
                             30_000,
@@ -1214,12 +1224,13 @@ impl ReasoningDriver for Arc<AcpHarnessDriver> {
                     AcpHarnessDriver::pick_config_effort(desired_effort, &st.effort_values)
                 && st.current_effort_value.as_deref() != Some(target_eff.as_str())
             {
+                let effort_config_id = st.effort_config_id.as_deref().unwrap_or("reasoning_effort");
                 let res = self
                     .rpc_request(
                         "session/set_config_option",
                         json!({
                             "sessionId": session_id,
-                            "configId": "reasoning_effort",
+                            "configId": effort_config_id,
                             "value": target_eff,
                         }),
                         30_000,
@@ -1430,5 +1441,77 @@ impl ReasoningDriver for Arc<AcpHarnessDriver> {
         if let Some(conn) = conn_opt {
             terminate_process_group(conn.pid, 300).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ingest_config_options_tracks_actual_option_ids() {
+        let cfg = MoltenConfig::default();
+        let acp_cfg = AcpDriverConfig::default();
+        let driver =
+            AcpHarnessDriver::new(&cfg, &acp_cfg, PathBuf::from("."), HashMap::new(), None);
+        let opts = vec![
+            json!({
+                "id": "model",
+                "category": "model",
+                "currentValue": "gemini-4-neon",
+                "options": [
+                    {"value": "gemini-4-neon", "name": "Gemini Neon"},
+                    {"value": "gemini-4-carbon", "name": "Gemini Carbon"}
+                ]
+            }),
+            json!({
+                "id": "thought_level",
+                "category": "thought_level",
+                "currentValue": "high",
+                "options": [
+                    {"value": "low", "name": "Low"},
+                    {"value": "medium", "name": "Medium"},
+                    {"value": "high", "name": "High"},
+                    {"value": "xhigh", "name": "Extra"}
+                ]
+            }),
+        ];
+        driver.ingest_config_options("s1", &opts);
+        let state = driver
+            .session_configs
+            .lock()
+            .unwrap()
+            .get("s1")
+            .cloned()
+            .expect("session state");
+        assert!(state.uses_config_options);
+        assert_eq!(state.model_config_id.as_deref(), Some("model"));
+        assert_eq!(state.effort_config_id.as_deref(), Some("thought_level"));
+        assert_eq!(state.effort_values, vec!["low", "medium", "high", "xhigh"]);
+    }
+
+    #[test]
+    fn mode_only_config_options_do_not_force_config_option_model_switch() {
+        let cfg = MoltenConfig::default();
+        let acp_cfg = AcpDriverConfig::default();
+        let driver =
+            AcpHarnessDriver::new(&cfg, &acp_cfg, PathBuf::from("."), HashMap::new(), None);
+        let opts = vec![json!({
+            "id": "mode",
+            "category": "mode",
+            "currentValue": "default",
+            "options": [{"value": "default", "name": "Default"}]
+        })];
+        driver.ingest_config_options("s2", &opts);
+        let state = driver
+            .session_configs
+            .lock()
+            .unwrap()
+            .get("s2")
+            .cloned()
+            .expect("session state");
+        assert!(!state.uses_config_options);
+        assert!(state.model_config_id.is_none());
+        assert!(state.effort_config_id.is_none());
     }
 }
