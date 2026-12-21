@@ -21,4 +21,4 @@ flowchart LR
 | 后台任务与 120s 护栏 | `Agent` 与长 `Bash` 自动后台化，`tool_resume` 当轮搭车送达 `<task-notification>` | `workflow` 自动后台化，`bash` / `pwsh` / `job_output` / `wait_agent` 120s 钳制，`read_image` `tool-image` 分类 |
 | 双后端切模迁移 | 同一会话在 `acp/*` 与 `dsh/*` 间切模自动触发 `why = "backend-switch"` 全量历史迁移 | 同一 `--session-id` 跨后端切模自动迁移；同机启用 `[dsh]` 副后端时由防环过滤阻断自引用 |
 
-所有客户端文档均严格遵循固定 6 节契约：`接入方式 -> 请求特征 -> 桥的处理链路 -> 校准点 -> 验证 -> 已知限制`。新增或校准客户端适配时，按 [AGENTS.md](../../AGENTS.md) 的 6 步流程在 `molten-core` 通用管线补充结构锚点、在本文表格登记对应文档并通过 `C1-C10` 全部离线门禁后提交 Pull Request。
+所有客户端文档均严格遵循固定 6 节契约：`接入方式 -> 请求特征 -> 桥的处理链路 -> 校准点 -> 验证 -> 已知限制`。新增或校准客户端适配时，按 [AGENTS.md](../../AGENTS.md) 的 6 步流程在 `molten-core` 通用管线补充结构锚点、在 `crates/molten-cli/tests/harness_contracts.rs` 的 `HARNESS_CONTRACTS` 登记客户端夹具并同步 `docs/harnesses/<id>.md` 与本文表格，通过 `C1-C10` 及 `ci_guards` / `harness_contracts` 全部离线门禁后提交 Pull Request。

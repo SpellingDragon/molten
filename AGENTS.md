@@ -1,6 +1,6 @@
 # AGENTS.md
 
-本文件面向人类贡献者与编码 Agent，定义 `molten` 的架构不变量、5-crate 工作区边界、CI 离线契约核对矩阵（C1-C10）、新下游客户端（Harness）校准 PR 流程，以及新上游 `ReasoningDriver` 的接入规范。
+本文件面向人类贡献者与编码 Agent，定义 `molten` 的架构不变量、5-crate 工作区边界、CI 离线契约核对矩阵（C1-C10）、CI 接入守护门禁（`ci_guards` / `driver_contracts` / `harness_contracts`）、新下游客户端（Harness）校准 PR 流程，以及新上游 `ReasoningDriver` 的接入规范。
 
 ## 1. 核心架构原则
 
@@ -36,7 +36,7 @@
 
 ### Step 3：补充离线契约与回归测试
 
-为目标客户端在契约测试集（`crates/molten-cli/tests/contracts.rs`，由 `cargo test --test contracts` 驱动）中补充离线回归用例，覆盖 C1-C10 适用项：
+为目标客户端在契约测试集（`crates/molten-cli/tests/contracts.rs`，由 `cargo test --test contracts` 驱动）与 `crates/molten-cli/tests/harness_contracts.rs`（`HARNESS_CONTRACTS` 注册表）中补充离线回归用例，覆盖 C1-C10 适用项：
 - 主对话首轮建分支、全量客户端工具 + 4 内建工具暴露、跨轮续接（含易变块翻新与 `system` 增量更新）。
 - 全部旁路请求 `ephemeral` 隔离以及普通对话引用旁路短语的反例防误伤。
 - 压缩摘要边界与超过 32 KiB 历史外置。
@@ -64,7 +64,10 @@
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo test --test contracts
+cargo test -p molten --test ci_guards
+cargo test -p molten --test driver_contracts
+cargo test -p molten --test harness_contracts
+cargo test -p molten --test contracts
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 ```
 
@@ -92,9 +95,21 @@ PR 描述应包含：
 | C9 | 单轮与工具链双账本用量对账 | 每帧客户端 `window_usage` 满足 `prompt_tokens > 0`；中间挂起/重放帧对计费账本记零；终局帧通过 `magpie_estimated` / `magpie_deferred` 差额冲抵，整链累计精确等于上游真实 token 用量 |
 | C10 | 单进程双后端并存与 `dsh --profile acp` 验收 | `/health` 暴露 `backends[]` 多后端明细；`/v1/models` 合并 `acp` + `dsh` 模型并剔除 `exclude_providers` 前缀族与 `molten/*` 自环；支持裸模型名、`<backend>/<model>` 与档位后缀路由；无 `_meta` 的 MCP `tools/call` 与 `ping` 经按会话 1:1 令牌池真实子进程回环成功；同一 `X-Session-Id` 跨后端切模触发 `why=backend-switch` 迁移；冷却池按后端严格隔离 |
 
+### 3.1 CI 守护与接入保障
+
+每次 Push / Pull Request 先由独立 `guard` Job 运行以下离线守护（任一失败即阻断后续 `check` 矩阵），并在 `check` 矩阵中由 `cargo test --workspace --locked` 再跑全量回归：
+
+| 守护测试 | 覆盖范围 | 强制保障 |
+|---|---|---|
+| `crates/molten-cli/tests/ci_guards.rs` | 全部 `UpstreamKind` 推理驱动与 5-crate 架构 | 对新 `UpstreamKind` 枚举值编译期穷举报错；逐一验证规范名/别名解析、`docs/DRIVERS.md` / `docs/OPERATIONS.md` / `README*.md` / `AGENTS.md` 文档、`config.example.{toml,json}` 默认原生工具封锁、`doctor` 自检项、`router.rs` 注册、`dsh-molten.patch.yml` 15 插件禁用、单向依赖拓扑、禁止 `harnesses` 客户端路由层，以及 CI workflow 必须保留全部守护命令 |
+| `crates/molten-cli/tests/driver_contracts.rs` | `claude-code` 与 `gemini-api` 离线伪上游契约 | `claude-code` 验证 `--tools ""` / `--strict-mcp-config` / `--mcp-config` 封锁、首轮 `--session-id` 与续轮 `--resume`、流式思考/文本增量与 usage 解析、会话 MCP 配置清理；`gemini-api` 验证 `generateContent` / `streamGenerateContent?alt=sse`、模型过滤、`429 retryDelay` 映射、schema 清洗与 `thinkingBudget` |
+| `crates/molten-cli/tests/harness_contracts.rs` | 全部下游客户端接入（当前 `qoder` / `dsh`） | `HARNESS_CONTRACTS` 与 `docs/harnesses/*.md`、`docs/harnesses/README.md` 严格 1:1；逐 harness 校验 6 节 + Mermaid 文档、显式会话头、旁路样本与引用反例、纯 `<system-reminder>` 剥离、长耗时工具钳制/后台化、`read_image` 合成追问与纯文本反例 |
+
+新增或调整推理端实现或客户端接入时，必须同步更新 `ci_guards.rs`（`DRIVER_SPECS` 与 `exhaustive_driver_probe`）及 `harness_contracts.rs`（`HARNESS_CONTRACTS` 夹具），否则 CI 直接红灯。
+
 ## 4. 在 `crates/molten-drivers` 实现新 `ReasoningDriver`
 
-新增上游推理运行时（非下游编码客户端）时，按以下契约在 `crates/molten-drivers` 扩展：
+新增上游推理运行时（非下游编码客户端）时，按以下契约在 `crates/molten-drivers` 扩展（当前内置驱动规范名：`acp`、`dsh`、`claude-code`、`gemini-api`）：
 
 1. **配置定义**：在 `crates/molten-core/src/config.rs` 的 `UpstreamKind` 枚举与 `MoltenConfig` 中增加驱动标识、别名与配置结构（提供 `Default`、`snake_case` / `camelCase` serde alias 与 fail-closed `validate` 校验）。
 2. **驱动实现**：在 `crates/molten-drivers` 实现 `ReasoningDriver` 异步 trait（遵守工作区 `unsafe_code = "deny"`；仅允许Unix进程组 `proc_group` 受控封装）：
@@ -103,7 +118,7 @@ PR 描述应包含：
    - 上报准确的能力快照（`image_direct`、`safe_shutdown`）与上游真实 token 用量以支撑 C6 与 C9。
    - 若上游运行时具备原生工具，必须提供默认开启的原生工具封锁路径（CLI 参数禁用、配置补丁或 `PreToolUse` 钩子门禁）。
 3. **注册、并存与自检**：在 `molten-server` 后端构造逻辑中注册 `BackendSlot`，处理上游缺凭据 `424` 映射与防环过滤，并在 `molten-cli` 的 `doctor` / `status` 中补齐可执行文件或凭据探测项。
-4. **验证与文档**：补充离线伪上游测试（覆盖建连、续接、流式输出、取消、错误映射及回环 MCP 工具挂起恢复），并同步更新 `config.example.toml`、`config.example.json`、[docs/DRIVERS.md](docs/DRIVERS.md) 与 [docs/OPERATIONS.md](docs/OPERATIONS.md)。
+4. **验证、CI 守护与文档**：在 `crates/molten-cli/tests/driver_contracts.rs` 补充离线伪上游契约测试（覆盖建连、续接、流式输出、取消、错误映射及回环 MCP 工具挂起恢复），在 `crates/molten-cli/tests/ci_guards.rs` 登记驱动规格与测试锚点，并同步更新 `config.example.toml`、`config.example.json`、[docs/DRIVERS.md](docs/DRIVERS.md) 与 [docs/OPERATIONS.md](docs/OPERATIONS.md)。
 
 ## 5. 仓库硬约束
 

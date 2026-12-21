@@ -36,7 +36,7 @@
 | **100% 官方公开扩展 ABI** | 完全基于公开的 **ACP over stdio**（`agy acp`、`dsh --profile acp`）、CLI **`stream-json`**（`claude -p`）、标准 **stdio MCP（`JSON-RPC 2.0`）** 与官方 **`PreToolUse` Hooks** 契约调度运行时。 |
 | **凭据原生驻留与零密钥边缘** | 登录态始终保留在推理母机上的官方 CLI 内部；`molten` 默认仅绑定本地回环 `127.0.0.1` 并执行常量时间 `0600` 密钥鉴权，分布式边缘执行节点无需落盘任何 API Key 或账号令牌。 |
 | **Fail-Closed 原生工具物理锁死** | 上游进程在空隔离目录 `<state-dir>/workspace` 内启动，并通过静态自举 `molten hook-gate`、自动禁用 15 个内置工具插件的 `dsh-molten.patch.yml` 或 `--tools "" --strict-mcp-config` 物理封锁原生宿主工具，100% 副作用经系统调用总线回受控沙箱执行。 |
-| **内存安全与确定性契约验证** | 全 5-crate Rust 2024 工作区强制启用 `unsafe_code = "deny"`，由 `BranchBook` `v=2` 确定性因果摘要链、`C1-C10` 离线契约门禁与本地 `requests.jsonl` 逐轮审计台账保障状态一致性。 |
+| **内存安全与确定性契约验证** | 全 5-crate Rust 2024 工作区强制启用 `unsafe_code = "deny"`，由 `BranchBook` `v=2` 确定性因果摘要链、`C1-C10` 离线契约门禁、CI 推理端/客户端接入守护（`ci_guards`、`driver_contracts`、`harness_contracts`）与本地 `requests.jsonl` 逐轮审计台账保障状态一致性。 |
 
 ---
 
@@ -281,7 +281,7 @@ mcp_only = true
 - **[docs/DRIVERS.md](docs/DRIVERS.md)** — `acp`、`dsh`、`claude-code`、`gemini-api` 驱动内部机制、跨后端热迁移与 `ReasoningDriver` 扩展契约。
 - **[docs/OPERATIONS.md](docs/OPERATIONS.md)** — CLI 参数、全量 TOML/JSON 默认值、`/health` 诊断结构、审计日志字典与运维手册。
 - **[docs/harnesses/README.md](docs/harnesses/README.md)** — 上层控制客户端协议特征与结构锚点校准规范（[Qoder](docs/harnesses/qoder.md) · [dsh](docs/harnesses/dsh.md)）。
-- **[AGENTS.md](AGENTS.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)** — 核心架构红线、`C1-C10` 离线契约测试集（`cargo test --workspace && cargo test --test contracts`）与本地零信任安全策略。
+- **[AGENTS.md](AGENTS.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)** — 核心架构红线、`C1-C10` 离线契约测试集及 CI 接入守护（`cargo test --workspace && cargo test -p molten --test ci_guards --test driver_contracts --test harness_contracts --test contracts`）与本地零信任安全策略。
 
 ## 许可证
 

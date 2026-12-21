@@ -36,7 +36,7 @@ Today's AI coding agents are architected like **1980s DOS programs**: an agent's
 | **100% Official Extension Contracts** | Drives official runtime binaries (`agy acp`, `dsh --profile acp`, `claude -p`, `gemini --experimental-acp`, `codebuddy --acp`) exclusively through documented **ACP over stdio, CLI `stream-json`, stdio MCP (`JSON-RPC 2.0`), and `PreToolUse` Hooks**. |
 | **Native Credential Isolation** | Upstream sessions and credentials remain strictly inside their official runtime CLIs on the reasoning host; `molten` binds loopback `127.0.0.1` by default with constant-time `0600` local key authentication, and distributed edge nodes require zero stored API keys. |
 | **Fail-Closed Syscall Lockdown** | Upstream runtimes spawn inside an empty `<state-dir>/workspace` with built-in host tools physically disabled (`molten hook-gate`, auto-generated 15-plugin `dsh-molten.patch.yml`, or `--tools "" --strict-mcp-config`). 100% of file and shell mutations execute inside controlled sandboxes. |
-| **Memory-Safe & Deterministically Verified** | Built across a 5-crate Rust 2024 workspace with `unsafe_code = "deny"`, deterministic `BranchBook` `v=2` digest DAG invariants, `C1-C10` offline contract suites, and turn-by-turn `requests.jsonl` auditability. |
+| **Memory-Safe & Deterministically Verified** | Built across a 5-crate Rust 2024 workspace with `unsafe_code = "deny"`, deterministic `BranchBook` `v=2` digest DAG invariants, `C1-C10` offline contract suites plus CI driver/harness guards (`ci_guards`, `driver_contracts`, `harness_contracts`), and turn-by-turn `requests.jsonl` auditability. |
 
 ---
 
@@ -281,7 +281,7 @@ Every digest continuation, side-channel isolation, coalesced syscall cycle, and 
 - **[docs/DRIVERS.md](docs/DRIVERS.md)** — Lifecycle internals for `acp`, `dsh`, `claude-code`, `gemini-api`, cross-runtime migration, and `ReasoningDriver` extension contract.
 - **[docs/OPERATIONS.md](docs/OPERATIONS.md)** — CLI reference, full TOML/JSON schema, `/health` telemetry, structured audit dictionary, and operational runbooks.
 - **[docs/harnesses/README.md](docs/harnesses/README.md)** — Control-surface calibration profiles and structural anchor specifications ([Qoder](docs/harnesses/qoder.md) · [dsh](docs/harnesses/dsh.md)).
-- **[AGENTS.md](AGENTS.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)** — Architectural invariants, `C1-C10` offline contract suite (`cargo test --workspace && cargo test --test contracts`), and local zero-trust security policy.
+- **[AGENTS.md](AGENTS.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)** — Architectural invariants, `C1-C10` offline contract suite plus CI integration guards (`cargo test --workspace && cargo test -p molten --test ci_guards --test driver_contracts --test harness_contracts --test contracts`), and local zero-trust security policy.
 
 ## License
 

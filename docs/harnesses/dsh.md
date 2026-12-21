@@ -57,11 +57,13 @@ flowchart TD
 
 ## 5. 验证
 
-离线契约与回归验证面（对应 [AGENTS.md](../../AGENTS.md) C1-C10 矩阵）：
+离线契约与回归验证面（对应 [AGENTS.md](../../AGENTS.md) C1-C10 矩阵与 CI 接入守护）：
 
 ```sh
 cargo test --workspace
-cargo test --test contracts
+cargo test -p molten --test harness_contracts
+cargo test -p molten --test ci_guards
+cargo test -p molten --test contracts
 ```
 
 `dsh` 场景需持续覆盖的核心断言：

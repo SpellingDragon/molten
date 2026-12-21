@@ -23,7 +23,10 @@
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo test --test contracts
+cargo test -p molten --test ci_guards
+cargo test -p molten --test driver_contracts
+cargo test -p molten --test harness_contracts
+cargo test -p molten --test contracts
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 ```
 
@@ -36,13 +39,13 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 按 [AGENTS.md](AGENTS.md) 第 2 节的 6 步流程执行：
 1. 在隔离目录开启 `redact = true` 采集报文结构特征。
 2. 在 `molten-core` 补充通用结构锚点。
-3. 在 `crates/molten-cli/tests/contracts.rs` 增加覆盖 C1-C10 适用断言的离线测试。
+3. 在 `crates/molten-cli/tests/contracts.rs` 增加覆盖 C1-C10 适用断言的离线测试，并在 `crates/molten-cli/tests/harness_contracts.rs` 的 `HARNESS_CONTRACTS` 中登记该客户端的会话头、旁路/引用反例、易变提醒、长耗时工具与读图契约夹具。
 4. 新增 `docs/harnesses/<id>.md`（固定 6 个二级标题 + 至少一个 `mermaid` 图）并在 [docs/harnesses/README.md](docs/harnesses/README.md) 登记 1:1 相对链接。
-5. 通过全部本地门禁后提交 PR。
+5. 通过全部本地门禁（含 `ci_guards` / `driver_contracts` / `harness_contracts` / `contracts`）后提交 PR。
 
 ### 2. 新增上游推理驱动（`ReasoningDriver`）
 
-按 [AGENTS.md](AGENTS.md) 第 4 节与 [docs/DRIVERS.md](docs/DRIVERS.md) 实现配置结构、`ReasoningDriver` trait、默认开启的原生工具封锁机制（参数禁用、补丁文件或 `PreToolUse` 钩子）、防环与 `424` 缺凭据错误映射、`doctor`/`status` 自检项、离线伪上游测试，并同步更新 `config.example.toml`、`config.example.json` 与 `docs/`。
+按 [AGENTS.md](AGENTS.md) 第 4 节与 [docs/DRIVERS.md](docs/DRIVERS.md) 实现配置结构、`ReasoningDriver` trait、默认开启的原生工具封锁机制（参数禁用、补丁文件或 `PreToolUse` 钩子）、防环与 `424` 缺凭据错误映射、`doctor`/`status` 自检项、`crates/molten-cli/tests/driver_contracts.rs` 离线伪上游契约测试及 `crates/molten-cli/tests/ci_guards.rs` 驱动规格登记，并同步更新 `config.example.toml`、`config.example.json` 与 `docs/`。
 
 ## 提交与开源隐私卫生（C1 强制门禁）
 

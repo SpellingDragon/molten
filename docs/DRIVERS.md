@@ -131,5 +131,5 @@ flowchart LR
    - 根据上游 MCP 客户端是否在每次调用透传 `_meta`，正确设置 `uses_per_session_mcp_pool()`。
    - 准确上报能力快照（`image_direct`、`safe_shutdown`）与终局真实 token 用量（支撑 C6 与 C9）。
 3. 在 `molten-server` 注册 `BackendSlot` 构造逻辑，并在 `molten-cli` 的 `doctor` 与 `status` 中加入二进制或凭据自检项。
-4. 编写离线伪上游契约测试，覆盖会话创建、跨轮续接、流式增量、取消、`424`/`502` 错误映射及回环 MCP 工具挂起恢复。
-5. 同步更新 [config.example.toml](../config.example.toml)、[config.example.json](../config.example.json)、[OPERATIONS.md](OPERATIONS.md)、[AGENTS.md](../AGENTS.md) 与本文。
+4. 在 `crates/molten-cli/tests/driver_contracts.rs` 编写离线伪上游契约测试，覆盖会话创建、跨轮续接、流式增量、取消、`424`/`502` 错误映射及回环 MCP 工具挂起恢复，并在 `crates/molten-cli/tests/ci_guards.rs` 的 `DRIVER_SPECS` 与 `exhaustive_driver_probe` 登记驱动规范名、别名、文档、`doctor` 检查项与测试锚点。
+5. 同步更新 [config.example.toml](../config.example.toml)、[config.example.json](../config.example.json)、[OPERATIONS.md](OPERATIONS.md)、[AGENTS.md](../AGENTS.md) 与本文；运行 `cargo test -p molten --test ci_guards` 与 `cargo test -p molten --test driver_contracts` 通过后提交。

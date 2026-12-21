@@ -14,8 +14,30 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  guard:
+    name: CI Guards (Drivers, Harnesses, Contracts)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run upstream driver, harness and workflow guards
+        run: |
+          cargo test --locked -p molten --test ci_guards
+          cargo test --locked -p molten --test driver_contracts
+          cargo test --locked -p molten --test harness_contracts
+          cargo test --locked -p molten --test contracts
+
   check:
     name: Format, Clippy, Test (${{ matrix.os }})
+    needs: guard
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
