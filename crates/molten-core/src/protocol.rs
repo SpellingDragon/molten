@@ -883,6 +883,80 @@ impl ProtocolStreamEncoder {
         out.push_str(&format!("event: content_block_start\ndata: {start_ev}\n\n"));
     }
 
+    pub fn encode_keepalive(&mut self) -> String {
+        let mut out = String::new();
+        self.ensure_open(&mut out);
+        match self.protocol {
+            DownstreamProtocol::OpenAiChat => {
+                let chunk = json!({
+                    "id": format!("chatcmpl-{}", self.rid),
+                    "object": "chat.completion.chunk",
+                    "created": self.created,
+                    "model": self.model,
+                    "choices": [{
+                        "index": 0,
+                        "delta": {},
+                        "finish_reason": Value::Null,
+                    }]
+                });
+                out.push_str(&format!("data: {chunk}\n\n"));
+            }
+            DownstreamProtocol::AnthropicMessages => {
+                out.push_str("event: ping\ndata: {\"type\":\"ping\"}\n\n");
+            }
+            DownstreamProtocol::OpenAiResponses => {
+                let ev = json!({
+                    "type": "response.in_progress",
+                    "response": {
+                        "id": format!("resp_{}", self.rid),
+                        "object": "response",
+                        "created_at": self.created,
+                        "status": "in_progress",
+                        "model": self.model,
+                        "output": [],
+                    }
+                });
+                out.push_str(&format!("event: response.in_progress\ndata: {ev}\n\n"));
+            }
+        }
+        out
+    }
+
+    // Emits one minimal whitespace reasoning delta to satisfy clients whose first-payload timer only clears on non-empty semantic blocks.
+    pub fn encode_first_payload_keepalive(&mut self) -> String {
+        self.encode_reasoning(" ")
+    }
+
+    pub fn encode_sse_error(&self, status: u16, code: &str, message: &str) -> String {
+        match self.protocol {
+            DownstreamProtocol::OpenAiChat => {
+                let body = format_error_body(self.protocol, status, code, message);
+                format!("data: {body}\n\ndata: [DONE]\n\n")
+            }
+            DownstreamProtocol::AnthropicMessages => {
+                let body = format_error_body(self.protocol, status, code, message);
+                format!("event: error\ndata: {body}\n\n")
+            }
+            DownstreamProtocol::OpenAiResponses => {
+                let err_code = if !code.is_empty() {
+                    code
+                } else if status >= 500 {
+                    "api_error"
+                } else if status == 429 {
+                    "rate_limit_error"
+                } else {
+                    "invalid_request_error"
+                };
+                let ev = json!({
+                    "type": "error",
+                    "code": err_code,
+                    "message": message,
+                });
+                format!("event: error\ndata: {ev}\n\n")
+            }
+        }
+    }
+
     pub fn encode_reasoning(&mut self, reasoning: &str) -> String {
         if reasoning.is_empty() {
             return String::new();

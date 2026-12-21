@@ -61,6 +61,38 @@ pub enum HttpOutcome {
     },
 }
 
+const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+const SSE_FIRST_PAYLOAD_KEEPALIVE_DELAY: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeepaliveTick {
+    Continue,
+    Stopped,
+    Disconnected,
+}
+
+#[derive(Clone)]
+enum KeepaliveAbort {
+    Client(Arc<ClientAbort>),
+    Flag(Arc<AtomicBool>),
+}
+
+impl KeepaliveAbort {
+    fn is_aborted(&self) -> bool {
+        match self {
+            Self::Client(c) => c.is_aborted(),
+            Self::Flag(f) => f.load(Ordering::Acquire),
+        }
+    }
+
+    fn signal_aborted(&self) {
+        match self {
+            Self::Client(c) => c.abort(),
+            Self::Flag(f) => f.store(true, Ordering::Release),
+        }
+    }
+}
+
 pub struct TurnSink {
     pub protocol: DownstreamProtocol,
     pub stream: bool,
@@ -70,6 +102,9 @@ pub struct TurnSink {
     encoder: ProtocolStreamEncoder,
     head_tx: Option<oneshot::Sender<HttpOutcome>>,
     sse_tx: Option<mpsc::UnboundedSender<String>>,
+    started_at: tokio::time::Instant,
+    last_emit: tokio::time::Instant,
+    has_semantic_payload: bool,
     finished: bool,
 }
 
@@ -83,6 +118,7 @@ impl TurnSink {
     ) -> (Arc<Mutex<Self>>, oneshot::Receiver<HttpOutcome>) {
         let (head_tx, head_rx) = oneshot::channel();
         let encoder = ProtocolStreamEncoder::new(protocol, &rid, created, &shown_model);
+        let now = tokio::time::Instant::now();
         let sink = Arc::new(Mutex::new(Self {
             protocol,
             stream,
@@ -92,6 +128,9 @@ impl TurnSink {
             encoder,
             head_tx: Some(head_tx),
             sse_tx: None,
+            started_at: now,
+            last_emit: now,
+            has_semantic_payload: false,
             finished: false,
         }));
         (sink, head_rx)
@@ -109,6 +148,81 @@ impl TurnSink {
         self.sse_tx.as_ref()
     }
 
+    pub fn mark_keepalive_started(&mut self) {
+        let now = tokio::time::Instant::now();
+        self.started_at = now;
+        if !self.has_semantic_payload && self.sse_tx.is_none() {
+            self.last_emit = now;
+        }
+    }
+
+    pub fn mark_aborted(&mut self) {
+        self.finished = true;
+        self.head_tx = None;
+        self.sse_tx = None;
+    }
+
+    fn next_keepalive_wait(
+        &self,
+        interval: Duration,
+        first_payload_delay: Duration,
+    ) -> Option<Duration> {
+        if self.finished || !self.stream {
+            return None;
+        }
+        if self.sse_tx.as_ref().is_some_and(|tx| tx.is_closed()) {
+            return None;
+        }
+        let now = tokio::time::Instant::now();
+        let mut next_at = self.last_emit + interval;
+        if !self.has_semantic_payload {
+            let semantic_at = self.started_at + first_payload_delay;
+            if semantic_at < next_at {
+                next_at = semantic_at;
+            }
+        }
+        Some(next_at.saturating_duration_since(now))
+    }
+
+    pub fn send_keepalive_if_idle(
+        &mut self,
+        interval: Duration,
+        first_payload_delay: Duration,
+    ) -> KeepaliveTick {
+        if self.finished || !self.stream {
+            return KeepaliveTick::Stopped;
+        }
+        if self.sse_tx.as_ref().is_some_and(|tx| tx.is_closed()) {
+            return KeepaliveTick::Disconnected;
+        }
+        let now = tokio::time::Instant::now();
+        let need_first_payload = !self.has_semantic_payload
+            && now.saturating_duration_since(self.started_at) >= first_payload_delay;
+        let need_transport = now.saturating_duration_since(self.last_emit) >= interval;
+        if !need_first_payload && !need_transport {
+            return KeepaliveTick::Continue;
+        }
+        let frame = if need_first_payload {
+            self.encoder.encode_first_payload_keepalive()
+        } else {
+            self.encoder.encode_keepalive()
+        };
+        if frame.is_empty() {
+            return KeepaliveTick::Continue;
+        }
+        let Some(tx) = self.ensure_sse() else {
+            return KeepaliveTick::Disconnected;
+        };
+        if tx.send(frame).is_err() {
+            return KeepaliveTick::Disconnected;
+        }
+        if need_first_payload {
+            self.has_semantic_payload = true;
+        }
+        self.last_emit = now;
+        KeepaliveTick::Continue
+    }
+
     pub fn send_reasoning(&mut self, reasoning: &str) {
         if self.finished || !self.stream || reasoning.is_empty() {
             return;
@@ -118,6 +232,8 @@ impl TurnSink {
             && let Some(tx) = self.ensure_sse()
         {
             let _ = tx.send(frame);
+            self.has_semantic_payload = true;
+            self.last_emit = tokio::time::Instant::now();
         }
     }
 
@@ -130,6 +246,8 @@ impl TurnSink {
             && let Some(tx) = self.ensure_sse()
         {
             let _ = tx.send(frame);
+            self.has_semantic_payload = true;
+            self.last_emit = tokio::time::Instant::now();
         }
     }
 
@@ -216,17 +334,99 @@ impl TurnSink {
             return;
         }
         self.finished = true;
-        let body = format_error_body(self.protocol, status.as_u16(), code, message);
         if let Some(tx) = self.head_tx.take() {
+            let body = format_error_body(self.protocol, status.as_u16(), code, message);
             let _ = tx.send(HttpOutcome::Json {
                 status,
                 headers,
                 body,
             });
         } else if let Some(sse) = self.sse_tx.take() {
-            let _ = sse.send(format!("data: {body}\n\ndata: [DONE]\n\n"));
+            let frame = self
+                .encoder
+                .encode_sse_error(status.as_u16(), code, message);
+            let _ = sse.send(frame);
         }
     }
+}
+
+fn spawn_sse_keepalive(
+    sink: &Arc<Mutex<TurnSink>>,
+    interval: Duration,
+    first_payload_delay: Duration,
+    abort_hook: Option<KeepaliveAbort>,
+) {
+    let is_stream = sink.lock().ok().is_some_and(|mut s| {
+        if !s.stream || s.finished {
+            return false;
+        }
+        s.mark_keepalive_started();
+        true
+    });
+    if !is_stream {
+        return;
+    }
+    let weak = Arc::downgrade(sink);
+    tokio::spawn(async move {
+        loop {
+            if abort_hook.as_ref().is_some_and(KeepaliveAbort::is_aborted) {
+                break;
+            }
+            let wait = {
+                let Some(strong) = weak.upgrade() else {
+                    break;
+                };
+                let Ok(s) = strong.lock() else {
+                    break;
+                };
+                s.next_keepalive_wait(interval, first_payload_delay)
+            };
+            let Some(delay) = wait else {
+                break;
+            };
+            if !delay.is_zero() {
+                match &abort_hook {
+                    Some(KeepaliveAbort::Client(ca)) => {
+                        let notified = ca.notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if ca.is_aborted() {
+                            break;
+                        }
+                        tokio::select! {
+                            _ = tokio::time::sleep(delay) => {}
+                            _ = notified => break,
+                        }
+                    }
+                    _ => {
+                        tokio::time::sleep(delay).await;
+                    }
+                }
+            }
+            if abort_hook.as_ref().is_some_and(KeepaliveAbort::is_aborted) {
+                break;
+            }
+            let tick = {
+                let Some(strong) = weak.upgrade() else {
+                    break;
+                };
+                let Ok(mut s) = strong.lock() else {
+                    break;
+                };
+                s.send_keepalive_if_idle(interval, first_payload_delay)
+            };
+            match tick {
+                KeepaliveTick::Continue => {}
+                KeepaliveTick::Stopped => break,
+                KeepaliveTick::Disconnected => {
+                    if let Some(hook) = &abort_hook {
+                        hook.signal_aborted();
+                    }
+                    break;
+                }
+            }
+        }
+    });
 }
 
 #[derive(Debug, Clone)]
@@ -1389,7 +1589,7 @@ impl TurnEngine {
     }
 
     fn abort_active_turn(&self, turn: &Arc<ActiveTurn>) {
-        let (sid, pending) = {
+        let (sid, pending, sink_opt) = {
             let mut inner = turn.inner.lock().expect("turn mutex");
             if inner.suspended.is_some() || inner.finished {
                 return;
@@ -1399,8 +1599,17 @@ impl TurnEngine {
             if let Some(t) = inner.window_timer.take() {
                 t.abort();
             }
-            (inner.session_id.clone(), std::mem::take(&mut inner.pending))
+            (
+                inner.session_id.clone(),
+                std::mem::take(&mut inner.pending),
+                inner.sink.take(),
+            )
         };
+        if let Some(s_arc) = sink_opt
+            && let Ok(mut s) = s_arc.lock()
+        {
+            s.mark_aborted();
+        }
         if let Some(pool) = &self.mcp_pool {
             for call in pending {
                 pool.answer_call(&call, "turn was cancelled", true, Vec::new());
@@ -1952,6 +2161,12 @@ impl TurnEngine {
             let acc_cb = acc.clone();
             let sink_cb = sink.clone();
             let aborted_cb = client_aborted.clone();
+            spawn_sse_keepalive(
+                &sink,
+                SSE_KEEPALIVE_INTERVAL,
+                SSE_FIRST_PAYLOAD_KEEPALIVE_DELAY,
+                Some(KeepaliveAbort::Flag(client_aborted.clone())),
+            );
             let prompt_res = driver
                 .prompt(
                     &sid,
@@ -2656,6 +2871,12 @@ impl TurnEngine {
                                 rid.clone(),
                                 created,
                                 shown.clone(),
+                            );
+                            spawn_sse_keepalive(
+                                &sink,
+                                SSE_KEEPALIVE_INTERVAL,
+                                SSE_FIRST_PAYLOAD_KEEPALIVE_DELAY,
+                                Some(KeepaliveAbort::Client(client_abort.clone())),
                             );
                             inner.rounds += 1;
                             inner.sink = Some(sink);
@@ -3555,6 +3776,20 @@ impl TurnEngine {
                 })
             };
 
+            if let Some(sink_arc) = active_for_task
+                .inner
+                .lock()
+                .ok()
+                .and_then(|i| i.sink.clone())
+            {
+                spawn_sse_keepalive(
+                    &sink_arc,
+                    SSE_KEEPALIVE_INTERVAL,
+                    SSE_FIRST_PAYLOAD_KEEPALIVE_DELAY,
+                    Some(KeepaliveAbort::Client(client_abort.clone())),
+                );
+            }
+
             let mut prompt_blocks = turn.blocks;
             let mut prompt_res = driver
                 .prompt(
@@ -4056,6 +4291,12 @@ impl TurnEngine {
             }
 
             if stream {
+                spawn_sse_keepalive(
+                    &sink,
+                    SSE_KEEPALIVE_INTERVAL,
+                    SSE_FIRST_PAYLOAD_KEEPALIVE_DELAY,
+                    Some(KeepaliveAbort::Flag(client_aborted.clone())),
+                );
                 let mut acc_text = String::new();
                 let mut acc_calls = Vec::new();
                 let mut last_usage = json!({
@@ -4768,6 +5009,220 @@ impl TurnPoolHooks for TurnEngine {
             tokio::spawn(async move {
                 driver.close_session(&session_id, 10_000).await;
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn turn_sink_emits_transport_then_single_semantic_keepalive_across_protocols() {
+        for (protocol, transport_needle, semantic_needle) in [
+            (
+                DownstreamProtocol::OpenAiChat,
+                "\"delta\":{}",
+                "\"reasoning_content\":\" \"",
+            ),
+            (
+                DownstreamProtocol::AnthropicMessages,
+                "event: ping\ndata: {\"type\":\"ping\"}",
+                "\"thinking\":\" \"",
+            ),
+            (
+                DownstreamProtocol::OpenAiResponses,
+                "event: response.in_progress",
+                "\"delta\":\" \"",
+            ),
+        ] {
+            let (sink, head_rx) =
+                TurnSink::new(protocol, true, "rid-ka".into(), 1, "deepseek-flash".into());
+            spawn_sse_keepalive(
+                &sink,
+                Duration::from_millis(25),
+                Duration::from_millis(55),
+                None,
+            );
+            let outcome = tokio::time::timeout(Duration::from_secs(1), head_rx)
+                .await
+                .expect("head_rx timeout")
+                .expect("head_rx closed");
+            let HttpOutcome::Sse { mut rx } = outcome else {
+                panic!("expected SSE outcome on idle keepalive");
+            };
+
+            let first = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("first keepalive timeout")
+                .expect("sse channel closed");
+            assert!(
+                first.contains(transport_needle),
+                "protocol={protocol:?} first={first:?}"
+            );
+            assert!(
+                !first.contains(semantic_needle),
+                "protocol={protocol:?} unexpected early semantic={first:?}"
+            );
+
+            let mut saw_semantic = false;
+            let mut transport_after_semantic = false;
+            for _ in 0..5 {
+                let chunk = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                    .await
+                    .expect("subsequent keepalive timeout")
+                    .expect("sse channel closed");
+                if chunk.contains(semantic_needle) {
+                    assert!(
+                        !saw_semantic,
+                        "protocol={protocol:?} emitted duplicate semantic keepalive: {chunk:?}"
+                    );
+                    saw_semantic = true;
+                } else if saw_semantic && chunk.contains(transport_needle) {
+                    transport_after_semantic = true;
+                    break;
+                }
+            }
+            assert!(
+                saw_semantic,
+                "protocol={protocol:?} never emitted semantic keepalive"
+            );
+            assert!(
+                transport_after_semantic,
+                "protocol={protocol:?} did not revert to transport keepalive"
+            );
+
+            if let Ok(mut s) = sink.lock() {
+                s.send_reasoning("real thought");
+                s.send_text("final answer");
+                s.finish_reply("final answer", "", Some("real thought"), &json!({}));
+            }
+            let mut rest = String::new();
+            while let Ok(Some(c)) =
+                tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+            {
+                rest.push_str(&c);
+            }
+            assert!(
+                rest.contains("real thought"),
+                "protocol={protocol:?} rest={rest:?}"
+            );
+            assert!(
+                rest.contains("final answer"),
+                "protocol={protocol:?} rest={rest:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_sink_skips_semantic_keepalive_when_real_payload_arrives_first() {
+        let (sink, head_rx) = TurnSink::new(
+            DownstreamProtocol::OpenAiChat,
+            true,
+            "rid-real".into(),
+            1,
+            "deepseek-flash".into(),
+        );
+        spawn_sse_keepalive(
+            &sink,
+            Duration::from_millis(25),
+            Duration::from_millis(60),
+            None,
+        );
+        if let Ok(mut s) = sink.lock() {
+            s.send_reasoning("real-first");
+        }
+        let HttpOutcome::Sse { mut rx } = head_rx.await.expect("head_rx") else {
+            panic!("expected SSE");
+        };
+        let first = rx.recv().await.expect("first chunk");
+        assert!(first.contains("\"reasoning_content\":\"real-first\""));
+
+        for _ in 0..3 {
+            let ka = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("keepalive timeout")
+                .expect("sse closed");
+            assert!(
+                ka.contains("\"delta\":{}"),
+                "expected empty transport keepalive, got {ka:?}"
+            );
+            assert!(
+                !ka.contains("\"reasoning_content\":\" \""),
+                "unexpected synthetic semantic keepalive after real payload: {ka:?}"
+            );
+        }
+        if let Ok(mut s) = sink.lock() {
+            s.finish_reply("done", "done", None, &json!({}));
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_sink_keepalive_signals_abort_on_downstream_disconnect() {
+        let (sink, head_rx) = TurnSink::new(
+            DownstreamProtocol::OpenAiChat,
+            true,
+            "rid-disc".into(),
+            1,
+            "deepseek-flash".into(),
+        );
+        let client_abort = ClientAbort::new();
+        spawn_sse_keepalive(
+            &sink,
+            Duration::from_millis(20),
+            Duration::from_millis(40),
+            Some(KeepaliveAbort::Client(client_abort.clone())),
+        );
+        let HttpOutcome::Sse { rx } = tokio::time::timeout(Duration::from_secs(1), head_rx)
+            .await
+            .expect("head_rx timeout")
+            .expect("head_rx closed")
+        else {
+            panic!("expected SSE");
+        };
+        drop(rx);
+        tokio::time::timeout(Duration::from_secs(1), client_abort.notify.notified())
+            .await
+            .expect("client_abort was not notified after SSE receiver drop");
+        assert!(client_abort.is_aborted());
+    }
+
+    #[tokio::test]
+    async fn turn_sink_finish_error_after_sse_open_emits_protocol_error_frames() {
+        for (protocol, expected) in [
+            (DownstreamProtocol::OpenAiChat, "data: [DONE]"),
+            (
+                DownstreamProtocol::AnthropicMessages,
+                "event: error\ndata: {\"error\":",
+            ),
+            (
+                DownstreamProtocol::OpenAiResponses,
+                "event: error\ndata: {\"code\":\"api_error\"",
+            ),
+        ] {
+            let (sink, head_rx) =
+                TurnSink::new(protocol, true, "rid-err".into(), 1, "deepseek-flash".into());
+            if let Ok(mut s) = sink.lock() {
+                let _ = s.send_keepalive_if_idle(Duration::ZERO, Duration::from_secs(60));
+                s.finish_error(
+                    StatusCode::BAD_GATEWAY,
+                    "api_error",
+                    "upstream died",
+                    Vec::new(),
+                );
+            }
+            let HttpOutcome::Sse { mut rx } = head_rx.await.expect("head_rx") else {
+                panic!("expected SSE");
+            };
+            let mut out = String::new();
+            while let Some(c) = rx.recv().await {
+                out.push_str(&c);
+            }
+            assert!(
+                out.contains("upstream died"),
+                "protocol={protocol:?} out={out:?}"
+            );
+            assert!(out.contains(expected), "protocol={protocol:?} out={out:?}");
         }
     }
 }
