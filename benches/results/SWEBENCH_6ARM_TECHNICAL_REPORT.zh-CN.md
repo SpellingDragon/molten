@@ -14,9 +14,17 @@
 
 > **报告职责边界声明（仅对当前内核的效率与效果负责）**：本技术报告是一份严格针对**已落地的单机版 `molten` v0.1 二进制（`commit 71be44fc`）**的实证系统评测。**本报告仅对 `molten` 在受控软件工程基准上实测的“任务效果”（`Pass@1` 解决率、多轮 `Pass^3` 稳定性、`PASS_TO_PASS` 回归安全性）与“系统效率”（服务商实测 Token 与前缀缓存经济性、HTTP 线上传输体积、本地 MCP 回环延迟及进程级工具边界隔离）负责；不对 `molten` 的远期架构愿景或演进路线图负责**（例如跨机 mTLS 边缘集群、异构多 Agent 协同池、多级虚拟内存层级、盲态编码或落盘前系统调用拦截器等愿景均不在本报告的评估与背书范围内）。文中一切结论严格收敛于 564 场可复现本地实验的直接观测数据。
 
-### 1.2 为什么需要六臂正交因子设计
+### 1.2 2026 年底相关工作脉络：从“单体 `HarnessTax` 两难”走向正交拆解
 
-对控制平面做科学归因，必须将工程实践中高度耦合的三个层级正交剥离：
+2026 年下半年的一系列大规模实证研究已在业界确立了三条关于编码 Agent Harness 的基础共识：
+
+- **单体 `HarnessTax`（成本倍增而成功率收敛）与单轮重跑方差**：Pan 等人（UC Berkeley Sky Lab & Arena, *HarnessTax: How Much Does the Harness Matter for Coding Agents?*, `arXiv:2612.05657`, 2026.12）与 Liu & Han（*What Does a Harness Buy? Tokens, Mostly*, `arXiv:2610.04433`, 2026.11）在多模型大规模横评中证实：固定模型时，主流生产级 Harness 之间的解决率差距通常收敛在 `2 - 5 pp` 以内（单轮切换 Harness 翻转的题目比例约 `13%`，与同一 Harness 原地重跑一次的自然方差相当，仅特定“模型-原生脚手架”亲和配对呈现方向性差异），但前置工具定义与重复上下文会造成 **`1.6x - 3.0x` 的账单差距（Harness Tax）**。
+- **三层稀缺资源模型与服务端/训练端演进**：*MiniMax Code: Harness Engineering for Agent Efficiency*（`arXiv:2612.13801`, 2026.12）将 Agent 工程效率系统拆解为 **Token 效率**（按需 `Tool Search`、前缀缓存友好窗口）、**人类注意力效率**（低摩擦交互审查、进度监督）与**团队复用杠杆效率**（可复用的 Rules、Skills 与插件）；与此同时，*Lego-RL*（`arXiv:2608.17393`, 2026.08）表明强化学习训练出的编码策略高度依赖原生 Harness 控制流，而 *Just Redefine the Portal*（`arXiv:2612.19499`, 2026.12）则尝试通过改造服务端推理引擎（SGLang 双色基数树与 Token 级可见性掩码）来解除上下文编辑对 KV 前缀缓存的破坏。
+- **本研究切入的工程空白（商业闭源 API 与未修改二进制下的正交解耦）**：上述研究均将运行态系统视为不可拆分的单体二元组 `s = (m, h)`。对于调用**闭源商业 API 或官方订阅态 CLI**（无法部署 *Portal* 等自定义服务端 KV 引擎，也无法改写闭源客户端源码）的一线团队，这带来了一个现实两难：要么留在全功能 IDE Harness `h_down`（高人类注意力效率与高团队杠杆）但承担成倍的 `HarnessTax`，要么退回极简终端循环 `h_up`（高 Token 与前缀缓存效率）但牺牲 IDE Diff 审批与插件技能生态。本研究检验本地协议层微内核（`molten` v0.1，基于官方 `ACP + stdio MCP` 控制流反转）能否在**不修改服务端推理引擎、不修改客户端二进制源码**的前提下，将单体 `s = (m, h)` **正交解耦为 `(m, h_down, h_up)`**——既保留 `h_down` 的交互与安全沙箱，又按需获取 `h_up` 的只追加前缀缓存效率或外部零侵入 MCP 工具虚拟化。
+
+### 1.3 六臂正交因子设计（`2x2 + 2xPure`）
+
+对上述正交解耦做科学归因，必须将工程实践中高度耦合的三个层级剥离：
 
 1. **下游控制客户端（`Control Surface`）**：本地工作区交互界面、工程规则、启用插件、技能库与审批执行沙箱。
 2. **控制平面内核（`molten`）**：多协议规范化投影、上游原生工具物理锁死、stdio MCP 系统调用反转（`tool_suspend` / `tool_resume`）、`32 KiB / 8 KiB` 本地上下文文件分页（`cb-*` / `spill-*`）以及 `BranchBook v=2` 前缀摘要续接。
@@ -38,7 +46,7 @@
 
 ![SWE-bench Verified 官方真题六臂正交消融实测](../../assets/readme/swebench-6arm-ablation.zh-CN.png)
 
-### 1.3 核心实证结论
+### 1.4 核心实证结论
 
 1. **两套原生 Harness 均展现高水准基线，且同源实验排除“借用 `dsh`”混淆变量**：在轻量高性价比的 Flash 级模型上，两套独立基线开箱即展现出极高的工程成熟度（`Pure dsh` 达 **47/50 = 94.0%**，宏平均测试通过率 `100.0%`；`Qoder native` 达 **44/50 = 88.0%**，宏平均测试通过率 `99.8%`）。在两端完全锁定 Qoder、不引入 `dsh` 的 `Qoder -> molten -> Qoder` 中，解决率达到全场最高的 **48/50 (96.0%)**（`95% Wilson CI [86.5%, 98.9%]`，较 `Qoder native` 高 `+8.0 pp`，分歧题 `6` 胜 `2` 负，复杂 `x86_64` 环境 **20/20 全过**，且唯一解出 `matplotlib__matplotlib-23476`）——该增益恰恰得益于 `molten` 与 Qoder CLI 自身内置的 3 工具按需 MCP 元接口（`mcp_list` / `mcp_get` / `mcp_call`）协同，将首步 `ctx0` 缩减 **`-40.6%`**（`26,258 -> 15,601` tokens）。两端锁定 `dsh` 的 `dsh -> molten -> dsh` 取得 **46/50 (92.0%)** vs `Pure dsh` **47/50 (94.0%)**（分歧题 `1/2`，精确 McNemar `p = 1.0000`），真实 LLM 单步中位耗时 **`1.23 s` vs `1.30 s`**、端到端中位耗时 **`41.5 s` vs `45.0 s`**，证明微内核控制流反转本身不引入推理能力或单步响应退化。
 2. **多轮前缀缓存经济性的“3 对 3”因果归因**：全 6 臂的二轮续接未命中 Token 严格取决于**上游推理循环的上下文刷新策略**，与下游界面无关：全部 3 条 Qoder 上游臂的未命中输入为 **`172,684 - 177,733`**（缓存命中率 `91.70% - 92.89%`，对应每轮约 `3.5K` 的实时工作区状态刷新设计）；全部 3 条只追加前缀的 `dsh` 上游臂仅为 **`9,784 - 10,669`**（**续接未命中减少 `-93.9%`**，**缓存命中率 `99.35% - 99.44%`**）。通过 `molten` 将 Qoder 的全功能本地开发体验与 `dsh` 的有状态缓存循环互补结合（`Qoder + molten + dsh`），首轮总有效输入（`uncached_in + 0.1 * cache_read`）较 `Qoder native` 降低 **`-13.2%`**（`4,126,401` vs `4,755,498`）、**单题中位有效输入降低 `-29.2%`**（`46,312` vs `65,396`），在 **37/50 题（`74.0%`）** 上成本更低，配对 Wilcoxon 检验达统计显著（**`p = 0.0450`**）。
@@ -247,7 +255,7 @@ flowchart TB
 
 ### 7.1 结论边界声明
 
-1. **Pass@1 统计检验功效边界（`N = 50`）**：在 `~90%` 基线通过率附近，要在 `alpha = 0.05`、`80%` 统计功效下检出 `2 - 8 pp` 的准确率差异，通常需要 `N >= 150 - 250` 道配对题。因此当前 9 组配对的 `McNemar p >= 0.2891` 在严肃对外陈述中应界定为**无准确率退化（Non-Regression / Parity）**，不应宣称准确率具有统计显著超越；真正达到 `p < 0.05` 统计显著性的是**有效输入 Token 降幅（`p = 0.0450`）**、轻量端固定微内核税（`p = 0.0329`）、反向交叉缓存税（`p < 1e-6`）以及墙钟耗时分布差异。
+1. **Pass@1 统计检验功效与单轮重跑方差边界（`N = 50`）**：在 `~90%` 基线通过率附近，要在 `alpha = 0.05`、`80%` 统计功效下检出 `2 - 8 pp` 的准确率差异，通常需要 `N >= 150 - 250` 道配对题；且正如 Liu & Han（`arXiv:2610.04433`）在 447 题重跑实验中所证实，单轮 `2 - 5 pp` 的 Harness 分差本身处于同一 Harness 重跑的自然轨迹方差带内。因此本矩阵 9 组配对的 `McNemar p >= 0.2891` 严格界定为**无准确率退化（Non-Regression / Parity）**（并配合 [SIX_DIM_3RUN_REPORT.md](SIX_DIM_3RUN_REPORT.md) 中 22 题 x 3 轮的 `Pass^3 = 81.8%` vs `77.3%` 多轮重复指标共同报告），不宣称准确率具有统计显著超越；真正达到 `p < 0.05` 统计显著性的是**有效输入 Token 降幅（`p = 0.0450`）**、精简端固定协议开销（`p = 0.0329`）、反向交叉动态刷新差值（`p < 1e-6`）以及墙钟耗时分布差异。
 2. **两种设计定位的配置边界**：`Qoder` 保留了全功能日常工程配置（`ctx0 ~ 26.3K`），而 `dsh` 为精简终端配置（`ctx0 ~ 7.3K`）。`Pure dsh` 与 `Qoder native` 的基线差异反映的是“全功能交互式 IDE 环境”与“精简只追加 CLI 运行时”两类不同设计定位下的工作点权衡，绝非单一维度的框架优劣评判（例如在 [SIX_DIM_3RUN_REPORT.md](SIX_DIM_3RUN_REPORT.md) 的超高难 `Terminal-Bench Frontier v4` 系统题上，`Qoder native` 取得 `3/12 = 25.0%`，体现了丰富工具与工作区感知在探索型任务上的优势）；`molten` 自身的净效应由同源对角线组（`Qoder -> Qoder` 与 `dsh -> dsh`）严格锁定。
 3. **`arm64 / x86_64` 混合判分容器说明**：20 道官方缺失 `arm64` 镜像的题目通过 `linux/amd64` 容器模拟执行 `pytest`。由于 Agent 进程与 `molten` 均原生运行在宿主机上，且每题 6 臂严格共用同一镜像，组间横向对比完全无偏，但 `x86_64` 题目的绝对测试容器耗时高于原生 Linux `x86_64` 主机。
 
@@ -275,3 +283,14 @@ python3 benches/swebench_identity_arms.py \
   --merge-report --start 0 --count 50 \
   --output-dir /tmp/molten-swebench-run
 ```
+
+---
+
+## 8. 参考文献
+
+1. Carlos E. Jimenez, John Yang, Alexander Wettig, Shunyu Yao, Kexin Pei, Ofir Press, and Karthik Narasimhan. *SWE-bench: Can Language Models Resolve Real-World GitHub Issues?* ICLR, 2024.
+2. Yiming Du, Yuxin Jiang, Tao Yuan, et al. *Lego-RL: Harness-Native Reinforcement Learning for Coding Agents.* [arXiv:2608.17393](https://arxiv.org/abs/2608.17393), Aug 2026.
+3. Yangze Liu and Zhongyi Han. *What Does a Harness Buy? Tokens, Mostly.* [arXiv:2610.04433](https://arxiv.org/abs/2610.04433), Nov 2026.
+4. Melissa Z. Pan, Shuo Yang, Negar Arabzadeh, Wei-Lin Chiang, Ion Stoica, and Matei Zaharia. *HarnessTax: How Much Does the Harness Matter for Coding Agents?* [arXiv:2612.05657](https://arxiv.org/abs/2612.05657), Dec 2026.
+5. MiniMax Team. *MiniMax Code: Harness Engineering for Agent Efficiency.* [arXiv:2612.13801](https://arxiv.org/abs/2612.13801), Dec 2026.
+6. Ruoling Qi, Yirui Liu, Xuaner Wu, Zimo Zhang, Yuxin Jin, Jiawei Shao, and Yin Chen. *Just Redefine the Portal: Freeing Agent Context Management from Prefix-Cache Awareness.* [arXiv:2612.19499](https://arxiv.org/abs/2612.19499), Dec 2026.

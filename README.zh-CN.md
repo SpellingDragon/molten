@@ -245,7 +245,7 @@ mcp_only = true
 
 ![SWE-bench Verified 官方真题六臂正交消融实测](assets/readme/swebench-6arm-ablation.zh-CN.png)
 
-常规双组 Agent 网关评测（`客户端 A 直连` vs `客户端 A + 网关 + 运行时 B`）无法回答一个关键质疑：准确率或 Token 成本的改善究竟来自**微内核控制平面本身**，还是仅仅因为**借用了更轻量的上游 `dsh` 运行时**？为彻底剥离这一混淆变量，我们在严格锁定同一底层模型（**DeepSeek-Flash / DeepSeek-V4.1-Flash**，`reasoning_effort = high`，`max_tokens = 256000`，`1M` 上下文，全链路禁用联网工具）的前提下，完成了累计 **564 场真机 Agent 实测**：
+近期多项大规模跨 Harness 实证研究（*HarnessTax*, `arXiv:2612.05657`；*What Does a Harness Buy? Tokens, Mostly*, `arXiv:2610.04433`；*MiniMax Code*, `arXiv:2612.13801`）确立了一项关键共识：固定底层模型时，主流单体 Harness 间的解决率差距收敛在 `2 - 5 pp` 以内，但全功能开发环境的 Token 账单往往高出极简终端循环 `1.6x - 3.0x`——在无法改写闭源服务端推理引擎（如 *Portal*, `arXiv:2612.19499`）的现实商业 API 场景下，开发者看似只能在**人类注意力与团队杠杆生态**（IDE Diff 审批、项目规则、插件与技能）与**前缀缓存 Token 效率**之间二选一。为验证 `molten` 能否在未改动二进制上正交拆解这一两难，并彻底排除“借用上游 `dsh`”混淆变量，我们在严格锁定同一底层模型（**DeepSeek-Flash / DeepSeek-V4.1-Flash**，`reasoning_effort = high`，`max_tokens = 256000`，`1M` 上下文，全链路禁用联网工具）的前提下完成了累计 **564 场真机 Agent 实测**：
 
 - **300 场官方 `SWE-bench/SWE-bench_Verified` 六臂正交实验（10 大仓库分层抽样 `N = 50` 题 x `6` 臂 + `296` 场二轮续接）**：同时涵盖 **2x 原生直连基线**（`Qoder native`、`Pure dsh`）、**2x 同源恒等控制组**（`Qoder -> molten -> Qoder`、`dsh -> molten -> dsh`，两端锁定同一 Harness，零运行时切换）与 **2x 跨端正交交叉组**（`Qoder + molten + dsh`、`dsh -> molten -> qodercli`），全部经官方未改动 `swebench 5.0.2` Docker 容器判分。
 - **264 场多语言 3 轮稳定性实验（`22` 题 x `4` 臂 x `3` 轮 + `240` 场二轮续接）**：覆盖 **Aider Polyglot**（Rust/Go/Python）、**Terminal-Bench 2.1** 与 **Terminal-Bench Frontier v4** 官方 Docker 判分套件。

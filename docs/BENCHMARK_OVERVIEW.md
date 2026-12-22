@@ -16,11 +16,17 @@ Modern AI coding harnesses are engineered around two distinct, complementary des
 
 > **Evaluation Scope**: Both this overview and the [Full 6-Arm Technical Report](../benches/results/SWEBENCH_6ARM_TECHNICAL_REPORT.md) evaluate **strictly the task effectiveness and systems efficiency of the shipped local `molten` v0.1 kernel**, and make zero claims regarding `molten`'s broader long-term roadmap beyond what the 564 audited local trials directly measure.
 
+### Industry Context (Late 2026): Breaking the Monolithic `HarnessTax` Tradeoff
+
+Recent cross-harness studies — including UC Berkeley Sky Lab & Arena's *HarnessTax* ([arXiv:2612.05657](https://arxiv.org/abs/2612.05657)), Liu & Han's *What Does a Harness Buy? Tokens, Mostly* ([arXiv:2610.04433](https://arxiv.org/abs/2610.04433)), and *MiniMax Code: Harness Engineering for Agent Efficiency* ([arXiv:2612.13801](https://arxiv.org/abs/2612.13801)) — established a clear industry consensus: for a fixed model, minimalist CLI loops and full-featured IDE harnesses achieve comparable pass rates (`within 2 - 5 pp`), yet full-featured harnesses cost `1.6x - 3.0x` more in tokens ("harness tax"). Meanwhile, server-side KV-cache modifications such as *Portal* ([arXiv:2612.19499](https://arxiv.org/abs/2612.19499)) cannot be deployed by teams calling closed commercial APIs or official subscription CLIs.
+
+Because prior studies treat an agent harness as an **indivisible monolith**, developers appear forced to choose between **Human Attention & Team Leverage Efficiency** (staying in a full-featured IDE with diff review, rules, plugins, and skills) and **Token & Prefix-Cache Efficiency** (dropping to a bare 4-tool terminal loop). `molten` tests a third path: **orthogonally disaggregating the downstream workspace control plane (`h_down`) from the upstream stateful cache/reasoning loop (`h_up`) across unmodified production binaries** over `1 - 3 ms` official ACP + stdio MCP syscall inversion.
+
 ### Why Six Arms Eliminate the "Borrowed Harness" Confounder
 
-Most agent proxy evaluations compare only two configurations (`Client A` vs. `Client A + Proxy + Runtime B`). That design leaves a central methodological gap: when accuracy or token cost changes, readers cannot tell whether the effect comes from the **control-plane kernel** or simply from **delegating reasoning to Runtime B**.
+Most agent proxy evaluations compare only two configurations (`Client A` vs. `Client A + Proxy + Runtime B`). That design leaves a central methodological gap: when accuracy or token cost changes, readers cannot tell whether the effect comes from the **control-plane disaggregation** or simply from **delegating reasoning to Runtime B**.
 
-To resolve that question fairly, `molten` (`commit 71be44fc`) was evaluated across **564 live agent trials** spanning two complementary suites under the exact same base model (**DeepSeek-Flash / DeepSeek-V4.1-Flash**, `reasoning_effort = high`, `max_tokens = 256000`, `context_window = 1048576`, direct `api.deepseek.com` endpoint, zero web tools):
+To resolve that question fairly — and following Liu & Han's (`arXiv:2610.04433`) multi-run repetition discipline — `molten` (`commit 71be44fc`) was evaluated across **564 live agent trials** spanning two complementary suites under the exact same base model (**DeepSeek-Flash / DeepSeek-V4.1-Flash**, `reasoning_effort = high`, `max_tokens = 256000`, `context_window = 1048576`, direct `api.deepseek.com` endpoint, zero web tools):
 
 1. **Official `SWE-bench/SWE-bench_Verified` 6-Arm Factorial Matrix (`N = 50` stratified tasks x `6` arms = `300` full trials + `296` Turn-2 continuations)**:
    - **2x Standalone Native Baselines**: `Qoder native` (full daily IDE configuration: rules, 10 plugins, 71 skills, memory) and `Pure dsh` (streamlined stateful CLI runtime).
@@ -41,15 +47,15 @@ flowchart LR
     DMD["dsh -> molten -> dsh<br/>46/50 (92.0%) · 1.23s step med"]
   end
 
-  subgraph Cross["2x Cross-Harness Decoupling"]
+  subgraph Cross["2x Cross-Harness Disaggregation"]
     QMD["Qoder + molten + dsh<br/>45/50 (90.0%) · eff_in -13.2% (p=0.045)"]
     DMQ["dsh -> molten -> qodercli<br/>46/50 (92.0%) · T2 miss 177.7K"]
   end
 
-  QN -->|"Isolates pure molten tool de-noising"| QMQ
-  DP -->|"Isolates pure molten syscall overhead"| DMD
-  QN -->|"Daily IDE borrows stateful cache"| QMD
-  DP -->|"Proves cache tax follows upstream loop"| DMQ
+  QN -->|"Zero-rewrite lazy MCP schema projection"| QMQ
+  DP -->|"Isolates pure molten protocol overhead"| DMD
+  QN -->|"Full IDE UX + append-only stateful cache"| QMD
+  DP -->|"Confirms cache profile follows upstream loop"| DMQ
 ```
 
 ---

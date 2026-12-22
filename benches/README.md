@@ -1,6 +1,8 @@
 # Molten Empirical Benchmark Suites (564 Live Agent Trials)
 
-This directory contains the reproducible evaluation harnesses and audited reports measuring `molten`'s split-plane control-flow inversion, prefix-cache economics, wire compression, loopback MCP latency, and zero-escape isolation under a locked base model (**DeepSeek-Flash / DeepSeek-V4.1-Flash**, `reasoning_effort = high`, `max_tokens = 256000`, `context_window = 1048576`, zero web tools).
+This directory contains the reproducible evaluation harnesses and audited reports measuring how `molten` v0.1 orthogonally disaggregates monolithic coding harnesses (`s = (m, h)` -> `(m, h_down, h_up)`, cf. *HarnessTax* `arXiv:2612.05657`, *What Does a Harness Buy* `arXiv:2610.04433`, *MiniMax Code* `arXiv:2612.13801`) — evaluating task non-regression, prefix-cache economics, wire compression, loopback MCP latency, and zero-escape isolation on unmodified binaries under a locked base model (**DeepSeek-Flash / DeepSeek-V4.1-Flash**, `reasoning_effort = high`, `max_tokens = 256000`, `context_window = 1048576`, zero web tools).
+
+> **Scope of Accountability**: All reports in `benches/results/` strictly evaluate the empirical coding effectiveness and systems efficiency of the shipped single-host `molten` v0.1 binary, making zero claims regarding future multi-host roadmap features.
 
 ## Published Reports & Datasets
 

@@ -16,11 +16,17 @@
 
 > **评估职责边界**：本文与 **[6 臂完整技术报告](../benches/results/SWEBENCH_6ARM_TECHNICAL_REPORT.zh-CN.md)** 严格限定于评测**已发布单机版 `molten` v0.1 内核的任务效果与系统效率**，不对任何超出 564 场本地实测范围的远期架构愿景做背书或外推。
 
+### 2026 年底业界背景：打破“单体 `HarnessTax` 二选一困境”
+
+近期多项大规模实证研究——包括 UC Berkeley Sky Lab 与 Arena 的 *HarnessTax*（[arXiv:2612.05657](https://arxiv.org/abs/2612.05657)）、Liu & Han 的 *What Does a Harness Buy? Tokens, Mostly*（[arXiv:2610.04433](https://arxiv.org/abs/2610.04433)）以及 *MiniMax Code: Harness Engineering for Agent Efficiency*（[arXiv:2612.13801](https://arxiv.org/abs/2612.13801)）——已确立了一项清晰共识：固定底层模型时，极简 CLI 循环与全功能 IDE Harness 的解决率通常收敛在 `2 - 5 pp` 以内，但全功能 Harness 的 Token 账单往往高出 `1.6x - 3.0x`（即 `HarnessTax`）；与此同时，依赖改造服务端推理引擎（如 SGLang 双色基数树 *Portal*，[arXiv:2612.19499](https://arxiv.org/abs/2612.19499)）的方案无法直接用于闭源商业 API 或官方订阅态 CLI。
+
+由于既有评测均将 Harness 视为不可拆分的黑盒单体，开发者看似被迫在**人类注意力与团队杠杆效率**（留在全功能 IDE 中使用 Diff 审批、项目规则库、插件与技能）与 **Token / 前缀缓存效率**（退回仅 4 个工具的极简终端循环）之间二选一。`molten` 验证了第三条工程路径：在**不改服务端引擎、不改客户端二进制源码**的前提下，通过 `1 - 3 ms` 官方 `ACP + stdio MCP` 控制流反转，将**下游交互控制面（`h_down`）与上游有状态缓存推理面（`h_up`）正交解耦组合**。
+
 ### 为什么需要六臂实验来排除混淆变量
 
-常规 Agent 控制面评测大多只对比两组（`客户端 A 直连` vs `客户端 A + 控制面 + 运行时 B`）。这种双组设计存在归因盲区：当准确率或 Token 成本变化时，读者无法区分该变化来自**控制平面本身**，还是来自**上游切换到了另一套优秀的 Harness**。
+常规 Agent 控制面评测大多只对比两组（`客户端 A 直连` vs `客户端 A + 控制面 + 运行时 B`）。这种双组设计存在归因盲区：当准确率或 Token 成本变化时，读者无法区分该变化来自**控制平面的正交解耦**，还是来自**上游切换到了另一套优秀的 Harness**。
 
-为公平、严谨地拆解归因，我们在严格锁定同一底层模型（**DeepSeek-Flash / DeepSeek-V4.1-Flash**，`reasoning_effort = high`，`max_tokens = 256000`，`context_window = 1048576`，直连 `api.deepseek.com`，全链路物理禁用联网工具）的前提下，对 `molten`（提交 `71be44fc`）完成了跨两大套件共 **564 场真机 Agent 实测**：
+为公平、严谨地拆解归因，并遵循 Liu & Han（`arXiv:2610.04433`）关于多轮重跑（Rerun）的评测方法学建议，我们在严格锁定同一底层模型（**DeepSeek-Flash / DeepSeek-V4.1-Flash**，`reasoning_effort = high`，`max_tokens = 256000`，`context_window = 1048576`，直连 `api.deepseek.com`，全链路物理禁用联网工具）的前提下，对 `molten`（提交 `71be44fc`）完成了跨两大套件共 **564 场真机 Agent 实测**：
 
 1. **官方 `SWE-bench/SWE-bench_Verified` 六臂正交消融矩阵（`N = 50` 分层抽样真题 x `6` 臂 = `300` 场主实验 + `296` 场二轮续接）**：
    - **2x 原生独立基线**：`Qoder native`（全功能日常配置：规则库、10 个启用插件、71 项技能与记忆）与 `Pure dsh`（精简有状态 CLI 运行时）。
@@ -31,7 +37,7 @@
 
 ```mermaid
 flowchart LR
-  subgraph Pure["2x 原生直连基线"]
+  subgraph Pure["2x 原生独立基线"]
     QN["Qoder native<br/>44/50 (88.0%) · 4.76M eff_in"]
     DP["Pure dsh<br/>47/50 (94.0%) · 2.71M eff_in"]
   end
@@ -41,15 +47,15 @@ flowchart LR
     DMD["dsh -> molten -> dsh<br/>46/50 (92.0%) · 单步中位 1.23s"]
   end
 
-  subgraph Cross["2x 跨端正交交叉"]
+  subgraph Cross["2x 跨端正交组合"]
     QMD["Qoder + molten + dsh<br/>45/50 (90.0%) · eff_in -13.2% (p=0.045)"]
     DMQ["dsh -> molten -> qodercli<br/>46/50 (92.0%) · T2 未命中 177.7K"]
   end
 
-  QN -->|"剥离微内核工具降噪净效应"| QMQ
-  DP -->|"剥离微内核系统调用净开销"| DMD
-  QN -->|"全功能端结合有状态热缓存"| QMD
-  DP -->|"反向证实缓存税跟随上游循环"| DMQ
+  QN -->|"外部零侵入 MCP 工具按需虚拟化"| QMQ
+  DP -->|"剥离微内核固定协议开销"| DMD
+  QN -->|"全功能端交互生态 + 只追加热缓存"| QMD
+  DP -->|"反向证实缓存特征跟随上游循环"| DMQ
 ```
 
 ---
