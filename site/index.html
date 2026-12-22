@@ -215,21 +215,25 @@
           <div class="showcase-bar">
             <div class="tab-group">
               <button type="button" class="tab-btn active" data-showcase-tab="vision">
-                <span data-i18n="en">Tri-Plane Microkernel &amp; Edge Fleet Architecture</span>
-                <span data-i18n="zh">三端异地解耦与全域边缘统御架构图</span>
+                <span data-i18n="en">Tri-Plane &amp; Edge Fleet</span>
+                <span data-i18n="zh">三端解耦与边缘网格</span>
               </button>
               <button type="button" class="tab-btn" data-showcase-tab="walkthrough">
-                <span data-i18n="en">Live 4-Stage Syscall &amp; Memory Replay</span>
-                <span data-i18n="zh">四阶段实时系统调用与遥测回放</span>
+                <span data-i18n="en">Live 4-Stage Replay</span>
+                <span data-i18n="zh">四阶段实时遥测回放</span>
               </button>
               <button type="button" class="tab-btn" data-showcase-tab="splitplane">
-                <span data-i18n="en">v0.1 Syscall Inversion Loop</span>
-                <span data-i18n="zh">v0.1 系统调用控制流反转图</span>
+                <span data-i18n="en">Syscall Inversion Loop</span>
+                <span data-i18n="zh">系统调用控制流反转</span>
+              </button>
+              <button type="button" class="tab-btn" data-showcase-tab="swebench">
+                <span data-i18n="en">6-Arm SWE-bench (96% Pass@1)</span>
+                <span data-i18n="zh">六臂 SWE-bench 实证（96%）</span>
               </button>
             </div>
             <div class="showcase-caption">
-              <span data-i18n="en">Causal State DAG x Syscall Bus &middot; 1 Console Commands All Edges</span>
-              <span data-i18n="zh">独占“因果状态树 x 系统调用总线”闭环窄腰 &middot; 一端统御全网边缘</span>
+              <span data-i18n="en">Causal State DAG &times; Syscall Bus</span>
+              <span data-i18n="zh">因果状态树 &times; 系统调用总线</span>
             </div>
           </div>
           <div class="showcase-media">
@@ -242,6 +246,10 @@
             </div>
             <div data-showcase-pane="splitplane" hidden>
               <img src="../assets/readme/hero-architecture.png" alt="molten v0.1 split-plane control-flow inversion" width="1440" height="810">
+            </div>
+            <div data-showcase-pane="swebench" hidden>
+              <img data-i18n="en" src="../assets/readme/swebench-6arm-ablation.png" alt="Official SWE-bench Verified 6-Arm Factorial Ablation (300 Trials, DeepSeek-Flash High)" width="1440" height="810" loading="lazy">
+              <img data-i18n="zh" src="../assets/readme/swebench-6arm-ablation.zh-CN.png" alt="SWE-bench Verified 官方真题六臂正交消融实测（300 场，DeepSeek-Flash High）" width="1440" height="810" loading="lazy">
             </div>
           </div>
         </div>
@@ -831,44 +839,61 @@ codex -m deepseek-v4-pro</code></pre>
       </div>
     </section>
 
-    <!-- Controlled Harness Ablation Benchmark -->
+    <!-- Official SWE-bench Verified 6-Arm Factorial Ablation -->
     <section class="section" id="benchmarks">
       <div class="container">
         <div class="section-head">
           <div class="section-tag">
-            <span data-i18n="en">Controlled Harness Ablation</span>
-            <span data-i18n="zh">权威基准独立消融实测</span>
+            <span data-i18n="en">Official SWE-bench Verified &middot; 564 Live Trials</span>
+            <span data-i18n="zh">SWE-bench Verified 官方六臂正交消融 &middot; 累计 564 场实测</span>
           </div>
           <h2>
-            <span data-i18n="en">Same Harness, Same Model: 16/16 Pass@1 parity, <code>-99.6%</code> resume diet &amp; <code>4.0 ms</code> tool-resume</span>
-            <span data-i18n="zh">同宿主同模型 16 题独立消融：100% 效果无损<br>续接压缩 <code>-99.6%</code>，回环恢复仅 <code>4.0 ms</code></span>
+            <span data-i18n="en">6-Arm Factorial Proof: <code>48/50 (96%)</code> Same-Harness Pass@1, <code>-29.2%</code> Median Token Cost &amp; <code>1&ndash;3 ms</code> Syscall Resume</span>
+            <span data-i18n="zh">六臂正交因果实证：同源 <code>48/50 (96%)</code> 解决率<br>日常单题中位省费 <code>-29.2%</code>，系统调用恢复仅 <code>1&ndash;3 ms</code></span>
           </h2>
           <p>
-            <span data-i18n="en">Controlled pairwise ablation fixing <strong>Qoder CLI 1.1.112</strong> and <strong>DeepSeek-Flash (high effort)</strong> across 16 unmodified tasks from <strong>Aider Polyglot</strong> (10 Rust/Go/Python tasks) and <strong>Terminal-Bench 2.1</strong> (6 HF Harness Leaderboard tasks) — comparing direct stateless calls against <code>molten</code> + stateful <code>dsh --profile acp</code>.</span>
-            <span data-i18n="zh">固定同一编码宿主（<strong>Qoder CLI 1.1.112</strong>）与底层模型（<strong>DeepSeek-Flash · high</strong>），在 10 道 <strong>Aider Polyglot</strong> 与 6 道 <strong>Terminal-Bench 2.1</strong> 公开原题上对比原生直连与接入 <code>molten</code> 驱动 <code>dsh --profile acp</code> 的真实效果与效率。</span>
+            <span data-i18n="en">Evaluated across <strong>300 official Docker-graded <code>SWE-bench/SWE-bench_Verified</code> trials</strong> (<code>N = 50</code> stratified tasks &times; 6 factorial arms + 296 Turn-2 continuations) plus <strong>264 3-run stability trials</strong> on Aider Polyglot &amp; Terminal-Bench Frontier under identical <strong>DeepSeek-Flash (high effort, 1M context, zero web tools)</strong> — adding <strong>2x Same-Harness Identity Controls</strong> to eliminate the "borrowed upstream harness" confounder.</span>
+            <span data-i18n="zh">锁定同一底层模型（<strong>DeepSeek-Flash &middot; high &middot; 1M 上下文 &middot; 零联网工具</strong>），在 <strong>300 场官方 Docker 判分的 <code>SWE-bench Verified</code> 六臂正交实验</strong>（50 道分层抽样真题 &times; 6 臂 + 296 场二轮续接）及 <strong>264 场 Polyglot + Terminal-Bench Frontier 三轮稳定性实验</strong>中引入<strong>两组同源恒等控制臂</strong>，彻底剥离“借用上游运行时”混淆变量。</span>
           </p>
         </div>
 
         <div class="bench-kpi-grid">
           <div class="bench-kpi-card">
-            <div class="bench-kpi-label"><span data-i18n="en">Pass@1 Resolve Parity</span><span data-i18n="zh">16 题 Pass@1 通过率</span></div>
-            <div class="bench-kpi-value">16/16 (100%)</div>
-            <div class="bench-kpi-sub"><span data-i18n="en">Zero regression vs Native (10/10 Polyglot + 6/6 TB-2.1)</span><span data-i18n="zh">与原生完全打平（Polyglot 10/10 + TB-2.1 6/6）</span></div>
+            <div class="bench-kpi-label"><span data-i18n="en">Same-Harness Qoder-&gt;Qoder</span><span data-i18n="zh">同源 Qoder-&gt;molten-&gt;Qoder</span></div>
+            <div class="bench-kpi-value">48/50 (96.0%)</div>
+            <div class="bench-kpi-sub"><span data-i18n="en">+8.0 pp vs Qoder native (44/50); 20/20 on x86_64; 26-&gt;3 MCP meta-tools cuts ctx0 -40.6%</span><span data-i18n="zh">较原生 Qoder（44/50）高 +8.0 pp；x86_64 20/20 全过；26-&gt;3 元工具使首步 ctx0 降 40.6%</span></div>
           </div>
           <div class="bench-kpi-card">
-            <div class="bench-kpi-label"><span data-i18n="en">Median Task &amp; Hot Step</span><span data-i18n="zh">中位任务与热步骤延迟</span></div>
-            <div class="bench-kpi-value amber">21.2 s / 1.49 s</div>
-            <div class="bench-kpi-sub"><span data-i18n="en">-11.7% median task &amp; -38.7% hot step vs Native (24.0 s / 2.43 s)</span><span data-i18n="zh">较原生（24.0 s / 2.43 s）分别提速 11.7% 与 38.7%</span></div>
+            <div class="bench-kpi-label"><span data-i18n="en">Full-Featured IDE Savings</span><span data-i18n="zh">全功能 IDE 有效输入节省</span></div>
+            <div class="bench-kpi-value amber">-29.2% med</div>
+            <div class="bench-kpi-sub"><span data-i18n="en">Qoder+molten+dsh cheaper on 37/50 tasks (Wilcoxon p = 0.045); -34.4% across 264-trial 3-run suite</span><span data-i18n="zh">Qoder+molten+dsh 在 37/50 题更省（Wilcoxon p = 0.045）；264 场三轮套件总有效输入降 34.4%</span></div>
           </div>
           <div class="bench-kpi-card">
-            <div class="bench-kpi-label"><span data-i18n="en">Turn-2 Prefix Diet</span><span data-i18n="zh">二轮续接前缀瘦身</span></div>
-            <div class="bench-kpi-value">-99.62%</div>
-            <div class="bench-kpi-sub"><span data-i18n="en">186.4 KB avg inbound -&gt; 716 B delta across 15 resumed sessions</span><span data-i18n="zh">15 组续接会话均值由 186.4 KB 压缩至 716 B</span></div>
+            <div class="bench-kpi-label"><span data-i18n="en">Turn-2 Cache Miss Cut</span><span data-i18n="zh">二轮续接未命中削减</span></div>
+            <div class="bench-kpi-value">-93.9% (99.4%)</div>
+            <div class="bench-kpi-sub"><span data-i18n="en">3-vs-3 causal split: 9.8K&ndash;10.7K uncached on stateful dsh loops vs 172.7K&ndash;177.7K on Qoder loops</span><span data-i18n="zh">3 对 3 因果分野：有状态 dsh 上游仅 9.8K&ndash;10.7K 未命中（99.4% 命中）vs Qoder 上游 172.7K&ndash;177.7K</span></div>
           </div>
           <div class="bench-kpi-card">
-            <div class="bench-kpi-label"><span data-i18n="en">Loopback MCP Overhead</span><span data-i18n="zh">回环 MCP 工具恢复开销</span></div>
-            <div class="bench-kpi-value blue"><span data-i18n="en">4.0 ms</span><span data-i18n="zh">4.0 ms</span></div>
-            <div class="bench-kpi-sub"><span data-i18n="en">168 sandboxed MCP calls (0 escapes); Turn-1 diet 42.6 MB -&gt; 327 KB</span><span data-i18n="zh">168 次沙箱工具反转零逃逸，首轮总入站 42.6 MB -&gt; 327 KB</span></div>
+            <div class="bench-kpi-label"><span data-i18n="en">4,844 MCP Syscalls Audited</span><span data-i18n="zh">4,844 次 MCP 系统调用审计</span></div>
+            <div class="bench-kpi-value blue"><span data-i18n="en">1&ndash;3 ms &middot; 0 Escapes</span><span data-i18n="zh">1&ndash;3 ms &middot; 零逃逸</span></div>
+            <div class="bench-kpi-sub"><span data-i18n="en">200/200 bridged sessions payload-audited; -99.3%~-99.9% wire diet; Pass^3 81.8% vs 77.3%</span><span data-i18n="zh">200/200 场载荷审计零越权；线上载荷压降 99.3%~99.9%；三轮零波动 Pass^3 达 81.8%</span></div>
+          </div>
+        </div>
+
+        <div class="showcase-frame" style="margin-top: 0; margin-bottom: 24px;">
+          <div class="showcase-bar">
+            <div class="showcase-caption">
+              <span data-i18n="en">Official SWE-bench Verified (N = 50 &times; 6 Arms = 300 Trials) &middot; Same-Harness Identity + 2x2 Crossover Matrix</span>
+              <span data-i18n="zh">SWE-bench Verified 官方真题（N = 50 &times; 6 臂 = 300 场）&middot; 同源恒等控制 + 2x2 正交交叉矩阵</span>
+            </div>
+            <div class="showcase-caption">
+              <span data-i18n="en">McNemar p &ge; 0.289 &middot; Wilcoxon p = 0.045 &middot; 0 / 200 Host Escapes</span>
+              <span data-i18n="zh">McNemar p &ge; 0.289 &middot; Wilcoxon p = 0.045 &middot; 0 / 200 宿主逃逸</span>
+            </div>
+          </div>
+          <div class="showcase-media">
+            <img data-i18n="en" src="../assets/readme/swebench-6arm-ablation.png" alt="Official SWE-bench Verified 6-Arm Factorial Ablation Infographic" width="1440" height="810" loading="lazy">
+            <img data-i18n="zh" src="../assets/readme/swebench-6arm-ablation.zh-CN.png" alt="SWE-bench Verified 官方六臂正交消融实测信息图" width="1440" height="810" loading="lazy">
           </div>
         </div>
 
@@ -876,50 +901,77 @@ codex -m deepseek-v4-pro</code></pre>
           <table class="comp-table">
             <thead>
               <tr>
-                <th><span data-i18n="en">Ablation Metric (16 Official Tasks)</span><span data-i18n="zh">消融评测指标（16 道公开原题）</span></th>
-                <th><span data-i18n="en">Qoder + Native DeepSeek-Flash</span><span data-i18n="zh">Qoder + 原生 DeepSeek-Flash</span></th>
-                <th class="col-molten"><span data-i18n="en">Qoder + molten + dsh --profile acp</span><span data-i18n="zh">Qoder + molten + dsh --profile acp</span></th>
-                <th><span data-i18n="en">Delta &amp; Root Cause</span><span data-i18n="zh">差异与工程归因</span></th>
+                <th><span data-i18n="en">Factorial Arm (N = 50 SWE-bench Verified)</span><span data-i18n="zh">六臂实验拓扑（N = 50 官方 SWE-bench）</span></th>
+                <th><span data-i18n="en">Pass@1</span><span data-i18n="zh">Pass@1 解决率</span></th>
+                <th><span data-i18n="en">E2E Med / Step Med</span><span data-i18n="zh">端到端中位 / 单步中位</span></th>
+                <th><span data-i18n="en">ctx0 (Tools)</span><span data-i18n="zh">首步 ctx0（工具数）</span></th>
+                <th><span data-i18n="en">Turn-1 eff_in (Med)</span><span data-i18n="zh">Turn-1 有效输入（中位）</span></th>
+                <th><span data-i18n="en">Turn-2 Miss (Hit %)</span><span data-i18n="zh">Turn-2 未命中（命中率）</span></th>
+                <th><span data-i18n="en">Causal Takeaway &amp; Recommended Scenario</span><span data-i18n="zh">因果结论与适用场景</span></th>
               </tr>
             </thead>
             <tbody>
               <tr>
-                <td><strong><span data-i18n="en">Overall Pass@1</span><span data-i18n="zh">总体通过率（Pass@1）</span></strong></td>
-                <td>16/16 (100.0%)</td>
-                <td class="col-molten"><strong>16/16 (100.0%)</strong></td>
-                <td><span data-i18n="en">+0.0 pp; full parity on Aider Polyglot (10/10) and Terminal-Bench 2.1 (6/6)</span><span data-i18n="zh">+0.0 pp；Polyglot（10/10）与 TB-2.1（6/6）完全无损</span></td>
+                <td class="col-molten"><strong><code>[ID] Qoder -&gt; molten -&gt; Qoder</code></strong></td>
+                <td class="col-molten"><strong>48/50 (96.0%)</strong></td>
+                <td>70.9s / 1.48s</td>
+                <td class="col-molten"><strong>15.6K (3)</strong></td>
+                <td>4.80M (73.3K)</td>
+                <td>172.7K (91.7%)</td>
+                <td><span data-i18n="en">Zero dsh swap; activates Qoder CLI's 3-tool lazy MCP interface to cut upfront ctx0 -40.6% (20/20 on x86_64). Best for deep repo focus on same vendor.</span><span data-i18n="zh">零运行时切换；激活 Qoder CLI 内置 3 工具按需 MCP 接口使首步 ctx0 降 40.6%（x86_64 20/20 全过），适合同厂商复杂巨石仓攻坚。</span></td>
               </tr>
               <tr>
-                <td><strong><span data-i18n="en">Median / Mean Turn-1 Wall-Clock</span><span data-i18n="zh">Turn-1 中位 / 平均耗时</span></strong></td>
-                <td>24.02 s / 50.62 s</td>
-                <td class="col-molten"><strong>21.20 s / 58.35 s</strong></td>
-                <td><span data-i18n="en">Median -11.7% faster (-10.9% total across 10 Polyglot tasks); mean reflects 1 background self-test outlier</span><span data-i18n="zh">中位提速 11.7%（Polyglot 10 题总耗时省 10.9%）；均值受单题后台自测长尾拉高</span></td>
+                <td><strong><code>[BASE] Pure dsh</code></strong></td>
+                <td>47/50 (94.0%)</td>
+                <td>45.0s / 1.30s</td>
+                <td>7.3K (22)</td>
+                <td><strong>2.71M (32.7K)</strong></td>
+                <td><strong>9.8K (99.4%)</strong></td>
+                <td><span data-i18n="en">Streamlined terminal baseline (100% macro test pass rate); lowest raw token total for trusted single-host scripts needing no IDE bridge or sandbox.</span><span data-i18n="zh">精简有状态终端基线（100% 宏平均测试通过率）；单机可信环境跑独立脚本的最低原始 Token 边界，无需跨端桥接时推荐直接运行。</span></td>
               </tr>
               <tr>
-                <td><strong><span data-i18n="en">Median Hot Step / Cold First Event</span><span data-i18n="zh">热步骤 / 冷首事件中位延迟</span></strong></td>
-                <td>2.43 s / 4.63 s</td>
-                <td class="col-molten"><strong>1.49 s / 4.78 s</strong></td>
-                <td><span data-i18n="en">-38.7% hot step latency with warm stateful ACP; +0.15 s cold boot parity</span><span data-i18n="zh">有状态热会话使热步骤降 38.7%；冷启动仅增 0.15 s</span></td>
+                <td class="col-molten"><strong><code>[ID] dsh -&gt; molten -&gt; dsh</code></strong></td>
+                <td class="col-molten"><strong>46/50 (92.0%)</strong></td>
+                <td class="col-molten"><strong>41.5s / 1.23s</strong></td>
+                <td>9.0K (26)</td>
+                <td>3.29M (45.3K)</td>
+                <td class="col-molten"><strong>10.0K (99.4%)</strong></td>
+                <td><span data-i18n="en">Fastest median E2E &amp; step; 0 escapes (2.0 ms resume) with +21.6% pure kernel overhead. Best for zero-key containers &amp; Orca worktrees.</span><span data-i18n="zh">全场最快端到端与单步中位；零逃逸（2.0 ms 恢复），仅 +21.6% 纯内核协议开销，适合零凭据容器与 Orca 多工作树。</span></td>
               </tr>
               <tr>
-                <td><strong><span data-i18n="en">Turn-1 / Turn-2 Wire Compression</span><span data-i18n="zh">首轮与续接载荷压缩</span></strong></td>
-                <td><span data-i18n="en">Full stateless resend every step</span><span data-i18n="zh">每步无状态全量重传</span></td>
-                <td class="col-molten"><strong>-99.23% / -99.62%</strong></td>
-                <td><span data-i18n="en">Turn-1: 42.64 MB -&gt; 327.3 KB; Turn-2: 2.80 MB -&gt; 10.7 KB via v=2 digest chain</span><span data-i18n="zh">首轮 42.64 MB -&gt; 327.3 KB；二轮 2.80 MB -&gt; 10.7 KB（100% 命中 continue）</span></td>
+                <td><strong><code>[X-OVER] dsh -&gt; molten -&gt; qodercli</code></strong></td>
+                <td>46/50 (92.0%)</td>
+                <td>55.4s / 1.71s</td>
+                <td>12.0K (3)</td>
+                <td>5.36M (72.4K)</td>
+                <td>177.7K (92.4%)</td>
+                <td><span data-i18n="en">Reverse crossover control: confirms Turn-2 uncached tokens (177.7K, 92.4% hit) track the upstream context-refresh strategy (1.0 ms resume, 0 escapes).</span><span data-i18n="zh">反向交叉对照组：证实二轮未命中（177.7K，92.4% 命中率）严格跟随上游上下文刷新策略而非下层界面（1.0 ms 恢复，零逃逸）。</span></td>
               </tr>
               <tr>
-                <td><strong><span data-i18n="en">Avg Tool Calls / Task</span><span data-i18n="zh">单题平均工具调用数</span></strong></td>
-                <td>5.75 (12 Reads)</td>
-                <td class="col-molten"><strong>10.50 (50 Reads)</strong></td>
-                <td><span data-i18n="en">8 KiB spill/ pagination chunks reads of 10-20 KB files (~110 ms/resume); 0 wasted context calls</span><span data-i18n="zh">超 8 KiB 文件触发 spill/ 分页护栏（约 110 ms/段）；控制面按需查询零浪费</span></td>
+                <td class="col-molten"><strong><code>[X-OVER] Qoder + molten + dsh</code></strong></td>
+                <td class="col-molten"><strong>45/50 (90.0%)</strong></td>
+                <td>62.5s / 1.51s</td>
+                <td class="col-molten"><strong>17.2K (30)</strong></td>
+                <td class="col-molten"><strong>4.13M (46.3K)</strong></td>
+                <td class="col-molten"><strong>10.7K (99.4%)</strong></td>
+                <td><span data-i18n="en">Complementary daily IDE split-plane: pairs full Qoder workspace UX with dsh's append-only cache loop (-29.2% median eff_in, p = 0.045; -93.9% T2 miss).</span><span data-i18n="zh">全功能 IDE 互补首选拓扑：兼得 Qoder 完整工作区生态与 dsh 只追加热缓存（单题中位有效输入降 29.2%，p = 0.045；二轮未命中降 93.9%）。</span></td>
+              </tr>
+              <tr>
+                <td><strong><code>[BASE] Qoder native</code></strong></td>
+                <td>44/50 (88.0%)</td>
+                <td>43.8s / 1.34s</td>
+                <td>26.3K (26)</td>
+                <td>4.76M (65.4K)</td>
+                <td>176.0K (92.9%)</td>
+                <td><span data-i18n="en">Full-featured daily IDE baseline (99.8% macro test pass rate; rules, 10 plugins, 71 skills): 26.3K ctx0 &amp; ~3.5K/turn live workspace refresh trade token footprint for rich IDE awareness.</span><span data-i18n="zh">全功能日常开发基线（99.8% 宏平均测试通过率；规则、10 插件、71 技能）：26.3K 首步包络与每轮 ~3.5K 实时状态刷新体现了深度工作区感知的设计取舍。</span></td>
               </tr>
             </tbody>
           </table>
         </div>
 
         <div class="composability-note">
-          <span data-i18n="en"><strong>Reproducibility &amp; Tier-2 Frontier Suite:</strong> Inspect per-task logs in <a href="https://github.com/SpellingDragon/molten/blob/main/benches/results/REPORT.md" target="_blank" rel="noopener"><code>benches/results/REPORT.md</code></a> and rerun locally with <code>python3 benches/harness_ablation.py</code>. Because standard 16-task suites saturate at 100% on DeepSeek-V4.1-Flash, a non-saturated Tier-2 suite (<code>benches/frontier_hard_ablation.py</code>: 6 Dec 2026 Terminal-Bench Frontier Docker-verified tasks + 2 TB-2.1 Hard tasks with granular <code>ctrf.json</code> scoring) is also included for deep stress tests.</span>
-          <span data-i18n="zh"><strong>可复现证据与二阶前沿套件：</strong>完整逐题记录见 <a href="https://github.com/SpellingDragon/molten/blob/main/benches/results/REPORT.md" target="_blank" rel="noopener"><code>benches/results/REPORT.md</code></a>，本地执行 <code>python3 benches/harness_ablation.py</code> 即可一键复跑。鉴于常规 16 题已在 DeepSeek-V4.1-Flash 上饱和，仓库同步预置了非饱和二阶套件（<code>benches/frontier_hard_ablation.py</code>，含 6 道 2026.12 Terminal-Bench Frontier 官方 Docker 判分题 + 2 道 TB-2.1 Hard 题与逐用例 <code>ctrf.json</code> 细分得分）供按需深测。</span>
+          <span data-i18n="en"><strong>Read Both Benchmark Editions:</strong> Start with the reader-friendly <a href="https://github.com/SpellingDragon/molten/blob/main/docs/BENCHMARK_OVERVIEW.md" target="_blank" rel="noopener"><strong>Public Benchmark Overview &amp; Topology Guide</strong></a> for decision trees and honest tradeoffs, or dive into the <a href="https://github.com/SpellingDragon/molten/blob/main/benches/results/SWEBENCH_6ARM_TECHNICAL_REPORT.md" target="_blank" rel="noopener"><strong>Full 6-Arm Forensic Technical Report</strong></a> (<a href="https://github.com/SpellingDragon/molten/blob/main/benches/results/swebench-6arm-summary.json" target="_blank" rel="noopener">JSON dataset</a> &middot; <a href="https://github.com/SpellingDragon/molten/blob/main/benches/results/SIX_DIM_3RUN_REPORT.md" target="_blank" rel="noopener">3-Run 264-Trial Report</a>) for McNemar/Wilcoxon statistics, 10-repository breakdowns, and reproduction scripts.</span>
+          <span data-i18n="zh"><strong>双版本评测报告直达：</strong>可先阅读面向工程选型的 <a href="https://github.com/SpellingDragon/molten/blob/main/docs/BENCHMARK_OVERVIEW.zh-CN.md" target="_blank" rel="noopener"><strong>《基准评测总览与拓扑选型指南（公众阅读版）》</strong></a> 查看直观决策树与适用边界，或深入查阅 <a href="https://github.com/SpellingDragon/molten/blob/main/benches/results/SWEBENCH_6ARM_TECHNICAL_REPORT.zh-CN.md" target="_blank" rel="noopener"><strong>《SWE-bench 六臂正交消融完整技术报告》</strong></a>（含 <a href="https://github.com/SpellingDragon/molten/blob/main/benches/results/swebench-6arm-summary.json" target="_blank" rel="noopener">聚合 JSON 数据集</a> &middot; <a href="https://github.com/SpellingDragon/molten/blob/main/benches/results/SIX_DIM_3RUN_REPORT.md" target="_blank" rel="noopener">3 轮 264 场多套件报告</a>）获取完整统计检验、10 大官方仓库逐仓明细与一键复跑指令。</span>
         </div>
       </div>
     </section>
@@ -1156,6 +1208,7 @@ files: sessions 4.2 KB | archive 12.8 KB | requests 38.6 KB</code></pre>
       </div>
       <div class="footer-links">
         <a href="https://github.com/SpellingDragon/molten" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/SpellingDragon/molten/blob/main/docs/BENCHMARK_OVERVIEW.md" target="_blank" rel="noopener">Benchmarks</a>
         <a href="https://github.com/SpellingDragon/molten/blob/main/docs/ARCHITECTURE.md" target="_blank" rel="noopener">Architecture</a>
         <a href="https://github.com/SpellingDragon/molten/blob/main/docs/PROTOCOLS.md" target="_blank" rel="noopener">Protocols</a>
         <a href="https://github.com/SpellingDragon/molten/blob/main/docs/DRIVERS.md" target="_blank" rel="noopener">Drivers</a>

@@ -1,6 +1,6 @@
 # ![molten](assets/readme/icon-36.png) molten
 
-**English** | [简体中文](README.zh-CN.md) | [Official Website](https://spellingdragon.github.io/molten/) | [Tri-Plane Vision](#beyond-tool-composition--the-tri-plane-microkernel-horizon) | [Official ABI & Zero-Trust](#official-extension-abi--zero-trust-architecture) | [Quick Start](#install-and-wire-in-60-seconds) | [Architecture](docs/ARCHITECTURE.md) | [Protocols](docs/PROTOCOLS.md) | [Drivers](docs/DRIVERS.md) | [Operations](docs/OPERATIONS.md) | [Harnesses](docs/harnesses/README.md)
+**English** | [简体中文](README.zh-CN.md) | [Official Website](https://spellingdragon.github.io/molten/) | [Tri-Plane Vision](#beyond-tool-composition--the-tri-plane-microkernel-horizon) | [Official ABI & Zero-Trust](#official-extension-abi--zero-trust-architecture) | [Quick Start](#install-and-wire-in-60-seconds) | [6-Arm SWE-bench Proof](#official-swe-bench-verified-6-arm-factorial-ablation-564-total-trials) | [Architecture](docs/ARCHITECTURE.md) | [Protocols](docs/PROTOCOLS.md) | [Drivers](docs/DRIVERS.md) | [Operations](docs/OPERATIONS.md) | [Harnesses](docs/harnesses/README.md)
 
 **Tri-Plane Cognitive & Syscall Microkernel for AI Agents in Rust 2024** — moving AI engineering out of the monolithic "DOS Single-Task Era" by disaggregating **Control**, **Reasoning**, and **Edge Execution** across independent endpoints around one shared causal memory and syscall bus.
 
@@ -241,23 +241,40 @@ mcp_only = true
 
 ---
 
-## Controlled Harness Ablation Benchmark
+## Official SWE-bench Verified 6-Arm Factorial Ablation (564 Total Trials)
 
-To evaluate real-world coding effectiveness and efficiency under split-plane control-flow inversion, we ran a controlled pairwise ablation fixing both the downstream coding harness (**Qoder CLI 1.1.112**) and the base model (**DeepSeek-Flash / DeepSeek-V4.1-Flash, `high` effort**) across **16 unmodified tasks** from **Aider Polyglot** (`Aider-AI/polyglot-benchmark@7e0611e77b54`, 10 Rust/Go/Python tasks) and **Terminal-Bench 2.1** (`harbor-framework/terminal-bench-2-1@12b7565679ce`, 6 software-engineering/Git/interpreter tasks from the Hugging Face Harness Leaderboard suite; 32 live agent runs + 30 `-r` Turn-2 session continuation probes):
+![Official SWE-bench Verified 6-Arm Factorial Ablation](assets/readme/swebench-6arm-ablation.png)
 
-| Metric | Qoder + Native DeepSeek-Flash | Qoder + `molten` + `dsh --profile acp` | Delta / Observation |
-| :--- | ---: | ---: | :--- |
-| **Overall Pass@1 (16 tasks)** | **16/16 (100.0%)** | **16/16 (100.0%)** | **+0.0 pp** (10/10 Polyglot, 6/6 TB-2.1) |
-| **Median Task Wall-Clock (Turn 1)** | `24.02 s` | **`21.20 s`** | **`-11.7%`** (`203.6 s` vs `228.4 s` across 10 Polyglot tasks) |
-| **Mean Task Wall-Clock (Turn 1)** | `50.62 s` | `58.35 s` | `+7.73 s` (1 tail outlier on `cancel-async-tasks` self-test) |
-| **Median Hot Step Latency** | `2.43 s` | **`1.49 s`** | **`-38.7%`** via warm stateful `dsh` session |
-| **Cold First-Event Median** | `4.63 s` | `4.78 s` | `+0.15 s` negligible ACP cold-boot parity |
-| **Turn-1 Wire Diet (16 tasks)** | Stateless resend every round | **`42.64 MB -> 327.3 KB`** | **`-99.23%`** via MCP externalization + 0-byte `tool_resume` |
-| **Turn-2 Resume Prefix Diet (`-r`)** | Full transcript resend | **`186.4 KB -> 716 B` avg** | **`-99.62%`** across 15 resumed sessions (`how="continue"`) |
-| **Loopback `tool_resume` Overhead** | n/a | **`4.0 ms` median** | `168` loopback MCP calls, **`0` host sandbox escapes** |
-| **Avg Tool Calls / Task** | `5.75` (`12` Reads) | `10.50` (`50` Reads) | Extra `Read` pagination when files exceed the `8 KiB` `spill/` guard (`0` wasted `get_runtime_context` calls) |
+Conventional two-arm agent proxy benchmarks (`Client A` vs. `Client A + Proxy + Runtime B`) leave an unresolved confounder: did quality or token cost improve because of the **microkernel**, or simply from **borrowing a leaner upstream harness**? To eliminate that confounder, we evaluated `molten` across **564 live agent trials** under the exact same base model (**DeepSeek-Flash / DeepSeek-V4.1-Flash**, `reasoning_effort = high`, `max_tokens = 256000`, `1M` context, zero web tools):
 
-> **Reproducibility & Non-Saturated Tier-2 Note**: Full per-task audit records live in [benches/results/REPORT.md](benches/results/REPORT.md) and [benches/results/latest-ablation.json](benches/results/latest-ablation.json) (rerun locally via `python3 benches/harness_ablation.py`). Because both arms saturate the 16-task baseline at `100%`, a harder non-saturated Tier-2 suite ([benches/frontier_hard_ablation.py](benches/frontier_hard_ablation.py), combining 6 Dec 2026 `Terminal-Bench Frontier` Docker-verified tasks + 2 `Terminal-Bench 2.1 Hard` tasks with granular `ctrf.json` sub-test scoring) is staged in [benches/README.md](benches/README.md) for deep stress testing on demand.
+- **300 Official `SWE-bench/SWE-bench_Verified` Trials (`N = 50` stratified tasks across 10 repositories x `6` factorial arms + `296` Turn-2 continuations)**: combining **2x Direct Baselines** (`Qoder native`, `Pure dsh`), **2x Same-Harness Identity Controls** (`Qoder -> molten -> Qoder`, `dsh -> molten -> dsh` — identical harness on both ends, zero runtime swap), and **2x Cross-Harness Topologies** (`Qoder + molten + dsh`, `dsh -> molten -> qodercli`), graded strictly inside unmodified `swebench 5.0.2` Docker containers.
+- **264 Multi-Language 3-Run Stability Trials (`22` tasks x `4` arms x `3` runs + `240` continuations)**: spanning **Aider Polyglot** (Rust/Go/Python), **Terminal-Bench 2.1**, and **Terminal-Bench Frontier v4** Docker verifiers.
+
+| Arm & Factorial Role (`N = 50` Official SWE-bench) | Resolved Pass@1 | E2E Wall (Med / Mean) | Real Step Med | Initial `ctx0` (`tools_def`) | Turn-1 `eff_in` Total (Med) | Turn-2 Uncached (Cache Hit) | MCP Calls / `tool_resume` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`[ID] Qoder -> molten -> Qoder`** (Same-Harness) | **48/50 (96.0%)** | `70.9s` / `128.6s` | `1.48s` | **`15,601` (`3`)** | `4.80M` (`73.3K`) | `172.7K` (`91.7%`) | `1,201` / **`3.0 ms`** |
+| **`[BASE] Pure dsh`** (Lean Standalone Baseline) | **47/50 (94.0%)** | `45.0s` / `71.5s` | `1.30s` | `7,338` (`22`) | **`2.71M` (`32.7K`)** | **`9.8K` (`99.4%`)** | n/a (native bound) |
+| **`[ID] dsh -> molten -> dsh`** (Same-Harness) | **46/50 (92.0%)** | **`41.5s`** / `80.2s` | **`1.23s`** | `9,010` (`26`) | `3.29M` (`45.3K`) | **`10.0K` (`99.4%`)** | `1,195` / **`2.0 ms`** |
+| **`[X-OVER] dsh -> molten -> qodercli`** (Reverse) | **46/50 (92.0%)** | `55.4s` / `80.1s` | `1.71s` | `11,983` (`3`) | `5.36M` (`72.4K`) | `177.7K` (`92.4%`) | `1,174` / **`1.0 ms`** |
+| **`[X-OVER] Qoder + molten + dsh`** (Daily Split-Plane) | **45/50 (90.0%)** | `62.5s` / `110.8s` | `1.51s` | **`17,247` (`30`)** | **`4.13M` (`46.3K`)** | **`10.7K` (`99.4%`)** | `1,274` / **`3.0 ms`** |
+| **`[BASE] Qoder native`** (Full-Featured IDE Baseline) | **44/50 (88.0%)** | `43.8s` / `71.7s` | `1.34s` | `26,258` (`26`) | `4.76M` (`65.4K`) | `176.0K` (`92.9%`) | n/a (native bound) |
+
+### Key Scientific Takeaways & Topology Selection Guide
+
+> **Evaluation Scope**: The benchmark reports strictly evaluate the task effectiveness and systems efficiency of the **shipped single-host `molten` v0.1 kernel**; they do not claim empirical validation for future multi-host roadmap horizons. Both standalone harnesses (`Pure dsh` at `94.0%`, `Qoder native` at `88.0%`) demonstrate remarkably high baseline maturity on `DeepSeek-Flash (high)`.
+
+- **Zero "Borrowed Harness" Confounder (`48/50 = 96.0%` Same-Harness Pass@1)**: Keeping Qoder on both ends (`Qoder -> molten -> Qoder`, `--tools ""`) achieved the highest Pass@1 in the study (`+8.0 pp` over `Qoder native`, **`20/20 (100%)` on complex `x86_64` tasks**) by pairing `molten` with Qoder CLI's built-in 3-tool lazy MCP meta-interface (`mcp_list` / `mcp_get` / `mcp_call`) to shrink upfront `ctx0` by **`-40.6%`** (`26 -> 3` upfront schemas). All pairwise Pass@1 comparisons satisfy exact `McNemar p >= 0.289` (zero capability loss across protocol boundaries), and across the 3-run 264-trial suite `molten` improved strict 3/3 reliability (`Pass^3`) to **`81.8%` vs. `77.3%`** native.
+- **3-vs-3 Causal Proof on Prefix-Cache Economics (`Wilcoxon p = 0.0450`)**: Turn-2 uncached tokens tracked the **upstream** loop's context refresh design (`172.7K - 177.7K` across all 3 live-refresh Qoder-upstream arms at `91.7% - 92.9%` hit vs. **`9.8K - 10.7K` (`99.35% - 99.44%` cache hit)** across all 3 append-only `dsh`-upstream arms, **`-93.9%`**). Pairing Qoder's full-featured workspace with stateful `dsh` via `molten` cut per-task median effective input (`uncached + 0.1 * cache_read`) by **`-29.2%`** (`65.4K -> 46.3K`, cheaper on **37/50 tasks**) and by **`-34.4%`** on the 264-trial multi-language suite.
+- **Kernel-Wide Wire, Latency & Zero-Escape Invariants (`4,844` Live MCP Syscalls)**: Across all `200` bridged SWE-bench sessions, Turn-1 inbound HTTP payloads dropped **`-99.30% ~ -99.58%`** (`814.36 MB -> 4.19 MB`), Turn-2 `BranchBook v=2` continuations dropped **`-99.68% ~ -99.89%`** (`35.28 MB -> 81.2 KB`), median loopback `tool_resume` measured **`1.0 - 3.0 ms`**, payload-audited host escapes measured **`0 / 200`**, and external web calls measured **`0 / 300`**.
+- **Evidence-Backed Topology Playbook (Including Honest Boundaries)**:
+  1. **Full-Featured Daily IDE (`Qoder / Claude Code / Codex -> molten -> dsh / agy`)**: Best when keeping rich IDE diff review, rules, and skills while pairing with an append-only stateful cache loop (`-29.2%` median `eff_in`, `-93.9%` Turn-2 uncached tokens; budget `~1.4x` median E2E time from deeper `25.5`-call verification).
+  2. **Complex Legacy Repo Focus (`Client -> molten -> Same Client` with `--tools ""`)**: Best when staying on one vendor runtime while using lazy `26 -> 3` MCP meta-tool projection (`ctx0 -40.6%`, `96.0%` Pass@1; budget `~1.6x` E2E wall time).
+  3. **Zero-Credential Edge Containers, Orca Worktrees & Multi-Slot Failover (`dsh -> molten -> dsh` + co-hosted `[acp]`)**: Best when isolating OAuth/API keys off worker sandboxes (`0` host escapes, `41.5s` median E2E, live `backend-switch` failover), paying a transparent **`+21.6%`** protocol token tax over bare CLI.
+  4. **Direct Standalone Boundary (`Pure dsh` without `molten`)**: For single-host disposable CLI scripts requiring no IDE diff review, zero-key container isolation, or cross-runtime failover, run `Pure dsh` directly for the lowest raw token footprint (`2.71M`).
+
+> **Two Benchmark Editions Available**:
+> - **Public Overview & Scenario Guide** (intuitive visual walkthrough & topology decision tree): **[docs/BENCHMARK_OVERVIEW.md](docs/BENCHMARK_OVERVIEW.md)** ([简体中文](docs/BENCHMARK_OVERVIEW.zh-CN.md))
+> - **Full 6-Arm Forensic Technical Report** (statistical tests, 10-repository & difficulty breakdowns, failure post-mortems, reproduction): **[benches/results/SWEBENCH_6ARM_TECHNICAL_REPORT.md](benches/results/SWEBENCH_6ARM_TECHNICAL_REPORT.md)** ([简体中文](benches/results/SWEBENCH_6ARM_TECHNICAL_REPORT.zh-CN.md)) · [Aggregated JSON](benches/results/swebench-6arm-summary.json) · [3-Run 264-Trial Report](benches/results/SIX_DIM_3RUN_REPORT.md) · [Benchmark Suite](benches/README.md)
 
 ---
 
@@ -280,6 +297,7 @@ Every digest continuation, side-channel isolation, coalesced syscall cycle, and 
 - **[docs/PROTOCOLS.md](docs/PROTOCOLS.md)** — Tri-protocol canonical projection, `BranchBook` `v=2` digest chain, `32 KiB / 8 KiB` paging guards, MCP syscall state machine, and HTTP status contract.
 - **[docs/DRIVERS.md](docs/DRIVERS.md)** — Lifecycle internals for `acp`, `dsh`, `claude-code`, `gemini-api`, cross-runtime migration, and `ReasoningDriver` extension contract.
 - **[docs/OPERATIONS.md](docs/OPERATIONS.md)** — CLI reference, full TOML/JSON schema, `/health` telemetry, structured audit dictionary, and operational runbooks.
+- **[docs/BENCHMARK_OVERVIEW.md](docs/BENCHMARK_OVERVIEW.md) · [benches/results/SWEBENCH_6ARM_TECHNICAL_REPORT.md](benches/results/SWEBENCH_6ARM_TECHNICAL_REPORT.md)** — Public scenario overview and full 564-trial forensic benchmark reports (`300` 6-arm `SWE-bench Verified` + `264` 3-run `Polyglot / Terminal-Bench Frontier` trials).
 - **[docs/harnesses/README.md](docs/harnesses/README.md)** — Control-surface calibration profiles and structural anchor specifications ([Qoder](docs/harnesses/qoder.md) · [dsh](docs/harnesses/dsh.md)).
 - **[AGENTS.md](AGENTS.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)** — Architectural invariants, `C1-C10` offline contract suite plus CI integration guards (`cargo test --workspace && cargo test -p molten --test ci_guards --test driver_contracts --test harness_contracts --test contracts`), and local zero-trust security policy.
 

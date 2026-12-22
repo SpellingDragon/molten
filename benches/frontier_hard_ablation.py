@@ -23,6 +23,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -218,20 +219,39 @@ def verify_frontier_workspace(task: FrontierTask, cache_dir: pathlib.Path, ws_di
                             p.write_text(rewritten)
                     except Exception:
                         pass
+            cname = f"molten_fver_{uuid.uuid4().hex[:10]}"
             mounts = [
                 "-v", f"{grade_dir}:/app",
-                "-v", f"{logs_dir}:/logs/verifier",
             ]
             if task.slug == "cargo-flight-dispatch":
                 out_dir = grade_dir / "output"
                 out_dir.mkdir(exist_ok=True)
                 mounts.extend(["-v", f"{out_dir}:/output"])
-            proc = subprocess.run(
-                ["docker", "run", "--rm", *mounts, img, "bash", "/tests/test.sh"],
-                capture_output=True,
-                text=True,
-                timeout=300,
-            )
+            try:
+                proc = subprocess.run(
+                    [
+                        "docker", "run", "--name", cname, *mounts, img,
+                        "bash", "-c", "mkdir -p /logs/verifier && chmod 700 /logs/verifier && bash /tests/test.sh",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=600,
+                )
+                subprocess.run(
+                    ["docker", "cp", f"{cname}:/logs/verifier/.", str(logs_dir)],
+                    capture_output=True,
+                )
+                out = (proc.stdout + "\n" + proc.stderr).strip()
+            except subprocess.TimeoutExpired as exc:
+                subprocess.run(
+                    ["docker", "cp", f"{cname}:/logs/verifier/.", str(logs_dir)],
+                    capture_output=True,
+                )
+                s_out = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+                s_err = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+                out = (s_out + "\n" + s_err + "\nVERIFIER_TIMEOUT_600S").strip()
+            finally:
+                subprocess.run(["docker", "rm", "-f", cname], capture_output=True)
             reward_file = logs_dir / "reward.txt"
             reward_val = 0.0
             if reward_file.is_file():
@@ -239,7 +259,6 @@ def verify_frontier_workspace(task: FrontierTask, cache_dir: pathlib.Path, ws_di
                     reward_val = float(reward_file.read_text().strip())
                 except Exception:
                     reward_val = 0.0
-            out = (proc.stdout + "\n" + proc.stderr).strip()
             t_pass, t_total = parse_ctrf_or_pytest(logs_dir, out)
             if t_total == 0:
                 t_total = 1

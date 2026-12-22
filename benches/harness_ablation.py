@@ -394,7 +394,7 @@ class MeteringRelay:
                         self.send_header("Connection", "close")
                         self.end_headers()
                         while True:
-                            chunk = resp.read(4096)
+                            chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(4096)
                             if not chunk:
                                 break
                             if ttft_ms is None:
@@ -493,6 +493,7 @@ def run_qoder_turn(
     prompt: str,
     timeout_sec: int,
     resume_session_id: str | None = None,
+    extra_args: list[str] | None = None,
 ) -> dict[str, Any]:
     env = runtime_env()
     env["ELECTRON_RUN_AS_NODE"] = "1"
@@ -514,6 +515,8 @@ def run_qoder_turn(
         "-o",
         "stream-json",
     ]
+    if extra_args:
+        cmd.extend(extra_args)
     if resume_session_id:
         cmd.extend(["-r", resume_session_id])
     cmd.extend(["-p", prompt])
@@ -623,7 +626,11 @@ def run_qoder_turn(
     }
 
 
-def start_isolated_molten(molten_bin: pathlib.Path, state_dir: pathlib.Path) -> tuple[subprocess.Popen[str], int, str]:
+def start_isolated_molten(
+    molten_bin: pathlib.Path,
+    state_dir: pathlib.Path,
+    dsh_home_override: str | None = None,
+) -> tuple[subprocess.Popen[str], int, str]:
     port = pick_free_port()
     key = "molten_ablation_bench_key_9f8e7d6c5b4a3210"
     user_cfg_path = pathlib.Path.home() / ".config" / "molten" / "config.toml"
@@ -646,6 +653,8 @@ def start_isolated_molten(molten_bin: pathlib.Path, state_dir: pathlib.Path) -> 
         dsh_home = dsh_sec.get("home", dsh_home)
         dsh_entry = dsh_sec.get("entry_script", dsh_entry)
         node_path = dsh_sec.get("env", {}).get("NODE_PATH", node_path)
+    if dsh_home_override:
+        dsh_home = dsh_home_override
 
     cfg_toml = f"""
 host = "127.0.0.1"

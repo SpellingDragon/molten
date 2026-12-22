@@ -1,6 +1,6 @@
 # ![molten](assets/readme/icon-36.png) molten
 
-[English](README.md) | **简体中文** | [官方网站](https://spellingdragon.github.io/molten/?lang=zh) | [三端解耦愿景](#超越工具拼接三平面微内核独占的五大前沿图景) | [标准契约与零信任架构](#官方标准扩展-abi-与零信任安全架构) | [60 秒接入](#60-秒安装与挂载) | [架构白皮书](docs/ARCHITECTURE.md) | [协议管线](docs/PROTOCOLS.md) | [上游驱动](docs/DRIVERS.md) | [运维配置](docs/OPERATIONS.md) | [客户端接入](docs/harnesses/README.md)
+[English](README.md) | **简体中文** | [官方网站](https://spellingdragon.github.io/molten/?lang=zh) | [三端解耦愿景](#超越工具拼接三平面微内核独占的五大前沿图景) | [标准契约与零信任架构](#官方标准扩展-abi-与零信任安全架构) | [60 秒接入](#60-秒安装与挂载) | [六臂 SWE-bench 实证](#swe-bench-verified-官方真题六臂正交消融实测累计-564-场) | [架构白皮书](docs/ARCHITECTURE.md) | [协议管线](docs/PROTOCOLS.md) | [上游驱动](docs/DRIVERS.md) | [运维配置](docs/OPERATIONS.md) | [客户端接入](docs/harnesses/README.md)
 
 **基于 Rust 2024 的三平面认知与系统调用微内核（Tri-Plane Cognitive & Syscall Microkernel）**——围绕统一的**因果共享内存**与**系统调用总线**，将 **控制端（Control）· 推理端（Reasoning）· 边缘执行端（Edge Execution）** 彻底空间解耦，终结 AI Agent 的“单机 DOS 单体时代”。
 
@@ -241,23 +241,40 @@ mcp_only = true
 
 ---
 
-## 权威基准独立消融实测
+## SWE-bench Verified 官方真题六臂正交消融实测（累计 564 场）
 
-为评估分平面控制流反转在真实编码任务中的**效果无损性**与**效率收益**，我们固定同一编码宿主（**Qoder CLI 1.1.112**）与同一底层模型（**DeepSeek-Flash / DeepSeek-V4.1-Flash，`high` 推理强度**），在 **16 道未改动的公开权威真题**上完成了原生与接入 `molten` 的双组独立消融——涵盖 **Aider Polyglot**（`Aider-AI/polyglot-benchmark@7e0611e77b54`，10 道 Rust/Go/Python 工程题）与 **Terminal-Bench 2.1**（`harbor-framework/terminal-bench-2-1@12b7565679ce`，6 道 Hugging Face Harness Leaderboard 同源终端工程题，共 32 次真机任务执行 + 30 次 `-r` 二轮会话续接探针）：
+![SWE-bench Verified 官方真题六臂正交消融实测](assets/readme/swebench-6arm-ablation.zh-CN.png)
 
-| 评测指标 | Qoder + 原生 DeepSeek-Flash | Qoder + `molten` + `dsh --profile acp` | 差异与归因 |
-| :--- | ---: | ---: | :--- |
-| **综合任务通过率（Pass@1，16 题）** | **16/16 (100.0%)** | **16/16 (100.0%)** | **+0.0 pp**（Polyglot 10/10，TB-2.1 6/6） |
-| **Turn-1 任务中位耗时** | `24.02 s` | **`21.20 s`** | **`-11.7%`**（10 道 Polyglot 总耗时 `203.6 s` vs `228.4 s`） |
-| **Turn-1 任务平均耗时** | `50.62 s` | `58.35 s` | `+7.73 s`（受 `cancel-async-tasks` 单题自测后台任务长尾影响） |
-| **热步骤中位延迟** | `2.43 s` | **`1.49 s`** | **`-38.7%`**（受益于有状态 `dsh` 热会话续接） |
-| **冷启动首事件中位延迟** | `4.63 s` | `4.78 s` | `+0.15 s`（ACP 首次握手几乎零感知） |
-| **Turn-1 线上传输瘦身（16 题合计）** | 每轮无状态重传全量历史 | **`42.64 MB -> 327.3 KB`** | **`-99.23%`**（控制面外置 + 0 字节 `tool_resume`） |
-| **Turn-2 续接前缀瘦身（`-r` 恢复）** | 整段会话全量重传 | **均值 `186.4 KB -> 716 B`** | **`-99.62%`**（15 个续接会话全部命中 `how="continue"`） |
-| **回环 `tool_resume` 中位开销** | n/a | **`4.0 ms`** | `168` 次回环 MCP 调用，**`0` 次宿主越权逃逸** |
-| **单题平均工具调用次数** | `5.75`（`Read` 12 次） | `10.50`（`Read` 50 次） | 超 `8 KiB` 源文件触发 `spill/` 分页护栏带来分段读取（`get_runtime_context` 额外开销为 `0`） |
+常规双组 Agent 网关评测（`客户端 A 直连` vs `客户端 A + 网关 + 运行时 B`）无法回答一个关键质疑：准确率或 Token 成本的改善究竟来自**微内核控制平面本身**，还是仅仅因为**借用了更轻量的上游 `dsh` 运行时**？为彻底剥离这一混淆变量，我们在严格锁定同一底层模型（**DeepSeek-Flash / DeepSeek-V4.1-Flash**，`reasoning_effort = high`，`max_tokens = 256000`，`1M` 上下文，全链路禁用联网工具）的前提下，完成了累计 **564 场真机 Agent 实测**：
 
-> **复现路径与非饱和二阶套件说明**：完整逐题明细与原始审计数据保存在 [benches/results/REPORT.md](benches/results/REPORT.md) 与 [benches/results/latest-ablation.json](benches/results/latest-ablation.json)（执行 `python3 benches/harness_ablation.py` 即可一键复跑）。由于 16 题基线在 `DeepSeek-V4.1-Flash` 上双组均达 `100%` 存在天花板效应，仓库已同步就绪二阶非饱和硬核套件 [benches/frontier_hard_ablation.py](benches/frontier_hard_ablation.py)（6 道 2026.12 `Terminal-Bench Frontier` 官方 Docker 判分题 + 2 道 `TB-2.1 Hard` 题，输出 `ctrf.json` 逐用例细分通过率），详见 [benches/README.md](benches/README.md)。
+- **300 场官方 `SWE-bench/SWE-bench_Verified` 六臂正交实验（10 大仓库分层抽样 `N = 50` 题 x `6` 臂 + `296` 场二轮续接）**：同时涵盖 **2x 原生直连基线**（`Qoder native`、`Pure dsh`）、**2x 同源恒等控制组**（`Qoder -> molten -> Qoder`、`dsh -> molten -> dsh`，两端锁定同一 Harness，零运行时切换）与 **2x 跨端正交交叉组**（`Qoder + molten + dsh`、`dsh -> molten -> qodercli`），全部经官方未改动 `swebench 5.0.2` Docker 容器判分。
+- **264 场多语言 3 轮稳定性实验（`22` 题 x `4` 臂 x `3` 轮 + `240` 场二轮续接）**：覆盖 **Aider Polyglot**（Rust/Go/Python）、**Terminal-Bench 2.1** 与 **Terminal-Bench Frontier v4** 官方 Docker 判分套件。
+
+| 实验臂与实验角色（`N = 50` 官方 SWE-bench） | Pass@1 解决率 | 端到端耗时（中位 / 均值） | 单步推理中位 | 首步 `ctx0`（暴露工具数） | Turn-1 有效输入（单题中位） | Turn-2 未命中（缓存命中率） | MCP 调用 / `tool_resume` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`[同源] Qoder -> molten -> Qoder`** | **48/50 (96.0%)** | `70.9s` / `128.6s` | `1.48s` | **`15,601` (`3`)** | `4.80M` (`73.3K`) | `172.7K` (`91.7%`) | `1,201` / **`3.0 ms`** |
+| **`[基线] Pure dsh`**（轻量单机基线） | **47/50 (94.0%)** | `45.0s` / `71.5s` | `1.30s` | `7,338` (`22`) | **`2.71M` (`32.7K`)** | **`9.8K` (`99.4%`)** | n/a（宿主原生绑定） |
+| **`[同源] dsh -> molten -> dsh`** | **46/50 (92.0%)** | **`41.5s`** / `80.2s` | **`1.23s`** | `9,010` (`26`) | `3.29M` (`45.3K`) | **`10.0K` (`99.4%`)** | `1,195` / **`2.0 ms`** |
+| **`[交叉] dsh -> molten -> qodercli`** | **46/50 (92.0%)** | `55.4s` / `80.1s` | `1.71s` | `11,983` (`3`) | `5.36M` (`72.4K`) | `177.7K` (`92.4%`) | `1,174` / **`1.0 ms`** |
+| **`[交叉] Qoder + molten + dsh`**（日常推荐） | **45/50 (90.0%)** | `62.5s` / `110.8s` | `1.51s` | **`17,247` (`30`)** | **`4.13M` (`46.3K`)** | **`10.7K` (`99.4%`)** | `1,274` / **`3.0 ms`** |
+| **`[基线] Qoder native`**（全功能开发基线） | **44/50 (88.0%)** | `43.8s` / `71.7s` | `1.34s` | `26,258` (`26`) | `4.76M` (`65.4K`) | `176.0K` (`92.9%`) | n/a（宿主原生绑定） |
+
+### 核心科学结论与生产拓扑选型指南
+
+> **评测职责边界**：基准报告严格限定于评估**已发布单机版 `molten` v0.1 内核的任务效果与系统效率**，不对远期跨机路线图做外推背书；两套独立原生 Harness（`Pure dsh` `94.0%`、`Qoder native` `88.0%`）在 `DeepSeek-Flash (high)` 上均展现出极高的基线成熟度。
+
+- **排除“借用 `dsh`”混淆变量（同源 `Qoder -> molten -> Qoder` 达全场最高 `48/50 = 96.0%`）**：两端保留 Qoder 并通过 `--tools ""` 激活 Qoder CLI 内置的 `3` 工具按需 MCP 元接口（`mcp_list` / `mcp_get` / `mcp_call`），将首轮前置暴露的 `26` 项工具 Schema 收敛为 `3` 项（首步 `ctx0` 缩减 **`-40.6%`**），较 `Qoder native` 提升 `+8.0 pp`，且在 **20 道复杂 `x86_64` 环境题上实现 `20/20 (100%)` 全过**。全矩阵两两 `McNemar p >= 0.289`（跨协议解耦零能力退化）；在 264 场 3 轮套件中，严格 3/3 稳定性 `Pass^3` 由原生 `77.3%` 提升至 **`81.8%`**。
+- **前缀缓存经济性的“3 对 3”因果归因（`Wilcoxon p = 0.0450`）**：Turn-2 续接未命中 Token 严格取决于**上游推理循环的上下文刷新策略**——3 组实时刷新工作区状态的 Qoder 上游为 `172.7K - 177.7K`（保持 `91.7% - 92.9%` 命中率），而 3 组只追加前缀的有状态 `dsh` 上游仅为 **`9.8K - 10.7K`（续接未命中减少 `-93.9%`，缓存命中率 `99.35% - 99.44%`）**。将全功能 Qoder 工作区与有状态 `dsh` 互补结合（`Qoder + molten + dsh`），单题中位有效输入（`uncached + 0.1 * cache_read`）下降 **`-29.2%`**（`65.4K -> 46.3K`，**37/50 题更省**），在 264 场多语言套件中有效输入更下降 **`-34.4%`**。
+- **微内核带宽、延迟与零逃逸不变量（`4,844` 次真实 MCP 系统调用）**：跨越全部 `200` 场 `molten` 会话，Turn-1 入站 HTTP 载荷压降 **`-99.30% ~ -99.58%`**（`814.36 MB -> 4.19 MB`），Turn-2 `BranchBook v=2` 增量续接压降 **`-99.68% ~ -99.89%`**（`35.28 MB -> 81.2 KB`），回环 `tool_resume` 中位延迟仅 **`1.0 - 3.0 ms`**，动态载荷审计宿主越权逃逸为 **`0 / 200`**，联网工具暴露与调用为 **`0 / 300`**。
+- **基于实证的生产拓扑选型（含诚实边界）**：
+  1. **日常全功能 IDE 多轮开发（`Qoder / Claude Code / Codex -> molten -> dsh / agy`）**：100% 保留 IDE Diff 审批、规则库与插件生态，同时结合只追加有状态缓存循环节省 `-29.2%` 单题中位有效输入与 `-93.9%` 续接未命中（因平均 `25.5` 步深度自测，中位端到端耗时约为原生 `1.4x`）。
+  2. **复杂存量巨石仓攻坚（`Client -> molten -> 同源 Client`，`--tools ""`）**：不更换厂商运行时，借助 `26 -> 3` 按需 MCP 元工具虚拟化缩减 `40.6%` 首步体积并获 `96.0%` 解决率（中位耗时约为 `1.6x`）。
+  3. **零凭据容器/边缘沙箱、Orca 多工作树与多运行时热备（`dsh -> molten -> dsh` + 双槽共驻 `[acp]`）**：API Key/OAuth 永不进工作沙箱（`0` 逃逸、端到端中位 **`41.5s`** 快于裸跑），支持同会话 `backend-switch` 配额断电无损切流，仅付 **`+21.6%`** 透明微内核协议税。
+  4. **单机裸跑边界（何时无需经过 `molten`）**：若仅在受信任单机跑一次性本地脚本，无需 IDE 审批流、零密钥沙箱隔离或跨厂商热备切换，直接运行 **`Pure dsh`** 即可获得最低原始 Token 开销（`2.71M`）。
+
+> **双版本评测文档导航**：
+> - **公众阅读版（直观图解与场景决策树）**：**[docs/BENCHMARK_OVERVIEW.zh-CN.md](docs/BENCHMARK_OVERVIEW.zh-CN.md)** ([English](docs/BENCHMARK_OVERVIEW.md))
+> - **完整六臂技术报告（统计检验、10 大仓库与难度分层明细、分歧题复盘与复现指令）**：**[benches/results/SWEBENCH_6ARM_TECHNICAL_REPORT.zh-CN.md](benches/results/SWEBENCH_6ARM_TECHNICAL_REPORT.zh-CN.md)** ([English](benches/results/SWEBENCH_6ARM_TECHNICAL_REPORT.md)) · [聚合数据集 JSON](benches/results/swebench-6arm-summary.json) · [3 轮 264 场稳定性报告](benches/results/SIX_DIM_3RUN_REPORT.md) · [评测脚本目录](benches/README.md)
 
 ---
 
@@ -280,6 +297,7 @@ mcp_only = true
 - **[docs/PROTOCOLS.md](docs/PROTOCOLS.md)** — 三协议规范化投影、`BranchBook` `v=2` 因果摘要链、`32 KiB / 8 KiB` 分页双守卫、MCP 状态机与 HTTP 状态码契约。
 - **[docs/DRIVERS.md](docs/DRIVERS.md)** — `acp`、`dsh`、`claude-code`、`gemini-api` 驱动内部机制、跨后端热迁移与 `ReasoningDriver` 扩展契约。
 - **[docs/OPERATIONS.md](docs/OPERATIONS.md)** — CLI 参数、全量 TOML/JSON 默认值、`/health` 诊断结构、审计日志字典与运维手册。
+- **[docs/BENCHMARK_OVERVIEW.zh-CN.md](docs/BENCHMARK_OVERVIEW.zh-CN.md) · [benches/results/SWEBENCH_6ARM_TECHNICAL_REPORT.zh-CN.md](benches/results/SWEBENCH_6ARM_TECHNICAL_REPORT.zh-CN.md)** — 公众场景选型总览与 564 场完整基准消融技术报告（`300` 场六臂 `SWE-bench Verified` + `264` 场 3 轮多语言稳定性实测）。
 - **[docs/harnesses/README.md](docs/harnesses/README.md)** — 上层控制客户端协议特征与结构锚点校准规范（[Qoder](docs/harnesses/qoder.md) · [dsh](docs/harnesses/dsh.md)）。
 - **[AGENTS.md](AGENTS.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)** — 核心架构红线、`C1-C10` 离线契约测试集及 CI 接入守护（`cargo test --workspace && cargo test -p molten --test ci_guards --test driver_contracts --test harness_contracts --test contracts`）与本地零信任安全策略。
 
