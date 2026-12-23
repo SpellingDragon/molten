@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>molten — Tri-Plane Cognitive &amp; Syscall Microkernel for AI Agents</title>
-  <meta name="description" content="Tri-plane Rust 2024 microkernel disaggregating AI Agent Control (Qoder, Claude Code, Codex, dsh, mobile shells), Reasoning (heterogeneous native-RL runtimes: agy acp, dsh acp, claude, private GPUs), and Zero-Credential Edge Execution across machines via official ACP, stdio MCP & Hooks.">
-  <meta name="keywords" content="molten, AI agent microkernel, tri-plane agent architecture, ACP, Agent Client Protocol, Model Context Protocol, MCP syscall inversion, Cognitive MMU, heterogeneous agent workers, zero-credential edge agent, Claude Code, Codex, Qoder, DeepSeek Harness dsh, Orca worktree">
+  <title>molten — Split-Plane Causal State &amp; Dual-MCP Syscall Microkernel</title>
+  <meta name="description" content="Rust 2024 split-plane causal state and dual-MCP syscall microkernel (<10 MB, unsafe_code = deny). Keep tools and approvals in Qoder, Claude Code, Codex, or dsh; run native-RL runtimes (agy acp, dsh acp, claude); mediate local_mcp_{plane} routing and pre-spill $MOLTEN_VAULT blindfolding.">
+  <meta name="keywords" content="molten, AI agent microkernel, dual-MCP, multi-plane MCP, local_mcp, control-mcp, MOLTEN_VAULT, SyscallInterceptor, ACP, Agent Client Protocol, Model Context Protocol, Claude Code, Codex, Qoder, DeepSeek Harness dsh, SWE-bench">
   <meta name="theme-color" content="#070b14">
   <link rel="icon" type="image/png" href="../assets/readme/icon.png">
   <link rel="canonical" href="https://spellingdragon.github.io/molten/">
@@ -13,8 +13,8 @@
   <!-- Open Graph / Social Preview -->
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="molten">
-  <meta property="og:title" content="molten — Tri-Plane Cognitive &amp; Syscall Microkernel for AI Agents">
-  <meta property="og:description" content="Disaggregate Control, Reasoning, and Edge Execution. Command an entire fleet of <10 MB zero-credential edge agents from one console, powered by heterogeneous native-RL runtimes over 100% official ACP + stdio MCP + Hooks.">
+  <meta property="og:title" content="molten — Split-Plane Causal State &amp; Dual-MCP Syscall Microkernel">
+  <meta property="og:description" content="Tools stay owned by your Control Client. Native-RL loops & logins stay inside official Reasoning Runtimes. molten mediates v=2 causal digests, local_mcp_{plane} routing, and pre-spill $MOLTEN_VAULT blindfolding.">
   <meta property="og:url" content="https://spellingdragon.github.io/molten/">
   <meta property="og:image" content="https://raw.githubusercontent.com/SpellingDragon/molten/main/assets/readme/social-preview.png">
   <meta property="og:image:width" content="1280">
@@ -22,8 +22,8 @@
 
   <!-- X / Twitter Card -->
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="molten — Tri-Plane Cognitive &amp; Syscall Microkernel">
-  <meta name="twitter:description" content="Move AI Agents beyond single-machine DOS monoliths: Control anywhere, Reason on native-RL bastions, Execute on zero-credential <10 MB Rust edge nodes.">
+  <meta name="twitter:title" content="molten — Split-Plane Causal State &amp; Dual-MCP Syscall Microkernel">
+  <meta name="twitter:description" content="564-trial verified Rust 2024 microkernel: 96.0% top SWE-bench Pass@1, 2-3 ms loopback resume, 0/200 host escapes, multi-plane local_mcp_{plane}, and pre-spill $MOLTEN_VAULT.">
   <meta name="twitter:image" content="https://raw.githubusercontent.com/SpellingDragon/molten/main/assets/readme/social-preview.png">
 
   <link rel="stylesheet" href="./styles.css">
@@ -43,7 +43,7 @@
         "url": "https://spellingdragon.github.io/molten/",
         "downloadUrl": "https://github.com/SpellingDragon/molten/releases",
         "codeRepository": "https://github.com/SpellingDragon/molten",
-        "description": "Tri-plane cognitive and syscall microkernel in Rust 2024 disaggregating AI Agent Control surfaces, heterogeneous native-RL Reasoning runtimes, and zero-credential Edge Execution nodes over official ACP, stdio MCP, and Hooks.",
+        "description": "Split-plane causal state and dual-MCP syscall microkernel in Rust 2024 connecting OpenAI/Anthropic coding clients with stateful ACP/CLI reasoning runtimes over official ACP, stdio MCP, and PreToolUse Hooks.",
         "offers": {
           "@type": "Offer",
           "price": "0",
@@ -55,34 +55,34 @@
         "mainEntity": [
           {
             "@type": "Question",
-            "name": "What does Tri-Plane Spatial Disaggregation (Control x Reasoning x Edge Execution) enable?",
+            "name": "How does molten handle multiple execution planes without duplicating N x M tool names?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Traditional agents weld human UI, credentials, reasoning, and disk mutations onto one machine. molten separates them across three independent endpoints: issue intent and approve diffs from one portable Control console, keep credentials and warm heterogeneous native-RL runtimes on a trusted Reasoning bastion, and deploy <10 MB zero-credential Rust Edge Agents across remote Linux GPU servers, Windows test nodes, containers, and K8s pods — commanding every edge agent from one unified console."
+              "text": "When features.multi_plane is enabled, molten spawns one clean loopback MCP server local_mcp_{id} per bound ExecutionPlaneSpec. It strips locked plane keys upstream so the model sees an identical tool schema across planes, and injects locked params plus optional _molten_plane on tool_suspend before returning execution to the downstream control client."
             }
           },
           {
             "@type": "Question",
-            "name": "Why can't these capabilities be achieved by combining an existing client, an HTTP router, external MCP servers, and a worktree manager?",
+            "name": "How does molten control-mcp preserve zero-trust client approval?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "External tool boundaries are severed: HTTP routers cannot touch the tool execution loop; external MCP servers cannot intercept built-in IDE file/shell tools or fold historical messages[]; worktree wrappers cannot cross private vendor session memory. molten sits at the single closed-loop intersection of the Canonical Causal State DAG and the synchronous tool_suspend/tool_resume syscall bus."
+              "text": "molten exposes 8 control-plane MCP tools (molten_plane_*, molten_session_*, molten_vault_*) via molten control-mcp and POST /v1/mcp/control. When passed northbound to a reasoning model, control tools are exempt from plane parameter injection and never self-execute inside molten — they suspend back to the downstream client UI for explicit permission approval."
             }
           },
           {
             "@type": "Question",
-            "name": "Why run heterogeneous native Reasoning Harnesses instead of calling multiple raw stateless LLM APIs inside one client?",
+            "name": "How does pre-spill $MOLTEN_VAULT blindfolding protect secrets?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Frontier agent capability is co-trained via end-to-end RL on each vendor's native reasoning harness (prompt topology, thinking budget, compaction, and stateful KV cache). Forcing foreign models into one client's prompt template causes severe distribution mismatch (Harness Mismatch). molten runs each model inside 100% of its own vendor's native runtime while coordinating them over shared cb-* causal memory."
+              "text": "VaultSyscallInterceptor scrubs 9 built-in credential formats plus custom linear-DFA patterns into fixed-width $MOLTEN_VAULT_<16-hex> handles before writing 8 KiB spill-* files or forwarding results upstream, and recursively rehydrates JSON arguments on outbound tool_suspend."
             }
           },
           {
             "@type": "Question",
-            "name": "How does symmetric $VAULT blindfolded coding preserve zero-plaintext isolation without breaking file edits?",
+            "name": "When should I run native CLIs directly instead of using molten?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Because molten intercepts both tool_resume (environment outputs entering the brain) and tool_suspend (tool arguments returning to local/edge sandboxes), it deterministically maps secrets and internal topologies to opaque session symbols ($MOLTEN_VAULT_01) upstream and policy-rehydrates real values before sandbox execution while blocking outbound exfiltration."
+              "text": "Across 50 SWE-bench Verified tasks under 0.02x prefix-cache pricing, Pure dsh ($0.81) and Qoder native ($0.83) tie 25:25 on cost (Wilcoxon p = 0.592). On a single trusted workstation where you hold a raw BYOK API key and need no OAuth/CLI runtime attachment, zero-key container sandboxes, multi-plane routing, $MOLTEN_VAULT, or multi-slot failover, running native directly is the raw cost and latency floor."
             }
           }
         ]
@@ -99,11 +99,11 @@
         <span>molten</span>
       </a>
       <nav class="nav-links" aria-label="Primary">
-        <a href="#vision"><span data-i18n="en">Tri-Plane Vision</span><span data-i18n="zh">三端解耦愿景</span></a>
-        <a href="#abi"><span data-i18n="en">Official ABI &amp; Security</span><span data-i18n="zh">标准契约与安全</span></a>
-        <a href="#mechanisms"><span data-i18n="en">Shipped Kernel</span><span data-i18n="zh">已落地原语</span></a>
+        <a href="#architecture"><span data-i18n="en">Dual-MCP &amp; Planes</span><span data-i18n="zh">双面 MCP 与多执行面</span></a>
+        <a href="#abi"><span data-i18n="en">Zero-Trust &amp; $VAULT</span><span data-i18n="zh">零信任与盲态脱敏</span></a>
         <a href="#wiring"><span data-i18n="en">60s Attach</span><span data-i18n="zh">60 秒挂载</span></a>
-        <a href="#benchmarks"><span data-i18n="en">Benchmarks</span><span data-i18n="zh">消融评测</span></a>
+        <a href="#benchmarks"><span data-i18n="en">564-Trial Proof</span><span data-i18n="zh">564 场实证</span></a>
+        <a href="#limitations"><span data-i18n="en">Advantages &amp; Limits</span><span data-i18n="zh">优势与局限</span></a>
         <a href="#comparison"><span data-i18n="en">Ecosystem</span><span data-i18n="zh">生态对照</span></a>
         <a href="#faq"><span data-i18n="en">FAQ</span><span data-i18n="zh">架构问答</span></a>
       </nav>
@@ -126,36 +126,36 @@
       <div class="container">
         <div class="hero-head">
           <div class="eyebrow">
-            <span data-i18n="en">Tri-Plane Cognitive &amp; Syscall Microkernel &middot; Rust 2024</span>
-            <span data-i18n="zh">控制 &middot; 推理 &middot; 边缘执行 三平面微内核 &middot; Rust 2024</span>
+            <span data-i18n="en">Split-Plane Causal State &amp; Dual-MCP Syscall Microkernel &middot; Rust 2024</span>
+            <span data-i18n="zh">分平面因果状态与双面 MCP 系统调用微内核 &middot; Rust 2024</span>
           </div>
           <h1 data-i18n="en">
-            Disaggregate <span class="accent-blue">Control</span>, <span class="accent-amber">Reasoning</span>, and <span class="accent-green">Edge Execution</span>.<br>
-            Command every edge agent from one console.
+            Keep <span class="accent-blue">Client Tools</span>, mount <span class="accent-amber">Native-RL Runtimes</span>,<br>
+            mediate <span class="accent-green">Multi-Plane &amp; Blindfolded Syscalls</span>.
           </h1>
           <h1 data-i18n="zh">
-            三端彻底异地解耦<br>
-            <span class="accent-blue">一端统御</span><span class="accent-amber">异构原生大脑</span>与<span class="accent-green">全域边缘 Agent</span>
+            保留<span class="accent-blue">控制端工具主权</span>，挂载<span class="accent-amber">官方原生推理栈</span><br>
+            以双面 MCP 治理<span class="accent-green">多执行面与盲态系统调用</span>
           </h1>
           <p class="hero-sub" data-i18n="en">
-            Move AI Agents out of the single-machine "DOS Monolith Era". Hold <strong>one portable Control surface</strong> (Qoder, Claude Code, Codex, <code>dsh</code>, or mobile console), pool <strong>heterogeneous native-RL Reasoning runtimes</strong> (<code>agy acp</code>, <code>dsh --profile acp</code>, <code>claude</code>, intranet GPUs) on a trusted bastion, and orchestrate <strong><code>&lt; 10 MB</code> zero-credential Edge Execution Agents</strong> across servers, containers, and devices — 100% over official <strong>ACP + stdio MCP + Hooks</strong> contracts.
+            Tools and permission approvals stay <strong>100% owned by your downstream control surface</strong> (Qoder Desktop, Claude Code, Codex, <code>dsh</code>, Orca). Native RL loops and OAuth/keychain logins stay <strong>100% locked inside official runtimes</strong> (<code>agy acp</code>, <code>dsh --profile acp</code>, <code>claude</code>). <code>molten</code> (<code>&lt; 10 MB</code>, <code>unsafe_code = "deny"</code>) mediates <code>30 KB -&gt; ~200 B</code> causal digests, per-plane <code>local_mcp_{plane}</code> routing, <code>molten control-mcp</code> state bindings, and pre-spill <code>$MOLTEN_VAULT</code> blindfolding — <strong>enforcing standard conventions without ever usurping client policy</strong>.
           </p>
           <p class="hero-sub" data-i18n="zh">
-            终结 AI Agent 将“交互窗口、账号凭据、推理循环与本地改盘”焊死在同一台机器的“DOS 单体时代”：手里握着<strong>单一控制端</strong>（Qoder、Claude Code、Codex、<code>dsh</code> 或随身手机控台），在可信母机调度<strong>异构原生 RL 推理算力池</strong>（<code>agy acp</code>、<code>dsh --profile acp</code>、<code>claude</code>、内网 GPU），并将<strong>不到 10 MB 的零凭据边缘 Agent</strong> 投放到任意服务器、容器与设备——100% 基于官方 <strong>ACP + stdio MCP + Hooks</strong> 标准契约。
+            工具实现、环境路由与权限审批 <strong>100% 归属下游控制客户端</strong>（Qoder Desktop、Claude Code、Codex、<code>dsh</code>、Orca）；原生 RL 循环与 OAuth/系统钥匙串凭据 <strong>100% 留在官方有状态运行时</strong>（<code>agy acp</code>、<code>dsh --profile acp</code>、<code>claude</code>）。<code>molten</code>（<code>&lt; 10 MB</code>，<code>unsafe_code = "deny"</code>）专注 <code>30 KB -&gt; ~200 B</code> 因果摘要续接、北向多 <code>local_mcp_{plane}</code> 纯净路由、南向 <code>molten control-mcp</code> 状态纳管与写盘前 <code>$MOLTEN_VAULT</code> 盲态脱敏——<strong>做好标准约定与状态隔离，绝不越界代管客户端策略</strong>。
           </p>
 
           <div class="hero-cta-row">
-            <a class="btn btn-primary" href="#vision">
-              <span data-i18n="en">Explore the Tri-Plane Vision</span>
-              <span data-i18n="zh">深入了解三端解耦架构</span>
+            <a class="btn btn-primary" href="#architecture">
+              <span data-i18n="en">Explore Dual-MCP Architecture</span>
+              <span data-i18n="zh">查看双面 MCP 架构</span>
+            </a>
+            <a class="btn btn-outline" href="#limitations">
+              <span data-i18n="en">Advantages &amp; Honest Limits</span>
+              <span data-i18n="zh">优势与已知局限</span>
             </a>
             <a class="btn btn-outline" href="#wiring">
-              <span data-i18n="en">Install &amp; Attach in 60s</span>
+              <span data-i18n="en">Attach in 60s</span>
               <span data-i18n="zh">60 秒安装与挂载</span>
-            </a>
-            <a class="btn btn-outline" href="https://github.com/SpellingDragon/molten/blob/main/docs/ARCHITECTURE.md" target="_blank" rel="noopener">
-              <span data-i18n="en">Architecture Whitepaper</span>
-              <span data-i18n="zh">阅读架构白皮书</span>
             </a>
           </div>
 
@@ -181,42 +181,50 @@
         <!-- 4 Quantified Metrics -->
         <div class="metrics-grid">
           <div class="metric-card">
-            <div class="metric-value blue">Tri-Plane Mesh</div>
+            <div class="metric-value blue">Dual-MCP &middot; N Planes</div>
             <div class="metric-label">
-              <span data-i18n="en">Control, Brain &amp; Edge Execution disaggregated across hosts</span>
-              <span data-i18n="zh">控制端、推理母机与零凭据边缘节点彻底空间解耦</span>
+              <span data-i18n="en">Clean <code>local_mcp_{plane}</code> routing (zero N&times;M bloat) + <code>control-mcp</code></span>
+              <span data-i18n="zh">北向多 <code>local_mcp_{plane}</code> 零工具膨胀 + 南向统一 <code>control-mcp</code></span>
             </div>
           </div>
           <div class="metric-card">
-            <div class="metric-value amber">100% Official ABI</div>
+            <div class="metric-value green">$MOLTEN_VAULT</div>
             <div class="metric-label">
-              <span data-i18n="en">Documented ACP + stdio MCP + PreToolUse Hooks contracts</span>
-              <span data-i18n="zh">完全构建于公开 ACP + stdio MCP + Hooks 标准扩展契约</span>
+              <span data-i18n="en">Pre-spill linear-DFA scrubbing &amp; recursive outbound JSON rehydration</span>
+              <span data-i18n="zh">写 <code>spill-*</code> 前定长句柄脱敏与出站挂起前递归 JSON 还原</span>
             </div>
           </div>
           <div class="metric-card">
-            <div class="metric-value green">30 KB -&gt; 200 B</div>
+            <div class="metric-value amber">96.0% &middot; 41.5s E2E</div>
             <div class="metric-label">
-              <span data-i18n="en">v=2 causal digest chains &amp; addressable cb-* Cognitive MMU</span>
-              <span data-i18n="zh">v=2 因果摘要链增量续接与可寻址 cb-* 认知虚拟内存</span>
+              <span data-i18n="en">564 live trials: CONFIDENT_PARITY, 2&ndash;3 ms resume, 0/200 host escapes</span>
+              <span data-i18n="zh">564 场实测：能力 1:1 透传，2&ndash;3 ms 回环恢复，0/200 宿主逃逸</span>
             </div>
           </div>
           <div class="metric-card">
-            <div class="metric-value">&lt; 10 MB Rust</div>
+            <div class="metric-value">&lt; 10 MB Rust 2024</div>
             <div class="metric-label">
-              <span data-i18n="en">Zero Node.js/Python runtime &middot; unsafe_code = "deny" across workspace</span>
-              <span data-i18n="zh">零外部运行时依赖静态二进制 &middot; 全局强制 unsafe_code = "deny"</span>
+              <span data-i18n="en"><code>30 KB -&gt; 200 B</code> v=2 digests &middot; <code>unsafe_code = "deny"</code> &middot; opt-in flags</span>
+              <span data-i18n="zh"><code>30 KB -&gt; 200 B</code> 摘要续接 &middot; <code>unsafe_code = "deny"</code> &middot; 开关默认零扰动</span>
             </div>
           </div>
         </div>
 
-        <!-- Interactive 3-Mode Hero Visual Frame -->
+        <!-- Interactive 5-Mode Hero Visual Frame -->
         <div class="showcase-frame">
           <div class="showcase-bar">
             <div class="tab-group">
-              <button type="button" class="tab-btn active" data-showcase-tab="vision">
-                <span data-i18n="en">Tri-Plane &amp; Edge Fleet</span>
-                <span data-i18n="zh">三端解耦与边缘网格</span>
+              <button type="button" class="tab-btn active" data-showcase-tab="arch">
+                <span data-i18n="en">Dual-MCP &amp; $VAULT Bus</span>
+                <span data-i18n="zh">双面 MCP 与盲态总线</span>
+              </button>
+              <button type="button" class="tab-btn" data-showcase-tab="boundaries">
+                <span data-i18n="en">Advantages &amp; Boundaries</span>
+                <span data-i18n="zh">核心优势与已知局限</span>
+              </button>
+              <button type="button" class="tab-btn" data-showcase-tab="swebench">
+                <span data-i18n="en">6-Arm SWE-bench (96%)</span>
+                <span data-i18n="zh">六臂 SWE-bench 实证（96%）</span>
               </button>
               <button type="button" class="tab-btn" data-showcase-tab="walkthrough">
                 <span data-i18n="en">Live 4-Stage Replay</span>
@@ -226,230 +234,211 @@
                 <span data-i18n="en">Syscall Inversion Loop</span>
                 <span data-i18n="zh">系统调用控制流反转</span>
               </button>
-              <button type="button" class="tab-btn" data-showcase-tab="swebench">
-                <span data-i18n="en">6-Arm SWE-bench (96% Pass@1)</span>
-                <span data-i18n="zh">六臂 SWE-bench 实证（96%）</span>
-              </button>
             </div>
             <div class="showcase-caption">
-              <span data-i18n="en">Causal State DAG &times; Syscall Bus</span>
-              <span data-i18n="zh">因果状态树 &times; 系统调用总线</span>
+              <span data-i18n="en">100% Official ACP + stdio MCP + PreToolUse Hooks</span>
+              <span data-i18n="zh">100% 官方 ACP + stdio MCP + PreToolUse Hooks 契约</span>
             </div>
           </div>
           <div class="showcase-media">
-            <div data-showcase-pane="vision">
-              <img data-i18n="en" src="../assets/readme/microkernel-vision.png" alt="molten Tri-Plane Microkernel and Edge Fleet Architecture" width="1440" height="810">
-              <img data-i18n="zh" src="../assets/readme/microkernel-vision.zh-CN.png" alt="molten 三端空间解耦与全域边缘统御架构图" width="1440" height="810">
+            <div data-showcase-pane="arch">
+              <img data-i18n="en" src="../assets/readme/microkernel-vision.png" alt="molten Dual-MCP, Multi-Plane and $MOLTEN_VAULT Microkernel Architecture" width="1440" height="810">
+              <img data-i18n="zh" src="../assets/readme/microkernel-vision.zh-CN.png" alt="molten 双面 MCP、多执行面虚拟化与 $MOLTEN_VAULT 盲态总线架构图" width="1440" height="810">
             </div>
-            <div data-showcase-pane="walkthrough" hidden>
-              <img src="../assets/readme/live-demo.gif" alt="molten 4-stage live session and telemetry walkthrough" width="1280" height="720">
-            </div>
-            <div data-showcase-pane="splitplane" hidden>
-              <img src="../assets/readme/hero-architecture.png" alt="molten v0.1 split-plane control-flow inversion" width="1440" height="810">
+            <div data-showcase-pane="boundaries" hidden>
+              <img data-i18n="en" src="../assets/readme/topology-and-boundaries.png" alt="When molten Creates High Leverage vs Architectural Limitations" width="1440" height="810" loading="lazy">
+              <img data-i18n="zh" src="../assets/readme/topology-and-boundaries.zh-CN.png" alt="molten 核心优势、选型边界与已知技术局限对照图" width="1440" height="810" loading="lazy">
             </div>
             <div data-showcase-pane="swebench" hidden>
               <img data-i18n="en" src="../assets/readme/swebench-6arm-ablation.png" alt="Official SWE-bench Verified 6-Arm Factorial Ablation (300 Trials, DeepSeek-Flash High)" width="1440" height="810" loading="lazy">
               <img data-i18n="zh" src="../assets/readme/swebench-6arm-ablation.zh-CN.png" alt="SWE-bench Verified 官方真题六臂正交消融实测（300 场，DeepSeek-Flash High）" width="1440" height="810" loading="lazy">
+            </div>
+            <div data-showcase-pane="walkthrough" hidden>
+              <img src="../assets/readme/live-demo.gif" alt="molten 4-stage live session and telemetry walkthrough" width="1280" height="720" loading="lazy">
+            </div>
+            <div data-showcase-pane="splitplane" hidden>
+              <img src="../assets/readme/hero-architecture.png" alt="molten split-plane control-flow inversion" width="1440" height="810" loading="lazy">
             </div>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- Tri-Plane Microkernel Vision & Beyond Tool Composition -->
-    <section class="section" id="vision">
+    <!-- Dual-MCP, Multi-Plane & Interceptor Architecture -->
+    <section class="section" id="architecture">
       <div class="container">
         <div class="section-head">
           <div class="section-tag">
-            <span data-i18n="en">Architectural Breakthrough &middot; Beyond Tool Composition</span>
-            <span data-i18n="zh">核心架构突破 &middot; 超越外部工具拼接的物理极限</span>
+            <span data-i18n="en">Shipped Dual-MCP Microkernel &middot; Convention Without Usurpation</span>
+            <span data-i18n="zh">已落地双面 MCP 微内核 &middot; 做好标准约定，绝不越界控制</span>
           </div>
           <h2>
-            <span data-i18n="en">Control, Reasoning, and Execution belong on three independent planes — united by one microkernel</span>
-            <span data-i18n="zh">让控制、推理与边缘执行各归其位：一端在手，调度异构大脑，统御全域边缘</span>
+            <span data-i18n="en">Executable tools belong to the Control Client — <code>molten</code> virtualizes planes, causal memory, and blindfolded syscalls</span>
+            <span data-i18n="zh">可执行工具本质归属控制客户端：<code>molten</code> 专注因果状态、多执行面参数约定与总线盲态拦截</span>
           </h2>
           <p>
-            <span data-i18n="en">Today's AI agents are built like 1980s DOS monoliths: where you type, where credentials live, where reasoning runs, and where files are mutated are all welded onto one machine. Even remote-SSH worktree wrappers still install full CLIs, copy credentials, and run <code>--yolo</code> on every remote host. <code>molten</code> breaks this 3-way coupling cleanly.</span>
-            <span data-i18n="zh">传统 Agent 如同 1980 年代的单机 DOS 程序，把“人在哪交互、凭据在哪存放、大脑在哪推理、手脚在哪改盘”强行焊死在同一台机器上；即便部分工具支持 SSH 连远端工作树，也依然要把完整 CLI、账号凭据和 <code>--yolo</code> 无沙箱执行一并塞进远端机器。<code>molten</code> 彻底解开了这层三维耦合。</span>
+            <span data-i18n="en">Different execution environments expose the exact same client tool schemas and differ only in routing parameters. Instead of bloating prompts with <code>N &times; M</code> renamed tools or silently mutating state behind your IDE's back, <code>molten</code> pairs a northbound multi-plane loopback pool (<code>local_mcp_{plane}</code>) with a southbound unified control-plane MCP (<code>molten control-mcp</code>), gated behind zero-perturbation default-off <code>[features]</code> flags.</span>
+            <span data-i18n="zh">不同执行面的工具暴露面本质一致，区别仅在于路由至目标环境的标准参数约定。<code>molten</code> 拒绝把客户端 <code>M</code> 个工具复制膨胀为 <code>N &times; M</code> 个异名工具，也绝不在网关内绕过客户端私自执行控制指令，而是通过默认全关零扰动的 <code>[features]</code> 开关构建“北向多 <code>local_mcp_{plane}</code> 数据回环 + 南向统一 <code>molten control-mcp</code> 状态控制”双 MCP 架构。</span>
           </p>
         </div>
 
-        <!-- Three Endpoints Spatial Freedom -->
+        <!-- Three Planes Ownership Separation -->
         <div class="triplane-grid">
           <article class="pole-card pole-blue">
             <div class="pole-eyebrow">
-              <span data-i18n="en">Endpoint 1 &middot; Control Plane</span>
-              <span data-i18n="zh">第一端 &middot; 随身控制端</span>
+              <span data-i18n="en">Plane 1 &middot; Downstream Control Client (h_down)</span>
+              <span data-i18n="zh">第一平面 &middot; 下游控制客户端 (h_down)</span>
             </div>
             <h3>
-              <span data-i18n="en">One Portable Command &amp; Approval Console</span>
-              <span data-i18n="zh">单一随身意图与审批中枢</span>
+              <span data-i18n="en">100% Ownership of Tools, Dispatch &amp; Approvals</span>
+              <span data-i18n="zh">100% 独占工具实现、环境分发与权限审批</span>
             </h3>
             <p>
-              <span data-i18n="en">Operate from Qoder Desktop at your desk, <code>dsh</code> / Claude Code in a terminal, or a lightweight mobile/IM shell on the commute. Issue high-level goals, inspect aggregated diffs across all edge hosts, and approve high-risk syscalls from one screen.</span>
-              <span data-i18n="zh">在工位用 Qoder 图形界面审 Diff，切终端用 <code>dsh</code> / Claude Code，或出门用手机轻量控台随时 <code>Attach</code>——无需在手头设备上装重算力或目标代码环境，一个入口即可统御并审批所有远端边缘节点的动作。</span>
+              <span data-i18n="en">Qoder Desktop, Claude Code, Codex, <code>dsh</code>, or Orca sends standard OpenAI/Anthropic turns (plus optional <code>x-molten-planes</code> headers), mounts <code>molten control-mcp</code>, approves every suspended call (including model-proposed plane/vault changes), and executes tools across local, container, or remote targets.</span>
+              <span data-i18n="zh">Qoder Desktop、Claude Code、Codex、<code>dsh</code> 或 Orca 发送标准三协议请求（可带轻量 <code>x-molten-planes</code> 头），挂载南向 <code>molten control-mcp</code>，集中审批一切 <code>tool_suspend</code>（含模型发起的执行面与 Vault 变更），并负责物理分发至本地、容器或远端环境。</span>
             </p>
           </article>
 
           <article class="pole-card pole-amber">
             <div class="pole-eyebrow">
-              <span data-i18n="en">Endpoint 2 &middot; Reasoning Bastion</span>
-              <span data-i18n="zh">第二端 &middot; 可信推理算力母机</span>
+              <span data-i18n="en">Center &middot; molten Microkernel (:8318)</span>
+              <span data-i18n="zh">微内核窄腰 &middot; molten (:8318)</span>
             </div>
             <h3>
-              <span data-i18n="en">Heterogeneous Native-RL Cognitive Pool</span>
-              <span data-i18n="zh">凭据原生驻留的异构大脑池</span>
+              <span data-i18n="en">Causal DAG, Dual-MCP Pool &amp; Pre-Spill $VAULT</span>
+              <span data-i18n="zh">因果状态树、双面 MCP 池与写盘前盲态脱敏</span>
             </h3>
             <p>
-              <span data-i18n="en">Keep desktop-authenticated runtimes (<code>agy acp</code>, <code>dsh</code> desktop account, <code>claude</code>, <code>codex</code>) and intranet GPUs locked on one trusted workstation or inference bastion. Zero credentials ever touch containers or remote servers; every brain runs in 100% of its native RL loop.</span>
-              <span data-i18n="zh">所有依赖桌面登录态或系统钥匙串的一方运行时与内网私有 GPU 集中驻留在可信母机/堡垒机，账号凭据不出母机；每个模型 100% 运行在出厂 RL 联合训练的原生推理循环中，绝不因塞入异构客户端模板而降智。</span>
+              <span data-i18n="en">Maintains <code>BranchBook v=2</code> digests (<code>30 KB -&gt; ~200 B</code>) and <code>32 KiB cb-*</code> / <code>8 KiB spill-*</code> paging; spawns clean per-plane <code>local_mcp_{id}</code> pipes; locks <code>params</code> + <code>_molten_plane</code> on <code>tool_suspend</code>; and runs <code>SyscallInterceptor</code> + <code>$MOLTEN_VAULT_&lt;16-hex&gt;</code> scrubbing before any disk spill.</span>
+              <span data-i18n="zh">维护 <code>BranchBook v=2</code> 摘要链（<code>30 KB -&gt; ~200 B</code>）与 <code>cb-*</code> / <code>spill-*</code> 分页；按会话派生纯净 <code>local_mcp_{id}</code>；在 <code>tool_suspend</code> 锁定注入执行面参数；并在写 <code>spill-*</code> 磁盘前完成 <code>SyscallInterceptor</code> 双向拦截与 <code>$MOLTEN_VAULT_&lt;16-hex&gt;</code> 置换。</span>
             </p>
           </article>
 
           <article class="pole-card pole-green">
             <div class="pole-eyebrow">
-              <span data-i18n="en">Endpoint 3 &middot; Edge Execution Fleet</span>
-              <span data-i18n="zh">第三端 &middot; 零凭据边缘 Agent 矩阵</span>
+              <span data-i18n="en">Plane 2 &middot; Reasoning Runtimes (h_up)</span>
+              <span data-i18n="zh">第二平面 &middot; 上游有状态推理运行时 (h_up)</span>
             </div>
             <h3>
-              <span data-i18n="en"><code>&lt; 10 MB</code> Zero-Credential Static Rust Edges</span>
-              <span data-i18n="zh"><code>&lt; 10 MB</code> 零密钥静态二进制撒向全网</span>
+              <span data-i18n="en">Official Native-RL Runtimes Under Hard Lockdown</span>
+              <span data-i18n="zh">物理锁死宿主工具的官方原生 RL 运行时池</span>
             </h3>
             <p>
-              <span data-i18n="en">Drop <code>molten</code>'s zero-dependency binary onto Linux CUDA rigs, disposable Docker/Firecracker sandboxes, Windows MSVC VMs, staging K8s pods, or ARM64 IoT boards with <strong>zero API keys on disk</strong> — mounting namespaced syscalls (<code>linux_cuda.*</code>, <code>win.*</code>, <code>k8s_ro.*</code>) into one causal session.</span>
-              <span data-i18n="zh">单一零依赖 Rust 二进制无需 Node/Python，秒级投放到远端 Linux GPU 训练机、云端临时容器群、Windows 构建机、K8s 排障舱或 ARM64 边缘设备，<strong>节点本地零密钥落盘</strong>，按命名空间汇入同一因果会话协同联调。</span>
+              <span data-i18n="en">Co-hosts <code>agy acp</code>, <code>dsh --profile acp</code>, <code>claude -p</code>, and <code>Gemini v1beta</code> across isolated <code>BackendSlot</code>s. Native host tools are locked via <code>PreToolUse hook-gate</code>, 15-plugin disable patches, or <code>--tools ""</code> (<code>0 / 200</code> escapes), while OAuth/keychain logins never leave the host.</span>
+              <span data-i18n="zh">单进程多 <code>BackendSlot</code> 隔离共驻 <code>agy acp</code>、<code>dsh --profile acp</code>、<code>claude -p</code> 与 <code>Gemini v1beta</code>。通过 <code>hook-gate</code>、15 插件禁用补丁或 <code>--tools ""</code> 物理封锁内置工具（实测 <code>0 / 200</code> 逃逸），登录态与密钥零出境。</span>
             </p>
           </article>
         </div>
 
-        <!-- Why External Tool Glue Fails -->
+        <!-- Why Single-Layer Glue Fails -->
         <div class="wall-banner">
           <div class="wall-cell">
-            <strong><span data-i18n="en">HTTP Routers Alone</span><span data-i18n="zh">单靠 HTTP 路由网关</span></strong>
-            <span data-i18n="en">Forward stateless JSON tokens; blind to tool execution loops, edge sandboxes, and stateful CLI sessions.</span>
-            <span data-i18n="zh">只见无状态报文，插手不了工具执行闭环、边缘沙箱锁与有状态 CLI 会话树。</span>
+            <strong><span data-i18n="en">Stateless HTTP Routers</span><span data-i18n="zh">单靠无状态 HTTP 路由层</span></strong>
+            <span data-i18n="en">Replay 30 KB prompt wrappers every turn and cannot intercept tool loops, bind OAuth-only ACP CLIs, or scrub pre-spill outputs.</span>
+            <span data-i18n="zh">每轮重传 30 KB 提示词噪音，无法挂载仅支持登录态的官方 ACP CLI，也无法介入工具挂起与写盘前脱敏。</span>
           </div>
           <div class="wall-cell">
-            <strong><span data-i18n="en">External MCP Plugins Alone</span><span data-i18n="zh">单靠外挂 MCP 插件</span></strong>
-            <span data-i18n="en">Add side tools, but cannot intercept built-in IDE Read/Edit/Bash or fold 30 KB historical message arrays.</span>
-            <span data-i18n="zh">只能附加额外工具，接管不了客户端内置读写工具，也折叠不了历史消息数组里的巨型噪音。</span>
+            <strong><span data-i18n="en">N &times; M Renamed Tool Hubs</span><span data-i18n="zh">N &times; M 异名工具复制拼接</span></strong>
+            <span data-i18n="en">Linearly bloats tool catalogs, pollutes model attention, and breaks existing downstream client tool dispatchers.</span>
+            <span data-i18n="zh">把 M 个工具复制成 N&times;M 个前缀工具会严重膨胀上下文，且控制客户端收到异名工具后无法匹配本地既有实现。</span>
           </div>
           <div class="wall-cell">
-            <strong><span data-i18n="en">SSH Worktree Wrappers Alone</span><span data-i18n="zh">单靠远程 SSH 工作树容器</span></strong>
-            <span data-i18n="en">Require credentials &amp; <code>--yolo</code> CLIs on every remote machine; zero shared memory across heterogeneous brains.</span>
-            <span data-i18n="zh">要求凭据落盘远端并开启 <code>--yolo</code> 直跑；各窗口与异构大脑之间内存完全割裂。</span>
+            <strong><span data-i18n="en">One-Way Redaction Proxies</span><span data-i18n="zh">单向文本脱敏网关</span></strong>
+            <span data-i18n="en">Replace secrets with literal <code>&lt;REDACTED&gt;</code>, causing subsequent model <code>Edit</code> / <code>Bash</code> calls to corrupt source files on disk.</span>
+            <span data-i18n="zh">把秘密单向替换成 <code>&lt;REDACTED&gt;</code> 字面量，导致模型随后的改码或命令调用直接把占位符写坏本地源码。</span>
           </div>
           <div class="wall-cell wall-molten">
-            <strong><span data-i18n="en">molten Microkernel Choke Point</span><span data-i18n="zh">molten 唯一闭环微内核窄腰</span></strong>
-            <span data-i18n="en">Simultaneously owns the Canonical Causal State DAG (<code>cb-*</code>) and every <code>tool_suspend / tool_resume</code> syscall across planes.</span>
-            <span data-i18n="zh">同时执掌“规范化因果状态树（<code>cb-*</code>）”与“跨端每一次工具系统调用挂起/恢复总线”。</span>
+            <strong><span data-i18n="en">molten Closed-Loop Choke Point</span><span data-i18n="zh">molten 双面 MCP 闭环窄腰</span></strong>
+            <span data-i18n="en">Owns both <code>tool_resume</code> (inbound pre-spill scrub) and <code>tool_suspend</code> (outbound JSON rehydration &amp; locked plane params) alongside <code>BranchBook v=2</code>.</span>
+            <span data-i18n="zh">对称扼守 <code>tool_resume</code>（写盘前句柄盲化）与 <code>tool_suspend</code>（出站 JSON 递归还原 + 执行面参数锁定），并与 <code>BranchBook v=2</code> 联动。</span>
           </div>
         </div>
 
-        <!-- Four Expandable Microkernel Horizon Cards -->
+        <!-- Four Shipped Feature Deep-Dive Cards -->
         <div class="horizons-grid">
           <article class="horizon-card">
             <div class="horizon-top">
-              <span class="horizon-tag">Tri-Plane Fleet Mesh</span>
-              <span class="status-pill status-hybrid"><span data-i18n="en">v0.1 LOCAL LIVE -&gt; mTLS FLEET ROADMAP</span><span data-i18n="zh">v0.1 单机已通 -&gt; 跨端 mTLS 网格演进</span></span>
+              <span class="horizon-tag">Northbound Multi-Plane</span>
+              <span class="status-pill status-hybrid"><span data-i18n="en">SHIPPED &middot; features.multi_plane</span><span data-i18n="zh">已投产 &middot; features.multi_plane</span></span>
             </div>
             <h3>
-              <span data-i18n="en">One Control Endpoint Commands an Entire Zero-Credential Edge Fleet</span>
-              <span data-i18n="zh">一端统御全域“零凭据”边缘 Agent 与跨机异构联调</span>
+              <span data-i18n="en">Per-Plane <code>local_mcp_{plane}</code> Servers Without Tool-Name Bloat</span>
+              <span data-i18n="zh">北向多 <code>local_mcp_{plane}</code> 纯净派生（零工具膨胀 + 严格 Schema 兼容）</span>
             </h3>
             <p>
-              <span data-i18n="en">Inspect staging logs on <code>k8s_ro.*</code>, patch and benchmark CUDA kernels on <code>linux_gpu.*</code>, verify builds on <code>win_msvc.*</code>, and approve every write diff from a single desktop IDE or mobile screen — without storing a single credential on any edge machine.</span>
-              <span data-i18n="zh">在同一个连续因果会话内先读 <code>k8s_ro.*</code> 线上日志定位根因，再去 <code>linux_gpu.*</code> 改内核跑压测、去 <code>win_msvc.*</code> 验跨平台编译，所有边缘高危修改统一汇回手头单一控台审批，且全部边缘机器零凭据落盘。</span>
+              <span data-i18n="en">Bind <code>1..N</code> <code>ExecutionPlaneSpec</code> definitions per session via config, <code>x-molten-planes</code>, or <code>molten control-mcp</code>. Each plane mounts an isolated <code>local_mcp_{id}</code> server sharing the client's clean tool schema and locks <code>params</code> + optional <code>_molten_plane</code> on <code>tool_suspend</code>.</span>
+              <span data-i18n="zh">支持通过静态配置、<code>x-molten-planes</code> 请求头或控制面 MCP 为会话绑定 <code>1..N</code> 个 <code>ExecutionPlaneSpec</code>：每个执行面派生独立 <code>local_mcp_{id}</code> 并剥离底层路由键暴露纯净 Schema，在 <code>tool_suspend</code> 时锁定注入 <code>params</code> 与可选 <code>_molten_plane</code>。</span>
             </p>
             <details class="horizon-detail">
-              <summary><span data-i18n="en">Inspect Kernel Mechanism</span><span data-i18n="zh">展开微内核实现机理</span></summary>
+              <summary><span data-i18n="en">Inspect Strict-Schema &amp; Whitelist Mechanics</span><span data-i18n="zh">查看严格 Schema 兼容与白名单上限机制</span></summary>
               <div class="horizon-detail-body">
-                <div><strong data-i18n="en">Reverse Syscall Registration:</strong><strong data-i18n="zh">反向系统调用挂载：</strong> <span data-i18n="en">Edge binaries dial out over mTLS to register namespaced capability tables with per-edge RBAC policies (read-only staging vs full-build sandbox) while reasoning processes remain isolated on the bastion.</span><span data-i18n="zh">轻量边缘节点经 mTLS 向中枢注册命名空间工具表，内核按节点强制实施差异化权限（生产节点只读、编译节点沙箱放行、高危写盘回控台确认）。</span></div>
+                <div><strong data-i18n="en">inject_plane_key &amp; allowed_planes:</strong><strong data-i18n="zh">inject_plane_key 与 allowed_planes：</strong> <span data-i18n="en">Set <code>inject_plane_key = false</code> for strict-schema clients that reject undeclared <code>_molten_plane</code> keys (routing solely via locked <code>params</code>), while per-driver <code>default_planes</code> and <code>allowed_planes</code> intersection ceilings enforce server-side plane whitelists.</span><span data-i18n="zh">对拒绝额外未知字段的严格 Schema 客户端可设 <code>inject_plane_key = false</code>（仅靠锁定的标准 <code>params</code> 路由），服务端按各驱动 <code>allowed_planes</code> 交集强制收口可用执行面上限。</span></div>
               </div>
             </details>
           </article>
 
           <article class="horizon-card">
             <div class="horizon-top">
-              <span class="horizon-tag">Heterogeneous Cognitive Pool</span>
-              <span class="status-pill status-hybrid"><span data-i18n="en">v0.1 DUAL-SLOT LIVE -&gt; SHARDED POOL ROADMAP</span><span data-i18n="zh">v0.1 双槽共驻已通 -&gt; 分片协同池演进</span></span>
+              <span class="horizon-tag">Southbound Control MCP</span>
+              <span class="status-pill status-hybrid"><span data-i18n="en">SHIPPED &middot; molten control-mcp</span><span data-i18n="zh">已投产 &middot; molten control-mcp</span></span>
             </div>
             <h3>
-              <span data-i18n="en">Heterogeneous Native-RL Worker Orchestration on Shared Causal Memory</span>
-              <span data-i18n="zh">共享因果内存的“异构原生 RL 推理 Worker”专长混编</span>
+              <span data-i18n="en">Unified 8-Tool Control MCP, Approval Bounce &amp; Staged Hot-Reload</span>
+              <span data-i18n="zh">南向 8 工具统一控制面 MCP、零信任审批回弹与回合边界热重挂</span>
             </h3>
             <p>
-              <span data-i18n="en">Replace homogeneous CLI clones (which share correlated blind spots and hit 5-hour quota walls) with specialist native workers: Frontier Architects (<code>agy</code> Opus/Carbon), Parallel Sprinters (<code>dsh</code> V4 / <code>codex</code>), Cross-Family Verifiers (<code>claude</code>), and Intranet GPUs.</span>
-              <span data-i18n="zh">告别同质副本的“盲区共振”与单订阅配额断电：由架构主脑（<code>agy</code> Opus/Carbon）定契约，多路高吞吐突击 Worker（<code>dsh</code> V4 / <code>codex</code>）并行驱动不同边缘沙箱改码，跨家族审查脑（<code>claude</code>）独立挑刺，涉密模块分流内网私有 GPU。</span>
+              <span data-i18n="en">One standard MCP endpoint (<code>molten control-mcp</code> stdio or <code>POST /v1/mcp/control</code>) manages plane templates (<code>molten_plane_*</code>), live session discovery/rebinding (<code>molten_session_*</code>), and Vault rules/policies (<code>molten_vault_*</code>) — with graceful empty-catalog degradation when flags are off.</span>
+              <span data-i18n="zh">无需私有 REST CRUD：一条标准 <code>molten control-mcp</code> 子命令（对接 <code>POST /v1/mcp/control</code>）统一纳管执行面模板（<code>molten_plane_*</code>）、会话发现与热改绑（<code>molten_session_*</code>）及 Vault 策略（<code>molten_vault_*</code>），特性关闭时平滑返回空工具表永不报错。</span>
             </p>
             <details class="horizon-detail">
-              <summary><span data-i18n="en">Inspect Kernel Mechanism</span><span data-i18n="zh">展开微内核实现机理</span></summary>
+              <summary><span data-i18n="en">Inspect Zero-Trust Pass-Through &amp; stagedForReload</span><span data-i18n="zh">查看模型调用审批回弹与 stagedForReload 机制</span></summary>
               <div class="horizon-detail-body">
-                <div><strong data-i18n="en">Zero Harness Mismatch + Shared cb-* Heap:</strong><strong data-i18n="zh">零分布失配 + 共享 cb-* 内存堆：</strong> <span data-i18n="en">Each worker runs inside its own vendor's RL-aligned runtime rather than a foreign client prompt, reading shared <code>cb-*</code> contract blocks directly instead of passing lossy markdown summaries.</span><span data-i18n="zh">每个推理 Worker 均处于自家出厂 RL 对齐的原生循环内，直接寻址内核共享的 <code>cb-*</code> 因果块，彻底避免纯文本传话失真。</span></div>
+                <div><strong data-i18n="en">Client Veto Preserved:</strong><strong data-i18n="zh">客户端终审权不可绕过：</strong> <span data-i18n="en">Control tools sent in <code>body.tools</code> pass northbound exempt from <code>_molten_plane</code> injection and always suspend back to the client's approval UI. If a rebind occurs mid-turn during <code>tool_suspend</code>, <code>stagedForReload = true</code> preserves the in-flight <code>tool_resume</code> and hot-remounts via <code>session/load</code> at the next turn.</span><span data-i18n="zh">随客户端传入的控制面工具免注执行面参数原样透传模型，模型发起的任何改绑或豁免调用均退回客户端走人类审批；挂起中途改绑自动标记 <code>stagedForReload = true</code> 保当轮不断链，下一轮入口检测指纹变化自动 <code>session/load</code> 热重挂。</span></div>
               </div>
             </details>
           </article>
 
           <article class="horizon-card">
             <div class="horizon-top">
-              <span class="horizon-tag">Syscall-Bus Self-Healing</span>
-              <span class="status-pill status-roadmap"><span data-i18n="en">KERNEL INTERCEPTOR ROADMAP</span><span data-i18n="zh">系统调用拦截管线演进</span></span>
+              <span class="horizon-tag">Interceptor Bus &amp; $MOLTEN_VAULT</span>
+              <span class="status-pill status-hybrid"><span data-i18n="en">SHIPPED &middot; features.vault_redaction</span><span data-i18n="zh">已投产 &middot; features.vault_redaction</span></span>
             </div>
             <h3>
-              <span data-i18n="en">Pre-Disk Cross-Brain Verification &amp; Deadlock Auto-Transplant</span>
-              <span data-i18n="zh">下沉至系统调用总线的“写前双脑当轮自愈”与死循环破局</span>
+              <span data-i18n="en">Bi-Directional <code>SyscallInterceptor</code> &amp; Pre-Spill <code>$MOLTEN_VAULT</code></span>
+              <span data-i18n="zh">双向 <code>SyscallInterceptor</code> 总线与先脱敏后落盘 <code>$MOLTEN_VAULT</code></span>
             </h3>
             <p>
-              <span data-i18n="en">Intercept high-risk <code>Edit</code> / <code>Bash</code> syscalls on <code>molten</code>'s internal MCP bus <em>before</em> any local or edge disk is touched and before UI dialogs pop up — challenging patches with a cross-family brain so the author brain repairs defects in-place within the same turn.</span>
-              <span data-i18n="zh">无需改动闭源客户端一行代码：在落盘与弹窗前于内部 MCP 总线挂起高危修改，派异构审查脑毫秒级核验并发死锁或漏改，将缺陷原路打回主脑<strong>在当轮热上下文内自愈重写</strong>；连续重复相同测试报错时自动将热工作集切脑破局。</span>
+              <span data-i18n="en">Every <code>local_mcp_{plane}</code> call traverses an ordered <code>InterceptorChain</code> (<code>Proceed</code> or same-turn <code>ShortCircuit</code>). <code>VaultSyscallInterceptor</code> scrubs 9 built-in credential formats + custom linear-DFA regexes into fixed-width <code>$MOLTEN_VAULT_&lt;16-hex&gt;</code> handles <em>before</em> writing <code>spill-*</code> files.</span>
+              <span data-i18n="zh">所有执行面回环调用统一流经双切面 <code>InterceptorChain</code>（支持 <code>ShortCircuit</code> 当轮原路打回）；内建 <code>VaultSyscallInterceptor</code> 基于 9 类内置凭据规则与自定义线性 DFA 正则，<strong>在写入本地 <code>spill-*</code> 溢写文件前</strong>完成定长 <code>$MOLTEN_VAULT_&lt;16-hex&gt;</code> 置换。</span>
             </p>
             <details class="horizon-detail">
-              <summary><span data-i18n="en">Inspect Kernel Mechanism</span><span data-i18n="zh">展开微内核实现机理</span></summary>
+              <summary><span data-i18n="en">Inspect Rehydration &amp; Zero-Plaintext Status Audit</span><span data-i18n="zh">查看递归 JSON 还原与零明文状态检视</span></summary>
               <div class="horizon-detail-body">
-                <div><strong data-i18n="en">Sub-Turn Bus Interception:</strong><strong data-i18n="zh">单轮内总线截获：</strong> <span data-i18n="en">While the client's HTTP stream awaits SSE frames, <code>SyscallInterceptor</code> holds <code>POST /internal/mcp</code>, runs a read-only verifier turn against staged diffs + <code>cb-*</code> context, and returns synthetic MCP feedback directly to the suspended runtime.</span><span data-i18n="zh">趁外部客户端 HTTP 流仍处于等待态，拦截器在 <code>/internal/mcp</code> 阻塞工具请求并完成副脑核验，把修正闭环完全消化在系统调用水平线以下。</span></div>
+                <div><strong data-i18n="en">Prefix-Safe Handles &amp; Masked Digests:</strong><strong data-i18n="zh">零前缀碰撞与掩码摘要：</strong> <span data-i18n="en">16-digit zero-padded uppercase hex suffixes guarantee no handle is a prefix of another during recursive outbound JSON rehydration, and <code>molten_vault_status</code> returns only rule names and masked SHA-256 digests — never secret bytes.</span><span data-i18n="zh">16 位定长大写十六进制句柄杜绝子串前缀碰撞，出站挂起前对嵌套 JSON 参数精准原地还原；<code>molten_vault_status</code> 仅返回规则名与掩码 SHA-256 摘要，绝不向模型上下文回流半字节明文。</span></div>
               </div>
             </details>
           </article>
 
           <article class="horizon-card">
             <div class="horizon-top">
-              <span class="horizon-tag">Cognitive MMU &amp; Zero-Trust Vault</span>
-              <span class="status-pill status-hybrid"><span data-i18n="en">v0.1 PAGING LIVE -&gt; L1-L3 &amp; VAULT ROADMAP</span><span data-i18n="zh">v0.1 分页已通 -&gt; L1-L3 与盲态保险箱演进</span></span>
+              <span class="horizon-tag">Causal Memory &amp; Multi-Slot</span>
+              <span class="status-pill status-hybrid"><span data-i18n="en">SHIPPED &middot; ALWAYS ON CORE</span><span data-i18n="zh">已投产 &middot; 常驻核心基石</span></span>
             </div>
             <h3>
-              <span data-i18n="en">Compaction-Proof <code>L1-L3</code> MMU, <code>tmux</code> Live Attach &amp; <code>$VAULT</code> Blindfolding</span>
-              <span data-i18n="zh">抗压缩 <code>L1-L3</code> 认知 MMU、<code>tmux</code> 跨端热接管与零信任“盲态编码”</span>
+              <span data-i18n="en"><code>30 KB -&gt; 200 B</code> <code>v=2</code> Digests, <code>cb-*</code> Paging &amp; Live <code>backend-switch</code></span>
+              <span data-i18n="zh"><code>30 KB -&gt; 200 B</code> 因果摘要续接、<code>cb-*</code> 分页与同会话跨栈热切</span>
             </h3>
             <p>
-              <span data-i18n="en">Survive arbitrary client compactions with lossless random-access <code>cb-*</code> recall and atomic <code>BranchBook &lt;-&gt; Git/CoW</code> rollback; <code>Attach / Detach</code> live sessions across IDE, CLI, and mobile dialects; and blindfold cloud brains from plaintext secrets via symmetric <code>$MOLTEN_VAULT</code> handles.</span>
-              <span data-i18n="zh">跨越五次客户端有损压缩与三次跨厂商切脑仍可毫秒级无损回读第 1 轮原始栈，分支回退与边缘磁盘快照严格同进同退；支持跨协议热接管同一会话，并通过 <code>$MOLTEN_VAULT</code> 入脑置换、落盘策略还原实现云端零明文盲态编码。</span>
+              <span data-i18n="en">Strips volatile <code>&lt;system-reminder&gt;</code> catalogs into 4 on-demand kernel tools, enforces <code>32 KiB cb-*</code> / <code>8 KiB spill-*</code> budgets, isolates title/compaction <code>ephemeral</code> side-channels, promotes <code>&gt;120s</code> tasks into <code>TaskLedger</code>, and migrates live sessions across co-hosted <code>acp + dsh</code> slots.</span>
+              <span data-i18n="zh">将每轮重传的易变提醒剥离为 4 个按需内核工具，实施 <code>32 KiB cb-*</code> / <code>8 KiB spill-*</code> 分页双守卫、<code>ephemeral</code> 旁路隔离与 <code>&gt;120s TaskLedger</code> 异步台账，并支持同一 <code>X-Session-Id</code> 在 <code>acp + dsh</code> 双槽间无损 <code>backend-switch</code> 热迁移。</span>
             </p>
             <details class="horizon-detail">
-              <summary><span data-i18n="en">Inspect Kernel Mechanism</span><span data-i18n="zh">展开微内核实现机理</span></summary>
+              <summary><span data-i18n="en">Inspect Wire Diet &amp; Fast-Fail Guarantees</span><span data-i18n="zh">查看实测带宽压降与快败防环保证</span></summary>
               <div class="horizon-detail-body">
-                <div><strong data-i18n="en">Bijective Syscall Tokenization:</strong><strong data-i18n="zh">双射系统调用符号表：</strong> <span data-i18n="en">Only a kernel intercepting both <code>tool_resume</code> (data entering brains) and <code>tool_suspend</code> (arguments hitting edge sandboxes) can redact <code>.env</code>/IPs upstream and cleanly re-hydrate valid local edits without corrupting files with literal <code>&lt;REDACTED&gt;</code> text.</span><span data-i18n="zh">唯有对称扼守 <code>tool_resume</code> 与 <code>tool_suspend</code> 两道咽喉，才能做到入脑彻底脱敏、落盘精准还原且绝不把脱敏占位符写坏源码文件。</span></div>
+                <div><strong data-i18n="en">Audited Across 6,665 Live MCP Calls:</strong><strong data-i18n="zh">6,665 次真实 MCP 调用核验：</strong> <span data-i18n="en">Turn-1 inbound bytes dropped <code>-99.30%~-99.52%</code> (<code>750.85 MB -&gt; 4.15 MB</code>), Turn-2 continuations dropped <code>-99.60%~-99.89%</code> (<code>32.65 MB -&gt; 81.1 KB</code>), missing credentials fast-fail as HTTP <code>424</code> in ~100 ms, and <code>magpie*</code> / <code>molten/*</code> routes are filtered for loop immunity.</span><span data-i18n="zh">200 场 SWE-bench 桥接会话首轮入站压降 <code>-99.30%~-99.52%</code>（<code>750.85 MB -&gt; 4.15 MB</code>），二轮续接压降 <code>-99.60%~-99.89%</code>（<code>32.65 MB -&gt; 81.1 KB</code>），缺凭据约 100ms 快败返回 HTTP <code>424</code> 并内置双向防自环。</span></div>
               </div>
             </details>
           </article>
-        </div>
-
-        <!-- Progressive Evolution Architecture Strip -->
-        <div class="evo-strip">
-          <div class="evo-step evo-live">
-            <div class="evo-badge"><span data-i18n="en">Foundation &middot; Shipped in v0.1</span><span data-i18n="zh">基石层 &middot; v0.1 已全面投产</span></div>
-            <h4><span data-i18n="en">Split-Plane Inversion &amp; Initial Paging</span><span data-i18n="zh">分平面系统调用反转与初代虚拟分页</span></h4>
-            <p><span data-i18n="en">Tri-protocol canonical IR, <code>v=2</code> digest continuation (<code>30 KB -&gt; 200 B</code>), physical native-tool lockdown, <code>50ms</code> coalesced loopback MCP, <code>cb-*</code>/<code>spill-*</code> pages, and live <code>acp + dsh</code> hot-swap.</span><span data-i18n="zh">三大协议单一因果 IR、<code>v=2</code> 摘要增量续接（<code>30 KB -&gt; 200 B</code>）、原生工具物理锁死、<code>50ms</code> 聚合回环 MCP、<code>cb-*</code>/<code>spill-*</code> 外置页与双后端热迁移。</span></p>
-          </div>
-          <div class="evo-step">
-            <div class="evo-badge"><span data-i18n="en">State Sovereignty &middot; Kernel Layer</span><span data-i18n="zh">状态主权层 &middot; 认知内存与会话独立</span></div>
-            <h4><span data-i18n="en">L1-L3 Cognitive MMU &amp; tmux Attach</span><span data-i18n="zh">三级认知 MMU、快照锁步与跨端热接管</span></h4>
-            <p><span data-i18n="en">Hierarchical compaction-proof memory, cross-surface <code>Attach / Detach</code> across OpenAI/Anthropic dialects, pre-disk multi-window write-conflict locks, and atomic workspace snapshot rollback.</span><span data-i18n="zh">抗客户端压缩的三级无损寻址内存、跨 IDE/CLI/移动端的跨协议热会话接管、多窗口同行改盘前置冲突锁，以及分支与磁盘快照原子同进同退。</span></p>
-          </div>
-          <div class="evo-step">
-            <div class="evo-badge"><span data-i18n="en">Disaggregated Mesh &middot; Tri-Plane Horizon</span><span data-i18n="zh">分布式织网层 &middot; 三端解耦与内生智能</span></div>
-            <h4><span data-i18n="en">Zero-Cred Edge Fleet, Hetero Workers &amp; Vault</span><span data-i18n="zh">全域零凭据边缘统御、异构混编与盲态保险箱</span></h4>
-            <p><span data-i18n="en">mTLS reverse-mounted zero-credential <code>&lt;10 MB</code> edge fleet, shared-memory heterogeneous native-RL worker pools, pre-disk dual-brain self-healing, and <code>$VAULT</code> blindfolded coding.</span><span data-i18n="zh">基于 mTLS 的 <code>&lt;10 MB</code> 零凭据边缘 Agent 舰队统御、共享 <code>cb-*</code> 的异构原生 RL 推理池、落盘前异构双脑自愈及 <code>$VAULT</code> 零明文盲态编码。</span></p>
-          </div>
         </div>
       </div>
     </section>
@@ -466,10 +455,6 @@
             <span data-i18n="en">Engineered strictly on documented vendor extension contracts and hard capability boundaries</span>
             <span data-i18n="zh">100% 构建于公开标准扩展协议与进程级物理隔离防线之上</span>
           </h2>
-          <p>
-            <span data-i18n="en"><code>molten</code> enforces deterministic process, credential, and filesystem isolation by default — keeping login states inside official runtimes, running edge nodes with zero stored keys, and funneling every mutation through auditable sandboxes.</span>
-            <span data-i18n="zh"><code>molten</code> 从进程启动参数、凭据边界到系统调用总线默认实施 Fail-Closed 物理收口——凭据始终留在推理母机官方 CLI 内部，边缘节点零密钥落盘，一切副作用均受沙箱与审计台账管辖。</span>
-          </p>
         </div>
 
         <div class="trust-grid">
@@ -492,12 +477,12 @@
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0110 0v4"/></svg>
             </div>
             <h3>
-              <span data-i18n="en">Native Credential Custody</span>
-              <span data-i18n="zh">凭据原生驻留与零密钥边缘</span>
+              <span data-i18n="en">Native Credential &amp; Secret Custody</span>
+              <span data-i18n="zh">凭据原生驻留与盲态零明文</span>
             </h3>
             <p>
-              <span data-i18n="en">Upstream sessions remain strictly inside their official CLIs on the reasoning bastion; <code>molten</code> defaults to loopback <code>127.0.0.1</code> with constant-time <code>0600</code> key auth and zero keys on edge nodes.</span>
-              <span data-i18n="zh">登录态始终保存在推理母机的官方 CLI 管理域内；默认仅绑定本地回环 <code>127.0.0.1</code> 并执行常量时间 <code>0600</code> 密钥鉴权，远端边缘节点零密钥落盘。</span>
+              <span data-i18n="en">Upstream OAuth/keychain sessions stay inside official CLIs; <code>molten</code> binds loopback <code>127.0.0.1</code> by default with constant-time <code>0600</code> key auth and RAM-only <code>$MOLTEN_VAULT</code> handle tables.</span>
+              <span data-i18n="zh">登录态始终保存在推理主机官方 CLI 内；默认仅绑定本地回环 <code>127.0.0.1</code> 并执行常量时间 <code>0600</code> 密钥鉴权，<code>$MOLTEN_VAULT</code> 句柄表纯内存驻留不落盘。</span>
             </p>
           </article>
 
@@ -510,8 +495,8 @@
               <span data-i18n="zh">Fail-Closed 原生工具物理锁死</span>
             </h3>
             <p>
-              <span data-i18n="en">Runtimes launch in an empty <code>&lt;state-dir&gt;/workspace</code> with built-in host tools locked (<code>hook-gate</code> / 15-plugin disable patch / <code>--tools ""</code>). 100% of mutations traverse controlled sandboxes.</span>
-              <span data-i18n="zh">运行时在空隔离目录内启动，通过静态自举 <code>hook-gate</code>、15 插件禁用补丁或 <code>--tools ""</code> 物理锁死内置宿主工具，100% 副作用经系统调用总线受控执行。</span>
+              <span data-i18n="en">Runtimes launch in an empty <code>&lt;state-dir&gt;/workspace</code> with built-in host tools locked (<code>hook-gate</code> / 15-plugin disable patch / <code>--tools ""</code>). 100% of mutations return to client sandboxes.</span>
+              <span data-i18n="zh">运行时在空隔离目录内启动，通过静态自举 <code>hook-gate</code>、15 插件禁用补丁或 <code>--tools ""</code> 物理锁死内置宿主工具，100% 副作用退回客户端受控沙箱。</span>
             </p>
           </article>
 
@@ -520,76 +505,13 @@
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
             </div>
             <h3>
-              <span data-i18n="en">Memory-Safe &amp; Verified Core</span>
+              <span data-i18n="en">Memory-Safe &amp; Contract-Gated</span>
               <span data-i18n="zh">内存安全与离线契约门禁</span>
             </h3>
             <p>
-              <span data-i18n="en">5-crate Rust 2024 workspace compiled with <code>unsafe_code = "deny"</code>, verified by <code>C1-C10</code> offline contract suites, and auditable turn-by-turn via local <code>requests.jsonl</code>.</span>
-              <span data-i18n="zh">全 5-crate Rust 2024 工作区强制 <code>unsafe_code = "deny"</code> 并通过 <code>C1-C10</code> 离线契约测试集，所有因果决策实时记入 <code>requests.jsonl</code>。</span>
+              <span data-i18n="en">5-crate Rust 2024 workspace compiled with <code>unsafe_code = "deny"</code>, verified by <code>C1-C10</code> + driver/harness CI guards, linear-DFA regex caps, and local <code>requests.jsonl</code> ledgers.</span>
+              <span data-i18n="zh">全 5-crate Rust 2024 工作区强制 <code>unsafe_code = "deny"</code>，通过 <code>C1-C10</code> 与驱动/客户端离线契约门禁、1 MiB 线性 DFA 正则防回溯上限与 <code>requests.jsonl</code> 审计。</span>
             </p>
-          </article>
-        </div>
-      </div>
-    </section>
-
-    <!-- Shipped v0.1 Kernel Mechanisms -->
-    <section class="section" id="mechanisms">
-      <div class="container">
-        <div class="section-head">
-          <div class="section-tag">
-            <span data-i18n="en">Shipped v0.1 Kernel Primitives</span>
-            <span data-i18n="zh">已全面投产的 v0.1 微内核原语</span>
-          </div>
-          <h2>
-            <span data-i18n="en">Running in daily production today: syscall inversion, causal digest paging, and live runtime hot-swap</span>
-            <span data-i18n="zh">已在日常重度研发中稳定承载的系统调用反转、因果分页与多槽位热切</span>
-          </h2>
-        </div>
-
-        <div class="pillars-grid">
-          <article class="pillar-card">
-            <img src="../assets/readme/feature-loopback-mcp.png" alt="Native loopback MCP syscall inversion" loading="lazy">
-            <div class="pillar-body">
-              <div class="pillar-tag">Syscall Inversion &middot; Shipped</div>
-              <h3>
-                <span data-i18n="en">Invert the Execution Plane via Coalesced Loopback MCP</span>
-                <span data-i18n="zh">以 50ms 聚合回环 MCP 反转工具系统调用面</span>
-              </h3>
-              <p>
-                <span data-i18n="en">Physically locks upstream host tools and mounts <code>molten mcp-stdio</code>. Parallel structured <code>tools/call</code> requests coalesce in a <code>50ms</code> window (<code>tool_suspend</code>), execute inside your downstream sandbox, and resume the suspended turn in place (<code>tool_resume</code>) — with 1:1 session token pools for <code>_meta</code>-less runtimes.</span>
-                <span data-i18n="zh">物理锁死上游内置工具并挂载 <code>molten mcp-stdio</code>。并发结构化 <code>tools/call</code> 在 <code>50ms</code> 窗口内聚合挂起（<code>tool_suspend</code>），交还受控沙箱执行后原位唤醒（<code>tool_resume</code>），并为无 <code>_meta</code> 运行时提供 1:1 会话令牌隔离池。</span>
-              </p>
-            </div>
-          </article>
-
-          <article class="pillar-card">
-            <img src="../assets/readme/feature-context-slim.png" alt="Causal digest chains and cb-* paging" loading="lazy">
-            <div class="pillar-body">
-              <div class="pillar-tag">Causal Memory Paging &middot; Shipped</div>
-              <h3>
-                <span data-i18n="en">Reclaim Context Bandwidth via <code>v=2</code> Digest Chains (<code>30 KB -&gt; 200 B</code>)</span>
-                <span data-i18n="zh">以因果摘要链与 <code>cb-*</code> 分页消除每轮重传税（<code>30 KB -&gt; 200 B</code>）</span>
-              </h3>
-              <p>
-                <span data-i18n="en">Extracts <code>24-30 KiB</code> of volatile <code>&lt;system-reminder&gt;</code> wrappers into 4 zero-latency kernel MCP tools, matches warm branches via <code>v=2</code> prefix digests to send ~200 B deltas, bounds prompts to <code>32 KiB</code> via addressable <code>cb-*</code> blocks, and converts huge logs into <code>8 KiB</code> line-indexed spill tickets.</span>
-                <span data-i18n="zh">将每轮重传的 <code>24-30 KiB</code> 易变提醒剥离为 4 个零延迟内建内核工具，凭 <code>v=2</code> 摘要链命中热分支仅发百字节增量；配合 <code>32 KiB</code> 可寻址 <code>cb-*</code> 页与带行号索引的 <code>8 KiB</code> 诊断溢写小票，奠定认知 MMU 地基。</span>
-              </p>
-            </div>
-          </article>
-
-          <article class="pillar-card">
-            <img src="../assets/readme/feature-dual-backend.png" alt="Single-process multi-slot runtime scheduling" loading="lazy">
-            <div class="pillar-body">
-              <div class="pillar-tag">Multi-Slot Scheduling &middot; Shipped</div>
-              <h3>
-                <span data-i18n="en">Schedule Heterogeneous Native Runtimes Across Isolated Slots</span>
-                <span data-i18n="zh">在隔离槽位间共驻并热迁移异构原生推理栈</span>
-              </h3>
-              <p>
-                <span data-i18n="en">Co-hosts <code>agy acp</code> and <code>dsh --profile acp</code> in one <code>&lt; 10 MB</code> process. Mid-chat model switches under the same <code>X-Session-Id</code> trigger automatic full-history canonical migration (<code>backend-switch</code>), with isolated cooldown ledgers, ~100ms HTTP <code>424</code> fast-fails, and <code>ephemeral</code> side-channel isolation.</span>
-                <span data-i18n="zh">单进程同时隔离托管 <code>agy acp</code> 与 <code>dsh --profile acp</code>。同一 <code>X-Session-Id</code> 中途切模自动触发 <code>backend-switch</code> 规范化全量迁移，各槽位冷却账本独立隔离，并内建标题/评审/压缩请求的 <code>ephemeral</code> 零污染旁路。</span>
-              </p>
-            </div>
           </article>
         </div>
       </div>
@@ -600,33 +522,75 @@
       <div class="container">
         <div class="section-head">
           <div class="section-tag">
-            <span data-i18n="en">60-Second Kernel Bootstrap &amp; Surface Attachment</span>
-            <span data-i18n="zh">60 秒启动微内核并挂载控制外壳</span>
+            <span data-i18n="en">60-Second Kernel Bootstrap &amp; Dual-MCP Attachment</span>
+            <span data-i18n="zh">60 秒启动微内核并挂载控制端与双面 MCP</span>
           </div>
           <h2>
-            <span data-i18n="en">Bootstrap <code>molten</code> once — attach every control surface on your workstation</span>
-            <span data-i18n="zh">一次启动微内核守护进程，即刻挂载工作站上的全部主流控制端</span>
+            <span data-i18n="en">Bootstrap <code>molten</code> once — attach any control surface, multi-slot pool, or <code>control-mcp</code></span>
+            <span data-i18n="zh">一次启动微内核守护进程，即刻挂载主流控制端、双槽推理池与南向控制面 MCP</span>
           </h2>
           <p>
-            <span data-i18n="en">After installing <code>molten</code>, run <code>molten set-key --generate-gateway-key &amp;&amp; molten doctor &amp;&amp; molten serve</code>, then attach any surface below.</span>
-            <span data-i18n="zh">安装完成后执行 <code>molten set-key --generate-gateway-key &amp;&amp; molten doctor &amp;&amp; molten serve</code>，随后复制下方任意控制端配置即可挂载。</span>
+            <span data-i18n="en">Run <code>molten set-key --generate-gateway-key &amp;&amp; molten doctor &amp;&amp; molten serve</code>, then select your topology below.</span>
+            <span data-i18n="zh">执行 <code>molten set-key --generate-gateway-key &amp;&amp; molten doctor &amp;&amp; molten serve</code> 后，按需复制下方配置即可接入。</span>
           </p>
         </div>
 
         <div class="wiring-shell">
           <div class="wiring-header">
             <div class="tab-group" role="tablist" aria-label="Control surface attachment recipes">
-              <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-wire-tab="claude-code">Claude Code</button>
+              <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-wire-tab="multiplane">Multi-Plane &amp; $VAULT</button>
+              <button type="button" class="tab-btn" role="tab" aria-selected="false" data-wire-tab="claude-code">Claude Code</button>
               <button type="button" class="tab-btn" role="tab" aria-selected="false" data-wire-tab="codex">Codex</button>
               <button type="button" class="tab-btn" role="tab" aria-selected="false" data-wire-tab="qoder">Qoder Desktop</button>
               <button type="button" class="tab-btn" role="tab" aria-selected="false" data-wire-tab="dsh">DeepSeek Harness (dsh)</button>
-              <button type="button" class="tab-btn" role="tab" aria-selected="false" data-wire-tab="dual">Hetero Co-Hosting (acp + dsh)</button>
-              <button type="button" class="tab-btn" role="tab" aria-selected="false" data-wire-tab="orca">Orca Worktree Stacking</button>
+              <button type="button" class="tab-btn" role="tab" aria-selected="false" data-wire-tab="dual">Co-Hosting (acp + dsh)</button>
+              <button type="button" class="tab-btn" role="tab" aria-selected="false" data-wire-tab="orca">Orca Worktrees</button>
+            </div>
+          </div>
+
+          <!-- Panel 0: Multi-Plane + control-mcp + $MOLTEN_VAULT -->
+          <div class="wiring-panel" data-wire-panel="multiplane">
+            <div class="wiring-meta">
+              <span class="route-badge">control-mcp + local_mcp_{plane}</span>
+              <h3>Dual-MCP Multi-Plane &amp; <code>$MOLTEN_VAULT</code></h3>
+              <p>
+                <span data-i18n="en">Opt into <code>[features]</code> to spawn per-plane <code>local_mcp_{id}</code> loopback servers, scrub secrets into <code>$MOLTEN_VAULT_&lt;16-hex&gt;</code> before <code>spill-*</code> disk writes, and manage planes/sessions/vault via <code>molten control-mcp</code>.</span>
+                <span data-i18n="zh">显式开启 <code>[features]</code> 即可按会话派生纯净 <code>local_mcp_{id}</code> 执行面、在写 <code>spill-*</code> 前启用 <code>$MOLTEN_VAULT_&lt;16-hex&gt;</code> 盲态脱敏，并由客户端挂载 <code>molten control-mcp</code> 统一纳管状态。</span>
+              </p>
+              <ul class="wiring-list">
+                <li><span data-i18n="en"><code>inject_plane_key = false</code> supported for strict-schema clients</span><span data-i18n="zh">支持 <code>inject_plane_key = false</code> 无改造兼容严格 Schema 客户端</span></li>
+                <li><span data-i18n="en">Per-request override via <code>x-molten-planes: local,gpu_linux</code></span><span data-i18n="zh">支持单请求轻量头 <code>x-molten-planes: local,gpu_linux</code> 动态绑定</span></li>
+                <li><span data-i18n="en">Model calls to <code>molten_*</code> bounce back to client approval UI</span><span data-i18n="zh">模型发起的 <code>molten_*</code> 控制调用一律免注退回客户端审批</span></li>
+              </ul>
+            </div>
+            <div class="wiring-code-wrap">
+              <div class="wiring-code-top">
+                <span class="wiring-file-label">~/.config/molten/config.toml + Client MCP</span>
+                <button type="button" class="copy-btn" data-copy-target="code-multiplane"><span class="copy-label">Copy</span></button>
+              </div>
+              <pre><code id="code-multiplane">[features]
+multi_plane = true
+syscall_interceptors = true
+vault_redaction = true
+
+[acp]
+bin = "agy"
+mcp_only = true
+allowed_planes = ["local", "gpu_linux"]
+
+[[execution_planes]]
+id = "gpu_linux"
+description = "CUDA sandbox routed by downstream control client"
+inject_plane_key = true
+params = { target = "gpu-dev-01", workdir = "/workspace/repo" }
+
+# Client MCP config entry (stdio proxy -> POST /v1/mcp/control):
+# "molten-control": { "command": "molten", "args": ["control-mcp"] }</code></pre>
             </div>
           </div>
 
           <!-- Panel 1: Claude Code -->
-          <div class="wiring-panel" data-wire-panel="claude-code">
+          <div class="wiring-panel" data-wire-panel="claude-code" hidden>
             <div class="wiring-meta">
               <span class="route-badge">POST /v1/messages</span>
               <h3>Claude Code &amp; Anthropic SDKs</h3>
@@ -679,10 +643,10 @@ claude --model gemini-3.1-pro-high</code></pre>
               <pre><code id="code-codex">export OPENAI_BASE_URL="http://127.0.0.1:8318/v1"
 export OPENAI_API_KEY="molten_CHANGE_ME"
 
-# Attach Codex onto Architect slot (agy acp)
+# Attach Codex onto primary ACP slot (agy acp)
 codex -m gemini-3.1-pro-high
 
-# Or attach onto co-hosted Sprinter slot (dsh --profile acp) on the same port
+# Or attach onto co-hosted dsh slot (dsh --profile acp) on the same port
 codex -m deepseek-v4-pro</code></pre>
             </div>
           </div>
@@ -711,14 +675,14 @@ codex -m deepseek-v4-pro</code></pre>
   "models": {
     "customModels": [
       {
-        "name": "molten / Gemini 3.1 Pro (ACP Architect)",
+        "name": "molten / Gemini 3.1 Pro (ACP)",
         "model": "gemini-3.1-pro-high",
         "protocol": "openai",
         "baseUrl": "http://127.0.0.1:8318/v1",
         "apiKey": "molten_CHANGE_ME"
       },
       {
-        "name": "molten / DeepSeek V4 Pro (DSH Sprinter)",
+        "name": "molten / DeepSeek V4 Pro (dsh)",
         "model": "deepseek-v4-pro",
         "protocol": "openai",
         "baseUrl": "http://127.0.0.1:8318/v1",
@@ -736,8 +700,8 @@ codex -m deepseek-v4-pro</code></pre>
               <span class="route-badge">POST /v1/chat/completions</span>
               <h3>DeepSeek Harness (<code>dsh</code>)</h3>
               <p>
-                <span data-i18n="en">Calibrated symmetrically both as an attachable scriptable Control Harness and as a co-hosted native Reasoning Runtime (<code>dsh --profile acp</code>) with bidirectional loop immunity.</span>
-                <span data-i18n="zh">同时完成上层可编程控制端与下层共驻原生推理运行时（<code>dsh --profile acp</code>）双向对称校准，内置原生会话头亲和与防自环过滤。</span>
+                <span data-i18n="en">Calibrated symmetrically both as an attachable Control Harness (<code>48/50 = 96.0%</code> top SWE-bench Pass@1 via <code>dsh -&gt; molten -&gt; qodercli</code>) and as a co-hosted Eager 1:1 MCP Reasoning Runtime (<code>dsh --profile acp</code>).</span>
+                <span data-i18n="zh">同时完成上层可编程控制端（<code>dsh -&gt; molten -&gt; qodercli</code> 创 SWE-bench <code>48/50 = 96.0%</code> 榜首）与下层 Eager 1:1 MCP 共驻推理运行时（<code>dsh --profile acp</code>）双向对称校准。</span>
               </p>
               <ul class="wiring-list">
                 <li><span data-i18n="en">Native <code>x-deepseek-harness-session-id</code> branch affinity</span><span data-i18n="zh">原生识别 <code>x-deepseek-harness-session-id</code> 保持因果分支连续</span></li>
@@ -807,13 +771,13 @@ mcp_only = true</code></pre>
               <span class="route-badge">Orthogonal Stacking</span>
               <h3>Orca Worktree Cockpit + <code>molten</code> Kernel</h3>
               <p>
-                <span data-i18n="en"><code>molten</code> stacks cleanly <em>underneath</em> visual multi-worktree cockpits like Orca — combining Orca's parallel branch UI with <code>molten</code>'s zero-<code>--yolo</code> syscall lockdown and heterogeneous native brains.</span>
-                <span data-i18n="zh"><code>molten</code> 可直接叠合在 Orca 等多工作树可视化工作台下层：上层用 Orca 管理并行分支视图，下层由 <code>molten</code> 提供零 <code>--yolo</code> 系统调用沙箱与异构原生大脑热调度。</span>
+                <span data-i18n="en"><code>molten</code> stacks cleanly <em>underneath</em> visual multi-worktree cockpits like Orca — combining Orca's parallel branch UI with <code>molten</code>'s zero-<code>--yolo</code> syscall lockdown and co-hosted native runtimes.</span>
+                <span data-i18n="zh"><code>molten</code> 可直接叠合在 Orca 等多工作树可视化工作台下层：上层用 Orca 管理并行分支视图，下层由 <code>molten</code> 提供零 <code>--yolo</code> 系统调用沙箱与多槽位原生推理热调度。</span>
               </p>
               <ul class="wiring-list">
                 <li><span data-i18n="en">Eliminates <code>--dangerously-skip-permissions</code> / <code>--yolo</code> across parallel worktrees</span><span data-i18n="zh">彻底告别在并行工作树中默认开启 <code>--yolo</code> 裸奔写盘</span></li>
-                <li><span data-i18n="en">Assign Architect (<code>agy</code>) and Sprinter (<code>dsh</code>) runtimes across worktrees</span><span data-i18n="zh">为不同工作树分支按专长分配架构规划脑与高吞吐突击脑</span></li>
-                <li><span data-i18n="en"><code>30 KB -&gt; 200 B</code> causal memory continuation across 10+ active branches</span><span data-i18n="zh">10+ 并行分支共享 <code>30 KB -&gt; 200 B</code> 增量记忆续接</span></li>
+                <li><span data-i18n="en"><code>41.5s</code> #1 fastest SWE-bench median E2E on <code>dsh -&gt; molten -&gt; dsh</code></span><span data-i18n="zh"><code>dsh -&gt; molten -&gt; dsh</code> 实测创 <code>41.5s</code> 全场最快端到端中位</span></li>
+                <li><span data-i18n="en"><code>30 KB -&gt; 200 B</code> causal memory continuation across active branches</span><span data-i18n="zh">多并行分支共享 <code>30 KB -&gt; 200 B</code> 增量记忆续接</span></li>
               </ul>
             </div>
             <div class="wiring-code-wrap">
@@ -824,12 +788,12 @@ mcp_only = true</code></pre>
               <pre><code id="code-orca"># Run one shared molten microkernel daemon
 molten serve --port 8319
 
-# Worktree Branch A: Architecture & complex invariants via agy acp (sandboxed!)
+# Worktree Branch A: Architecture & review via agy acp (sandboxed!)
 ANTHROPIC_BASE_URL="http://127.0.0.1:8319" \
 ANTHROPIC_API_KEY="molten_CHANGE_ME" \
 claude --model gemini-3.1-pro-high
 
-# Worktree Branch B: High-throughput implementation via co-hosted dsh slot
+# Worktree Branch B: High-throughput patching via co-hosted dsh slot
 OPENAI_BASE_URL="http://127.0.0.1:8319/v1" \
 OPENAI_API_KEY="molten_CHANGE_ME" \
 codex -m deepseek-v4-pro</code></pre>
@@ -848,47 +812,47 @@ codex -m deepseek-v4-pro</code></pre>
             <span data-i18n="zh">SWE-bench Verified 官方六臂正交消融 &middot; 累计 564 场实测</span>
           </div>
           <h2>
-            <span data-i18n="en">Breaking the Monolithic <code>HarnessTax</code> Tradeoff: Full IDE UX + <code>-29.2%</code> Median Token Cost &amp; <code>1&ndash;3 ms</code> Syscall Resume</span>
-            <span data-i18n="zh">打破单体 <code>HarnessTax</code> 二选一困境：保留全功能 IDE 生态<br>单题中位省费 <code>-29.2%</code>，系统调用恢复仅 <code>1&ndash;3 ms</code></span>
+            <span data-i18n="en">Orthogonal Harness Disaggregation Under <code>0.02x</code> Prefix-Cache Pricing: <code>96.0%</code> Top Pass@1, Sub-Cent Tax &amp; <code>2&ndash;3 ms</code> Syscall Resume</span>
+            <span data-i18n="zh"><code>0.02x</code> 前缀缓存定价下的正交解耦实证：<code>96.0%</code> 最高解决率<br>亚美分微内核税与 <code>2&ndash;3 ms</code> 系统调用恢复</span>
           </h2>
           <p>
-            <span data-i18n="en">Recent cross-harness studies (<em>HarnessTax</em>, <code>arXiv:2612.05657</code>; <em>What Does a Harness Buy</em>, <code>arXiv:2610.04433</code>; <em>MiniMax Code</em>, <code>arXiv:2612.13801</code>) show monolithic IDE harnesses pay <code>1.6x&ndash;3.0x</code> more tokens than bare CLI loops at comparable pass rates. Across <strong>300 official Docker-graded <code>SWE-bench Verified</code> trials</strong> (<code>N = 50</code> &times; 6 factorial arms, including <strong>2x Same-Harness Identity Controls</strong>) and <strong>264 3-run stability trials</strong> under locked <strong>DeepSeek-Flash (high, 1M context, zero web tools)</strong>, <code>molten</code> v0.1 proves you can disaggregate rich downstream IDE workflows from upstream append-only cache loops on unmodified binaries and closed commercial APIs with zero capability regression (<code>McNemar p &ge; 0.289</code>; <code>Pass^3 81.8%</code>).</span>
-            <span data-i18n="zh">近期多项大规模研究（<em>HarnessTax</em>, <code>arXiv:2612.05657</code>；<em>What Does a Harness Buy</em>, <code>arXiv:2610.04433</code>；<em>MiniMax Code</em>, <code>arXiv:2612.13801</code>）表明全功能单体 Harness 较极简终端多付 <code>1.6x&ndash;3.0x</code> Token 账单。锁定同一底层模型（<strong>DeepSeek-Flash &middot; high &middot; 1M 上下文 &middot; 零联网工具</strong>），跨越 <strong>300 场官方 Docker 判分的 <code>SWE-bench Verified</code> 六臂正交实验</strong>（含<strong>两组同源恒等控制臂</strong>）与 <strong>264 场三轮重复稳定性实验</strong>，<code>molten</code> v0.1 证实：无需改写闭源服务端引擎或客户端源码，即可将下游全功能 IDE 交互与上游只追加热缓存正交解耦组合，且零能力退化（<code>McNemar p &ge; 0.289</code>；三轮 <code>Pass^3 81.8%</code>）。</span>
+            <span data-i18n="en">Across <strong>300 official Docker-graded <code>SWE-bench Verified</code> trials</strong> (<code>N = 50</code> &times; 6 factorial arms: 2 baselines, 2 same-harness identity controls, 2 cross-harness topologies) and <strong>264 3-run stability trials</strong> under locked <strong>DeepSeek-Flash (high, 1M context, direct <code>api.deepseek.com</code>, zero web tools, official <code>$0.30 / $0.006 / $1.20</code> per 1M peak pricing)</strong>, <code>molten</code> v0.1 proves three system laws on unmodified binaries: (1) coding capability tracks the downstream workspace surface (<code>h_down</code>) 1:1 with zero statistical loss (<code>CONFIDENT_PARITY</code>, <code>McNemar p &ge; 0.125</code>, 3-run <code>Pass^3 = 81.8%</code>); (2) intact prefix caching (<code>94.9%&ndash;96.9%</code> Turn-1 hit, <code>99.2%&ndash;99.4%</code> Turn-2 med hit) erases static prompt <code>HarnessTax</code> between <code>Qoder native</code> (<code>$0.83</code>) and <code>Pure dsh</code> (<code>$0.81</code>, <code>25:25</code> tie, <code>p = 0.592</code>) while keeping <code>molten</code> within <code>+0.09&ndash;0.52&cent;/task</code> median; and (3) over <code>molten</code>'s uniform MCP catalog, upstream <code>dsh</code> (Eager 1:1 MCP, <code>41.5s</code> SWE E2E, <code>-29.8%</code> Six-Dim E2E) and <code>Qoder</code> (Lazy 3-Tool MCP, <code>-48.6%</code> <code>ctx0</code>) expose a clean latency-vs-context choice.</span>
+            <span data-i18n="zh">锁定同一底层模型（<strong>DeepSeek-Flash &middot; high &middot; 1M 上下文 &middot; 直连官方 API &middot; 全链路禁网 &middot; 峰值 <code>$0.30 / $0.006 / $1.20</code> 每百万 Token</strong>），跨越 <strong>300 场官方 Docker 判分的 <code>SWE-bench Verified</code> 六臂正交实验</strong>（2 直连基线 + 2 同源恒等控制 + 2 跨端交叉）与 <strong>264 场三轮重复稳定性实验</strong>，<code>molten</code> v0.1 在未改动二进制上证实三条系统规律：（1）解决率与工具报错率 1:1 跟随下游工具面（<code>h_down</code>）无损透传（<code>CONFIDENT_PARITY</code>，<code>McNemar p &ge; 0.125</code>，三轮 <code>Pass^3 = 81.8%</code>）；（2）跨会话前缀缓存不断裂时（Turn-1 命中 <code>94.9%&ndash;96.9%</code>，Turn-2 中位命中 <code>99.2%&ndash;99.4%</code>），<code>Qoder native</code>（<code>$0.83</code>）与 <code>Pure dsh</code>（<code>$0.81</code>）静态提示词税彻底消失（<code>25:25</code> 打平，<code>p = 0.592</code>），<code>molten</code> 单题中位虚拟化税仅 <code>+0.09&ndash;0.52</code> 美分；（3）在 <code>molten</code> 统一 MCP Server 之上，上游 <code>dsh</code>（Eager 1:1 注入，<code>41.5s</code> 最快 SWE 中位，<code>Six-Dim</code> 提速 <code>-29.8%</code>）与 <code>Qoder</code>（Lazy 3 元工具，<code>ctx0 -48.6%</code>）形成清晰的延迟-上下文工程折中。</span>
           </p>
         </div>
 
         <div class="bench-kpi-grid">
           <div class="bench-kpi-card">
-            <div class="bench-kpi-label"><span data-i18n="en">Same-Harness Qoder-&gt;Qoder</span><span data-i18n="zh">同源 Qoder-&gt;molten-&gt;Qoder</span></div>
+            <div class="bench-kpi-label"><span data-i18n="en">Top Pass@1 (dsh-&gt;molten-&gt;qodercli)</span><span data-i18n="zh">最高解决率（dsh-&gt;molten-&gt;qodercli）</span></div>
             <div class="bench-kpi-value">48/50 (96.0%)</div>
-            <div class="bench-kpi-sub"><span data-i18n="en">+8.0 pp vs Qoder native (44/50); 20/20 on x86_64; 26-&gt;3 MCP meta-tools cuts ctx0 -40.6%</span><span data-i18n="zh">较原生 Qoder（44/50）高 +8.0 pp；x86_64 20/20 全过；26-&gt;3 元工具使首步 ctx0 降 40.6%</span></div>
+            <div class="bench-kpi-sub"><span data-i18n="en">30/30 on arm64, 0.61% tool errors, 7,040 minimal ctx0; Qoder-&gt;Qoder matches native 49/50 tasks 1:1</span><span data-i18n="zh">arm64 30/30 全过，0.61% 报错率，7,040 最小 ctx0；Qoder 同源臂与原生 49/50 题逐题 1:1 一致</span></div>
           </div>
           <div class="bench-kpi-card">
-            <div class="bench-kpi-label"><span data-i18n="en">Full-Featured IDE Savings</span><span data-i18n="zh">全功能 IDE 有效输入节省</span></div>
-            <div class="bench-kpi-value amber">-29.2% med</div>
-            <div class="bench-kpi-sub"><span data-i18n="en">Qoder+molten+dsh cheaper on 37/50 tasks (Wilcoxon p = 0.045); -34.4% across 264-trial 3-run suite</span><span data-i18n="zh">Qoder+molten+dsh 在 37/50 题更省（Wilcoxon p = 0.045）；264 场三轮套件总有效输入降 34.4%</span></div>
+            <div class="bench-kpi-label"><span data-i18n="en">0.02x Prefix-Cache Cost Parity</span><span data-i18n="zh">0.02x 前缀缓存成本平权</span></div>
+            <div class="bench-kpi-value amber">+0.09&cent; med tax</div>
+            <div class="bench-kpi-sub"><span data-i18n="en">$0.81 Pure dsh vs $0.83 Qoder native (25:25 tie, p = 0.592); Six-Dim $0.741 vs $0.745 (-22.2% med)</span><span data-i18n="zh">Pure dsh $0.81 vs Qoder 原生 $0.83（25:25 打平，p = 0.592）；Six-Dim 总费持平且单题中位低 22.2%</span></div>
           </div>
           <div class="bench-kpi-card">
-            <div class="bench-kpi-label"><span data-i18n="en">Turn-2 Cache Miss Cut</span><span data-i18n="zh">二轮续接未命中削减</span></div>
-            <div class="bench-kpi-value">-93.9% (99.4%)</div>
-            <div class="bench-kpi-sub"><span data-i18n="en">3-vs-3 causal split: 9.8K&ndash;10.7K uncached on stateful dsh loops vs 172.7K&ndash;177.7K on Qoder loops</span><span data-i18n="zh">3 对 3 因果分野：有状态 dsh 上游仅 9.8K&ndash;10.7K 未命中（99.4% 命中）vs Qoder 上游 172.7K&ndash;177.7K</span></div>
+            <div class="bench-kpi-label"><span data-i18n="en">Eager 1:1 vs Lazy 3-Tool MCP</span><span data-i18n="zh">Eager 1:1 vs Lazy 3-Tool MCP</span></div>
+            <div class="bench-kpi-value">41.5s &middot; -48.6% ctx0</div>
+            <div class="bench-kpi-sub"><span data-i18n="en">dsh Eager MCP: 41.5s #1 SWE E2E &amp; -29.8% Six-Dim E2E (1.38x batching); Qoder Lazy MCP: 21.2K-&gt;10.9K ctx0</span><span data-i18n="zh">dsh 急切注入：41.5s 最快 SWE 中位、Six-Dim 快 29.8%（1.38x 并发）；Qoder 惰性网关：ctx0 砍半 21.2K-&gt;10.9K</span></div>
           </div>
           <div class="bench-kpi-card">
-            <div class="bench-kpi-label"><span data-i18n="en">4,844 MCP Syscalls Audited</span><span data-i18n="zh">4,844 次 MCP 系统调用审计</span></div>
-            <div class="bench-kpi-value blue"><span data-i18n="en">1&ndash;3 ms &middot; 0 Escapes</span><span data-i18n="zh">1&ndash;3 ms &middot; 零逃逸</span></div>
-            <div class="bench-kpi-sub"><span data-i18n="en">200/200 bridged sessions payload-audited; -99.3%~-99.9% wire diet; Pass^3 81.8% vs 77.3%</span><span data-i18n="zh">200/200 场载荷审计零越权；线上载荷压降 99.3%~99.9%；三轮零波动 Pass^3 达 81.8%</span></div>
+            <div class="bench-kpi-label"><span data-i18n="en">6,665 MCP Syscalls Audited</span><span data-i18n="zh">6,665 次 MCP 系统调用审计</span></div>
+            <div class="bench-kpi-value blue"><span data-i18n="en">2&ndash;3 ms &middot; 0 Escapes</span><span data-i18n="zh">2&ndash;3 ms &middot; 零逃逸</span></div>
+            <div class="bench-kpi-sub"><span data-i18n="en">4,798 SWE + 1,867 6D calls; -99.3%~-99.9% wire diet; 99.2%~99.4% T2 med hit; Pass^3 81.8% parity</span><span data-i18n="zh">4,798 SWE + 1,867 6D 调用；线上载荷压降 99.3%~99.9%；二轮中位命中 99.2%~99.4%；Pass^3 81.8%</span></div>
           </div>
         </div>
 
         <div class="showcase-frame" style="margin-top: 0; margin-bottom: 24px;">
           <div class="showcase-bar">
             <div class="showcase-caption">
-              <span data-i18n="en">Official SWE-bench Verified (N = 50 &times; 6 Arms = 300 Trials) &middot; Same-Harness Identity + 2x2 Crossover Matrix</span>
-              <span data-i18n="zh">SWE-bench Verified 官方真题（N = 50 &times; 6 臂 = 300 场）&middot; 同源恒等控制 + 2x2 正交交叉矩阵</span>
+              <span data-i18n="en">Official SWE-bench Verified (N = 50 &times; 6 Arms = 300 Trials) + 264-Trial 3-Run Stability Suite</span>
+              <span data-i18n="zh">SWE-bench Verified 官方真题（N = 50 &times; 6 臂 = 300 场）+ 264 场三轮稳定性套件</span>
             </div>
             <div class="showcase-caption">
-              <span data-i18n="en">McNemar p &ge; 0.289 &middot; Wilcoxon p = 0.045 &middot; 0 / 200 Host Escapes</span>
-              <span data-i18n="zh">McNemar p &ge; 0.289 &middot; Wilcoxon p = 0.045 &middot; 0 / 200 宿主逃逸</span>
+              <span data-i18n="en">CONFIDENT_PARITY &middot; $0.81 vs $0.83 Baseline Tie (p = 0.592) &middot; 0 / 200 Host Escapes</span>
+              <span data-i18n="zh">CONFIDENT_PARITY &middot; $0.81 vs $0.83 基线平权（p = 0.592）&middot; 0 / 200 宿主逃逸</span>
             </div>
           </div>
           <div class="showcase-media">
@@ -905,65 +869,65 @@ codex -m deepseek-v4-pro</code></pre>
                 <th><span data-i18n="en">Pass@1</span><span data-i18n="zh">Pass@1 解决率</span></th>
                 <th><span data-i18n="en">E2E Med / Step Med</span><span data-i18n="zh">端到端中位 / 单步中位</span></th>
                 <th><span data-i18n="en">ctx0 (Tools)</span><span data-i18n="zh">首步 ctx0（工具数）</span></th>
-                <th><span data-i18n="en">Turn-1 eff_in (Med)</span><span data-i18n="zh">Turn-1 有效输入（中位）</span></th>
-                <th><span data-i18n="en">Turn-2 Miss (Hit %)</span><span data-i18n="zh">Turn-2 未命中（命中率）</span></th>
+                <th><span data-i18n="en">50-Task Peak USD (Med)</span><span data-i18n="zh">50 题峰值总账单（中位）</span></th>
+                <th><span data-i18n="en">Turn-2 Med Miss (Hit)</span><span data-i18n="zh">Turn-2 中位未命中（命中）</span></th>
                 <th><span data-i18n="en">Causal Takeaway &amp; Recommended Scenario</span><span data-i18n="zh">因果结论与适用场景</span></th>
               </tr>
             </thead>
             <tbody>
               <tr>
-                <td class="col-molten"><strong><code>[ID] Qoder -&gt; molten -&gt; Qoder</code></strong></td>
+                <td class="col-molten"><strong><code>[X-OVER] dsh -&gt; molten -&gt; qodercli</code></strong></td>
                 <td class="col-molten"><strong>48/50 (96.0%)</strong></td>
-                <td>70.9s / 1.48s</td>
-                <td class="col-molten"><strong>15.6K (3)</strong></td>
-                <td>4.80M (73.3K)</td>
-                <td>172.7K (91.7%)</td>
-                <td><span data-i18n="en">Zero dsh swap; activates Qoder CLI's 3-tool lazy MCP interface to cut upfront ctx0 -40.6% (20/20 on x86_64). Best for deep repo focus on same vendor.</span><span data-i18n="zh">零运行时切换；激活 Qoder CLI 内置 3 工具按需 MCP 接口使首步 ctx0 降 40.6%（x86_64 20/20 全过），适合同厂商复杂巨石仓攻坚。</span></td>
+                <td>59.9s / 1.63s</td>
+                <td class="col-molten"><strong>7,040 (3)</strong></td>
+                <td>$1.00 ($0.0144)</td>
+                <td>210 (99.25%)</td>
+                <td><span data-i18n="en">#1 Pass@1 (30/30 arm64, 100% macro F2P+P2P): pairs dsh's low-error apply_patch (0.61% err) with Qoder's Lazy 3-Tool MCP gateway for minimal 7.0K ctx0 (2.0 ms resume, 0 escapes).</span><span data-i18n="zh">全场最高解决率（arm64 30/30 全过，100% 宏测试通过率）：结合 dsh 低报错 apply_patch（0.61%）与 Qoder 3 元工具惰性网关，获全场最小 7.0K 首步上下文（2.0 ms 恢复，零逃逸）。</span></td>
               </tr>
               <tr>
                 <td><strong><code>[BASE] Pure dsh</code></strong></td>
                 <td>47/50 (94.0%)</td>
                 <td>45.0s / 1.30s</td>
-                <td>7.3K (22)</td>
-                <td><strong>2.71M (32.7K)</strong></td>
-                <td><strong>9.8K (99.4%)</strong></td>
-                <td><span data-i18n="en">Streamlined terminal baseline (100% macro test pass rate); lowest raw token total for trusted single-host scripts needing no IDE bridge or sandbox.</span><span data-i18n="zh">精简有状态终端基线（100% 宏平均测试通过率）；单机可信环境跑独立脚本的最低原始 Token 边界，无需跨端桥接时推荐直接运行。</span></td>
+                <td>7,338 (22)</td>
+                <td><strong>$0.81 ($0.0116)</strong></td>
+                <td><strong>192 (99.22%)</strong></td>
+                <td><span data-i18n="en">Streamlined terminal baseline (0.10% tool errors, $0.40 off-peak): raw cost floor on a single trusted host when you hold a raw BYOK API key and need no isolation or failover.</span><span data-i18n="zh">精简终端直连基线（0.10% 工具报错，闲时 $0.40）：单机可信环境且已持有裸 BYOK API Key、无需沙箱隔离或热备切流时的成本物理下界。</span></td>
               </tr>
               <tr>
                 <td class="col-molten"><strong><code>[ID] dsh -&gt; molten -&gt; dsh</code></strong></td>
                 <td class="col-molten"><strong>46/50 (92.0%)</strong></td>
                 <td class="col-molten"><strong>41.5s / 1.23s</strong></td>
-                <td>9.0K (26)</td>
-                <td>3.29M (45.3K)</td>
-                <td class="col-molten"><strong>10.0K (99.4%)</strong></td>
-                <td><span data-i18n="en">Fastest median E2E &amp; step; 0 escapes (2.0 ms resume) with +21.6% pure kernel overhead. Best for zero-key containers &amp; Orca worktrees.</span><span data-i18n="zh">全场最快端到端与单步中位；零逃逸（2.0 ms 恢复），仅 +21.6% 纯内核协议开销，适合零凭据容器与 Orca 多工作树。</span></td>
+                <td>9,010 (26)</td>
+                <td>$0.99 ($0.0127)</td>
+                <td>206 (99.24%)</td>
+                <td><span data-i18n="en">#1 fastest E2E &amp; step median via Eager 1:1 MCP (1.36x batching, +0.11&cent;/task med tax, 2.0 ms resume, 0 escapes). Best for zero-credential containers, parallel worktrees &amp; slot failover.</span><span data-i18n="zh">Eager 1:1 扁平注入创全场最快端到端与单步中位（单题中位税 +0.11 美分，2.0 ms 恢复，零逃逸），适合零凭据容器沙箱、多工作树并发与双槽热备。</span></td>
               </tr>
               <tr>
-                <td><strong><code>[X-OVER] dsh -&gt; molten -&gt; qodercli</code></strong></td>
-                <td>46/50 (92.0%)</td>
-                <td>55.4s / 1.71s</td>
-                <td>12.0K (3)</td>
-                <td>5.36M (72.4K)</td>
-                <td>177.7K (92.4%)</td>
-                <td><span data-i18n="en">Reverse crossover control: confirms Turn-2 uncached tokens (177.7K, 92.4% hit) track the upstream context-refresh strategy (1.0 ms resume, 0 escapes).</span><span data-i18n="zh">反向交叉对照组：证实二轮未命中（177.7K，92.4% 命中率）严格跟随上游上下文刷新策略而非下层界面（1.0 ms 恢复，零逃逸）。</span></td>
+                <td><strong><code>[BASE] Qoder native</code></strong></td>
+                <td>45/50 (90.0%)</td>
+                <td>48.8s / 1.38s</td>
+                <td>21,159 (26)</td>
+                <td><strong>$0.83 ($0.0117)</strong></td>
+                <td>210 (<strong>99.44%</strong>)</td>
+                <td><span data-i18n="en">Full-featured IDE baseline (96.93% Turn-1 cache hit, $0.42 off-peak): ties Pure dsh 25:25 on USD cost (p = 0.592) and leads Tier-2 multi-file systems tasks by +11.1 pp.</span><span data-i18n="zh">全功能 IDE 直连基线（96.93% 首轮缓存命中，闲时 $0.42）：与 Pure dsh 逐题成本 25:25 打平（p = 0.592），并在 Tier-2 多文件高难系统题上领先 +11.1 pp。</span></td>
               </tr>
               <tr>
                 <td class="col-molten"><strong><code>[X-OVER] Qoder + molten + dsh</code></strong></td>
                 <td class="col-molten"><strong>45/50 (90.0%)</strong></td>
                 <td>62.5s / 1.51s</td>
-                <td class="col-molten"><strong>17.2K (30)</strong></td>
-                <td class="col-molten"><strong>4.13M (46.3K)</strong></td>
-                <td class="col-molten"><strong>10.7K (99.4%)</strong></td>
-                <td><span data-i18n="en">Complementary daily IDE split-plane: pairs full Qoder workspace UX with dsh's append-only cache loop (-29.2% median eff_in, p = 0.045; -93.9% T2 miss).</span><span data-i18n="zh">全功能 IDE 互补首选拓扑：兼得 Qoder 完整工作区生态与 dsh 只追加热缓存（单题中位有效输入降 29.2%，p = 0.045；二轮未命中降 93.9%）。</span></td>
+                <td>17,247 (30)</td>
+                <td class="col-molten"><strong>$1.08 ($0.0126)</strong></td>
+                <td>215 (99.37%)</td>
+                <td><span data-i18n="en">Daily IDE split-plane (CONFIDENT_PARITY, +0.09&cent;/task med SWE tax): attaches full Qoder UX to stateful runtimes, achieving #1 86.4% Pass@1 and -29.8% faster E2E ($0.74 tie) on Six-Dim.</span><span data-i18n="zh">全功能 IDE 分平面拓扑（CONFIDENT_PARITY，SWE 单题中位仅 +0.09 美分）：保留完整 Qoder 交互挂载有状态运行时，在 Six-Dim 获 86.4% 榜首、成本持平且中位提速 29.8%。</span></td>
               </tr>
               <tr>
-                <td><strong><code>[BASE] Qoder native</code></strong></td>
+                <td class="col-molten"><strong><code>[ID] Qoder -&gt; molten -&gt; Qoder</code></strong></td>
                 <td>44/50 (88.0%)</td>
-                <td>43.8s / 1.34s</td>
-                <td>26.3K (26)</td>
-                <td>4.76M (65.4K)</td>
-                <td>176.0K (92.9%)</td>
-                <td><span data-i18n="en">Full-featured daily IDE baseline (99.8% macro test pass rate; rules, 10 plugins, 71 skills): 26.3K ctx0 &amp; ~3.5K/turn live workspace refresh trade token footprint for rich IDE awareness.</span><span data-i18n="zh">全功能日常开发基线（99.8% 宏平均测试通过率；规则、10 插件、71 技能）：26.3K 首步包络与每轮 ~3.5K 实时状态刷新体现了深度工作区感知的设计取舍。</span></td>
+                <td>73.6s / 1.72s</td>
+                <td class="col-molten"><strong>10,876 (3)</strong></td>
+                <td>$1.00 ($0.0169)</td>
+                <td>223 (99.16%)</td>
+                <td><span data-i18n="en">Same-harness Lazy 3-Tool MCP control: matches Qoder native 49/50 task-for-task (CONFIDENT_PARITY, p = 1.00) while cutting upfront ctx0 -48.6% (21.2K -&gt; 10.9K) and peak ctx_max (30.3K vs 34.1K).</span><span data-i18n="zh">同源 Lazy 3-Tool 按需网关控制组：与原生 Qoder 在 49/50 题逐题胜负 1:1 一致（CONFIDENT_PARITY），并将首步 ctx0 砍半 48.6%（21.2K -&gt; 10.9K）、降低峰值上下文。</span></td>
               </tr>
             </tbody>
           </table>
@@ -972,6 +936,82 @@ codex -m deepseek-v4-pro</code></pre>
         <div class="composability-note">
           <span data-i18n="en"><strong>Read Both Benchmark Editions:</strong> Start with the reader-friendly <a href="https://github.com/SpellingDragon/molten/blob/main/docs/BENCHMARK_OVERVIEW.md" target="_blank" rel="noopener"><strong>Public Benchmark Overview &amp; Topology Guide</strong></a> for decision trees and honest tradeoffs, or dive into the <a href="https://github.com/SpellingDragon/molten/blob/main/benches/results/SWEBENCH_6ARM_TECHNICAL_REPORT.md" target="_blank" rel="noopener"><strong>Full 6-Arm Forensic Technical Report</strong></a> (<a href="https://github.com/SpellingDragon/molten/blob/main/benches/results/swebench-6arm-summary.json" target="_blank" rel="noopener">JSON dataset</a> &middot; <a href="https://github.com/SpellingDragon/molten/blob/main/benches/results/SIX_DIM_3RUN_REPORT.md" target="_blank" rel="noopener">3-Run 264-Trial Report</a>) for McNemar/Wilcoxon statistics, 10-repository breakdowns, and reproduction scripts.</span>
           <span data-i18n="zh"><strong>双版本评测报告直达：</strong>可先阅读面向工程选型的 <a href="https://github.com/SpellingDragon/molten/blob/main/docs/BENCHMARK_OVERVIEW.zh-CN.md" target="_blank" rel="noopener"><strong>《基准评测总览与拓扑选型指南（公众阅读版）》</strong></a> 查看直观决策树与适用边界，或深入查阅 <a href="https://github.com/SpellingDragon/molten/blob/main/benches/results/SWEBENCH_6ARM_TECHNICAL_REPORT.zh-CN.md" target="_blank" rel="noopener"><strong>《SWE-bench 六臂正交消融完整技术报告》</strong></a>（含 <a href="https://github.com/SpellingDragon/molten/blob/main/benches/results/swebench-6arm-summary.json" target="_blank" rel="noopener">聚合 JSON 数据集</a> &middot; <a href="https://github.com/SpellingDragon/molten/blob/main/benches/results/SIX_DIM_3RUN_REPORT.md" target="_blank" rel="noopener">3 轮 264 场多套件报告</a>）获取完整统计检验、10 大官方仓库逐仓明细与一键复跑指令。</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Core Advantages, Topology Boundaries & Known Limitations -->
+    <section class="section" id="limitations">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-tag">
+            <span data-i18n="en">Engineering Transparency &middot; Advantages vs. Known Limitations</span>
+            <span data-i18n="zh">工程透明边界 &middot; 核心优势与已知技术局限</span>
+          </div>
+          <h2>
+            <span data-i18n="en">Where <code>molten</code> delivers unique leverage — and explicit boundaries where you should run native directly</span>
+            <span data-i18n="zh">清晰界定 <code>molten</code> 的高价值架构杠杆，以及无需接入或存在约束的诚实边界</span>
+          </h2>
+          <p>
+            <span data-i18n="en">Every architectural layer carries real tradeoffs. Use the visual scorecard and the five boundary rules below to decide whether <code>molten</code> fits your stack before deploying.</span>
+            <span data-i18n="zh">任何基础设施都有明确的适用边界与工程折中。在生产环境接入前，请对照下方双栏信息图与五条技术边界评估是否匹配你的工作流。</span>
+          </p>
+        </div>
+
+        <div class="showcase-frame" style="margin-top: 0; margin-bottom: 24px;">
+          <div class="showcase-bar">
+            <div class="showcase-caption">
+              <span data-i18n="en">4 Proven High-Leverage Capabilities vs. 5 Explicit Architectural Limitations</span>
+              <span data-i18n="zh">4 大实证架构优势 vs. 5 条明确工程局限与 BYOK 直连边界</span>
+            </div>
+            <div class="showcase-caption">
+              <span data-i18n="en">0.02x Prefix-Cache Economics &middot; Shipped Rust Microkernel Scope</span>
+              <span data-i18n="zh">0.02x 前缀缓存真实经济学 &middot; 已发布 Rust 微内核物理边界</span>
+            </div>
+          </div>
+          <div class="showcase-media">
+            <img data-i18n="en" src="../assets/readme/topology-and-boundaries.png" alt="When molten Creates High Leverage vs Architectural Limitations" width="1440" height="810" loading="lazy">
+            <img data-i18n="zh" src="../assets/readme/topology-and-boundaries.zh-CN.png" alt="何时接入 molten 获得核心架构杠杆 vs 已知技术局限与原生直连边界" width="1440" height="810" loading="lazy">
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="comp-table">
+            <thead>
+              <tr>
+                <th><span data-i18n="en">Boundary / Limitation</span><span data-i18n="zh">边界与已知局限维度</span></th>
+                <th><span data-i18n="en">Why It Exists in the Microkernel</span><span data-i18n="zh">微内核设计成因</span></th>
+                <th><span data-i18n="en">Recommended Engineering Practice</span><span data-i18n="zh">推荐工程实践与应对方式</span></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong><span data-i18n="en">1. Single-Host Raw BYOK Floor</span><span data-i18n="zh">1. 单机裸 BYOK Key 成本/延迟下界</span></strong></td>
+                <td><span data-i18n="en">Under <code>0.02x</code> prefix caching (<code>95%&ndash;97%</code> hit), <code>Pure dsh</code> (<code>$0.81</code>) and <code>Qoder native</code> (<code>$0.83</code>) already tie <code>25:25</code> (<code>p = 0.592</code>); MCP mediation adds <code>+2.6&ndash;4.4</code> turns (<code>+0.09&ndash;0.52&cent;/task</code> med).</span><span data-i18n="zh">前缀缓存不断裂时（<code>95%&ndash;97%</code> 命中），<code>Pure dsh</code>（<code>$0.81</code>）与 <code>Qoder native</code>（<code>$0.83</code>）已逐题 <code>25:25</code> 打平；MCP 桥接会多走 <code>+2.6&ndash;4.4</code> 步（中位 <code>+0.09&ndash;0.52</code> 美分/题）。</span></td>
+                <td><span data-i18n="en">If one trusted machine holds a raw API key and needs no OAuth/CLI runtime grafting, zero-key containers, multi-plane routing, <code>$MOLTEN_VAULT</code>, or quota failover, <strong>run native CLIs directly</strong>.</span><span data-i18n="zh">若在单台可信机上已持裸 API Key 且无需登录态 CLI 挂载、零凭据沙箱、多执行面、<code>$MOLTEN_VAULT</code> 或跨栈热备，<strong>建议直接原生裸跑</strong>。</span></td>
+              </tr>
+              <tr>
+                <td><strong><span data-i18n="en">2. No Built-In Remote SSH/mTLS Runner</span><span data-i18n="zh">2. 不内置远端 SSH / mTLS 执行守护进程</span></strong></td>
+                <td><span data-i18n="en">By design, <code>molten</code> never usurps tool execution: it locks <code>params</code> / <code>_molten_plane</code> onto <code>tool_suspend</code> and hands calls back to the downstream client.</span><span data-i18n="zh">严守“只做约定不做控制”边界：<code>molten</code> 仅锁定注入 <code>params</code> / <code>_molten_plane</code> 并将 <code>tool_suspend</code> 交还下游客户端，自身绝不写盘或跑远端 Shell。</span></td>
+                <td><span data-i18n="en">Let your downstream control client (or its local MCP/SSH/Docker tool router) dispatch <code>_molten_plane</code> / <code>params</code> to target containers or remote hosts.</span><span data-i18n="zh">由下游控制客户端（或其挂载的本地容器/SSH 工具执行层）根据锁定的 <code>_molten_plane</code> 与 <code>params</code> 完成物理环境分发。</span></td>
+              </tr>
+              <tr>
+                <td><strong><span data-i18n="en">3. Turn-Boundary Plane Rebind &amp; N Pipes</span><span data-i18n="zh">3. 回合边界热重挂与 N 管道开销</span></strong></td>
+                <td><span data-i18n="en">Tearing down an active MCP pool mid-<code>tool_suspend</code> would sever in-flight <code>tool_resume</code> calls; each bound plane runs a dedicated local <code>mcp-stdio</code> pipe.</span><span data-i18n="zh">在 <code>tool_suspend</code> 半途强拆回环池会打断在途 <code>tool_resume</code>；且会话每绑定一个执行面会派生一条本地 <code>mcp-stdio</code> 管道。</span></td>
+                <td><span data-i18n="en">Mid-turn <code>molten_session_bind_planes</code> stages (<code>stagedForReload = true</code>) and activates on the next turn via <code>session/load</code> (drivers lacking <code>session/load</code> like <code>claude -p</code> replay canonical history).</span><span data-i18n="zh">半途改绑自动暂存并在下一轮入口经 <code>session/load</code> 热重挂（不支持 <code>session/load</code> 的 <code>claude -p</code> 驱动自动回退为规范化历史重放）。</span></td>
+              </tr>
+              <tr>
+                <td><strong><span data-i18n="en">4. Pattern-Scoped RAM-Only $MOLTEN_VAULT</span><span data-i18n="zh">4. 文本模式匹配与纯内存 $MOLTEN_VAULT</span></strong></td>
+                <td><span data-i18n="en"><code>SessionVaultStore</code> scans UTF-8 text via deterministic linear-DFA regexes (<code>&le; 4,096</code> handles/session) and stores mappings only in RAM so secrets never touch disk.</span><span data-i18n="zh"><code>SessionVaultStore</code> 仅对 UTF-8 文本执行线性 DFA 正则匹配（单会话上限 <code>4,096</code> 句柄），且为杜绝秘密落盘仅驻留进程内存（重启即清空）。</span></td>
+                <td><span data-i18n="en">Register custom corporate token prefixes via <code>molten_vault_add_pattern</code>; do not rely on regex vaulting for binary/image OCR or unstructured prose secrets.</span><span data-i18n="zh">通过 <code>molten_vault_add_pattern</code> 注册团队私有前缀；勿将正则保险箱用于图片/二进制流识别或无固定特征的自然语言秘密。</span></td>
+              </tr>
+              <tr>
+                <td><strong><span data-i18n="en">5. Single-Node Loopback Store &amp; Local CLIs</span><span data-i18n="zh">5. 单节点本地状态库与官方 CLI 依赖</span></strong></td>
+                <td><span data-i18n="en"><code>sessions.json</code>, <code>session_planes.json</code>, and <code>ContextStore</code> are local files on <code>127.0.0.1</code> without built-in TLS termination or multi-node consensus.</span><span data-i18n="zh"><code>sessions.json</code>、<code>session_planes.json</code> 与 <code>ContextStore</code> 为单机文件（默认绑 <code>127.0.0.1</code>），不内置分布式多主共识或原生 TLS 终结。</span></td>
+                <td><span data-i18n="en">Keep official CLIs (<code>agy</code>, <code>dsh</code>, <code>claude</code>) authenticated on the reasoning host, and front cross-host traffic with SSH port-forwarding, Tailscale, or an mTLS reverse proxy.</span><span data-i18n="zh">确保推理母机已安装并登录官方 CLI；如需跨主机访问，请在网关前部署 SSH 端口转发、Tailscale 或 mTLS 反向代理。</span></td>
+              </tr>
+            </tbody>
+          </table>
         </div>
       </div>
     </section>
@@ -985,8 +1025,8 @@ codex -m deepseek-v4-pro</code></pre>
             <span data-i18n="zh">可复现的微内核审计证据</span>
           </div>
           <h2>
-            <span data-i18n="en">Every digest match, coalesced syscall, and cross-slot migration is observable in <code>requests.jsonl</code></span>
-            <span data-i18n="zh">每一轮因果摘要续接、系统调用聚合与跨推理栈热迁移均在本地透明可验</span>
+            <span data-i18n="en">Every feature flag, plane binding, interceptor counter, digest hit, and slot switch is auditable locally</span>
+            <span data-i18n="zh">每一项特性开关、执行面绑定、拦截器计数、摘要续接与跨栈热切均在本地透明可验</span>
           </h2>
         </div>
 
@@ -994,7 +1034,7 @@ codex -m deepseek-v4-pro</code></pre>
           <div class="code-card">
             <div class="code-card-head">
               <span>$ molten doctor &amp;&amp; molten status</span>
-              <span>Kernel Diagnostics</span>
+              <span>Kernel &amp; Plane Diagnostics</span>
             </div>
             <pre><code><span class="hl-amber">$ molten doctor</span>
 config       : ~/.config/molten/config.toml (0600, valid)
@@ -1007,12 +1047,13 @@ result       : <span class="hl-green">ok (0 errors, 0 warnings)</span>
 <span class="hl-amber">$ molten status</span>
 mode: acp+dsh | server: <span class="hl-green">running (127.0.0.1:8319)</span>
 live sessions: 2
-
-branches (2)
-  session=sess_7f3 (live)  items=18  model=deepseek-v4-pro
-  session=sess_41c (live)  items=6   model=gemini-3.1-pro-high
-
-files: sessions 4.2 KB | archive 12.8 KB | requests 38.6 KB</code></pre>
+features: <span class="hl-green">multi_plane=on syscall_interceptors=on vault_redaction=on</span>
+execution plane templates (2)
+  local (static)      inject_plane_key=true  params=[]
+  gpu_linux (control) inject_plane_key=true  params=[target,workdir]
+session plane bindings (1)
+  session=sess_7f3  planes=[local,gpu_linux]  fp=9c41e2b0
+interceptors: {"interceptors":1,"calls":42,"shortCircuits":0,"results":42,"mutations":7}</code></pre>
           </div>
 
           <div class="code-card">
@@ -1032,7 +1073,7 @@ files: sessions 4.2 KB | archive 12.8 KB | requests 38.6 KB</code></pre>
 {"turn":2,"sid":"sess_7f3","backend":"acp","model":"gemini-3.1-pro-high",
  "how":<span class="hl-green">"continue"</span>,"inBytes":31940,"promptBytes":<span class="hl-green">198</span>,"savedPct":<span class="hl-green">"99.4%"</span>,"status":200}
 
-<span class="hl-blue">// Turn 9: Live Architect -> Sprinter slot switch under same X-Session-Id</span>
+<span class="hl-blue">// Turn 9: Live slot switch under same X-Session-Id (zero context loss)</span>
 {"turn":9,"sid":"sess_7f3","backend":"dsh","model":"deepseek-v4-pro",
  "how":<span class="hl-amber">"branch"</span>,"why":<span class="hl-amber">"backend-switch"</span>,"fromBackend":"acp","status":200}</code></pre>
           </div>
@@ -1059,57 +1100,43 @@ files: sessions 4.2 KB | archive 12.8 KB | requests 38.6 KB</code></pre>
             <thead>
               <tr>
                 <th><span data-i18n="en">Dimension</span><span data-i18n="zh">对比维度</span></th>
-                <th><span data-i18n="en">Monolithic Agent Silos</span><span data-i18n="zh">单体垂直编码 Agent</span></th>
+                <th><span data-i18n="en">Standalone Native CLIs / IDEs</span><span data-i18n="zh">独立原生编码 CLI / IDE</span></th>
                 <th><a href="https://github.com/stablyai/orca" target="_blank" rel="noopener">Orca</a> (Worktree IDE)</th>
                 <th><a href="https://github.com/acking-you/liftgate" target="_blank" rel="noopener">Liftgate</a> (Agent Gateway)</th>
-                <th class="col-molten"><code>molten</code> (<span data-i18n="en">Tri-Plane Microkernel</span><span data-i18n="zh">三平面微内核</span>)</th>
+                <th class="col-molten"><code>molten</code> (<span data-i18n="en">Dual-MCP Microkernel</span><span data-i18n="zh">双面 MCP 微内核</span>)</th>
               </tr>
             </thead>
             <tbody>
               <tr>
-                <td><strong><span data-i18n="en">System Abstraction</span><span data-i18n="zh">系统抽象层级</span></strong></td>
-                <td><span data-i18n="en">1-to-1 DOS monolith fusing UI, credentials, tools &amp; one runtime on 1 host</span><span data-i18n="zh">1:1 单机 DOS 单体（UI、凭据、工具与单一推理焊死）</span></td>
-                <td><span data-i18n="en">1-to-N Desktop/Mobile workspace supervising 30+ standalone CLIs across git worktrees</span><span data-i18n="zh">1-to-N 桌面/移动工作台，在 Git Worktree 内监管 30+ 自包含 CLI</span></td>
+                <td><strong><span data-i18n="en">System Role</span><span data-i18n="zh">系统抽象层级</span></strong></td>
+                <td><span data-i18n="en">1-to-1 coupling of UI, tools &amp; one vendor loop (lowest raw cost for single-host BYOK)</span><span data-i18n="zh">UI、本地工具与单一推理紧耦合（单机裸 BYOK Key 下成本最低）</span></td>
+                <td><span data-i18n="en">1-to-N visual supervisor orchestrating 30+ standalone CLIs across git worktrees</span><span data-i18n="zh">1-to-N 桌面/移动工作台，在 Git Worktree 内监管 30+ 独立 CLI</span></td>
                 <td><span data-i18n="en">M-to-N local gateway bundled with CLI launcher, route graphs &amp; web dashboard</span><span data-i18n="zh">M-to-N 一体化本地网关（含启动器、路由图与 Web 面板）</span></td>
-                <td class="col-molten"><strong><span data-i18n="en">Headless &lt;10 MB Rust microkernel disaggregating Control, Reasoning &amp; Edge Execution around causal memory &amp; syscall bus</span><span data-i18n="zh">无头 &lt;10 MB Rust 微内核：围绕因果共享内存与系统调用总线解耦控制、推理与边缘执行三平面</span></strong></td>
+                <td class="col-molten"><strong><span data-i18n="en">Headless &lt;10 MB Rust microkernel mediating causal memory, <code>local_mcp_{plane}</code>, <code>control-mcp</code> &amp; <code>$MOLTEN_VAULT</code></span><span data-i18n="zh">无头 &lt;10 MB Rust 微内核：专注因果记忆、北向多 <code>local_mcp_{plane}</code>、南向 <code>control-mcp</code> 与 <code>$MOLTEN_VAULT</code></span></strong></td>
               </tr>
               <tr>
-                <td><strong><span data-i18n="en">Protocol &amp; Security ABI</span><span data-i18n="zh">协议与安全基石</span></strong></td>
+                <td><strong><span data-i18n="en">Protocol &amp; Auth ABI</span><span data-i18n="zh">协议与凭据边界</span></strong></td>
                 <td><span data-i18n="en">Vendor-specific internal session stack</span><span data-i18n="zh">单一厂商内置会话栈</span></td>
-                <td><span data-i18n="en">Official CLI processes &amp; machine logins (credentials required on remote SSH hosts)</span><span data-i18n="zh">本机或远端官方 CLI 进程（远端 SSH 节点需落盘凭据）</span></td>
-                <td><span data-i18n="en">Official CLI processes (<code>agy acp</code>, <code>codex app-server</code>, <code>pi --mode rpc</code>)</span><span data-i18n="zh">本机官方 CLI 进程（<code>agy acp</code>、<code>codex app-server</code> 等）</span></td>
-                <td class="col-molten"><strong><span data-i18n="en">100% official ACP / CLI + stdio MCP / Hooks extension ABI; zero credentials needed on edge nodes</span><span data-i18n="zh">100% 官方 ACP / CLI + stdio MCP / Hooks 扩展 ABI；边缘执行节点零密钥落盘</span></strong></td>
+                <td><span data-i18n="en">Official CLI processes (requires credentials on target SSH hosts)</span><span data-i18n="zh">官方 CLI 进程（远端 SSH 节点需落盘凭据）</span></td>
+                <td><span data-i18n="en">Official CLI processes (<code>agy acp</code>, <code>codex app-server</code>)</span><span data-i18n="zh">本机官方 CLI 进程（<code>agy acp</code>、<code>codex app-server</code> 等）</span></td>
+                <td class="col-molten"><strong><span data-i18n="en">100% official ACP / CLI + stdio MCP / Hooks ABI; OAuth logins stay on reasoning host; zero keys in worker containers</span><span data-i18n="zh">100% 官方 ACP / CLI + stdio MCP / Hooks 扩展 ABI；登录态不出母机，工作容器零密钥落盘</span></strong></td>
               </tr>
               <tr>
-                <td><strong><span data-i18n="en">Heterogeneous RL Fidelity</span><span data-i18n="zh">异构原生 RL 保真度</span></strong></td>
-                <td><span data-i18n="en">Locked to one vendor runtime</span><span data-i18n="zh">锁死单一推理栈</span></td>
-                <td><span data-i18n="en">Isolated per tab (no cross-harness brain grafting or shared causal memory)</span><span data-i18n="zh">各标签页孤立闭环，不跨宿主嫁接或共享因果内存块</span></td>
-                <td><span data-i18n="en">Supported across providers</span><span data-i18n="zh">支持多提供方路由</span></td>
-                <td class="col-molten"><strong><span data-i18n="en">Pools Architect, Sprinter, Verifier &amp; Intranet workers in 100% native RL loops on shared <code>cb-*</code> memory</span><span data-i18n="zh">各推理 Worker 保持 100% 出厂原生 RL 循环，在共享 <code>cb-*</code> 因果内存上专长混编</span></strong></td>
+                <td><strong><span data-i18n="en">Multi-Environment &amp; Vault</span><span data-i18n="zh">多执行面与敏感脱敏</span></strong></td>
+                <td><span data-i18n="en">Single workspace per process; plaintext tool outputs enter prompt</span><span data-i18n="zh">单进程绑定单工作区；工具明文直接进上下文</span></td>
+                <td><span data-i18n="en">Separate CLI tab per worktree/host</span><span data-i18n="zh">每个工作树/主机对应独立 CLI 标签页</span></td>
+                <td><span data-i18n="en">Tool-hub aggregation</span><span data-i18n="zh">工具集聚合转发</span></td>
+                <td class="col-molten"><strong><span data-i18n="en">Per-plane <code>local_mcp_{id}</code> (zero N&times;M bloat, <code>inject_plane_key=false</code> ready) + pre-spill <code>$MOLTEN_VAULT_&lt;16-hex&gt;</code> &amp; JSON rehydration</span><span data-i18n="zh">按会话派生纯净 <code>local_mcp_{id}</code>（零工具膨胀，兼容严格 Schema）+ 写盘前 <code>$MOLTEN_VAULT_&lt;16-hex&gt;</code> 对称盲化还原</span></strong></td>
               </tr>
               <tr>
-                <td><strong><span data-i18n="en">Syscall &amp; Sandbox Boundary</span><span data-i18n="zh">系统调用与沙箱边界</span></strong></td>
-                <td><span data-i18n="en">Single-process host tools</span><span data-i18n="zh">单进程本地宿主工具直跑</span></td>
-                <td><span data-i18n="en">Upstream CLI executes native tools directly in worktree (pre-fills <code>--yolo</code>)</span><span data-i18n="zh">上游 CLI 在工作树直接改盘（新建会话默认预填 <code>--yolo</code>）</span></td>
-                <td><span data-i18n="en">Client-side, though ACP tool routing often falls back to prompt-injected XML simulation</span><span data-i18n="zh">归客户端，但 ACP 工具路由常退化为提示词 XML 模拟</span></td>
-                <td class="col-molten"><strong><span data-i18n="en">Physical native-tool lockdown; 100% real stdio <code>local_mcp</code> <code>tool_suspend</code> / <code>tool_resume</code> enabling pre-disk gates &amp; <code>$VAULT</code></span><span data-i18n="zh">物理锁死原生工具；100% 真 stdio <code>local_mcp</code> 总线拦截，支撑写前双脑自愈与 <code>$VAULT</code> 盲态编码</span></strong></td>
-              </tr>
-              <tr>
-                <td><strong><span data-i18n="en">Memory &amp; Session Life</span><span data-i18n="zh">记忆寿命与跨端连续性</span></strong></td>
-                <td><span data-i18n="en">Dies with window; lossy compaction amnesia</span><span data-i18n="zh">随窗口绑定，压缩即失忆</span></td>
-                <td><span data-i18n="en">Explicit UI handoff, <code>/fork</code>, and <code>/btw</code> side tabs</span><span data-i18n="zh">显式 UI 交接、<code>/fork</code> 与 <code>/btw</code> 侧聊</span></td>
-                <td><span data-i18n="en">Route-graph failover &amp; prompt/tool-hub distillation</span><span data-i18n="zh">路由图故障转移与提示词/工具集蒸馏</span></td>
-                <td class="col-molten"><strong><span data-i18n="en"><code>v=2</code> digest deltas (<code>30 KB -&gt; 200 B</code>), addressable <code>cb-*</code> Cognitive MMU, <code>ephemeral</code> isolation &amp; cross-surface <code>tmux</code> attach</span><span data-i18n="zh"><code>30 KB -&gt; 200 B</code> 增量续接、抗压缩 <code>cb-*</code> 认知 MMU、<code>ephemeral</code> 自动旁路与跨外壳热接管</span></strong></td>
+                <td><strong><span data-i18n="en">Syscall &amp; Approval Boundary</span><span data-i18n="zh">系统调用与审批主权</span></strong></td>
+                <td><span data-i18n="en">In-process host tools</span><span data-i18n="zh">进程内本地宿主工具</span></td>
+                <td><span data-i18n="en">Upstream CLI runs native tools directly in worktree (often with <code>--yolo</code>)</span><span data-i18n="zh">上游 CLI 在工作树直接改盘（常配合 <code>--yolo</code>）</span></td>
+                <td><span data-i18n="en">Client-side (ACP tool routing may fall back to prompt XML simulation)</span><span data-i18n="zh">归客户端（部分 ACP 工具路由退化为 XML 提示词模拟）</span></td>
+                <td class="col-molten"><strong><span data-i18n="en">Physical native-tool lockdown (<code>0/200</code> escapes); 100% real stdio MCP <code>tool_suspend/resume</code> (<code>2&ndash;3 ms</code>); control tools bounce to client UI</span><span data-i18n="zh">物理锁死原生工具（<code>0/200</code> 逃逸）；100% 真 stdio MCP 挂起恢复（<code>2&ndash;3 ms</code>）；控制调用必经客户端审批</span></strong></td>
               </tr>
             </tbody>
           </table>
-        </div>
-
-        <div class="composability-note">
-          <strong data-i18n="en">Orthogonal Composability:</strong>
-          <strong data-i18n="zh">生态正交叠合：</strong>
-          <span data-i18n="en"> <a href="https://github.com/stablyai/orca" target="_blank" rel="noopener">Orca</a> is an upper-layer visual worktree cockpit; <code>molten</code> is the underlying cognitive &amp; syscall microkernel. Running <code>molten</code> underneath Orca worktrees gives you Orca's multi-branch UI on top plus <code>molten</code>'s zero-<code>--yolo</code> syscall lockdown, heterogeneous native-RL worker pools, and <code>30 KB -&gt; 200 B</code> causal memory underneath.</span>
-          <span data-i18n="zh"> <a href="https://github.com/stablyai/orca" target="_blank" rel="noopener">Orca</a> 是上层多工作树可视化驾驶舱，<code>molten</code> 是底层认知与系统调用微内核——在 Orca 工作树下层叠合运行 <code>molten</code>，即可上层享多分支视图编排，下层享零 <code>--yolo</code> 系统调用沙箱、异构原生大脑混编与 <code>30 KB -&gt; 200 B</code> 增量记忆。</span>
         </div>
       </div>
     </section>
@@ -1123,75 +1150,64 @@ files: sessions 4.2 KB | archive 12.8 KB | requests 38.6 KB</code></pre>
             <span data-i18n="zh">深度架构问答</span>
           </div>
           <h2>
-            <span data-i18n="en">First-principles questions on tri-plane topology, native-RL fidelity, and syscall virtualization</span>
-            <span data-i18n="zh">关于三端异地解耦、原生 RL 循环保真度与系统调用虚拟化的核心解答</span>
+            <span data-i18n="en">First-principles questions on Dual-MCP planes, Eager vs. Lazy MCP clients, <code>$MOLTEN_VAULT</code>, and BYOK boundaries</span>
+            <span data-i18n="zh">关于双面 MCP 执行面、Eager vs. Lazy 客户端机制、<code>$MOLTEN_VAULT</code> 与直连边界的核心解答</span>
           </h2>
         </div>
 
         <div class="faq-list">
           <details class="faq-item" open>
             <summary>
-              <span data-i18n="en">How do Control, Reasoning, and Edge Execution collaborate across three separate endpoints?</span>
-              <span data-i18n="zh">“控制 · 推理 · 边缘执行”三端完全异地解耦具体是如何协同的？</span>
+              <span data-i18n="en">Why spawn multiple <code>local_mcp_{plane}</code> servers instead of prefixing tool names into <code>N &times; M</code> tools?</span>
+              <span data-i18n="zh">为什么多执行面采用多 <code>local_mcp_{plane}</code> Server，而不是把工具重命名复制成 <code>N &times; M</code> 个工具？</span>
             </summary>
             <p>
-              <span data-i18n="en">Because <code>molten</code> separates human intent/approval (Control HTTP/SSE ingress), stateful thinking (official ACP/CLI Reasoning slots), and physical environment mutations (<code>tool_suspend / tool_resume</code> syscall bus), none of the three need to share a host: your portable laptop/mobile console issues goals and approves diffs, a trusted workstation/bastion runs credentialed heterogeneous brains, and <code>&lt;10 MB</code> zero-credential Rust edge binaries execute namespaced syscalls across remote servers and containers.</span>
-              <span data-i18n="zh">因为 <code>molten</code> 将“意图与审批入口”、“有状态推理槽位”与“工具系统调用总线”拆成了围绕因果内存正交咬合的三个平面：便携笔记本或手机作为单一控制端，可信算力母机保活凭据与异构原生大脑池，远端 Linux GPU 机、云沙箱与边缘设备运行不到 10 MB 的零凭据边缘二进制——一端即可跨全网边缘协同操作与集中审批。</span>
+              <span data-i18n="en">Executable tools belong to the downstream control client, and their input schemas are identical across environments aside from target routing parameters. Duplicating <code>M</code> tools into <code>N &times; M</code> prefixed names linearly bloats prompt context and breaks downstream client tool lookup. Spawning <code>local_mcp_{id}</code> per bound <code>ExecutionPlaneSpec</code> keeps schemas 100% clean upstream while locking <code>params</code> and optional <code>_molten_plane</code> onto <code>tool_suspend</code> (with <code>inject_plane_key = false</code> for strict-schema clients).</span>
+              <span data-i18n="zh">可执行工具本质归属下游控制客户端所有，不同执行面的工具 Schema 完全一致，仅路由参数不同。复制 <code>N &times; M</code> 个异名工具会线性膨胀上下文并导致控制端收到异名工具后无法匹配本地实现；按执行面派生 <code>local_mcp_{id}</code> 既保持了纯净统一的暴露面，又能在 <code>tool_suspend</code> 时按约定锁定注入 <code>params</code> 与可选 <code>_molten_plane</code>（严格 Schema 客户端可设 <code>inject_plane_key = false</code>）。</span>
             </p>
           </details>
 
           <details class="faq-item" open>
             <summary>
-              <span data-i18n="en">Why not just call multiple stateless LLM APIs inside one mature harness like <code>dsh</code>?</span>
-              <span data-i18n="zh">直接在一个成熟客户端（如 <code>dsh</code>）里调多家无状态 API 不行吗？</span>
+              <span data-i18n="en">If <code>molten-mcp</code> exposes one uniform MCP server, why do <code>dsh</code> and <code>Qoder</code> upstreams show different latency vs. context profiles?</span>
+              <span data-i18n="zh"><code>molten</code> 向上暴露统一的 MCP Server，为什么 <code>dsh</code> 与 <code>Qoder</code> 上游会呈现截然不同的延迟与上下文特征？</span>
             </summary>
             <p>
-              <span data-i18n="en">Two fundamental reasons: First, frontier agent intelligence is RL co-trained with each vendor's native reasoning harness — stuffing foreign models into another client's prompt loop causes severe <strong>Harness Mismatch</strong> degradation. Second, first-party stateful runtimes (<code>agy acp</code>, <code>claude</code> CLI, <code>dsh</code> desktop runtime) manage server-side caches and thinking loops natively. <code>molten</code> lets every model run inside 100% of its native runtime while interoperating over shared causal memory.</span>
-              <span data-i18n="zh">两道硬边界：一是前沿模型均与自家原生推理 Harness 做过端到端 RL 联合对齐，强塞进异构客户端提示词模板会产生严重分布失配降智；二是一方有状态运行时原生维护服务端热缓存与思考循环。<code>molten</code> 让每个大脑 100% 跑在出厂最佳原生循环里协同。</span>
+              <span data-i18n="en"><code>molten</code> serves the exact same standard <code>tools/list</code> catalog to every runtime; the difference comes entirely from the <strong>upstream MCP client consumption architecture</strong>. <code>dsh</code> performs <strong>Eager 1:1 MCP</strong> binding on Step 0 (zero discovery turns, <code>+48%</code> higher parallel batching at <code>1.38</code> tools/call, <code>41.5s</code> #1 SWE-bench E2E, and <code>-29.8%</code> faster Six-Dim E2E). <code>Qoder</code> routes external MCP servers through a <strong>Lazy 3-Tool MCP</strong> gateway (<code>mcp_list</code>/<code>mcp_get</code>/<code>mcp_call</code>), cutting upfront <code>ctx0</code> by <code>-48.6%</code> (<code>21.2K -&gt; 10.9K</code>; <code>7.0K</code> on <code>dsh -&gt; molten -&gt; qodercli</code> with <code>96.0%</code> Pass@1) in exchange for <code>+3.8&ndash;4.4</code> lookup/call turns.</span>
+              <span data-i18n="zh"><code>molten</code> 侧对所有上游暴露完全相同的标准 <code>tools/list</code>，差异完全来自<strong>上游 MCP 客户端消费策略</strong>：<code>dsh</code> 采用 <strong>Eager 1:1 扁平注入</strong>，首步直绑全部 Schema（零发现轮次、单步并发工具密度提升 <code>+48%</code> 达 <code>1.38</code> tools/call、SWE 最快 <code>41.5s</code> 中位、Six-Dim 提速 <code>-29.8%</code>）；<code>Qoder</code> 采用 <strong>Lazy 3-Tool 按需网关</strong>（<code>mcp_list</code>/<code>mcp_get</code>/<code>mcp_call</code>），将首步 <code>ctx0</code> 砍半 <code>-48.6%</code>（<code>dsh -&gt; molten -&gt; qodercli</code> 仅 <code>7.0K</code> 且获 <code>96.0%</code> 榜首通过率），代价是多走 <code>3.8&ndash;4.4</code> 步按需发现与调用。</span>
             </p>
           </details>
 
           <details class="faq-item">
             <summary>
-              <span data-i18n="en">How is <code>molten</code> different from stateless API routers like LiteLLM or OpenRouter?</span>
-              <span data-i18n="zh"><code>molten</code> 与 LiteLLM、OpenRouter 等无状态 API 路由层有什么本质区别？</span>
+              <span data-i18n="en">Why can't a reasoning model abuse <code>molten control-mcp</code> tools to disable <code>$MOLTEN_VAULT</code> or hijack planes silently?</span>
+              <span data-i18n="zh">推理模型看到控制面工具后，能否私自调用 <code>molten_vault_set_policy</code> 关闭脱敏或篡改执行面？</span>
             </summary>
             <p>
-              <span data-i18n="en">Stateless routers forward raw HTTP JSON to stateless chat endpoints on every turn, paying the full 30 KB prompt replay tax and touching zero tool execution state. <code>molten</code> is a stateful microkernel: it schedules stateful agent runtimes via <code>v=2</code> digest chains (<code>~200 B</code> deltas), pages causal memory into addressable <code>cb-*</code> blocks, and intercepts every <code>tool_suspend / tool_resume</code> syscall.</span>
-              <span data-i18n="zh">无状态路由层每轮仅转发全量 HTTP JSON 并重复承担 30 KB 提示词税，完全不感知工具系统调用与会话状态；<code>molten</code> 是有状态微内核，通过 <code>v=2</code> 摘要链复用热会话（每轮仅约 <code>200 B</code>），将因果记忆分页为可寻址 <code>cb-*</code> 块，并在总线层治理每一次工具挂起与恢复。</span>
+              <span data-i18n="en">Never. <code>molten</code> strictly refuses to self-execute northbound <code>molten_plane_*</code>, <code>molten_session_*</code>, or <code>molten_vault_*</code> calls inside the gateway. Instead, it passes them back via <code>tool_suspend</code> (exempt from <code>_molten_plane</code> parameter injection) to the downstream control client, forcing every control-plane mutation through your client's human permission approval UI and server-side <code>allowed_planes</code> ceiling.</span>
+              <span data-i18n="zh">绝不可能。<code>molten</code> 严守零信任边界，绝不在网关内部拦截并静默自执行模型发起的 <code>molten_plane_*</code>、<code>molten_session_*</code> 或 <code>molten_vault_*</code> 调用，而是免注执行面参数、经 <code>tool_suspend</code> 原样退回下游控制客户端，强制走客户端自身的权限审批弹窗，且受服务端 <code>allowed_planes</code> 白名单上限硬约束。</span>
             </p>
           </details>
 
           <details class="faq-item">
             <summary>
-              <span data-i18n="en">How does symmetric <code>$VAULT</code> blindfolded coding succeed where one-way DLP filters fail?</span>
-              <span data-i18n="zh">双向对称“盲态编码”为什么不会像单向脱敏网关那样把源码改坏？</span>
+              <span data-i18n="en">How does pre-spill <code>$MOLTEN_VAULT</code> succeed where one-way DLP filters fail — and what are its limits?</span>
+              <span data-i18n="zh">写盘前对称 <code>$MOLTEN_VAULT</code> 相比单向脱敏有何优势，又有哪些已知局限？</span>
             </summary>
             <p>
-              <span data-i18n="en">A one-way HTTP filter redacts secrets into <code>&lt;REDACTED&gt;</code>, causing the model's subsequent <code>Edit</code> or <code>Bash</code> call to write literal <code>&lt;REDACTED&gt;</code> onto disk. Because <code>molten</code> owns both <code>tool_resume</code> (inbound to brain) and <code>tool_suspend</code> (outbound to sandbox), it maps secrets to session symbols (<code>$MOLTEN_VAULT_01</code>) upstream and policy-rehydrates exact local values before sandbox execution while blocking external exfiltration.</span>
-              <span data-i18n="zh">单向脱敏网关会把模型吐回的 <code>&lt;REDACTED&gt;</code> 字面写坏本地文件；而 <code>molten</code> 对称扼守 <code>tool_resume</code>（入脑置换为 <code>$MOLTEN_VAULT_01</code>）与 <code>tool_suspend</code>（落盘前按路径与外发策略精准还原真实值），从而在云端零明文接触的前提下无损完成真实代码读写与联调。</span>
+              <span data-i18n="en">Because <code>VaultSyscallInterceptor</code> sits on the loopback MCP bus before <code>format_tool_output</code> writes <code>spill-*</code> files, secrets matching its 9 built-in formats or custom linear-DFA patterns become fixed-width <code>$MOLTEN_VAULT_&lt;16-hex&gt;</code> handles in both cloud prompts and local spill files, then recursively rehydrate in outbound JSON arguments before sandbox execution. Limitation: it operates only on UTF-8 text matching configured regexes (up to 4,096 RAM-only handles/session, cleared on restart) and does not inspect binary/image streams.</span>
+              <span data-i18n="zh"><code>VaultSyscallInterceptor</code> 位于写本地 <code>spill-*</code> 文件之前，命中 9 类内置凭据或自定义线性 DFA 正则的秘密在进入云端推理与本地溢写磁盘前即置换为定长 <code>$MOLTEN_VAULT_&lt;16-hex&gt;</code> 句柄，并在出站 <code>tool_suspend</code> 前递归还原 JSON 参数，不会把脱敏占位符写坏源码。其局限在于仅扫描 UTF-8 文本模式匹配（单会话上限 4,096 个纯内存句柄，重启即清空），不覆盖图片/二进制流或未注册规则的自然语言秘密。</span>
             </p>
           </details>
 
           <details class="faq-item">
             <summary>
-              <span data-i18n="en">What happens when I switch from <code>agy acp</code> to <code>dsh</code> mid-conversation?</span>
-              <span data-i18n="zh">在同一连续会话中途从 <code>agy acp</code> 切到 <code>dsh</code> 会丢失早期上下文吗？</span>
+              <span data-i18n="en">What happens if I leave all <code>[features]</code> flags at their default <code>false</code> values?</span>
+              <span data-i18n="zh">如果保持 <code>[features]</code> 全部为默认 <code>false</code> 会有什么行为？</span>
             </summary>
             <p>
-              <span data-i18n="en">Zero context loss. When <code>TurnEngine</code> detects that the target model belongs to another <code>BackendSlot</code> under the same <code>X-Session-Id</code>, it closes the old runtime branch and replays the canonical causal history plus addressable <code>cb-*</code> pointers onto the new slot (<code>why = "backend-switch"</code>).</span>
-              <span data-i18n="zh">零上下文丢失。<code>TurnEngine</code> 检测到同一 <code>X-Session-Id</code> 切往另一 <code>BackendSlot</code> 时，自动关闭旧分支并以 <code>why = "backend-switch"</code> 将完整规范化历史连同可寻址 <code>cb-*</code> 内存指针无缝热迁移至新推理槽位。</span>
-            </p>
-          </details>
-
-          <details class="faq-item">
-            <summary>
-              <span data-i18n="en">Which parts are live in <code>v0.1</code> today vs. on the Tri-Plane Microkernel roadmap?</span>
-              <span data-i18n="zh">哪些能力在 <code>v0.1</code> 已投产可用，哪些属于三平面微内核演进路线？</span>
-            </summary>
-            <p>
-              <span data-i18n="en"><strong>Live in v0.1 today</strong>: Tri-protocol canonical IR, <code>v=2</code> digest continuation (<code>30 KB -&gt; 200 B</code>), physical native-tool lockdown, <code>50ms</code> coalesced loopback MCP, <code>32 KiB / 8 KiB</code> <code>cb-*</code> &amp; <code>spill-*</code> paging, <code>&gt;120s</code> async <code>TaskLedger</code>, <code>ephemeral</code> side-channels, and live <code>acp + dsh</code> co-hosting/migration. <strong>Building directly on top</strong>: mTLS zero-credential edge fleet mesh, parallel sharded heterogeneous worker pools, pre-disk cross-brain syscall gate, full L1-L3 snapshot lockstep, and <code>$VAULT</code> blindfolding.</span>
-              <span data-i18n="zh"><strong>v0.1 已全面投产</strong>：三协议因果 IR、<code>30 KB -&gt; 200 B</code> 摘要链续接、原生工具物理锁死、<code>50ms</code> 聚合回环 MCP、<code>cb-*</code>/<code>spill-*</code> 分页、<code>120s</code> 异步任务台账、<code>ephemeral</code> 旁路隔离与 <code>acp + dsh</code> 同进程热迁移。<strong>在此骨架上递进扩展</strong>：mTLS 零凭据全域边缘网格、共享 <code>cb-*</code> 并行异构 Worker 池、落盘前双脑总线自愈、三级 MMU 快照锁步与 <code>$VAULT</code> 盲态编码。</span>
+              <span data-i18n="en">100% byte-identical single-plane baseline behavior: <code>molten</code> mounts a single anonymous <code>local_mcp_{hash}</code> pipe without injecting <code>_molten_plane</code>, bypasses the interceptor chain with zero regex overhead, returns HTTP <code>404</code> on <code>POST /v1/mcp/control</code>, and lets <code>molten control-mcp</code> stdio respond gracefully with an empty <code>tools/list</code> so permanently configured clients never error on startup.</span>
+              <span data-i18n="zh">与单执行面基线保持 100% 字节级零行为差异：仅挂载单一匿名 <code>local_mcp_{hash}</code> 且不注入任何执行面参数，拦截器空链直通零正则开销，<code>POST /v1/mcp/control</code> 返回 HTTP <code>404</code>，且常驻挂载的 <code>molten control-mcp</code> 子命令平滑返回空 <code>tools/list</code>，确保客户端切换开关时永不报错。</span>
             </p>
           </details>
         </div>
@@ -1203,8 +1219,8 @@ files: sessions 4.2 KB | archive 12.8 KB | requests 38.6 KB</code></pre>
     <div class="container footer-inner">
       <div>
         <strong>molten</strong> &middot;
-        <span data-i18n="en">Tri-Plane Cognitive &amp; Syscall Microkernel in Rust 2024 &middot; Licensed under MITNC-1.0</span>
-        <span data-i18n="zh">基于 Rust 2024 的三平面认知与系统调用微内核 &middot; MITNC-1.0 许可证</span>
+        <span data-i18n="en">Split-Plane Causal State &amp; Dual-MCP Syscall Microkernel in Rust 2024 &middot; Licensed under MITNC-1.0</span>
+        <span data-i18n="zh">基于 Rust 2024 的分平面因果状态与双面 MCP 系统调用微内核 &middot; MITNC-1.0 许可证</span>
       </div>
       <div class="footer-links">
         <a href="https://github.com/SpellingDragon/molten" target="_blank" rel="noopener">GitHub</a>

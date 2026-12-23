@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::{self, Read};
@@ -10,6 +10,7 @@ use chrono::{TimeZone, Utc};
 use clap::{Args, Parser, Subcommand};
 use molten_core::config::{MoltenConfig, UpstreamKind};
 use molten_core::hook_gate::hook_decision;
+use molten_core::planes::{ExecutionPlaneSpec, SessionPlaneBindings, planes_fingerprint};
 use molten_core::session::{BranchBook, read_archive};
 use molten_core::store::{default_state_dir, ensure_dir_0700, write_bytes_atomic_0600};
 use molten_mcp::stdio::run_mcp_stdio;
@@ -17,6 +18,7 @@ use molten_server::start_server;
 use rand::RngCore;
 use serde::Serialize;
 use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -108,6 +110,22 @@ struct McpStdioArgs {
 }
 
 #[derive(Debug, Clone, Args)]
+struct ControlMcpArgs {
+    #[arg(long, help = "Explicit config file path (.toml or .json)")]
+    config: Option<PathBuf>,
+
+    #[arg(long, help = "State directory (default: ~/.config/molten)")]
+    dir: Option<PathBuf>,
+
+    #[arg(
+        long,
+        default_value_t = 30_000,
+        help = "HTTP request timeout in milliseconds (0 disables the client timeout)"
+    )]
+    timeout_ms: u64,
+}
+
+#[derive(Debug, Clone, Args)]
 struct HookGateArgs {
     #[arg(long, help = "Loopback /internal/hook endpoint URL")]
     url: Option<String>,
@@ -123,6 +141,10 @@ enum Commands {
     SetKey(SetKeyArgs),
     #[command(about = "Validate configuration, permissions, and upstream driver readiness")]
     Doctor(DoctorArgs),
+    #[command(
+        about = "Bridge stdio JSON-RPC 2.0 to the gateway control-plane MCP endpoint (POST /v1/mcp/control)"
+    )]
+    ControlMcp(ControlMcpArgs),
     #[command(hide = true, about = "Internal stdio JSON-RPC 2.0 loopback MCP server")]
     McpStdio(McpStdioArgs),
     #[command(hide = true, about = "Internal PreToolUse native-tool lockdown gate")]
@@ -163,8 +185,10 @@ fn load_or_default_config(
     } else if must_exist {
         Err(format!("config file does not exist: {}", path.display()))
     } else {
+        let mut cfg = MoltenConfig::default();
+        cfg.apply_env_overrides();
         Ok(LoadedConfig {
-            cfg: MoltenConfig::default(),
+            cfg,
             path,
             exists: false,
         })
@@ -319,6 +343,92 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
+fn plane_template_row(spec: &ExecutionPlaneSpec, source: &str) -> Value {
+    let mut param_keys: Vec<&str> = spec.params.keys().map(String::as_str).collect();
+    param_keys.sort_unstable();
+    json!({
+        "id": spec.id,
+        "description": spec.description,
+        "injectPlaneKey": spec.inject_plane_key,
+        "paramKeys": param_keys,
+        "source": source,
+    })
+}
+
+fn execution_plane_templates(cfg: &MoltenConfig, state_dir: &Path) -> Vec<Value> {
+    let ledger = SessionPlaneBindings::new(state_dir);
+    let mut merged: BTreeMap<String, Value> = BTreeMap::new();
+    for spec in &cfg.execution_planes {
+        merged.insert(spec.id.clone(), plane_template_row(spec, "static"));
+    }
+    for spec in ledger.templates() {
+        merged.insert(spec.id.clone(), plane_template_row(&spec, "dynamic"));
+    }
+    merged.into_values().collect()
+}
+
+fn execution_plane_session_bindings(state_dir: &Path) -> Vec<Value> {
+    let book = BranchBook::new(state_dir);
+    let ledger = SessionPlaneBindings::new(state_dir);
+    let mut rows: BTreeMap<String, Value> = BTreeMap::new();
+    for branch in book.all() {
+        if let Some(record) = book.plane_binding(&branch.session_id) {
+            let plane_ids: Vec<String> = record
+                .execution_planes
+                .iter()
+                .map(|plane| plane.id.clone())
+                .collect();
+            rows.insert(
+                record.session_id.clone(),
+                json!({
+                    "sessionId": record.session_id,
+                    "clientSessionFp": record.client_session_fp,
+                    "planes": plane_ids,
+                    "planesFp": record.planes_fp,
+                    "at": format_iso_ms(record.at),
+                }),
+            );
+        }
+    }
+    for (session_id, planes) in ledger.session_bindings() {
+        if rows.contains_key(&session_id) {
+            continue;
+        }
+        let plane_ids: Vec<String> = planes.iter().map(|plane| plane.id.clone()).collect();
+        rows.insert(
+            session_id.clone(),
+            json!({
+                "sessionId": session_id,
+                "planes": plane_ids,
+                "planesFp": planes_fingerprint(&planes),
+            }),
+        );
+    }
+    rows.into_values().collect()
+}
+
+fn features_snapshot(cfg: &MoltenConfig) -> Value {
+    serde_json::to_value(cfg.features).unwrap_or(Value::Null)
+}
+
+fn features_line(features: &Value) -> String {
+    format!(
+        "multi_plane={} syscall_interceptors={} vault_redaction={}",
+        features
+            .get("multiPlane")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        features
+            .get("syscallInterceptors")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        features
+            .get("vaultRedaction")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    )
+}
+
 async fn cmd_status(args: StatusArgs) -> Result<ExitCode, String> {
     let state_dir = resolve_dir(args.dir.as_deref());
     let loaded = load_or_default_config(&state_dir, args.config.as_deref())?;
@@ -379,6 +489,19 @@ async fn cmd_status(args: StatusArgs) -> Result<ExitCode, String> {
         "not reachable"
     };
     let live_count = live_set.as_ref().map(HashSet::len);
+    let features = health
+        .as_ref()
+        .and_then(|h| h.get("features"))
+        .cloned()
+        .unwrap_or_else(|| features_snapshot(&loaded.cfg));
+    let plane_templates = execution_plane_templates(&loaded.cfg, &state_dir);
+    let plane_bindings = execution_plane_session_bindings(&state_dir);
+    let plane_binding_count = plane_bindings.len();
+    let interceptors = health
+        .as_ref()
+        .and_then(|h| h.get("interceptors"))
+        .cloned()
+        .unwrap_or(Value::Null);
     let report = json!({
         "mode": mode,
         "server": server_state,
@@ -386,6 +509,13 @@ async fn cmd_status(args: StatusArgs) -> Result<ExitCode, String> {
         "configPath": loaded.path.display().to_string(),
         "configExists": loaded.exists,
         "liveSessions": live_count,
+        "features": features.clone(),
+        "executionPlanes": {
+            "templates": plane_templates.clone(),
+            "sessionBindings": plane_bindings.clone(),
+            "sessionBindingCount": plane_binding_count,
+        },
+        "interceptors": interceptors.clone(),
         "backends": health.as_ref().and_then(|h| h.get("backends")).cloned().unwrap_or(Value::Null),
         "branches": branches,
         "archived": archived,
@@ -457,6 +587,61 @@ async fn cmd_status(args: StatusArgs) -> Result<ExitCode, String> {
                 .and_then(Value::as_str)
                 .unwrap_or("0.0 KB"),
         );
+    }
+    println!("\nfeatures: {}", features_line(&features));
+    println!("execution plane templates ({})", plane_templates.len());
+    for template in &plane_templates {
+        let keys = template
+            .get("paramKeys")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
+        println!(
+            "  {} ({})  inject_plane_key={}  params=[{}]  {}",
+            template.get("id").and_then(Value::as_str).unwrap_or(""),
+            template.get("source").and_then(Value::as_str).unwrap_or(""),
+            template
+                .get("injectPlaneKey")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            keys,
+            template
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        );
+    }
+    println!("session plane bindings ({})", plane_binding_count);
+    for binding in &plane_bindings {
+        let sid = binding
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let short: String = sid.chars().take(8).collect();
+        let planes = binding
+            .get("planes")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
+        let fp = binding
+            .get("planesFp")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let fp_short: String = fp.chars().take(12).collect();
+        println!("  session={}  planes=[{}]  fp={}", short, planes, fp_short);
+    }
+    if !interceptors.is_null() {
+        println!("interceptors: {}", interceptors);
     }
 
     Ok(ExitCode::SUCCESS)
@@ -593,6 +778,8 @@ struct DoctorCheck {
 async fn cmd_doctor(args: DoctorArgs) -> Result<ExitCode, String> {
     let state_dir = resolve_dir(args.dir.as_deref());
     let mut checks: Vec<DoctorCheck> = Vec::new();
+    let mut features_report = Value::Null;
+    let mut planes_report = Value::Null;
 
     match ensure_dir_0700(&state_dir) {
         Ok(()) => checks.push(DoctorCheck {
@@ -824,6 +1011,36 @@ async fn cmd_doctor(args: DoctorArgs) -> Result<ExitCode, String> {
                 ),
             });
         }
+
+        let plane_templates = execution_plane_templates(cfg, &state_dir);
+        let plane_bindings = execution_plane_session_bindings(&state_dir);
+        let plane_binding_count = plane_bindings.len();
+        features_report = features_snapshot(cfg);
+        checks.push(DoctorCheck {
+            name: "features",
+            status: "ok",
+            detail: features_line(&features_report),
+        });
+        let template_ids = plane_templates
+            .iter()
+            .filter_map(|row| row.get("id").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join(", ");
+        checks.push(DoctorCheck {
+            name: "execution_planes",
+            status: "ok",
+            detail: format!(
+                "templates={} [{}] session_bindings={}",
+                plane_templates.len(),
+                template_ids,
+                plane_binding_count
+            ),
+        });
+        planes_report = json!({
+            "templates": plane_templates,
+            "sessionBindings": plane_bindings,
+            "sessionBindingCount": plane_binding_count,
+        });
     }
 
     let ok = checks.iter().all(|c| c.status != "fail");
@@ -831,6 +1048,8 @@ async fn cmd_doctor(args: DoctorArgs) -> Result<ExitCode, String> {
         let out = json!({
             "ok": ok,
             "stateDir": state_dir.display().to_string(),
+            "features": features_report,
+            "executionPlanes": planes_report,
             "checks": checks,
         });
         println!(
@@ -907,6 +1126,227 @@ async fn cmd_hook_gate(args: HookGateArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+const CONTROL_MCP_PATH: &str = "/v1/mcp/control";
+const CONTROL_MCP_FALLBACK_PROTOCOL: &str = "2025-06-18";
+
+enum ControlPostOutcome {
+    Body(Value),
+    Disabled,
+    Unauthorized,
+    HttpError(u16),
+    Unreachable(String),
+}
+
+async fn post_control(
+    client: &reqwest::Client,
+    url: &str,
+    key: &str,
+    payload: &Value,
+) -> ControlPostOutcome {
+    let mut request = client
+        .post(url)
+        .header("content-type", "application/json")
+        .json(payload);
+    if !key.is_empty() {
+        request = request.header("authorization", format!("Bearer {key}"));
+    }
+    match request.send().await {
+        Err(err) => ControlPostOutcome::Unreachable(err.to_string()),
+        Ok(resp) => {
+            let status = resp.status();
+            if status.as_u16() == 404 {
+                return ControlPostOutcome::Disabled;
+            }
+            if status.as_u16() == 401 || status.as_u16() == 403 {
+                return ControlPostOutcome::Unauthorized;
+            }
+            if !status.is_success() {
+                return ControlPostOutcome::HttpError(status.as_u16());
+            }
+            match resp.json::<Value>().await {
+                Ok(value) => ControlPostOutcome::Body(value),
+                Err(err) => {
+                    ControlPostOutcome::Unreachable(format!("invalid JSON response: {err}"))
+                }
+            }
+        }
+    }
+}
+
+fn control_rpc_error(id: Value, code: i64, message: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+fn control_tool_error(id: Value, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "content": [{ "type": "text", "text": message }],
+            "isError": true,
+        }
+    })
+}
+
+fn control_reply_with_id(mut reply: Value, id: Value) -> Value {
+    if let Some(obj) = reply.as_object_mut() {
+        if obj.contains_key("result") || obj.contains_key("error") {
+            obj.insert("id".to_string(), id);
+            return reply;
+        }
+    }
+    json!({ "jsonrpc": "2.0", "id": id, "result": reply })
+}
+
+async fn handle_control_message(
+    client: &reqwest::Client,
+    url: &str,
+    key: &str,
+    msg: &Value,
+) -> Option<Value> {
+    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+    let id = msg.get("id").cloned()?;
+    if method.starts_with("notifications/") {
+        return None;
+    }
+    match method {
+        "ping" => Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
+        "initialize" => match post_control(client, url, key, msg).await {
+            ControlPostOutcome::Body(reply) => Some(control_reply_with_id(reply, id)),
+            ControlPostOutcome::Disabled | ControlPostOutcome::Unreachable(_) => {
+                let protocol = msg
+                    .pointer("/params/protocolVersion")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or(CONTROL_MCP_FALLBACK_PROTOCOL);
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": protocol,
+                        "capabilities": { "tools": { "listChanged": false } },
+                        "serverInfo": {
+                            "name": "molten-control-mcp",
+                            "version": env!("CARGO_PKG_VERSION")
+                        }
+                    }
+                }))
+            }
+            ControlPostOutcome::Unauthorized => Some(control_rpc_error(
+                id,
+                -32001,
+                "control MCP unauthorized: check the gateway key in config",
+            )),
+            ControlPostOutcome::HttpError(code) => Some(control_rpc_error(
+                id,
+                -32000,
+                &format!("control MCP endpoint answered HTTP {code}"),
+            )),
+        },
+        "tools/list" => match post_control(client, url, key, msg).await {
+            ControlPostOutcome::Body(reply) => Some(control_reply_with_id(reply, id)),
+            ControlPostOutcome::Disabled | ControlPostOutcome::Unreachable(_) => {
+                Some(json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": [] } }))
+            }
+            ControlPostOutcome::Unauthorized => Some(control_rpc_error(
+                id,
+                -32001,
+                "control MCP unauthorized: check the gateway key in config",
+            )),
+            ControlPostOutcome::HttpError(code) => Some(control_rpc_error(
+                id,
+                -32000,
+                &format!("control MCP endpoint answered HTTP {code}"),
+            )),
+        },
+        "tools/call" => match post_control(client, url, key, msg).await {
+            ControlPostOutcome::Body(reply) => Some(control_reply_with_id(reply, id)),
+            ControlPostOutcome::Disabled => Some(control_tool_error(
+                id,
+                "control MCP is disabled on the server (HTTP 404); tools/list is empty",
+            )),
+            ControlPostOutcome::Unreachable(err) => Some(control_tool_error(
+                id,
+                &format!("control MCP gateway unreachable: {err}"),
+            )),
+            ControlPostOutcome::Unauthorized => Some(control_rpc_error(
+                id,
+                -32001,
+                "control MCP unauthorized: check the gateway key in config",
+            )),
+            ControlPostOutcome::HttpError(code) => Some(control_rpc_error(
+                id,
+                -32000,
+                &format!("control MCP endpoint answered HTTP {code}"),
+            )),
+        },
+        _ => match post_control(client, url, key, msg).await {
+            ControlPostOutcome::Body(reply) => Some(control_reply_with_id(reply, id)),
+            ControlPostOutcome::Disabled | ControlPostOutcome::Unreachable(_) => {
+                Some(control_rpc_error(id, -32601, "method not found"))
+            }
+            ControlPostOutcome::Unauthorized => Some(control_rpc_error(
+                id,
+                -32001,
+                "control MCP unauthorized: check the gateway key in config",
+            )),
+            ControlPostOutcome::HttpError(code) => Some(control_rpc_error(
+                id,
+                -32000,
+                &format!("control MCP endpoint answered HTTP {code}"),
+            )),
+        },
+    }
+}
+
+async fn run_control_mcp(args: ControlMcpArgs) -> Result<ExitCode, String> {
+    let state_dir = resolve_dir(args.dir.as_deref());
+    let loaded = load_or_default_config(&state_dir, args.config.as_deref())?;
+    let connect_host = probe_connect_host(&loaded.cfg.host);
+    let url = format!(
+        "http://{connect_host}:{}{}",
+        loaded.cfg.port, CONTROL_MCP_PATH
+    );
+    let key = loaded.cfg.key.clone();
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(2));
+    if args.timeout_ms > 0 {
+        builder = builder.timeout(Duration::from_millis(args.timeout_ms));
+    }
+    let client = builder
+        .build()
+        .map_err(|e| format!("cannot build control-mcp client: {e}"))?;
+
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut out = BufWriter::new(tokio::io::stdout());
+    loop {
+        let line = lines
+            .next_line()
+            .await
+            .map_err(|e| format!("control-mcp stdin read failed: {e}"))?;
+        let Some(line) = line else { break };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let reply = match serde_json::from_str::<Value>(trimmed) {
+            Ok(msg) => handle_control_message(&client, &url, &key, &msg).await,
+            Err(_) => Some(control_rpc_error(Value::Null, -32700, "parse error")),
+        };
+        let Some(reply) = reply else { continue };
+        let mut encoded = serde_json::to_vec(&reply).map_err(|e| format!("encode reply: {e}"))?;
+        encoded.push(b'\n');
+        out.write_all(&encoded)
+            .await
+            .map_err(|e| format!("control-mcp stdout write failed: {e}"))?;
+        out.flush()
+            .await
+            .map_err(|e| format!("control-mcp stdout flush failed: {e}"))?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -916,6 +1356,7 @@ async fn main() -> ExitCode {
         Some(Commands::Status(args)) => cmd_status(args).await,
         Some(Commands::SetKey(args)) => cmd_set_key(args),
         Some(Commands::Doctor(args)) => cmd_doctor(args).await,
+        Some(Commands::ControlMcp(args)) => run_control_mcp(args).await,
         Some(Commands::McpStdio(args)) => run_mcp_stdio(
             args.bridge_url,
             args.token,

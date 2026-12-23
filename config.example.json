@@ -74,5 +74,11 @@
     "apiBase": "https://generativelanguage.googleapis.com/v1beta",
     "apiKeyEnv": "GEMINI_API_KEY",
     "timeoutMs": 300000
-  }
+  },
+  "features": {
+    "multiPlane": false,
+    "syscallInterceptors": false,
+    "vaultRedaction": false
+  },
+  "executionPlanes": []
 }

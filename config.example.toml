@@ -150,3 +150,20 @@ models = [
 api_base = "https://generativelanguage.googleapis.com/v1beta"
 api_key_env = "GEMINI_API_KEY"
 timeout_ms = 300000
+
+# Opt-in dual-MCP multi-plane routing, syscall interceptor chain, and $MOLTEN_VAULT redaction.
+# All default to false for byte-identical single-plane baseline behavior.
+# Environment overrides: MOLTEN_FEATURE_MULTI_PLANE, MOLTEN_FEATURE_SYSCALL_INTERCEPTORS, MOLTEN_FEATURE_VAULT_REDACTION.
+[features]
+multi_plane = false
+syscall_interceptors = false
+vault_redaction = false
+
+# Optional static execution plane templates (used when features.multi_plane = true).
+# Per-driver `default_planes = ["local"]` and `allowed_planes = ["local", "gpu_linux"]` may also be set on [acp], [dsh], or [claude].
+# [[execution_planes]]
+# id = "gpu_linux"
+# description = "Remote CUDA build & test sandbox routed by the control client"
+# inject_plane_key = true
+# params = { target = "gpu-dev-01", workdir = "/workspace/repo" }
+

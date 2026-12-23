@@ -14,8 +14,8 @@
   };
 
   var TITLES = {
-    en: "molten — Tri-Plane Cognitive & Syscall Microkernel for AI Agents",
-    zh: "molten — 面向 AI Agent 的三平面认知与系统调用微内核"
+    en: "molten — Split-Plane Causal State & Dual-MCP Syscall Microkernel",
+    zh: "molten — 分平面因果状态与双面 MCP 系统调用微内核"
   };
 
   function detectInitialLang() {

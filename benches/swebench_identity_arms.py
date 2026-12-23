@@ -94,10 +94,16 @@ def _write_qoder_upstream_wrapper(
     q_err_log: pathlib.Path,
     logical_model: str,
     target_model_arg: str,
+    upstream_ws_dir: pathlib.Path | None = None,
 ) -> None:
+    cwd_arg = f", cwd={str(upstream_ws_dir)!r}" if upstream_ws_dir is not None else ""
     wrapper.write_text(
         "#!/usr/bin/env python3\n"
         "import os, subprocess, sys\n"
+        "for k in list(os.environ.keys()):\n"
+        "    if k.startswith('QODER') or k.startswith('__QODER'):\n"
+        "        os.environ.pop(k, None)\n"
+        "os.environ['QODER_FEATURE_WORKFLOWS_DISABLE'] = '1'\n"
         "os.environ['ELECTRON_RUN_AS_NODE'] = '1'\n"
         "args = []\n"
         "it = iter(sys.argv[1:])\n"
@@ -113,7 +119,7 @@ def _write_qoder_upstream_wrapper(
         "'--setting-sources', 'user', '--reasoning-effort', 'high', "
         "'--disallowed-tools', 'WebSearch,WebFetch,ImageSearch'] + args\n"
         f"errf = open({str(q_err_log)!r}, 'ab')\n"
-        "p = subprocess.Popen(cmd, stdin=sys.stdin, stdout=sys.stdout, stderr=errf)\n"
+        f"p = subprocess.Popen(cmd{cwd_arg}, stdin=sys.stdin, stdout=sys.stdout, stderr=errf)\n"
         "rc = p.wait()\n"
         "errf.close()\n"
         "sys.exit(rc)\n"
@@ -219,28 +225,33 @@ def run_arm_qoder_molten_qoder(
     molten_bin: pathlib.Path,
     qmodel: dict[str, Any],
     do_turn2: bool = True,
+    fixture: sdb.QoderUpstreamFixture | None = None,
 ) -> dict[str, Any]:
     uid = uuid.uuid4().hex[:10]
     td = work_root / f"qmq_{task.task_id}_{uid}"
     td.mkdir(parents=True, exist_ok=True)
     logical_model = "deepseek-flash"
 
-    proxy = sdb.DeepSeekMeteringProxy(qmodel["base_url"])
-    proxy.start()
+    own_fixture = fixture is None
+    active_fix = fixture or sdb.QoderUpstreamFixture(work_root / "qoder-fixed-homes-swe", "qmq-up", qmodel)
     mproc: subprocess.Popen[str] | None = None
     relay: ha.MeteringRelay | None = None
     try:
-        qcfg_up = sdb.build_qoder_bench_config(
-            td / "qcfg_up",
-            f"qmq_up_{uid}",
-            custom_prov_key=qmodel["provider_key"],
-            custom_base_url=f"http://127.0.0.1:{proxy.port}",
-        )
+        qcfg_up = active_fix.cfg_dir
+        proxy = active_fix.proxy
         state_dir = td / "molten-state"
         (state_dir / "workspace").mkdir(parents=True, exist_ok=True)
         q_err_log = td / "qoder_upstream_stderr.log"
         wrapper = td / "qoder-upstream.py"
-        _write_qoder_upstream_wrapper(wrapper, qoder_cmd, qcfg_up, q_err_log, logical_model, qmodel["qoder_model_arg"])
+        _write_qoder_upstream_wrapper(
+            wrapper,
+            qoder_cmd,
+            qcfg_up,
+            q_err_log,
+            logical_model,
+            qmodel["qoder_model_arg"],
+            upstream_ws_dir=active_fix.upstream_ws_dir,
+        )
 
         mport = ha.pick_free_port()
         mkey = f"qmq_bench_key_{uid}"
@@ -295,12 +306,13 @@ def run_arm_qoder_molten_qoder(
                 entry["model"] = logical_model
         s_path_dn.write_text(json.dumps(sd_dn, indent=2))
         disallowed = ["--disallowed-tools", "WebSearch,WebFetch,ImageSearch"]
-        i0 = proxy.count()
-        t1 = ha.run_qoder_turn(
-            qoder_cmd, qcfg_dn, ws, f"magpie/{logical_model}", prompt, task.timeout_sec, None, extra_args=disallowed
-        )
-        i1 = proxy.count()
-        u1 = proxy.summarize(i0, i1)
+        with active_fix.lock:
+            i0 = proxy.count()
+            t1 = ha.run_qoder_turn(
+                qoder_cmd, qcfg_dn, ws, f"magpie/{logical_model}", prompt, task.timeout_sec, None, extra_args=disallowed
+            )
+            i1 = proxy.count()
+            u1 = proxy.summarize(i0, i1)
         end_ln_1 = len(molten_log.read_text().splitlines()) if molten_log.is_file() else 0
         m_win_1 = ha.parse_molten_window(molten_log, 0)
         with relay.lock:
@@ -318,18 +330,20 @@ def run_arm_qoder_molten_qoder(
             sdata = json.loads(s_path.read_text())
             sdata["providers"]["magpie"]["baseUrl"] = f"http://127.0.0.1:{relay.port}/trial/{tag2}/{sess_key}/v1"
             s_path.write_text(json.dumps(sdata, indent=2))
-            t2 = ha.run_qoder_turn(
-                qoder_cmd,
-                qcfg_dn,
-                ws,
-                f"magpie/{logical_model}",
-                ha.CONTINUATION_PROMPT,
-                120,
-                t1["session_id"],
-                extra_args=disallowed,
-            )
-            i2 = proxy.count()
-            u2 = proxy.summarize(i1, i2)
+            with active_fix.lock:
+                i2_0 = proxy.count()
+                t2 = ha.run_qoder_turn(
+                    qoder_cmd,
+                    qcfg_dn,
+                    ws,
+                    f"magpie/{logical_model}",
+                    ha.CONTINUATION_PROMPT,
+                    120,
+                    t1["session_id"],
+                    extra_args=disallowed,
+                )
+                i2_1 = proxy.count()
+                u2 = proxy.summarize(i2_0, i2_1)
             m_win_2 = ha.parse_molten_window(molten_log, end_ln_1)
             with relay.lock:
                 r2 = [r for r in relay.records if r.get("trial") == tag2]
@@ -363,7 +377,8 @@ def run_arm_qoder_molten_qoder(
                 mproc.wait(timeout=5)
             except Exception:
                 mproc.kill()
-        proxy.stop()
+        if own_fixture:
+            active_fix.stop()
         shutil.rmtree(td, ignore_errors=True)
 
 
@@ -422,12 +437,16 @@ def compute_pairwise_6(trials: dict[str, list[dict[str, Any]]]) -> list[dict[str
         pass_diffs: list[float] = []
         e2e_a: list[float] = []
         e2e_b: list[float] = []
-        eff_a: list[float] = []
-        eff_b: list[float] = []
+        cost_a: list[float] = []
+        cost_b: list[float] = []
+        eff002_a: list[float] = []
+        eff002_b: list[float] = []
         a_faster = 0
         a_cheaper = 0
         for tid in common:
             ra, rb = ma[tid], mb[tid]
+            sdb.enrich_trial_usage_costs(ra)
+            sdb.enrich_trial_usage_costs(rb)
             pa, pb = bool(ra["passed"]), bool(rb["passed"])
             if pa and pb:
                 both_p += 1
@@ -444,20 +463,30 @@ def compute_pairwise_6(trials: dict[str, list[dict[str, Any]]]) -> list[dict[str
             e2e_b.append(wb)
             if wa < wb:
                 a_faster += 1
-            ea = float((ra.get("upstream_usage_turn1") or {}).get("effective_in_0_1x") or 0.0)
-            eb = float((rb.get("upstream_usage_turn1") or {}).get("effective_in_0_1x") or 0.0)
-            eff_a.append(ea)
-            eff_b.append(eb)
-            if ea < eb:
+            ca = float((ra.get("upstream_usage_turn1") or {}).get("cost_usd_peak") or 0.0)
+            cb = float((rb.get("upstream_usage_turn1") or {}).get("cost_usd_peak") or 0.0)
+            ea = float((ra.get("upstream_usage_turn1") or {}).get("effective_in_0_02x") or 0.0)
+            eb = float((rb.get("upstream_usage_turn1") or {}).get("effective_in_0_02x") or 0.0)
+            cost_a.append(ca)
+            cost_b.append(cb)
+            eff002_a.append(ea)
+            eff002_b.append(eb)
+            if ca < cb:
                 a_cheaper += 1
 
         delta = (only_a - only_b) / n
         ci_lo, ci_hi = swb.paired_bootstrap_ci(pass_diffs)
         p_mcn = swb.exact_mcnemar_p(only_a, only_b)
         p_e2e = swb.wilcoxon_p(e2e_a, e2e_b)
-        p_eff = swb.wilcoxon_p(eff_a, eff_b)
-        sum_ea, sum_eb = sum(eff_a), sum(eff_b)
-        eff_pct = ((sum_ea / sum_eb) - 1.0) * 100.0 if sum_eb > 0 else 0.0
+        p_cost = swb.wilcoxon_p(cost_a, cost_b)
+        p_eff002 = swb.wilcoxon_p(eff002_a, eff002_b)
+        sum_ca, sum_cb = sum(cost_a), sum(cost_b)
+        cost_pct = ((sum_ca / sum_cb) - 1.0) * 100.0 if sum_cb > 0 else 0.0
+        med_ca = statistics.median(cost_a) if cost_a else 0.0
+        med_cb = statistics.median(cost_b) if cost_b else 0.0
+        med_cost_pct = ((med_ca / med_cb) - 1.0) * 100.0 if med_cb > 0 else 0.0
+        sum_ea, sum_eb = sum(eff002_a), sum(eff002_b)
+        eff002_pct = ((sum_ea / sum_eb) - 1.0) * 100.0 if sum_eb > 0 else 0.0
         half_w = (ci_hi - ci_lo) / 2.0
         if n < 30:
             verdict = f"LOW_N (N={n}<30)"
@@ -487,9 +516,12 @@ def compute_pairwise_6(trials: dict[str, list[dict[str, Any]]]) -> list[dict[str
                 "accuracy_verdict": verdict,
                 "a_faster_e2e": a_faster,
                 "e2e_wilcoxon_p": round(p_e2e, 6),
-                "a_cheaper_eff_in": a_cheaper,
-                "eff_in_delta_pct": round(eff_pct, 2),
-                "eff_in_wilcoxon_p": round(p_eff, 6),
+                "a_cheaper_cost": a_cheaper,
+                "cost_delta_pct": round(cost_pct, 2),
+                "median_cost_delta_pct": round(med_cost_pct, 2),
+                "cost_wilcoxon_p": round(p_cost, 6),
+                "eff_in_002_delta_pct": round(eff002_pct, 2),
+                "eff_in_002_wilcoxon_p": round(p_eff002, 6),
             }
         )
     return out
@@ -571,15 +603,19 @@ def render_6arm_report(doc: dict[str, Any]) -> str:
     row("", "Turn-1 Uncached / Cache Hit %", [
         f"{gu(a, 'upstream_turn1', 'uncached_in'):,} / {gu(a, 'upstream_turn1', 'cache_hit_pct')}%" for a in arms
     ])
-    row("", "Turn-1 Effective Input (`unc + 0.1*cache`)", [
-        f"**{gu(a, 'upstream_turn1', 'effective_in_0_1x'):,.0f}**" for a in arms
+    row("", "Turn-1 Effective Input (`unc + 0.02*cache`)", [
+        f"{gu(a, 'upstream_turn1', 'effective_in_0_02x'):,.0f}" for a in arms
     ])
     row("", "Turn-1 Output Tokens", [f"{gu(a, 'upstream_turn1', 'output'):,}" for a in arms])
+    row("", "Turn-1 API Cost Peak / Off-Peak (Med Peak)", [
+        f"**${gu(a, 'upstream_turn1', 'cost_usd_peak'):.2f}** / ${gu(a, 'upstream_turn1', 'cost_usd_offpeak'):.2f} (${gu(a, 'upstream_turn1', 'cost_usd_peak_median'):.4f})"
+        for a in arms
+    ])
     row("", "API Err / Len Trunc / Ephemeral", [
         f"{gu(a, 'upstream_turn1', 'error_calls')} / {gu(a, 'upstream_turn1', 'length_truncations')} / {ali_aud[a]['ephemeral_calls']}" for a in arms
     ])
-    row("", "Turn-2 Uncached / Cache Hit % (n)", [
-        f"{gu(a, 'upstream_turn2', 'uncached_in'):,} / {gu(a, 'upstream_turn2', 'cache_hit_pct')}% ({gu(a, 'upstream_turn2', 'samples')})"
+    row("", "Turn-2 Uncached / Cache Hit % / Peak Cost (n)", [
+        f"{gu(a, 'upstream_turn2', 'uncached_in'):,} / {gu(a, 'upstream_turn2', 'cache_hit_pct')}% / ${gu(a, 'upstream_turn2', 'cost_usd_peak'):.3f} ({gu(a, 'upstream_turn2', 'samples')})"
         for a in arms
     ])
     row("**5. Control Plane**", "MCP Inversions / `tool_resume` Med", [
@@ -605,7 +641,7 @@ def render_6arm_report(doc: dict[str, Any]) -> str:
         "",
         "## 3. Pairwise Statistical Tests (Identity Controls Listed First)",
         "",
-        "| Pair (A vs B) | N | Discordant (A / B) | Delta Pass@1 (95% Boot CI) | McNemar `p` | Verdict | E2E A Faster (`p`) | Eff-In Delta / A Cheaper (`p`) |",
+        "| Pair (A vs B) | N | Discordant (A / B) | Delta Pass@1 (95% Boot CI) | McNemar `p` | Verdict | E2E A Faster (`p`) | Peak USD Cost Delta / Med Delta / A Cheaper (`p`) |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ])
     for item in pw:
@@ -615,7 +651,7 @@ def render_6arm_report(doc: dict[str, Any]) -> str:
             f"{item['delta_pass_pct']:+.1f}% `[{item['ci95_lo_pct']:+.1f}%, {item['ci95_hi_pct']:+.1f}%]` | "
             f"{item['mcnemar_p']:.4f} | **{item['accuracy_verdict']}** | "
             f"{item['a_faster_e2e']}/{item['n']} (`{item['e2e_wilcoxon_p']:.2e}`) | "
-            f"{item['eff_in_delta_pct']:+.1f}% / {item['a_cheaper_eff_in']}/{item['n']} (`{item['eff_in_wilcoxon_p']:.2e}`) |"
+            f"{item['cost_delta_pct']:+.1f}% / med {item['median_cost_delta_pct']:+.1f}% / {item['a_cheaper_cost']}/{item['n']} (`{item['cost_wilcoxon_p']:.2e}`) |"
         )
     lines.append("")
     return "\n".join(lines) + "\n"
@@ -773,8 +809,8 @@ def main() -> int:
 
     selected_arms = [a.strip() for a in args.arms.split(",") if a.strip()]
     for a in selected_arms:
-        if a not in IDENTITY_ARMS:
-            raise SystemExit(f"Unsupported identity arm: {a}")
+        if a not in ALL_ARMS_6:
+            raise SystemExit(f"Unsupported arm: {a}")
 
     dataset_json = pathlib.Path(args.dataset_json)
     swebench_python = pathlib.Path(args.swebench_venv) / "bin/python"
@@ -787,21 +823,39 @@ def main() -> int:
     qmodel = sdb.discover_qoder_custom_model(args.qoder_display_name)
     dsh_rt = sdb.load_dsh_runtime()
 
-    ckpt_path = out_dir / "identity_checkpoint.json"
+    main_ckpt_path = out_dir / "checkpoint.json"
+    id_ckpt_path = out_dir / "identity_checkpoint.json"
     started_at = dt.datetime.now(dt.timezone.utc)
-    run_id = f"swe-id-{started_at.strftime('%Y%m%dT%H%M%SZ')}"
+    main_run_id = f"swebench-{started_at.strftime('%Y%m%dT%H%M%SZ')}"
+    id_run_id = f"swe-id-{started_at.strftime('%Y%m%dT%H%M%SZ')}"
+    main_started_at = started_at
+    id_started_at = started_at
+    prev_main_trials: dict[str, list[dict[str, Any]]] = {}
+    prev_id_trials: dict[str, list[dict[str, Any]]] = {}
     trials: dict[str, list[dict[str, Any]]] = {a: [] for a in selected_arms}
     done_pairs: set[tuple[str, str]] = set()
-    if ckpt_path.is_file():
-        prev = json.loads(ckpt_path.read_text())
-        run_id = prev.get("run_id", run_id)
-        if prev.get("started_at"):
-            started_at = dt.datetime.fromisoformat(prev["started_at"])
-        for a in selected_arms:
-            trials[a] = list(prev.get("trials", {}).get(a, []))
-            for r in trials[a]:
-                done_pairs.add((a, r["task_id"]))
-        print(f"Resumed {run_id}: {len(done_pairs)} completed identity trials", flush=True)
+
+    if main_ckpt_path.is_file():
+        prev_m = json.loads(main_ckpt_path.read_text())
+        main_run_id = prev_m.get("run_id", main_run_id)
+        if prev_m.get("started_at"):
+            main_started_at = dt.datetime.fromisoformat(prev_m["started_at"])
+        for k_arm, rows_arm in (prev_m.get("trials") or {}).items():
+            prev_main_trials[k_arm] = [sdb.enrich_trial_usage_costs(r) for r in rows_arm]
+    if id_ckpt_path.is_file():
+        prev_i = json.loads(id_ckpt_path.read_text())
+        id_run_id = prev_i.get("run_id", id_run_id)
+        if prev_i.get("started_at"):
+            id_started_at = dt.datetime.fromisoformat(prev_i["started_at"])
+        for k_arm, rows_arm in (prev_i.get("trials") or {}).items():
+            prev_id_trials[k_arm] = [sdb.enrich_trial_usage_costs(r) for r in rows_arm]
+
+    for a in selected_arms:
+        src_map = prev_main_trials if a in swb.ALL_ARMS else prev_id_trials
+        trials[a] = list(src_map.get(a, []))
+        for r in trials[a]:
+            done_pairs.add((a, r["task_id"]))
+    print(f"Resumed main={main_run_id} id={id_run_id}: {len(done_pairs)} completed trials across {selected_arms}", flush=True)
 
     bridge = swb.SweBenchBridge(swebench_python, dataset_json)
     sdb.prepare_unified_workspace = bridge.prepare
@@ -809,23 +863,89 @@ def main() -> int:
     daily_dsh_home = swb.create_daily_no_web_dsh_home(work_root, pathlib.Path(dsh_rt["home"]))
     dsh_rt["home"] = str(daily_dsh_home)
 
+    qshared_root = work_root / "qoder-fixed-homes-swe"
+    qfix_nat = sdb.QoderUpstreamFixture(qshared_root, "native", qmodel) if "qoder_native" in selected_arms else None
+    qfix_inv = sdb.QoderUpstreamFixture(qshared_root, "inv", qmodel) if "dsh_molten_qoder" in selected_arms else None
+    qfix_qmq = sdb.QoderUpstreamFixture(qshared_root, "qmq-up", qmodel) if "qoder_molten_qoder" in selected_arms else None
+
+    orig_run_qoder_turn = ha.run_qoder_turn
+    orig_start_molten = ha.start_isolated_molten
+    orig_run_dsh_turn = sdb.run_dsh_headless_turn
+
+    def daily_noweb_run_qoder_turn(*a: Any, **kw: Any) -> dict[str, Any]:
+        kw.setdefault("extra_args", ["--disallowed-tools", "WebSearch,WebFetch,ImageSearch"])
+        return orig_run_qoder_turn(*a, **kw)
+
+    def daily_noweb_start_molten(mbin: pathlib.Path, sdir: pathlib.Path, **kw: Any) -> tuple[subprocess.Popen[str], int, str]:
+        kw.setdefault("dsh_home_override", str(daily_dsh_home))
+        return orig_start_molten(mbin, sdir, **kw)
+
+    def daily_noweb_run_dsh_turn(
+        rt: dict[str, Any],
+        ws: pathlib.Path,
+        patch_path: pathlib.Path,
+        prompt: str,
+        timeout_sec: int,
+        session_id: str | None = None,
+        extra_env: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        cur = patch_path.read_text() if patch_path.is_file() else ""
+        if "id: tool-web" not in cur:
+            cur = "- id: tool-web\n  disabled: true\n" + cur
+            patch_path.write_text(cur)
+        return orig_run_dsh_turn(rt, ws, patch_path, prompt, timeout_sec, session_id, extra_env)
+
+    ha.run_qoder_turn = daily_noweb_run_qoder_turn
+    ha.start_isolated_molten = daily_noweb_start_molten
+    sdb.run_dsh_headless_turn = daily_noweb_run_dsh_turn
+
     ckpt_lock = threading.Lock()
 
     def save_ckpt() -> None:
         with ckpt_lock:
-            payload = {"run_id": run_id, "started_at": started_at.isoformat(), "arms": selected_arms, "trials": trials}
-            tmp_p = ckpt_path.with_suffix(".tmp")
-            tmp_p.write_text(sdb.sanitize_text(json.dumps(payload, indent=2, ensure_ascii=False)) + "\n")
-            tmp_p.replace(ckpt_path)
+            if any(a in swb.ALL_ARMS for a in selected_arms):
+                m_trials = dict(prev_main_trials)
+                for a in selected_arms:
+                    if a in swb.ALL_ARMS:
+                        m_trials[a] = trials[a]
+                m_arms = [a for a in swb.ALL_ARMS if a in m_trials]
+                m_payload = {"run_id": main_run_id, "started_at": main_started_at.isoformat(), "arms": m_arms, "trials": m_trials}
+                tmp_m = main_ckpt_path.with_suffix(".tmp")
+                tmp_m.write_text(sdb.sanitize_text(json.dumps(m_payload, indent=2, ensure_ascii=False)) + "\n")
+                tmp_m.replace(main_ckpt_path)
+            if any(a in IDENTITY_ARMS for a in selected_arms):
+                i_trials = dict(prev_id_trials)
+                for a in selected_arms:
+                    if a in IDENTITY_ARMS:
+                        i_trials[a] = trials[a]
+                i_arms = [a for a in IDENTITY_ARMS if a in i_trials]
+                i_payload = {"run_id": id_run_id, "started_at": id_started_at.isoformat(), "arms": i_arms, "trials": i_trials}
+                tmp_i = id_ckpt_path.with_suffix(".tmp")
+                tmp_i.write_text(sdb.sanitize_text(json.dumps(i_payload, indent=2, ensure_ascii=False)) + "\n")
+                tmp_i.replace(id_ckpt_path)
 
     def run_one(arm: str, task: sdb.UnifiedTask) -> dict[str, Any]:
+        if arm == "qoder_native":
+            return sdb.run_arm_qoder_native(task, work_root, work_root, qoder_cmd, qmodel, fixture=qfix_nat)
+        if arm == "qoder_molten_dsh":
+            return sdb.run_arm_qoder_molten_dsh(task, work_root, work_root, qoder_cmd, molten_bin, dsh_rt)
+        if arm == "dsh_single":
+            return sdb.run_arm_dsh_single(task, work_root, work_root, dsh_rt)
+        if arm == "dsh_molten_qoder":
+            return sdb.run_arm_dsh_molten_qoder(
+                task, work_root, work_root, qoder_cmd, molten_bin, dsh_rt, qmodel, fixture=qfix_inv, disallow_web=True
+            )
         if arm == "dsh_molten_dsh":
             return run_arm_dsh_molten_dsh(task, work_root, work_root, molten_bin, dsh_rt)
         if arm == "qoder_molten_qoder":
-            return run_arm_qoder_molten_qoder(task, work_root, work_root, qoder_cmd, molten_bin, qmodel)
+            return run_arm_qoder_molten_qoder(task, work_root, work_root, qoder_cmd, molten_bin, qmodel, fixture=qfix_qmq)
         raise ValueError(arm)
 
-    print(f"Starting {run_id}: {len(selected_rows)} tasks x {selected_arms} (arm_workers={args.arm_workers})", flush=True)
+    print(
+        f"Starting unified SWE-bench runner: {len(selected_rows)} tasks x {selected_arms} "
+        f"(arm_workers={args.arm_workers}, qoder_shared={qshared_root})",
+        flush=True,
+    )
     try:
         for idx, inst in enumerate(selected_rows, 1):
             iid = inst["instance_id"]
@@ -876,8 +996,8 @@ def main() -> int:
                             f"(f2p={g.get('f2p_passed',0)}/{g.get('f2p_total',0)}, st={g.get('status','')}, "
                             f"e2e={e2e_s:.1f}s, t1={t1['wall_ms']/1000:.1f}s, tools={t1.get('tool_calls',0)}, "
                             f"err={t1.get('tool_errors',0)}, ctx0={u1.get('ctx0',0)}, "
-                            f"eff_in={u1.get('effective_in_0_1x',0):.0f}, hit={u1.get('cache_hit_pct',0)}%, "
-                            f"out={u1.get('output',0)}, to={t1.get('timed_out',False)}{extra})",
+                            f"uncached={u1.get('uncached_in',0)}, hit={u1.get('cache_hit_pct',0)}%, "
+                            f"out={u1.get('output',0)}, usd=${u1.get('cost_usd_peak',0):.4f}, to={t1.get('timed_out',False)}{extra})",
                             flush=True,
                         )
                     save_ckpt()
@@ -888,6 +1008,9 @@ def main() -> int:
                 if not args.keep_images:
                     swb.remove_image_best_effort(resolved_image)
     finally:
+        for fx in (qfix_nat, qfix_inv, qfix_qmq):
+            if fx is not None:
+                fx.stop()
         shutil.rmtree(daily_dsh_home, ignore_errors=True)
     return 0
 

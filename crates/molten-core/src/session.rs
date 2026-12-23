@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -9,6 +9,7 @@ use flate2::write::GzEncoder;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::planes::{ExecutionPlaneSpec, planes_fingerprint};
 use crate::store::{now_ms, read_json, write_bytes_atomic_0600, write_json_atomic};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,6 +52,26 @@ struct SessionsFile {
     branches: Vec<BranchRecord>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaneBindingRecord {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_session_fp: Option<String>,
+    #[serde(default)]
+    pub execution_planes: Vec<ExecutionPlaneSpec>,
+    #[serde(default)]
+    pub planes_fp: String,
+    #[serde(default)]
+    pub at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct BranchPlanesFile {
+    #[serde(default)]
+    bindings: Vec<PlaneBindingRecord>,
+}
+
 pub fn read_archive(dir: &Path) -> Vec<BranchRecord> {
     let archive_path = dir.join("sessions.archive.gz");
     let Ok(compressed) = fs::read(archive_path) else {
@@ -84,6 +105,8 @@ pub struct BranchBook {
     dir: PathBuf,
     active_path: PathBuf,
     branches: Mutex<Vec<BranchRecord>>,
+    planes_path: PathBuf,
+    plane_bindings: Mutex<Vec<PlaneBindingRecord>>,
 }
 
 impl BranchBook {
@@ -93,10 +116,16 @@ impl BranchBook {
         let loaded = read_json::<SessionsFile>(&active_path)
             .map(|f| f.branches)
             .unwrap_or_default();
+        let planes_path = dir.join("branch_planes.json");
+        let loaded_planes = read_json::<BranchPlanesFile>(&planes_path)
+            .map(|f| f.bindings)
+            .unwrap_or_default();
         Self {
             dir,
             active_path,
             branches: Mutex::new(loaded),
+            planes_path,
+            plane_bindings: Mutex::new(loaded_planes),
         }
     }
 
@@ -206,6 +235,124 @@ impl BranchBook {
 
     pub fn size(&self) -> usize {
         self.branches.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    pub fn plane_binding(&self, session_id: &str) -> Option<PlaneBindingRecord> {
+        let guard = self.plane_bindings.lock().ok()?;
+        guard.iter().find(|b| b.session_id == session_id).cloned()
+    }
+
+    pub fn session_id_for_client(&self, client_session_fp: &str) -> Option<String> {
+        let fp = client_session_fp.trim();
+        if fp.is_empty() {
+            return None;
+        }
+        let guard = self.branches.lock().ok()?;
+        guard
+            .iter()
+            .filter(|b| b.client_session_fp.as_deref() == Some(fp))
+            .max_by(|a, b| {
+                a.at.cmp(&b.at)
+                    .then_with(|| a.session_id.cmp(&b.session_id))
+            })
+            .map(|b| b.session_id.clone())
+    }
+
+    pub fn plane_binding_for_client(&self, client_session_fp: &str) -> Option<PlaneBindingRecord> {
+        let fp = client_session_fp.trim();
+        if fp.is_empty() {
+            return None;
+        }
+        if let Some(session_id) = self.session_id_for_client(fp) {
+            return self.plane_binding(&session_id);
+        }
+        let guard = self.plane_bindings.lock().ok()?;
+        guard
+            .iter()
+            .filter(|b| b.client_session_fp.as_deref() == Some(fp))
+            .max_by(|a, b| {
+                a.at.cmp(&b.at)
+                    .then_with(|| a.session_id.cmp(&b.session_id))
+            })
+            .cloned()
+    }
+
+    pub fn set_plane_binding(
+        &self,
+        session_id: &str,
+        client_session_fp: Option<&str>,
+        planes: &[ExecutionPlaneSpec],
+    ) -> io::Result<PlaneBindingRecord> {
+        let explicit_fp = client_session_fp
+            .map(str::trim)
+            .filter(|fp| !fp.is_empty())
+            .map(ToOwned::to_owned);
+        let branch_fp = if explicit_fp.is_some() {
+            None
+        } else {
+            self.latest_client_fp_for_session(session_id)
+        };
+        let mut guard = self
+            .plane_bindings
+            .lock()
+            .map_err(|_| io::Error::other("branch plane bindings lock poisoned"))?;
+        let existing_fp = guard
+            .iter()
+            .find(|b| b.session_id == session_id)
+            .and_then(|b| b.client_session_fp.clone())
+            .filter(|fp| !fp.is_empty());
+        let record = PlaneBindingRecord {
+            session_id: session_id.to_string(),
+            client_session_fp: explicit_fp.or(existing_fp).or(branch_fp),
+            execution_planes: planes.to_vec(),
+            planes_fp: planes_fingerprint(planes),
+            at: now_ms(),
+        };
+        let mut next = guard.clone();
+        match next.iter_mut().find(|b| b.session_id == record.session_id) {
+            Some(slot) => *slot = record.clone(),
+            None => next.push(record.clone()),
+        }
+        self.persist_planes_locked(&next)?;
+        *guard = next;
+        Ok(record)
+    }
+
+    pub fn clear_plane_binding(&self, session_id: &str) -> io::Result<bool> {
+        let mut guard = self
+            .plane_bindings
+            .lock()
+            .map_err(|_| io::Error::other("branch plane bindings lock poisoned"))?;
+        if !guard.iter().any(|b| b.session_id == session_id) {
+            return Ok(false);
+        }
+        let mut next = guard.clone();
+        next.retain(|b| b.session_id != session_id);
+        self.persist_planes_locked(&next)?;
+        *guard = next;
+        Ok(true)
+    }
+
+    fn latest_client_fp_for_session(&self, session_id: &str) -> Option<String> {
+        let guard = self.branches.lock().ok()?;
+        guard
+            .iter()
+            .filter(|b| b.session_id == session_id)
+            .filter_map(|b| {
+                b.client_session_fp
+                    .as_deref()
+                    .filter(|fp| !fp.is_empty())
+                    .map(|fp| (b.at, fp.to_string()))
+            })
+            .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+            .map(|(_, fp)| fp)
+    }
+
+    fn persist_planes_locked(&self, list: &[PlaneBindingRecord]) -> io::Result<()> {
+        let payload = BranchPlanesFile {
+            bindings: list.to_vec(),
+        };
+        write_json_atomic(&self.planes_path, &payload)
     }
 
     fn persist_locked(&self, list: &[BranchRecord]) {

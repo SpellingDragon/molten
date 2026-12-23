@@ -3,6 +3,9 @@ use std::sync::LazyLock;
 
 use molten_core::anchors::tool_text;
 use molten_core::history::{capabilities_of, text_fp};
+use molten_core::planes::{
+    ExecutionPlaneSpec, local_mcp_server_name, strip_plane_keys_from_schema,
+};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -91,6 +94,10 @@ pub const CONTEXT_BLOCK_TOOL_NAME: &str = "get_context_block";
 pub const TASK_RESULT_TOOL_NAME: &str = "task_result";
 
 pub fn mcp_tools_for(body: &Value) -> Vec<Value> {
+    mcp_tools_for_planes(body, &[])
+}
+
+pub fn mcp_tools_for_planes(body: &Value, planes: &[ExecutionPlaneSpec]) -> Vec<Value> {
     let choice = body.get("tool_choice");
     if choice.and_then(Value::as_str) == Some("none") {
         return Vec::new();
@@ -129,10 +136,14 @@ pub fn mcp_tools_for(body: &Value) -> Vec<Value> {
                 .get("description")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let schema = fn_obj
-                .get("parameters")
-                .cloned()
-                .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+            let schema = strip_plane_keys(
+                name,
+                fn_obj
+                    .get("parameters")
+                    .cloned()
+                    .unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
+                planes,
+            );
             mapped.push(json!({
                 "name": name,
                 "description": desc,
@@ -152,6 +163,15 @@ pub fn mcp_tools_for(body: &Value) -> Vec<Value> {
         }
     }
     mapped
+}
+
+fn strip_plane_keys(tool_name: &str, schema: Value, planes: &[ExecutionPlaneSpec]) -> Value {
+    if planes.is_empty() {
+        return schema;
+    }
+    planes.iter().fold(schema, |acc, plane| {
+        strip_plane_keys_from_schema(tool_name, &acc, plane)
+    })
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -207,6 +227,14 @@ fn first_sentence(desc: &str) -> String {
 }
 
 pub fn control_plane_for(body: &Value, mcp_only: bool) -> ControlPlaneSnapshot {
+    control_plane_for_planes(body, mcp_only, &[])
+}
+
+pub fn control_plane_for_planes(
+    body: &Value,
+    mcp_only: bool,
+    planes: &[ExecutionPlaneSpec],
+) -> ControlPlaneSnapshot {
     let builtin_names: HashSet<&str> = [
         CP_TOOL_NAME,
         RUNTIME_TOOL_NAME,
@@ -216,7 +244,7 @@ pub fn control_plane_for(body: &Value, mcp_only: bool) -> ControlPlaneSnapshot {
     .into_iter()
     .collect();
 
-    let all_tools = mcp_tools_for(body);
+    let all_tools = mcp_tools_for_planes(body, planes);
     let client_tools: Vec<&Value> = all_tools
         .iter()
         .filter(|t| {
@@ -370,6 +398,27 @@ pub fn control_plane_for(body: &Value, mcp_only: bool) -> ControlPlaneSnapshot {
     }
     let builtin_summary = builtin_lines.join("\n");
 
+    let planes_section = if planes.is_empty() {
+        String::new()
+    } else {
+        let lines = planes
+            .iter()
+            .map(|plane| {
+                let server = local_mcp_server_name(&plane.id);
+                let desc = plane.description.trim();
+                if desc.is_empty() {
+                    format!("- {server}")
+                } else {
+                    format!("- {server}: {desc}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!(
+            "Execution planes (each local_mcp server exposes the same tools; pick the one whose responsibility matches the task):\n{lines}"
+        )
+    };
+
     let join_non_empty = |parts: Vec<String>, fallback: &str| -> String {
         let filtered: Vec<String> = parts.into_iter().filter(|s| !s.is_empty()).collect();
         if filtered.is_empty() {
@@ -430,6 +479,7 @@ pub fn control_plane_for(body: &Value, mcp_only: bool) -> ControlPlaneSnapshot {
             } else {
                 String::new()
             },
+            planes_section.clone(),
         ],
         "No external MCP catalog notices or external MCP discovery tools are available in this session.",
     );
@@ -441,6 +491,7 @@ pub fn control_plane_for(body: &Value, mcp_only: bool) -> ControlPlaneSnapshot {
             } else {
                 format!("Harness control plane:\n{top}\n\n{}", sections.join("\n\n"))
             },
+            planes_section,
             if capabilities.all.is_empty() {
                 String::new()
             } else {

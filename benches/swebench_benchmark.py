@@ -531,6 +531,8 @@ def compute_pairwise_stats(trials: dict[str, list[dict[str, Any]]]) -> list[dict
         e2e_b: list[float] = []
         eff_a: list[float] = []
         eff_b: list[float] = []
+        eff002_a: list[float] = []
+        eff002_b: list[float] = []
         a_faster = 0
         a_cheaper = 0
         for tid in common:
@@ -553,20 +555,29 @@ def compute_pairwise_stats(trials: dict[str, list[dict[str, Any]]]) -> list[dict
             if wa < wb:
                 a_faster += 1
 
-            ea = float((ra.get("upstream_usage_turn1") or {}).get("effective_in_0_1x") or 0.0)
-            eb = float((rb.get("upstream_usage_turn1") or {}).get("effective_in_0_1x") or 0.0)
-            eff_a.append(ea)
-            eff_b.append(eb)
-            if ea < eb:
+            sdb.enrich_trial_usage_costs(ra)
+            sdb.enrich_trial_usage_costs(rb)
+            ca = float((ra.get("upstream_usage_turn1") or {}).get("cost_usd_peak") or 0.0)
+            cb = float((rb.get("upstream_usage_turn1") or {}).get("cost_usd_peak") or 0.0)
+            ea = float((ra.get("upstream_usage_turn1") or {}).get("effective_in_0_02x") or 0.0)
+            eb = float((rb.get("upstream_usage_turn1") or {}).get("effective_in_0_02x") or 0.0)
+            eff_a.append(ca)
+            eff_b.append(cb)
+            if ca < cb:
                 a_cheaper += 1
+            eff002_a.append(ea)
+            eff002_b.append(eb)
 
         delta = (only_a - only_b) / n
         ci_lo, ci_hi = paired_bootstrap_ci(pass_diffs)
         p_mcn = exact_mcnemar_p(only_a, only_b)
         p_e2e = wilcoxon_p(e2e_a, e2e_b)
-        p_eff = wilcoxon_p(eff_a, eff_b)
-        sum_ea, sum_eb = sum(eff_a), sum(eff_b)
-        eff_pct = ((sum_ea / sum_eb) - 1.0) * 100.0 if sum_eb > 0 else 0.0
+        p_cost = wilcoxon_p(eff_a, eff_b)
+        p_eff002 = wilcoxon_p(eff002_a, eff002_b)
+        sum_ca, sum_cb = sum(eff_a), sum(eff_b)
+        cost_pct = ((sum_ca / sum_cb) - 1.0) * 100.0 if sum_cb > 0 else 0.0
+        sum_ea, sum_eb = sum(eff002_a), sum(eff002_b)
+        eff002_pct = ((sum_ea / sum_eb) - 1.0) * 100.0 if sum_eb > 0 else 0.0
 
         half_w = (ci_hi - ci_lo) / 2.0
         if n < 30:
@@ -598,9 +609,11 @@ def compute_pairwise_stats(trials: dict[str, list[dict[str, Any]]]) -> list[dict
                 "accuracy_verdict": verdict,
                 "a_faster_e2e": a_faster,
                 "e2e_wilcoxon_p": round(p_e2e, 6),
-                "a_cheaper_eff_in": a_cheaper,
-                "eff_in_delta_pct": round(eff_pct, 2),
-                "eff_in_wilcoxon_p": round(p_eff, 6),
+                "a_cheaper_cost": a_cheaper,
+                "cost_delta_pct": round(cost_pct, 2),
+                "cost_wilcoxon_p": round(p_cost, 6),
+                "eff_in_002_delta_pct": round(eff002_pct, 2),
+                "eff_in_002_wilcoxon_p": round(p_eff002, 6),
             }
         )
     return out
@@ -838,15 +851,19 @@ def render_swebench_report(doc: dict[str, Any]) -> str:
     row("", "Turn-1 Uncached Input / Cache Hit %", [
         f"{gu(a, 'upstream_turn1', 'uncached_in'):,} / {gu(a, 'upstream_turn1', 'cache_hit_pct')}%" for a in arms
     ])
-    row("", "Turn-1 Effective Input (`unc + 0.1*cache`)", [
-        f"**{gu(a, 'upstream_turn1', 'effective_in_0_1x'):,.0f}**" for a in arms
+    row("", "Turn-1 Effective Input (`unc + 0.02*cache`)", [
+        f"{gu(a, 'upstream_turn1', 'effective_in_0_02x'):,.0f}" for a in arms
     ])
     row("", "Turn-1 Output Tokens", [f"{gu(a, 'upstream_turn1', 'output'):,}" for a in arms])
+    row("", "Turn-1 API Cost Peak / Off-Peak (Med Peak)", [
+        f"**${gu(a, 'upstream_turn1', 'cost_usd_peak'):.2f}** / ${gu(a, 'upstream_turn1', 'cost_usd_offpeak'):.2f} (${gu(a, 'upstream_turn1', 'cost_usd_peak_median'):.4f})"
+        for a in arms
+    ])
     row("", "API Errors / Length Truncations / Ephemeral", [
         f"{gu(a, 'upstream_turn1', 'error_calls')} / {gu(a, 'upstream_turn1', 'length_truncations')} / {(ali_aud.get(a) or {}).get('ephemeral_calls', 0)}" for a in arms
     ])
-    row("", "Turn-2 Uncached Input / Cache Hit % (n)", [
-        f"{gu(a, 'upstream_turn2', 'uncached_in'):,} / {gu(a, 'upstream_turn2', 'cache_hit_pct')}% ({gu(a, 'upstream_turn2', 'samples')})"
+    row("", "Turn-2 Uncached Input / Cache Hit % / Peak Cost (n)", [
+        f"{gu(a, 'upstream_turn2', 'uncached_in'):,} / {gu(a, 'upstream_turn2', 'cache_hit_pct')}% / ${gu(a, 'upstream_turn2', 'cost_usd_peak'):.3f} ({gu(a, 'upstream_turn2', 'samples')})"
         for a in arms
     ])
     row("**5. Control Plane**", "MCP Inversions / `tool_resume` Med", [
@@ -876,7 +893,7 @@ def render_swebench_report(doc: dict[str, Any]) -> str:
         "",
         "## 3. Pairwise Statistical Confidence Tests",
         "",
-        "| Pair (A vs B) | N | Discordant (A-only / B-only) | Delta Pass@1 (95% Boot CI) | McNemar `p` | Accuracy Verdict | E2E A Faster (`p`) | Eff-In Delta / A Cheaper (`p`) |",
+        "| Pair (A vs B) | N | Discordant (A-only / B-only) | Delta Pass@1 (95% Boot CI) | McNemar `p` | Accuracy Verdict | E2E A Faster (`p`) | Peak USD Cost Delta / A Cheaper (`p`) |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ])
     for item in pw:
@@ -887,7 +904,7 @@ def render_swebench_report(doc: dict[str, Any]) -> str:
             f"{item['delta_pass_pct']:+.1f}% `[{item['ci95_lo_pct']:+.1f}%, {item['ci95_hi_pct']:+.1f}%]` | "
             f"{item['mcnemar_p']:.4f} | **{item['accuracy_verdict']}** | "
             f"{item['a_faster_e2e']}/{item['n']} (`{item['e2e_wilcoxon_p']:.2e}`) | "
-            f"{item['eff_in_delta_pct']:+.1f}% / {item['a_cheaper_eff_in']}/{item['n']} (`{item['eff_in_wilcoxon_p']:.2e}`) |"
+            f"{item['cost_delta_pct']:+.1f}% / {item['a_cheaper_cost']}/{item['n']} (`{item['cost_wilcoxon_p']:.2e}`) |"
         )
     lines.append("")
     return "\n".join(lines) + "\n"
@@ -1031,6 +1048,7 @@ def main() -> int:
     ckpt_path = out_dir / "checkpoint.json"
     started_at = dt.datetime.now(dt.timezone.utc)
     run_id = f"swebench-{started_at.strftime('%Y%m%dT%H%M%SZ')}"
+    prev_trials_all: dict[str, list[dict[str, Any]]] = {}
     trials: dict[str, list[dict[str, Any]]] = {a: [] for a in selected_arms}
     done_pairs: set[tuple[str, str]] = set()
 
@@ -1039,18 +1057,24 @@ def main() -> int:
         run_id = prev.get("run_id", run_id)
         if prev.get("started_at"):
             started_at = dt.datetime.fromisoformat(prev["started_at"])
+        for k_arm, rows_arm in (prev.get("trials") or {}).items():
+            prev_trials_all[k_arm] = [sdb.enrich_trial_usage_costs(r) for r in rows_arm]
         for a in selected_arms:
-            trials[a] = list(prev.get("trials", {}).get(a, []))
+            trials[a] = list(prev_trials_all.get(a, []))
             for r in trials[a]:
                 done_pairs.add((a, r["task_id"]))
         print(f"Resumed checkpoint {run_id}: {len(done_pairs)} completed (arm, instance) trials", flush=True)
 
     if args.report_only:
-        done_ids = set.intersection(*(set(r["task_id"] for r in trials[a]) for a in selected_arms)) if selected_arms else set()
+        rep_trials = dict(prev_trials_all)
+        for a in selected_arms:
+            rep_trials[a] = trials[a]
+        rep_arms = [a for a in ALL_ARMS if rep_trials.get(a)]
+        done_ids = set.intersection(*(set(r["task_id"] for r in rep_trials[a]) for a in rep_arms)) if rep_arms else set()
         completed_rows = [r for r in selected_rows if r["instance_id"] in done_ids]
-        filtered_trials = {a: [r for r in trials[a] if r["task_id"] in done_ids] for a in selected_arms}
+        filtered_trials = {a: [r for r in rep_trials[a] if r["task_id"] in done_ids] for a in rep_arms}
         doc = finalize_and_write_outputs(
-            out_dir, run_id, started_at, selected_arms, completed_rows, filtered_trials, molten_commit, qmodel,
+            out_dir, run_id, started_at, rep_arms, completed_rows, filtered_trials, molten_commit, qmodel,
             molten_bin_sha256=molten_bin_sha256,
             slice_info=slice_info,
         )
@@ -1064,6 +1088,9 @@ def main() -> int:
     # Preserve daily asymmetric harness configs while strictly disabling web tools on all 4 arms
     daily_dsh_home = create_daily_no_web_dsh_home(work_root, pathlib.Path(dsh_rt["home"]))
     dsh_rt["home"] = str(daily_dsh_home)
+    qshared_root = work_root / "qoder-fixed-homes-swe"
+    qfix_nat = sdb.QoderUpstreamFixture(qshared_root, "native", qmodel) if "qoder_native" in selected_arms else None
+    qfix_inv = sdb.QoderUpstreamFixture(qshared_root, "inv", qmodel) if "dsh_molten_qoder" in selected_arms else None
 
     orig_run_qoder_turn = ha.run_qoder_turn
     orig_start_molten = ha.start_isolated_molten
@@ -1099,11 +1126,15 @@ def main() -> int:
 
     def save_checkpoint() -> None:
         with ckpt_lock:
+            merged_trials = dict(prev_trials_all)
+            for a in selected_arms:
+                merged_trials[a] = trials[a]
+            merged_arms = [a for a in ALL_ARMS if a in merged_trials]
             payload = {
                 "run_id": run_id,
                 "started_at": started_at.isoformat(),
-                "arms": selected_arms,
-                "trials": trials,
+                "arms": merged_arms,
+                "trials": merged_trials,
             }
             tmp_p = ckpt_path.with_suffix(".tmp")
             tmp_p.write_text(sdb.sanitize_text(json.dumps(payload, indent=2, ensure_ascii=False)) + "\n")
@@ -1111,13 +1142,15 @@ def main() -> int:
 
     def run_one(arm: str, task: sdb.UnifiedTask) -> dict[str, Any]:
         if arm == "qoder_native":
-            return sdb.run_arm_qoder_native(task, work_root, work_root, qoder_cmd, qmodel)
+            return sdb.run_arm_qoder_native(task, work_root, work_root, qoder_cmd, qmodel, fixture=qfix_nat)
         if arm == "qoder_molten_dsh":
             return sdb.run_arm_qoder_molten_dsh(task, work_root, work_root, qoder_cmd, molten_bin, dsh_rt)
         if arm == "dsh_single":
             return sdb.run_arm_dsh_single(task, work_root, work_root, dsh_rt)
         if arm == "dsh_molten_qoder":
-            return sdb.run_arm_dsh_molten_qoder(task, work_root, work_root, qoder_cmd, molten_bin, dsh_rt, qmodel)
+            return sdb.run_arm_dsh_molten_qoder(
+                task, work_root, work_root, qoder_cmd, molten_bin, dsh_rt, qmodel, fixture=qfix_inv, disallow_web=True
+            )
         raise ValueError(arm)
 
     print(
@@ -1185,8 +1218,8 @@ def main() -> int:
                             f"(f2p={g.get('f2p_passed',0)}/{g.get('f2p_total',0)}, st={g.get('status','')}, "
                             f"e2e={e2e_s:.1f}s, t1={t1['wall_ms']/1000:.1f}s, tools={t1.get('tool_calls',0)}, "
                             f"err={t1.get('tool_errors',0)}, ctx0={u1.get('ctx0',0)}, "
-                            f"eff_in={u1.get('effective_in_0_1x',0):.0f}, hit={u1.get('cache_hit_pct',0)}%, "
-                            f"out={u1.get('output',0)}, to={t1.get('timed_out',False)}{extra})",
+                            f"uncached={u1.get('uncached_in',0)}, hit={u1.get('cache_hit_pct',0)}%, "
+                            f"out={u1.get('output',0)}, usd=${u1.get('cost_usd_peak',0):.4f}, to={t1.get('timed_out',False)}{extra})",
                             flush=True,
                         )
                     save_checkpoint()
@@ -1197,14 +1230,22 @@ def main() -> int:
                 if not args.keep_images:
                     remove_image_best_effort(resolved_image)
     finally:
+        if qfix_nat is not None:
+            qfix_nat.stop()
+        if qfix_inv is not None:
+            qfix_inv.stop()
         shutil.rmtree(daily_dsh_home, ignore_errors=True)
 
     # Build final report over all selected tasks that have completed across all arms
-    done_ids = set.intersection(*(set(r["task_id"] for r in trials[a]) for a in selected_arms)) if selected_arms else set()
+    rep_trials = dict(prev_trials_all)
+    for a in selected_arms:
+        rep_trials[a] = trials[a]
+    rep_arms = [a for a in ALL_ARMS if rep_trials.get(a)]
+    done_ids = set.intersection(*(set(r["task_id"] for r in rep_trials[a]) for a in rep_arms)) if rep_arms else set()
     completed_rows = [r for r in selected_rows if r["instance_id"] in done_ids]
-    filtered_trials = {a: [r for r in trials[a] if r["task_id"] in done_ids] for a in selected_arms}
+    filtered_trials = {a: [r for r in rep_trials[a] if r["task_id"] in done_ids] for a in rep_arms}
     doc = finalize_and_write_outputs(
-        out_dir, run_id, started_at, selected_arms, completed_rows, filtered_trials, molten_commit, qmodel,
+        out_dir, run_id, started_at, rep_arms, completed_rows, filtered_trials, molten_commit, qmodel,
         molten_bin_sha256=molten_bin_sha256,
         slice_info=slice_info,
     )

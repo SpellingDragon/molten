@@ -90,7 +90,12 @@ def sanitize_paths(text: str) -> str:
 
 def runtime_env() -> dict[str, str]:
     home = pathlib.Path.home()
-    env = dict(os.environ)
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("QODER") and not k.startswith("__QODER")
+    }
+    env["QODER_FEATURE_WORKFLOWS_DISABLE"] = "1"
     cargo_bin = str(home / ".cargo" / "bin")
     local_bin = str(home / ".local" / "bin")
     brew_bin = "/opt/homebrew/bin"
@@ -464,24 +469,73 @@ def discover_qoder_command() -> list[str]:
     raise RuntimeError("Qoder CLI runtime not found")
 
 
-def build_qoder_config_dir(base_dir: pathlib.Path, relay_url: str | None, trial_tag: str) -> pathlib.Path:
+MUTABLE_QODER_DIRS = (
+    "logs",
+    "file-history",
+    "tmp",
+    "projects",
+    "tasks",
+    "session-env",
+    "shell-snapshots",
+    "worktree-locks",
+    "settings.json.writers",
+    "ipc",
+    "cache",
+    ".cache",
+    "backups",
+)
+CLONED_QODER_DIRS = ("memory", "memories")
+SKIP_QODER_FILES = (
+    "settings.json",
+    "state.json",
+    "skill-usage.json",
+    "umid-cache.json",
+    ".qoder-app-status.json",
+    "darwin-bundle-rename.log",
+)
+
+
+def build_qoder_config_dir(
+    base_dir: pathlib.Path,
+    relay_url: str | None,
+    trial_tag: str,
+    isolate_memories: bool = False,
+) -> pathlib.Path:
     qoder_home = pathlib.Path.home() / ".qoder"
     cfg_dir = base_dir / f"qoder-cfg-{trial_tag}"
     cfg_dir.mkdir(parents=True, exist_ok=True)
+    skip_names = set(MUTABLE_QODER_DIRS) | set(SKIP_QODER_FILES)
+    if isolate_memories:
+        skip_names |= set(CLONED_QODER_DIRS)
     for item in qoder_home.iterdir():
-        if item.name in ("settings.json", "logs", "file-history", "tmp", "projects", "tasks"):
+        if item.name in skip_names:
             continue
         dest = cfg_dir / item.name
-        if not dest.exists():
+        if not dest.exists() and not dest.is_symlink():
             os.symlink(item, dest)
-    for dname in ("logs", "file-history", "tmp", "projects", "tasks"):
+    for dname in MUTABLE_QODER_DIRS:
         (cfg_dir / dname).mkdir(exist_ok=True)
+    if isolate_memories:
+        for cname in CLONED_QODER_DIRS:
+            src_c = qoder_home / cname
+            dst_c = cfg_dir / cname
+            if src_c.exists() and not dst_c.exists() and not dst_c.is_symlink():
+                rc = subprocess.run(["cp", "-cR", str(src_c), str(dst_c)], capture_output=True)
+                if rc.returncode != 0:
+                    subprocess.run(["cp", "-R", str(src_c), str(dst_c)], check=True, capture_output=True)
+    for fname in ("state.json", "skill-usage.json", "umid-cache.json"):
+        src_f = qoder_home / fname
+        dst_f = cfg_dir / fname
+        if src_f.is_file() and not dst_f.exists():
+            shutil.copy2(src_f, dst_f)
     settings = json.loads((qoder_home / "settings.json").read_text())
     if relay_url is not None:
         mp = copy.deepcopy(settings["providers"]["magpie"])
         mp["baseUrl"] = relay_url
         settings["providers"]["magpie"] = mp
-    (cfg_dir / "settings.json").write_text(json.dumps(settings, indent=2))
+    tmp_s = cfg_dir / "settings.json.tmp"
+    tmp_s.write_text(json.dumps(settings, indent=2))
+    tmp_s.replace(cfg_dir / "settings.json")
     return cfg_dir
 
 

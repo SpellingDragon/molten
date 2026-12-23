@@ -17,16 +17,19 @@ use futures_util::StreamExt;
 use molten_core::config::{MoltenConfig, UpstreamKind};
 use molten_core::context_store::ContextStore;
 use molten_core::hook_gate::{hook_decision, prepare_mcp_only_workspace};
+use molten_core::planes::SessionPlaneBindings;
 use molten_core::protocol::{DownstreamProtocol, format_error_body, normalize_inbound_request};
 use molten_core::session::BranchBook;
 use molten_core::store::{RequestLogger, ensure_dir_0700, home_dir, now_ms};
 use molten_core::tasks::TaskLedger;
 use molten_core::trace::TraceRecorder;
 use molten_core::translate::{base_models, estimate_window_tokens};
+use molten_core::vault::SessionVaultStore;
 use molten_drivers::ReasoningDriver;
 use molten_drivers::acp::{AcpHarnessDriver, write_dsh_patch_file};
 use molten_drivers::claude_code::ClaudeCodeHarnessDriver;
 use molten_drivers::gemini_api::GeminiApiClient;
+use molten_mcp::interceptor::{InterceptorChain, VaultSyscallInterceptor};
 use molten_mcp::pool::{McpPoolManager, McpPoolManagerConfig};
 use rand::RngCore;
 use serde_json::{Value, json};
@@ -35,6 +38,7 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
+use crate::control_mcp::{ControlMcpState, control_mcp_router};
 use crate::engine::{ClientAbort, HttpOutcome, TurnEngine, quota_windows};
 
 fn is_loopback_ip(ip: IpAddr) -> bool {
@@ -581,9 +585,9 @@ async fn handle_protocol_turn(
     }
 }
 
-pub fn build_router(engine: Arc<TurnEngine>) -> Router {
+fn build_router_with_control(engine: Arc<TurnEngine>, control: Arc<ControlMcpState>) -> Router {
     let limit = engine.cfg.max_inbound_bytes + 1024;
-    Router::new()
+    let base = Router::new()
         .route("/health", get(handle_health))
         .route("/internal/hook", post(handle_internal_hook))
         .route("/internal/mcp", post(handle_internal_mcp))
@@ -628,7 +632,23 @@ pub fn build_router(engine: Arc<TurnEngine>) -> Router {
             }),
         )
         .layer(DefaultBodyLimit::max(limit))
-        .with_state(engine)
+        .with_state(engine);
+    base.merge(control_mcp_router(control))
+}
+
+pub fn build_router(engine: Arc<TurnEngine>) -> Router {
+    let bindings = Arc::new(SessionPlaneBindings::new(&engine.dir));
+    let vault = engine
+        .vault_store()
+        .unwrap_or_else(|| Arc::new(SessionVaultStore::new()));
+    let control = Arc::new(ControlMcpState::from_config(
+        &engine.cfg,
+        bindings,
+        engine.book.clone(),
+        vault,
+        engine.clone(),
+    ));
+    build_router_with_control(engine, control)
 }
 
 pub struct RunningServer {
@@ -712,6 +732,19 @@ pub async fn start_server(
         cfg.acp.context_max_bytes,
     ));
     let trace_recorder = Arc::new(TraceRecorder::from_acp_config(&cfg.acp, &state_dir));
+    let features = cfg.features;
+    let plane_bindings = features
+        .multi_plane
+        .then(|| Arc::new(SessionPlaneBindings::new(&state_dir)));
+    let vault_store = features
+        .vault_redaction
+        .then(|| Arc::new(SessionVaultStore::new()));
+    let interceptor_chain = match (&vault_store, features.syscall_interceptors) {
+        (Some(vault), true) => Some(Arc::new(
+            InterceptorChain::new().with(Arc::new(VaultSyscallInterceptor::new(vault.clone()))),
+        )),
+        _ => None,
+    };
 
     let upstream_kind = cfg.upstream_kind();
     let has_stateful = upstream_kind.is_stateful_harness() || cfg.has_dsh_secondary();
@@ -855,6 +888,27 @@ pub async fn start_server(
         logger,
     );
 
+    if let Some(bindings) = &plane_bindings {
+        engine.set_plane_bindings(bindings.clone());
+    }
+    if let Some(vault) = &vault_store {
+        engine.set_vault_store(vault.clone());
+    }
+    if let Some(chain) = &interceptor_chain {
+        engine.set_interceptor_chain(chain.clone());
+    }
+    let control_state = Arc::new(ControlMcpState::from_config(
+        &engine.cfg,
+        plane_bindings
+            .clone()
+            .unwrap_or_else(|| Arc::new(SessionPlaneBindings::new(&engine.dir))),
+        engine.book.clone(),
+        vault_store
+            .clone()
+            .unwrap_or_else(|| Arc::new(SessionVaultStore::new())),
+        engine.clone(),
+    ));
+
     if has_stateful {
         engine.ensure_driver_ready().await?;
         if cfg.acp.probe_on_start
@@ -891,7 +945,7 @@ pub async fn start_server(
         None
     };
 
-    let router = build_router(engine.clone());
+    let router = build_router_with_control(engine.clone(), control_state);
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let join = tokio::spawn(async move {
         let _ = axum::serve(

@@ -1,10 +1,14 @@
 use std::collections::BTreeMap;
 use std::env;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value};
 
+use crate::planes::{ExecutionPlaneSpec, is_valid_plane_id};
 use crate::store::is_loopback_host;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,6 +203,10 @@ pub struct AcpDriverConfig {
     pub trace: Option<TraceConfigSpec>,
     #[serde(alias = "trace_dir")]
     pub trace_dir: Option<String>,
+    #[serde(alias = "default_planes")]
+    pub default_planes: Option<Vec<String>>,
+    #[serde(alias = "allowed_planes")]
+    pub allowed_planes: Option<Vec<String>>,
 }
 
 impl Default for AcpDriverConfig {
@@ -240,6 +248,8 @@ impl Default for AcpDriverConfig {
             capabilities: None,
             trace: None,
             trace_dir: None,
+            default_planes: None,
+            allowed_planes: None,
         }
     }
 }
@@ -320,6 +330,10 @@ pub struct DshDriverConfig {
     #[serde(alias = "probe_on_start")]
     pub probe_on_start: bool,
     pub capabilities: Option<CapabilityOverrides>,
+    #[serde(alias = "default_planes")]
+    pub default_planes: Option<Vec<String>>,
+    #[serde(alias = "allowed_planes")]
+    pub allowed_planes: Option<Vec<String>>,
 }
 
 impl Default for DshDriverConfig {
@@ -345,6 +359,8 @@ impl Default for DshDriverConfig {
             mcp_ready_retries: 1,
             probe_on_start: false,
             capabilities: None,
+            default_planes: None,
+            allowed_planes: None,
         }
     }
 }
@@ -372,6 +388,10 @@ pub struct ClaudeDriverConfig {
     #[serde(alias = "permission_mode")]
     pub permission_mode: String,
     pub models: Vec<String>,
+    #[serde(alias = "default_planes")]
+    pub default_planes: Option<Vec<String>>,
+    #[serde(alias = "allowed_planes")]
+    pub allowed_planes: Option<Vec<String>>,
 }
 
 impl Default for ClaudeDriverConfig {
@@ -390,6 +410,8 @@ impl Default for ClaudeDriverConfig {
                 "claude-opus-4-7".to_string(),
                 "claude-haiku-4-5".to_string(),
             ],
+            default_planes: None,
+            allowed_planes: None,
         }
     }
 }
@@ -413,6 +435,17 @@ impl Default for GeminiApiConfig {
             timeout_ms: 300_000,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FeaturesConfig {
+    #[serde(alias = "multi_plane")]
+    pub multi_plane: bool,
+    #[serde(alias = "syscall_interceptors")]
+    pub syscall_interceptors: bool,
+    #[serde(alias = "vault_redaction")]
+    pub vault_redaction: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -452,6 +485,12 @@ pub struct MoltenConfig {
     #[serde(alias = "gemini_api")]
     pub gemini_api: GeminiApiConfig,
     pub capabilities: Option<CapabilityOverrides>,
+    pub features: FeaturesConfig,
+    #[serde(
+        alias = "execution_planes",
+        deserialize_with = "deserialize_execution_planes"
+    )]
+    pub execution_planes: Vec<ExecutionPlaneSpec>,
 }
 
 impl Default for MoltenConfig {
@@ -476,6 +515,8 @@ impl Default for MoltenConfig {
             claude: ClaudeDriverConfig::default(),
             gemini_api: GeminiApiConfig::default(),
             capabilities: None,
+            features: FeaturesConfig::default(),
+            execution_planes: Vec::new(),
         }
     }
 }
@@ -526,22 +567,65 @@ impl MoltenConfig {
         let trimmed = raw.trim_start();
         let prefer_json =
             ext_hint.is_some_and(|e| e.eq_ignore_ascii_case("json")) || trimmed.starts_with('{');
-        if prefer_json {
-            serde_json::from_str::<Self>(raw)
-                .or_else(|_| toml::from_str::<Self>(raw))
-                .map_err(|e| format!("failed to parse JSON config: {e}"))
+        let parsed = if prefer_json {
+            match serde_json::from_str::<Self>(raw) {
+                Ok(cfg) => cfg,
+                Err(primary_err) => toml::from_str::<Self>(raw)
+                    .map_err(|_| format!("failed to parse JSON config: {primary_err}"))?,
+            }
         } else {
-            toml::from_str::<Self>(raw)
-                .or_else(|_| serde_json::from_str::<Self>(raw))
-                .map_err(|e| format!("failed to parse TOML config: {e}"))
-        }
+            match toml::from_str::<Self>(raw) {
+                Ok(cfg) => cfg,
+                Err(primary_err) => serde_json::from_str::<Self>(raw)
+                    .map_err(|_| format!("failed to parse TOML config: {primary_err}"))?,
+            }
+        };
+        parsed.validate_plane_ids()?;
+        Ok(parsed)
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self, String> {
         let raw = fs::read_to_string(path)
             .map_err(|e| format!("cannot read config {}: {e}", path.display()))?;
         let ext = path.extension().and_then(|s| s.to_str());
-        Self::parse_str(&raw, ext)
+        let mut cfg = Self::parse_str(&raw, ext)?;
+        cfg.apply_env_overrides();
+        Ok(cfg)
+    }
+
+    pub fn apply_env_overrides(&mut self) {
+        apply_env_flag("MOLTEN_FEATURE_MULTI_PLANE", &mut self.features.multi_plane);
+        apply_env_flag(
+            "MOLTEN_FEATURE_SYSCALL_INTERCEPTORS",
+            &mut self.features.syscall_interceptors,
+        );
+        apply_env_flag(
+            "MOLTEN_FEATURE_VAULT_REDACTION",
+            &mut self.features.vault_redaction,
+        );
+    }
+
+    fn validate_plane_ids(&self) -> Result<(), String> {
+        for (idx, plane) in self.execution_planes.iter().enumerate() {
+            check_plane_id(&format!("execution_planes[{idx}]"), &plane.id)?;
+        }
+        for (backend, default_planes, allowed_planes) in [
+            ("acp", &self.acp.default_planes, &self.acp.allowed_planes),
+            ("dsh", &self.dsh.default_planes, &self.dsh.allowed_planes),
+            (
+                "claude",
+                &self.claude.default_planes,
+                &self.claude.allowed_planes,
+            ),
+        ] {
+            for (idx, id) in default_planes.iter().flatten().enumerate() {
+                check_plane_id(&format!("{backend}.default_planes[{idx}]"), id)?;
+            }
+            for (idx, id) in allowed_planes.iter().flatten().enumerate() {
+                check_plane_id(&format!("{backend}.allowed_planes[{idx}]"), id)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn resolve_config_path(dir: &Path, explicit: Option<&Path>) -> PathBuf {
@@ -571,4 +655,90 @@ impl MoltenConfig {
         let cfg = Self::load_from_path(&path)?;
         Ok((cfg, path))
     }
+}
+
+fn deserialize_execution_planes<'de, D>(
+    deserializer: D,
+) -> Result<Vec<ExecutionPlaneSpec>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct ExecutionPlanesVisitor;
+
+    impl<'de> Visitor<'de> for ExecutionPlanesVisitor {
+        type Value = Vec<ExecutionPlaneSpec>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str(
+                "an array of execution plane specs or a map from plane id to execution plane spec",
+            )
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let mut planes = Vec::new();
+            while let Some(plane) = seq.next_element::<ExecutionPlaneSpec>()? {
+                planes.push(plane);
+            }
+            Ok(planes)
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            let mut planes = Vec::new();
+            while let Some((key, mut fields)) = map.next_entry::<String, Map<String, Value>>()? {
+                if !is_valid_plane_id(&key) {
+                    return Err(de::Error::custom(format!(
+                        "invalid config: execution_planes plane id \"{key}\" must match ^[a-z0-9][a-z0-9_-]{{0,31}}$"
+                    )));
+                }
+                match fields.get("id") {
+                    None => {
+                        fields.insert("id".to_string(), Value::String(key.clone()));
+                    }
+                    Some(Value::String(id)) if id == &key => {}
+                    Some(Value::String(id)) => {
+                        return Err(de::Error::custom(format!(
+                            "invalid config: execution_planes map key \"{key}\" conflicts with inner id \"{id}\"; omit id or make it match the key"
+                        )));
+                    }
+                    Some(_) => {
+                        return Err(de::Error::custom(format!(
+                            "invalid config: execution_planes.{key}.id must be a string"
+                        )));
+                    }
+                }
+                let plane = serde_json::from_value::<ExecutionPlaneSpec>(Value::Object(fields))
+                    .map_err(de::Error::custom)?;
+                planes.push(plane);
+            }
+            Ok(planes)
+        }
+    }
+
+    deserializer.deserialize_any(ExecutionPlanesVisitor)
+}
+
+fn apply_env_flag(key: &str, slot: &mut bool) {
+    let Ok(raw) = env::var(key) else {
+        return;
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => *slot = true,
+        "0" | "false" | "no" | "off" => *slot = false,
+        _ => {}
+    }
+}
+
+fn check_plane_id(field: &str, id: &str) -> Result<(), String> {
+    if is_valid_plane_id(id) {
+        return Ok(());
+    }
+    Err(format!(
+        "invalid config: {field} plane id \"{id}\" must match ^[a-z0-9][a-z0-9_-]{{0,31}}$"
+    ))
 }

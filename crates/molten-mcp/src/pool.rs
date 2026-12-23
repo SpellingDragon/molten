@@ -9,16 +9,21 @@ use http::StatusCode;
 use molten_core::anchors::async_tool_args;
 use molten_core::context_store::ContextStore;
 use molten_core::history::text_fp;
+use molten_core::planes::{
+    ExecutionPlaneSpec, inject_plane_arguments, local_mcp_server_name, planes_fingerprint,
+};
 use molten_core::session::BranchBook;
 use molten_core::spill::{FormattedToolOutput, cap_json_string, format_tool_output};
 use molten_core::store::{RequestLogger, now_ms};
 use molten_core::tasks::TaskLedger;
+use molten_core::vault::SessionVaultStore;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Sha256;
 use tokio::sync::{Notify, oneshot};
 
+use crate::interceptor::{InterceptDecision, InterceptorChain, SyscallContext, ToolResultMutation};
 use crate::tools::{
     CONTEXT_BLOCK_TOOL_NAME, CP_TOOL_NAME, ControlPlaneSnapshot, RUNTIME_TOOL_NAME,
     TASK_RESULT_TOOL_NAME, mcp_tools_for,
@@ -50,11 +55,18 @@ pub struct McpCallResponse {
     pub is_error: bool,
 }
 
+#[derive(Debug, Clone)]
+struct CallOrigin {
+    session_id: String,
+    plane_id: Option<String>,
+}
+
 pub struct ParkedMcpCall {
     pub openai_id: String,
     pub mcp_request_id: Option<String>,
     pub name: String,
     pub args: Value,
+    origin: Option<CallOrigin>,
     cancelled: AtomicBool,
     tx: Mutex<Option<oneshot::Sender<McpCallResponse>>>,
 }
@@ -76,6 +88,29 @@ impl ParkedMcpCall {
         name: String,
         args: Value,
     ) -> (Arc<Self>, oneshot::Receiver<McpCallResponse>) {
+        Self::build(mcp_request_id, name, args, None)
+    }
+
+    fn new_routed(
+        mcp_request_id: Option<String>,
+        name: String,
+        args: Value,
+        session_id: &str,
+        plane_id: Option<String>,
+    ) -> (Arc<Self>, oneshot::Receiver<McpCallResponse>) {
+        let origin = CallOrigin {
+            session_id: session_id.to_string(),
+            plane_id,
+        };
+        Self::build(mcp_request_id, name, args, Some(origin))
+    }
+
+    fn build(
+        mcp_request_id: Option<String>,
+        name: String,
+        args: Value,
+        origin: Option<CallOrigin>,
+    ) -> (Arc<Self>, oneshot::Receiver<McpCallResponse>) {
         let mut id_bytes = [0u8; 8];
         rand::thread_rng().fill_bytes(&mut id_bytes);
         let openai_id = format!("call_{}", hex::encode(id_bytes));
@@ -85,6 +120,7 @@ impl ParkedMcpCall {
             mcp_request_id,
             name,
             args,
+            origin,
             cancelled: AtomicBool::new(false),
             tx: Mutex::new(Some(tx)),
         });
@@ -154,6 +190,7 @@ struct PoolEntry {
     callback: Option<String>,
     sessions: HashSet<String>,
     pending_attaches: usize,
+    plane: Option<ExecutionPlaneSpec>,
 }
 
 #[derive(Debug, Clone)]
@@ -174,6 +211,9 @@ struct PoolState {
     runtime_by_session: HashMap<String, RuntimeSlot>,
     compaction_by_session: HashMap<String, CompactionPolicy>,
     session_last_active: HashMap<String, i64>,
+    planes_by_session: HashMap<String, Vec<ExecutionPlaneSpec>>,
+    plane_tokens_by_session: HashMap<String, Vec<String>>,
+    live_planes_fp_by_session: HashMap<String, String>,
     last_activity_seq: i64,
     per_session_seq: u64,
 }
@@ -192,6 +232,9 @@ impl PoolState {
             runtime_by_session: HashMap::new(),
             compaction_by_session: HashMap::new(),
             session_last_active: HashMap::new(),
+            planes_by_session: HashMap::new(),
+            plane_tokens_by_session: HashMap::new(),
+            live_planes_fp_by_session: HashMap::new(),
             last_activity_seq: 0,
             per_session_seq: 0,
         }
@@ -245,6 +288,8 @@ pub struct McpPoolManager {
     context_store: Arc<ContextStore>,
     book: Arc<BranchBook>,
     hooks: Mutex<Option<Arc<dyn TurnPoolHooks>>>,
+    interceptors: Mutex<Option<Arc<InterceptorChain>>>,
+    vault: Mutex<Option<Arc<SessionVaultStore>>>,
     state: Mutex<PoolState>,
 }
 
@@ -275,6 +320,8 @@ impl McpPoolManager {
             context_store,
             book,
             hooks: Mutex::new(None),
+            interceptors: Mutex::new(None),
+            vault: Mutex::new(None),
             state: Mutex::new(PoolState::new()),
         })
     }
@@ -303,6 +350,26 @@ impl McpPoolManager {
 
     fn hooks(&self) -> Option<Arc<dyn TurnPoolHooks>> {
         self.hooks.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn set_interceptor_chain(&self, chain: Arc<InterceptorChain>) {
+        if let Ok(mut guard) = self.interceptors.lock() {
+            *guard = Some(chain);
+        }
+    }
+
+    pub fn set_vault_store(&self, vault: Arc<SessionVaultStore>) {
+        if let Ok(mut guard) = self.vault.lock() {
+            *guard = Some(vault);
+        }
+    }
+
+    fn interceptor_chain(&self) -> Option<Arc<InterceptorChain>> {
+        self.interceptors.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn vault_store(&self) -> Option<Arc<SessionVaultStore>> {
+        self.vault.lock().ok().and_then(|g| g.clone())
     }
 
     fn pool_token_for(&self, key: &str, generation: u64) -> String {
@@ -429,15 +496,44 @@ impl McpPoolManager {
         kind: &str,
         tools: &[Value],
     ) -> PoolHandle {
+        self.acquire_pool(backend_id, per_session, kind, None, tools)
+    }
+
+    /// Acquire a loopback pool dedicated to one execution plane; its server name is
+    /// `local_mcp_{plane_id}` and the plane spec is locked onto calls routed through it.
+    pub fn acquire_plane_pool(
+        &self,
+        backend_id: &str,
+        per_session: bool,
+        plane: &ExecutionPlaneSpec,
+        tools: &[Value],
+    ) -> PoolHandle {
+        self.acquire_pool(backend_id, per_session, "harness", Some(plane), tools)
+    }
+
+    fn acquire_pool(
+        &self,
+        backend_id: &str,
+        per_session: bool,
+        kind: &str,
+        plane: Option<&ExecutionPlaneSpec>,
+        tools: &[Value],
+    ) -> PoolHandle {
         let seed_fp = text_fp(&serde_json::to_string(tools).unwrap_or_default());
-        let server_name = Self::pool_server_name(kind, tools);
+        let server_name = match plane {
+            Some(spec) => local_mcp_server_name(&spec.id),
+            None => Self::pool_server_name(kind, tools).to_string(),
+        };
+        let plane_tag = plane
+            .map(|spec| format!(":{}", planes_fingerprint(std::slice::from_ref(spec))))
+            .unwrap_or_default();
         let mut st = self.state.lock().expect("pool mutex");
         let key = if per_session {
             st.per_session_seq += 1;
             let seq = st.per_session_seq;
-            format!("{backend_id}:s{seq}:{kind}:{server_name}:{seed_fp}")
+            format!("{backend_id}:s{seq}:{kind}:{server_name}:{plane_tag}{seed_fp}")
         } else {
-            format!("{backend_id}:{kind}:{server_name}:{seed_fp}")
+            format!("{backend_id}:{kind}:{server_name}:{plane_tag}{seed_fp}")
         };
         let generation = st.generation_by_key.get(&key).copied().unwrap_or(0);
         let token = self.pool_token_for(&key, generation);
@@ -450,7 +546,7 @@ impl McpPoolManager {
             .or_insert_with(|| PoolEntry {
                 key: key.clone(),
                 kind: kind.to_string(),
-                server_name: server_name.to_string(),
+                server_name: server_name.clone(),
                 token: token.clone(),
                 generation,
                 seed_tools: tools.to_vec(),
@@ -461,6 +557,7 @@ impl McpPoolManager {
                 callback: None,
                 sessions: HashSet::new(),
                 pending_attaches: 0,
+                plane: plane.cloned(),
             });
         if entry.sessions.is_empty() && entry.pending_attaches == 0 {
             entry.seed_tools = tools.to_vec();
@@ -621,40 +718,29 @@ impl McpPoolManager {
         }
     }
 
-    pub fn attach_session_mcp(
-        &self,
-        session_id: &str,
-        pool_token: &str,
-        tools: &[Value],
-        cp: Option<ControlPlaneSnapshot>,
-        compaction_max_reads: Option<usize>,
-    ) -> String {
-        let mut st = self.state.lock().expect("pool mutex");
-        if let Some(prev_tok) = st.token_by_session.get(session_id).cloned()
-            && prev_tok != pool_token
-        {
-            let idle = if let Some(prev_pool) = st.pools_by_token.get_mut(&prev_tok) {
-                prev_pool.sessions.remove(session_id);
-                prev_pool.sessions.is_empty() && prev_pool.pending_attaches == 0
-            } else {
-                false
-            };
-            if idle {
-                self.teardown_idle_pool_locked(&mut st, &prev_tok);
-            } else {
-                Self::refresh_pool_tools(&mut st, &prev_tok, None);
-            }
-        }
-
-        let is_compaction_pool = if let Some(pool) = st.pools_by_token.get_mut(pool_token) {
-            pool.sessions.insert(session_id.to_string());
-            pool.kind == "compaction"
+    fn detach_session_from_pool_locked(&self, st: &mut PoolState, session_id: &str, token: &str) {
+        let idle = if let Some(pool) = st.pools_by_token.get_mut(token) {
+            pool.sessions.remove(session_id);
+            pool.sessions.is_empty() && pool.pending_attaches == 0
         } else {
             false
         };
+        if idle {
+            self.teardown_idle_pool_locked(st, token);
+        } else {
+            Self::refresh_pool_tools(st, token, None);
+        }
+    }
 
-        st.token_by_session
-            .insert(session_id.to_string(), pool_token.to_string());
+    fn record_session_binding_locked(
+        st: &mut PoolState,
+        session_id: &str,
+        tools: &[Value],
+        cp: Option<ControlPlaneSnapshot>,
+        compaction_max_reads: Option<usize>,
+        is_compaction_pool: bool,
+        default_compaction_max_reads: usize,
+    ) {
         let tools_fp = text_fp(&serde_json::to_string(tools).unwrap_or_default());
         st.tools_by_session
             .insert(session_id.to_string(), tools.to_vec());
@@ -680,16 +766,225 @@ impl McpPoolManager {
             st.compaction_by_session.insert(
                 session_id.to_string(),
                 CompactionPolicy {
-                    max_reads: self.cfg.compaction_max_block_reads,
+                    max_reads: default_compaction_max_reads,
                     reads: 0,
                 },
             );
         } else {
             st.compaction_by_session.remove(session_id);
         }
+    }
+
+    pub fn attach_session_mcp(
+        &self,
+        session_id: &str,
+        pool_token: &str,
+        tools: &[Value],
+        cp: Option<ControlPlaneSnapshot>,
+        compaction_max_reads: Option<usize>,
+    ) -> String {
+        let mut st = self.state.lock().expect("pool mutex");
+        let mut prev_tokens = st
+            .plane_tokens_by_session
+            .remove(session_id)
+            .unwrap_or_default();
+        if let Some(prev_tok) = st.token_by_session.remove(session_id) {
+            prev_tokens.push(prev_tok);
+        }
+        st.planes_by_session.remove(session_id);
+        st.live_planes_fp_by_session.remove(session_id);
+        let mut seen = HashSet::new();
+        for prev_tok in prev_tokens {
+            if prev_tok == pool_token || !seen.insert(prev_tok.clone()) {
+                continue;
+            }
+            self.detach_session_from_pool_locked(&mut st, session_id, &prev_tok);
+        }
+
+        let is_compaction_pool = if let Some(pool) = st.pools_by_token.get_mut(pool_token) {
+            pool.sessions.insert(session_id.to_string());
+            pool.kind == "compaction"
+        } else {
+            false
+        };
+
+        st.token_by_session
+            .insert(session_id.to_string(), pool_token.to_string());
+        Self::record_session_binding_locked(
+            &mut st,
+            session_id,
+            tools,
+            cp,
+            compaction_max_reads,
+            is_compaction_pool,
+            self.cfg.compaction_max_block_reads,
+        );
 
         Self::touch_activity_locked(&mut st, session_id);
         Self::refresh_pool_tools(&mut st, pool_token, Some(session_id))
+    }
+
+    /// Bind (or rebind) a session to 1..N execution plane pools acquired through
+    /// [`Self::acquire_plane_pool`]; returns the live plane-set fingerprint.
+    pub fn bind_session_planes(
+        &self,
+        session_id: &str,
+        handles: &[PoolHandle],
+        tools: &[Value],
+        cp: Option<ControlPlaneSnapshot>,
+        compaction_max_reads: Option<usize>,
+    ) -> String {
+        let mut st = self.state.lock().expect("pool mutex");
+        let mut next_tokens: Vec<String> = Vec::new();
+        for handle in handles {
+            if !next_tokens.contains(&handle.token) {
+                next_tokens.push(handle.token.clone());
+            }
+        }
+        let mut prev_tokens: Vec<String> = st
+            .plane_tokens_by_session
+            .remove(session_id)
+            .unwrap_or_default();
+        if let Some(tok) = st.token_by_session.remove(session_id) {
+            prev_tokens.push(tok);
+        }
+        let mut seen = HashSet::new();
+        for tok in prev_tokens {
+            if !seen.insert(tok.clone()) || next_tokens.contains(&tok) {
+                continue;
+            }
+            self.detach_session_from_pool_locked(&mut st, session_id, &tok);
+        }
+
+        let mut tokens: Vec<String> = Vec::new();
+        let mut planes: Vec<ExecutionPlaneSpec> = Vec::new();
+        let mut is_compaction_pool = false;
+        for token in &next_tokens {
+            let Some(pool) = st.pools_by_token.get_mut(token) else {
+                continue;
+            };
+            pool.sessions.insert(session_id.to_string());
+            if pool.kind == "compaction" {
+                is_compaction_pool = true;
+            }
+            if let Some(plane) = pool.plane.clone()
+                && !planes.iter().any(|seen| seen.id == plane.id)
+            {
+                planes.push(plane);
+            }
+            tokens.push(token.clone());
+        }
+        if tokens.is_empty() {
+            st.planes_by_session.remove(session_id);
+            st.live_planes_fp_by_session.remove(session_id);
+            st.tools_by_session.remove(session_id);
+            st.tools_fp_by_session.remove(session_id);
+            st.control_by_session.remove(session_id);
+            st.compaction_by_session.remove(session_id);
+            return String::new();
+        }
+
+        st.token_by_session
+            .insert(session_id.to_string(), tokens[0].clone());
+        st.plane_tokens_by_session
+            .insert(session_id.to_string(), tokens.clone());
+        let fp = if planes.is_empty() {
+            st.planes_by_session.remove(session_id);
+            st.live_planes_fp_by_session.remove(session_id);
+            String::new()
+        } else {
+            let fp = planes_fingerprint(&planes);
+            st.planes_by_session.insert(session_id.to_string(), planes);
+            st.live_planes_fp_by_session
+                .insert(session_id.to_string(), fp.clone());
+            fp
+        };
+
+        Self::record_session_binding_locked(
+            &mut st,
+            session_id,
+            tools,
+            cp,
+            compaction_max_reads,
+            is_compaction_pool,
+            self.cfg.compaction_max_block_reads,
+        );
+        Self::touch_activity_locked(&mut st, session_id);
+        for token in &tokens {
+            Self::refresh_pool_tools(&mut st, token, Some(session_id));
+        }
+        fp
+    }
+
+    /// Refresh tools/control plane for every plane pool already bound to the session
+    /// without detaching any of them; returns the primary pool's tools fingerprint.
+    pub fn refresh_session_planes(
+        &self,
+        session_id: &str,
+        tools: &[Value],
+        cp: Option<ControlPlaneSnapshot>,
+    ) -> String {
+        let mut st = self.state.lock().expect("pool mutex");
+        let tokens = st
+            .plane_tokens_by_session
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default();
+        if tokens.is_empty() {
+            return String::new();
+        }
+        let is_compaction_pool = tokens.iter().any(|t| {
+            st.pools_by_token
+                .get(t)
+                .is_some_and(|p| p.kind == "compaction")
+        });
+        Self::record_session_binding_locked(
+            &mut st,
+            session_id,
+            tools,
+            cp,
+            None,
+            is_compaction_pool,
+            self.cfg.compaction_max_block_reads,
+        );
+        Self::touch_activity_locked(&mut st, session_id);
+        let mut primary_fp = String::new();
+        for (i, token) in tokens.iter().enumerate() {
+            let fp = Self::refresh_pool_tools(&mut st, token, Some(session_id));
+            if i == 0 {
+                primary_fp = fp;
+            }
+        }
+        primary_fp
+    }
+
+    pub fn live_planes_fp(&self, session_id: &str) -> Option<String> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|st| st.live_planes_fp_by_session.get(session_id).cloned())
+    }
+
+    pub fn session_planes(&self, session_id: &str) -> Vec<ExecutionPlaneSpec> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|st| st.planes_by_session.get(session_id).cloned())
+            .unwrap_or_default()
+    }
+
+    pub fn get_session_pool_tokens(&self, session_id: &str) -> Vec<String> {
+        let Ok(st) = self.state.lock() else {
+            return Vec::new();
+        };
+        if let Some(tokens) = st.plane_tokens_by_session.get(session_id) {
+            return tokens.clone();
+        }
+        st.token_by_session
+            .get(session_id)
+            .cloned()
+            .into_iter()
+            .collect()
     }
 
     pub fn bind_session_mcp(
@@ -707,23 +1002,24 @@ impl McpPoolManager {
         let mut st = self.state.lock().expect("pool mutex");
         st.live_sessions.remove(session_id);
         st.session_last_active.remove(session_id);
-        let tok_opt = st.token_by_session.remove(session_id);
         st.tools_by_session.remove(session_id);
         st.tools_fp_by_session.remove(session_id);
         st.control_by_session.remove(session_id);
         st.runtime_by_session.remove(session_id);
         st.compaction_by_session.remove(session_id);
-        if let Some(tok) = tok_opt {
-            let idle = if let Some(pool) = st.pools_by_token.get_mut(&tok) {
-                pool.sessions.remove(session_id);
-                pool.sessions.is_empty() && pool.pending_attaches == 0
-            } else {
-                false
-            };
-            if idle {
-                self.teardown_idle_pool_locked(&mut st, &tok);
-            } else {
-                Self::refresh_pool_tools(&mut st, &tok, None);
+        st.planes_by_session.remove(session_id);
+        st.live_planes_fp_by_session.remove(session_id);
+        let mut tokens = st
+            .plane_tokens_by_session
+            .remove(session_id)
+            .unwrap_or_default();
+        if let Some(tok) = st.token_by_session.remove(session_id) {
+            tokens.push(tok);
+        }
+        let mut seen = HashSet::new();
+        for tok in tokens {
+            if seen.insert(tok.clone()) {
+                self.detach_session_from_pool_locked(&mut st, session_id, &tok);
             }
         }
     }
@@ -733,6 +1029,9 @@ impl McpPoolManager {
             return;
         }
         self.detach_session_mcp(session_id);
+        if let Some(vault) = self.vault_store() {
+            vault.clear_session(session_id);
+        }
         if let Some(hooks) = self.hooks() {
             hooks.close_driver_session(session_id.to_string());
         }
@@ -823,38 +1122,56 @@ impl McpPoolManager {
             st.runtime_by_session.clear();
             st.compaction_by_session.clear();
             st.session_last_active.clear();
+            st.planes_by_session.clear();
+            st.plane_tokens_by_session.clear();
+            st.live_planes_fp_by_session.clear();
+        }
+        if let Some(vault) = self.vault_store() {
+            vault.clear_all();
         }
         self.ready_notify.notify_waiters();
     }
 
     pub fn reset_backend_state(&self, backend_id: &str) {
-        if let Ok(mut st) = self.state.lock() {
-            let tokens: Vec<String> = st
-                .backend_by_token
-                .iter()
-                .filter(|(_, bid)| bid.as_str() == backend_id)
-                .map(|(tok, _)| tok.clone())
-                .collect();
-            let token_set: HashSet<String> = tokens.iter().cloned().collect();
-            let sids: Vec<String> = st
-                .token_by_session
-                .iter()
-                .filter(|(_, tok)| token_set.contains(tok.as_str()))
-                .map(|(sid, _)| sid.clone())
-                .collect();
-            for sid in sids {
-                st.live_sessions.remove(&sid);
-                st.token_by_session.remove(&sid);
-                st.tools_by_session.remove(&sid);
-                st.tools_fp_by_session.remove(&sid);
-                st.control_by_session.remove(&sid);
-                st.runtime_by_session.remove(&sid);
-                st.compaction_by_session.remove(&sid);
-                st.session_last_active.remove(&sid);
+        let sids: Vec<String> = match self.state.lock() {
+            Ok(mut st) => {
+                let tokens: Vec<String> = st
+                    .backend_by_token
+                    .iter()
+                    .filter(|(_, bid)| bid.as_str() == backend_id)
+                    .map(|(tok, _)| tok.clone())
+                    .collect();
+                let token_set: HashSet<String> = tokens.iter().cloned().collect();
+                let sids: Vec<String> = st
+                    .token_by_session
+                    .iter()
+                    .filter(|(_, tok)| token_set.contains(tok.as_str()))
+                    .map(|(sid, _)| sid.clone())
+                    .collect();
+                for sid in &sids {
+                    st.live_sessions.remove(sid.as_str());
+                    st.token_by_session.remove(sid.as_str());
+                    st.tools_by_session.remove(sid.as_str());
+                    st.tools_fp_by_session.remove(sid.as_str());
+                    st.control_by_session.remove(sid.as_str());
+                    st.runtime_by_session.remove(sid.as_str());
+                    st.compaction_by_session.remove(sid.as_str());
+                    st.session_last_active.remove(sid.as_str());
+                    st.planes_by_session.remove(sid.as_str());
+                    st.plane_tokens_by_session.remove(sid.as_str());
+                    st.live_planes_fp_by_session.remove(sid.as_str());
+                }
+                for tok in tokens {
+                    st.pools_by_token.remove(&tok);
+                    st.backend_by_token.remove(&tok);
+                }
+                sids
             }
-            for tok in tokens {
-                st.pools_by_token.remove(&tok);
-                st.backend_by_token.remove(&tok);
+            Err(_) => Vec::new(),
+        };
+        if let Some(vault) = self.vault_store() {
+            for sid in &sids {
+                vault.clear_session(sid);
             }
         }
         self.ready_notify.notify_waiters();
@@ -892,6 +1209,60 @@ impl McpPoolManager {
                     self.get_pool_held_fp(pool_token).is_some(),
                     cancelled.load(Ordering::Acquire),
                 );
+            }
+            let step = (deadline - now).min(Duration::from_millis(25));
+            let _ = tokio::time::timeout(step, notified).await;
+        };
+        self.waiting_ready_count.fetch_sub(1, Ordering::Relaxed);
+        let waited = 1.max((now_ms() - t0).max(0) as u64);
+        (outcome.0, outcome.1, waited)
+    }
+
+    fn all_pools_ready(st: &PoolState, tokens: &[String]) -> bool {
+        tokens.iter().all(|token| {
+            st.pools_by_token
+                .get(token)
+                .is_some_and(|pool| pool.held_fp.is_some())
+        })
+    }
+
+    /// Wait until every bound pool has answered its first `tools/list`; mirrors
+    /// [`Self::wait_for_mcp_ready`] and reports `(all_ready, cancelled, waited_ms)`.
+    pub async fn wait_for_pools_ready(
+        &self,
+        pool_tokens: &[String],
+        timeout_ms: u64,
+        cancelled: &AtomicBool,
+    ) -> (bool, bool, u64) {
+        if pool_tokens.is_empty() || timeout_ms == 0 {
+            return (true, false, 0);
+        }
+        let all_ready = |this: &Self| -> bool {
+            this.state
+                .lock()
+                .map(|st| Self::all_pools_ready(&st, pool_tokens))
+                .unwrap_or(false)
+        };
+        if all_ready(self) {
+            return (true, false, 0);
+        }
+        if cancelled.load(Ordering::Acquire) {
+            return (false, true, 0);
+        }
+        let t0 = now_ms();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        self.waiting_ready_count.fetch_add(1, Ordering::Relaxed);
+        let outcome = loop {
+            let notified = self.ready_notify.notified();
+            if all_ready(self) {
+                break (true, false);
+            }
+            if cancelled.load(Ordering::Acquire) {
+                break (false, true);
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break (all_ready(self), cancelled.load(Ordering::Acquire));
             }
             let step = (deadline - now).min(Duration::from_millis(25));
             let _ = tokio::time::timeout(step, notified).await;
@@ -985,7 +1356,35 @@ impl McpPoolManager {
         if call.is_cancelled() {
             return None;
         }
-        let formatted = format_tool_output(text, &self.cfg.dir, &call.name, is_error);
+        let mut text = text.to_string();
+        let mut is_error = is_error;
+        let mut extra_content = extra_content;
+        if let (Some(chain), Some(origin)) = (self.interceptor_chain(), call.origin.as_ref()) {
+            let ctx = match origin.plane_id.as_deref() {
+                Some(plane_id) => {
+                    SyscallContext::new(&origin.session_id, &call.name).with_plane_id(plane_id)
+                }
+                None => SyscallContext::new(&origin.session_id, &call.name),
+            };
+            let mut mutation = ToolResultMutation::new(text, is_error);
+            chain.on_tool_result(&ctx, &mut mutation);
+            text = mutation.text;
+            is_error = mutation.is_error;
+            for block in &mut extra_content {
+                if block.get("type").and_then(Value::as_str) != Some("text") {
+                    continue;
+                }
+                let Some(block_text) = block.get("text").and_then(Value::as_str) else {
+                    continue;
+                };
+                let mut block_mutation = ToolResultMutation::new(block_text.to_string(), is_error);
+                chain.on_tool_result(&ctx, &mut block_mutation);
+                if block_mutation.text != block_text {
+                    block["text"] = Value::String(block_mutation.text);
+                }
+            }
+        }
+        let formatted = format_tool_output(&text, &self.cfg.dir, &call.name, is_error);
         let mut content = vec![json!({ "type": "text", "text": formatted.text })];
         for blk in extra_content {
             if blk.get("type").is_some_and(Value::is_string) {
@@ -1164,6 +1563,7 @@ impl McpPoolManager {
             ClientTool {
                 session_id: String,
                 tool: Value,
+                plane: Option<ExecutionPlaneSpec>,
             },
             UnknownTool,
         }
@@ -1313,6 +1713,7 @@ impl McpPoolManager {
                             CallRoute::ClientTool {
                                 session_id: sid,
                                 tool,
+                                plane: pool.plane.clone(),
                             }
                         } else {
                             CallRoute::UnknownTool
@@ -1451,8 +1852,39 @@ impl McpPoolManager {
                     "isError": true,
                 }),
             ),
-            CallRoute::ClientTool { session_id, tool } => {
-                let args = async_tool_args(&tool, &raw_args);
+            CallRoute::ClientTool {
+                session_id,
+                tool,
+                plane,
+            } => {
+                let mut args = async_tool_args(&tool, &raw_args);
+                if let Some(chain) = self.interceptor_chain() {
+                    let ctx = match plane.as_ref() {
+                        Some(spec) => {
+                            SyscallContext::new(&session_id, &tool_name).with_plane_id(&spec.id)
+                        }
+                        None => SyscallContext::new(&session_id, &tool_name),
+                    };
+                    if let InterceptDecision::ShortCircuit { content, is_error } =
+                        chain.on_tool_call(&ctx, &mut args)
+                    {
+                        self.logger.record(json!({
+                            "rid": "-",
+                            "how": "mcp_short_circuit",
+                            "status": 200,
+                            "session": session_id,
+                            "tool": tool_name,
+                            "is_error": is_error,
+                        }));
+                        return (
+                            StatusCode::OK,
+                            json!({ "content": content, "isError": is_error }),
+                        );
+                    }
+                }
+                if let Some(spec) = plane.as_ref() {
+                    args = inject_plane_arguments(&tool_name, &args, spec);
+                }
                 if let Some(req_arr) = tool
                     .get("inputSchema")
                     .and_then(|s| s.get("required"))
@@ -1489,7 +1921,14 @@ impl McpPoolManager {
                         .unwrap_or_else(|| v.to_string())
                 });
                 let bg = args.get("run_in_background").and_then(Value::as_bool) == Some(true);
-                let (parked, rx) = ParkedMcpCall::new(mcp_request_id, tool_name.clone(), args);
+                let plane_id = plane.as_ref().map(|spec| spec.id.clone());
+                let (parked, rx) = ParkedMcpCall::new_routed(
+                    mcp_request_id,
+                    tool_name.clone(),
+                    args,
+                    &session_id,
+                    plane_id,
+                );
 
                 match hooks.enqueue_tool_call(&session_id, parked.clone()) {
                     TurnEnqueueResult::Rejected { message } => (
@@ -1680,5 +2119,64 @@ mod tests {
             h1.token, h2.token,
             "idle teardown with safe_shutdown must still bump generation to avoid reusing token"
         );
+    }
+
+    #[tokio::test]
+    async fn refresh_session_planes_keeps_every_plane_pool_attached() {
+        let tmp = tempdir().expect("tempdir");
+        let dir = tmp.path();
+        let mgr = McpPoolManager::new(
+            McpPoolManagerConfig {
+                dir: dir.to_path_buf(),
+                exe_path: PathBuf::from("/bin/true"),
+                max_live_mcp_sessions: 16,
+                mcp_ready_wait_ms: 0,
+                mcp_ready_retries: 0,
+                mcp_shutdown_timeout_ms: 50,
+                mcp_notify_timeout_ms: 100,
+                compaction_max_block_reads: 8,
+                safe_shutdown: true,
+            },
+            Arc::new(RequestLogger::new(dir)),
+            Arc::new(TaskLedger::new(dir)),
+            Arc::new(ContextStore::new(
+                dir,
+                Some(3_600_000),
+                Some(50),
+                Some(32 * 1024 * 1024),
+            )),
+            Arc::new(BranchBook::new(dir)),
+        );
+        let tools = vec![json!({"name": "WriteFile"})];
+        let plane = |id: &str| ExecutionPlaneSpec {
+            id: id.to_string(),
+            description: String::new(),
+            params: Default::default(),
+            inject_plane_key: true,
+        };
+        let ha = mgr.acquire_plane_pool("acp", true, &plane("alpha"), &tools);
+        let hb = mgr.acquire_plane_pool("acp", true, &plane("beta"), &tools);
+        let sid = "sess-multi";
+        mgr.mark_session_live(sid);
+        let fp = mgr.bind_session_planes(sid, &[ha.clone(), hb.clone()], &tools, None, None);
+        mgr.release_pending_attach(&ha.token);
+        mgr.release_pending_attach(&hb.token);
+
+        mgr.refresh_session_planes(sid, &tools, None);
+
+        assert_eq!(
+            mgr.get_session_pool_tokens(sid),
+            vec![ha.token.clone(), hb.token.clone()]
+        );
+        assert_eq!(mgr.live_planes_fp(sid), Some(fp));
+        let st = mgr.state.lock().unwrap();
+        for tok in [&ha.token, &hb.token] {
+            assert!(
+                st.pools_by_token
+                    .get(tok)
+                    .is_some_and(|p| p.sessions.contains(sid)),
+                "resume refresh must not detach any plane pool"
+            );
+        }
     }
 }

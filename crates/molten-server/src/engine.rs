@@ -18,6 +18,10 @@ use molten_core::history::{
     conversation_scope, extract_context_blocks, fingerprints, has_real_user_text, legacy_chain_of,
     opening_of, runtime_of, split_runtime, text_fp,
 };
+use molten_core::planes::{
+    ExecutionPlaneSpec, MOLTEN_PLANES_HEADER, MOLTEN_PLANES_JSON_HEADER, PlaneResolveError,
+    SessionPlaneBindings, planes_fingerprint, resolve_session_planes, validate_plane_specs,
+};
 use molten_core::protocol::{
     DownstreamProtocol, ProtocolStreamEncoder, format_error_body, format_non_stream_reply,
     format_non_stream_tool_calls,
@@ -33,12 +37,14 @@ use molten_core::translate::{
     ModelEntry, ResolvedModel, acp_usage_value, delta_of, estimate_window_tokens,
     resolve_ephemeral_model, resolve_model, strip_effort_suffix, window_usage,
 };
+use molten_core::vault::SessionVaultStore;
 use molten_drivers::gemini_api::{GeminiApiClient, convert_openai_to_gemini, extract_gemini_chunk};
 use molten_drivers::{DriverError, ReasoningDriver, SessionOpenOptions};
+use molten_mcp::interceptor::InterceptorChain;
 use molten_mcp::pool::{
     McpPoolManager, ParkedMcpCall, PoolHandle, RuntimeSlot, TurnEnqueueResult, TurnPoolHooks,
 };
-use molten_mcp::tools::{context_block_tool, control_plane_for, mcp_tools_for};
+use molten_mcp::tools::{context_block_tool, control_plane_for_planes, mcp_tools_for_planes};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -46,9 +52,47 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
+use crate::control_mcp::{LiveSessionRuntimeInfo, SessionRuntimeInspector};
+
 const RESUMED_NOTICE_BLOCK_MAX_BYTES: usize = 2048;
 const RESUMED_NOTICE_SUMMARY_MAX_BYTES: usize = 240;
 const MODEL_MISS_REFRESH_COOLDOWN_MS: i64 = 30_000;
+
+fn header_value<'a>(headers: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
+    headers
+        .get(name)
+        .or_else(|| {
+            headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value)
+        })
+        .map(String::as_str)
+}
+
+fn plane_error_parts(err: &PlaneResolveError) -> (StatusCode, &'static str) {
+    match err {
+        PlaneResolveError::ForbiddenPlane(_) => (StatusCode::FORBIDDEN, "permission_error"),
+        _ => (StatusCode::BAD_REQUEST, "invalid_request_error"),
+    }
+}
+
+fn opening_summary_of(messages: &[Value]) -> String {
+    let Some(first_user) = messages
+        .iter()
+        .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+    else {
+        return String::new();
+    };
+    let raw = tool_text(first_user.get("content").unwrap_or(&Value::Null));
+    let line = raw
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(160).collect()
+}
 
 pub enum HttpOutcome {
     Json {
@@ -656,6 +700,7 @@ struct ActiveTurnInner {
     backend_id: String,
     scope: String,
     opening: String,
+    opening_summary: String,
     client_session_fp: String,
     model: String,
     instructions_fp: String,
@@ -854,6 +899,10 @@ pub struct TurnEngine {
     pub mcp_pool: Option<Arc<McpPoolManager>>,
     pub trace_recorder: Arc<TraceRecorder>,
     pub logger: Arc<RequestLogger>,
+    plane_bindings: Mutex<Option<Arc<SessionPlaneBindings>>>,
+    vault_store: Mutex<Option<Arc<SessionVaultStore>>>,
+    interceptor_chain: Mutex<Option<Arc<InterceptorChain>>>,
+    opening_summaries: Mutex<HashMap<String, String>>,
     shutting_down: AtomicBool,
     next_gate_token: AtomicU64,
     next_start_ms: Mutex<i64>,
@@ -952,6 +1001,10 @@ impl TurnEngine {
             mcp_pool: pool_for_init,
             trace_recorder,
             logger,
+            plane_bindings: Mutex::new(None),
+            vault_store: Mutex::new(None),
+            interceptor_chain: Mutex::new(None),
+            opening_summaries: Mutex::new(HashMap::new()),
             shutting_down: AtomicBool::new(false),
             next_gate_token: AtomicU64::new(1),
             next_start_ms: Mutex::new(0),
@@ -976,6 +1029,252 @@ impl TurnEngine {
             pool.set_hooks(engine.clone());
         }
         engine
+    }
+
+    pub fn set_plane_bindings(&self, bindings: Arc<SessionPlaneBindings>) {
+        if let Ok(mut guard) = self.plane_bindings.lock() {
+            *guard = Some(bindings);
+        }
+    }
+
+    pub fn set_vault_store(&self, vault: Arc<SessionVaultStore>) {
+        if let Ok(mut guard) = self.vault_store.lock() {
+            *guard = Some(vault.clone());
+        }
+        if let Some(pool) = &self.mcp_pool {
+            pool.set_vault_store(vault);
+        }
+    }
+
+    pub fn set_interceptor_chain(&self, chain: Arc<InterceptorChain>) {
+        if let Ok(mut guard) = self.interceptor_chain.lock() {
+            *guard = Some(chain.clone());
+        }
+        if let Some(pool) = &self.mcp_pool {
+            pool.set_interceptor_chain(chain);
+        }
+    }
+
+    pub fn vault_store(&self) -> Option<Arc<SessionVaultStore>> {
+        self.vault_store.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn plane_bindings_opt(&self) -> Option<Arc<SessionPlaneBindings>> {
+        self.plane_bindings.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn plane_bindings(&self) -> Arc<SessionPlaneBindings> {
+        if let Some(existing) = self.plane_bindings_opt() {
+            return existing;
+        }
+        let fresh = Arc::new(SessionPlaneBindings::new(&self.dir));
+        match self.plane_bindings.lock() {
+            Ok(mut guard) => {
+                if let Some(existing) = guard.as_ref() {
+                    return existing.clone();
+                }
+                *guard = Some(fresh.clone());
+                fresh
+            }
+            Err(_) => fresh,
+        }
+    }
+
+    fn interceptor_chain_opt(&self) -> Option<Arc<InterceptorChain>> {
+        self.interceptor_chain.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn backend_plane_lists(
+        &self,
+        kind: UpstreamKind,
+    ) -> (Option<Vec<String>>, Option<Vec<String>>) {
+        match kind {
+            UpstreamKind::Dsh => (
+                self.cfg.dsh.default_planes.clone(),
+                self.cfg.dsh.allowed_planes.clone(),
+            ),
+            UpstreamKind::ClaudeCode => (
+                self.cfg.claude.default_planes.clone(),
+                self.cfg.claude.allowed_planes.clone(),
+            ),
+            _ => (
+                self.cfg.acp.default_planes.clone(),
+                self.cfg.acp.allowed_planes.clone(),
+            ),
+        }
+    }
+
+    fn plane_templates(&self, bindings: &SessionPlaneBindings) -> Vec<ExecutionPlaneSpec> {
+        let mut out = self.cfg.execution_planes.clone();
+        for spec in bindings.templates() {
+            match out.iter_mut().find(|existing| existing.id == spec.id) {
+                Some(slot) => *slot = spec,
+                None => out.push(spec),
+            }
+        }
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    fn resolve_header_planes(
+        &self,
+        headers: &BTreeMap<String, String>,
+        backend: &BackendSlot,
+    ) -> Option<Result<Vec<ExecutionPlaneSpec>, PlaneResolveError>> {
+        let json_header = header_value(headers, MOLTEN_PLANES_JSON_HEADER);
+        let ids_header = header_value(headers, MOLTEN_PLANES_HEADER);
+        let has_header = json_header.is_some_and(|value| !value.trim().is_empty())
+            || ids_header.is_some_and(|value| !value.trim().is_empty());
+        if !has_header {
+            return None;
+        }
+        let bindings = self.plane_bindings();
+        let templates = self.plane_templates(&bindings);
+        let (defaults, allowed) = self.backend_plane_lists(backend.driver.kind());
+        Some(resolve_session_planes(
+            ids_header,
+            json_header,
+            &templates,
+            allowed.as_deref(),
+            defaults.as_deref(),
+        ))
+    }
+
+    fn effective_turn_planes(
+        &self,
+        header_planes: Option<&[ExecutionPlaneSpec]>,
+        branch: Option<&BranchRecord>,
+        client_session_fp: &str,
+        backend: &BackendSlot,
+    ) -> Result<Vec<ExecutionPlaneSpec>, PlaneResolveError> {
+        let bindings = self.plane_bindings();
+        let templates = self.plane_templates(&bindings);
+        let (defaults, allowed) = self.backend_plane_lists(backend.driver.kind());
+        if let Some(planes) = header_planes {
+            return validate_plane_specs(planes.to_vec(), allowed.as_deref());
+        }
+        let stored: Option<Vec<ExecutionPlaneSpec>> = branch
+            .and_then(|b| self.book.plane_binding(&b.session_id))
+            .map(|record| record.execution_planes)
+            .or_else(|| {
+                self.book
+                    .plane_binding_for_client(client_session_fp)
+                    .map(|record| record.execution_planes)
+            })
+            .or_else(|| branch.and_then(|b| bindings.session_binding(&b.session_id)));
+        match stored {
+            Some(planes) => validate_plane_specs(planes, allowed.as_deref()),
+            None => resolve_session_planes(
+                None,
+                None,
+                &templates,
+                allowed.as_deref(),
+                defaults.as_deref(),
+            ),
+        }
+    }
+
+    fn record_plane_binding(
+        &self,
+        session_id: &str,
+        client_session_fp: &str,
+        planes: &[ExecutionPlaneSpec],
+    ) {
+        if !self.cfg.features.multi_plane || session_id.is_empty() {
+            return;
+        }
+        if planes.is_empty() {
+            self.forget_plane_binding(session_id);
+            return;
+        }
+        let fp = (!client_session_fp.is_empty()).then_some(client_session_fp);
+        let _ = self.book.set_plane_binding(session_id, fp, planes);
+        let _ = self
+            .plane_bindings()
+            .set_session_binding(session_id, planes);
+    }
+
+    fn forget_plane_binding(&self, session_id: &str) {
+        if session_id.is_empty() {
+            return;
+        }
+        let _ = self.book.clear_plane_binding(session_id);
+        if let Some(bindings) = self.plane_bindings_opt() {
+            let _ = bindings.clear_session_binding(session_id);
+        }
+    }
+
+    fn execution_planes_health(&self) -> Value {
+        let bindings = self
+            .plane_bindings_opt()
+            .unwrap_or_else(|| Arc::new(SessionPlaneBindings::new(&self.dir)));
+        let static_planes = &self.cfg.execution_planes;
+        let dynamic = bindings.templates();
+        let mut merged: BTreeMap<String, Value> = BTreeMap::new();
+        for plane in static_planes {
+            merged.insert(
+                plane.id.clone(),
+                json!({
+                    "id": plane.id,
+                    "description": plane.description,
+                    "injectPlaneKey": plane.inject_plane_key,
+                    "paramKeys": plane.params.keys().cloned().collect::<Vec<_>>(),
+                    "source": "static",
+                }),
+            );
+        }
+        for plane in &dynamic {
+            merged.insert(
+                plane.id.clone(),
+                json!({
+                    "id": plane.id,
+                    "description": plane.description,
+                    "injectPlaneKey": plane.inject_plane_key,
+                    "paramKeys": plane.params.keys().cloned().collect::<Vec<_>>(),
+                    "source": "dynamic",
+                }),
+            );
+        }
+        let templates: Vec<Value> = merged.into_values().collect();
+        let session_bindings = bindings.session_bindings().len();
+        let mut live_bound = 0usize;
+        if let Some(pool) = &self.mcp_pool {
+            for sid in pool.get_session_ids() {
+                if pool.live_planes_fp(&sid).is_some() {
+                    live_bound += 1;
+                }
+            }
+        }
+        let kind = self
+            .backends
+            .first()
+            .map(|slot| slot.driver.kind())
+            .unwrap_or_else(|| self.cfg.upstream_kind());
+        let (defaults, allowed) = self.backend_plane_lists(kind);
+        json!({
+            "templates": templates,
+            "staticCount": static_planes.len(),
+            "dynamicCount": dynamic.len(),
+            "sessionBindings": session_bindings,
+            "liveBoundSessions": live_bound,
+            "defaultPlanes": defaults,
+            "allowedPlanes": allowed,
+        })
+    }
+
+    fn interceptors_health(&self) -> Value {
+        match self.interceptor_chain_opt() {
+            Some(chain) => {
+                serde_json::to_value(chain.stats_snapshot()).unwrap_or_else(|_| json!({}))
+            }
+            None => json!({
+                "interceptors": 0,
+                "calls": 0,
+                "shortCircuits": 0,
+                "results": 0,
+                "mutations": 0,
+            }),
+        }
     }
 
     pub fn is_shutting_down(&self) -> bool {
@@ -1236,6 +1535,10 @@ impl TurnEngine {
         if let Ok(mut tc) = self.trace_chains.lock() {
             tc.remove(&session_id);
         }
+        if let Ok(mut os) = self.opening_summaries.lock() {
+            os.remove(&session_id);
+        }
+        self.forget_plane_binding(&session_id);
         self.context_store.delete_kept_reply(&session_id);
         self.context_store.remove_context_dir(&session_id);
         if let Some(pool) = &self.mcp_pool {
@@ -1698,10 +2001,12 @@ impl TurnEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn open_stateful_session(
         self: &Arc<Self>,
         backend: &Arc<BackendSlot>,
         body: &Value,
+        planes: &[ExecutionPlaneSpec],
         cp_snap: &molten_mcp::tools::ControlPlaneSnapshot,
         model_id: &str,
         resume_sid: Option<&str>,
@@ -1723,24 +2028,43 @@ impl TurnEngine {
                 0
             }
         };
-        let tools = mcp_tools_for(body);
+        let tools = mcp_tools_for_planes(body, planes);
         let per_session = driver.uses_per_session_mcp_pool();
+        let multi_plane = self.cfg.features.multi_plane;
 
         for attempt in 1..=max_attempts {
             if aborted_flag.load(Ordering::Acquire) {
                 return Err(DriverError::ClientGone);
             }
-            let pool: PoolHandle =
-                mcp_pool.acquire_mcp_pool_for_backend(&backend.id, per_session, "harness", &tools);
+            let handles: Vec<PoolHandle> = if planes.is_empty() {
+                vec![mcp_pool.acquire_mcp_pool_for_backend(
+                    &backend.id,
+                    per_session,
+                    "harness",
+                    &tools,
+                )]
+            } else {
+                planes
+                    .iter()
+                    .map(|plane| {
+                        mcp_pool.acquire_plane_pool(&backend.id, per_session, plane, &tools)
+                    })
+                    .collect()
+            };
             if aborted_flag.load(Ordering::Acquire) {
-                mcp_pool.release_pending_attach(&pool.token);
+                for handle in &handles {
+                    mcp_pool.release_pending_attach(&handle.token);
+                }
                 return Err(DriverError::ClientGone);
             }
-            let mcp_specs = mcp_pool.mcp_servers_for(&pool, resume_sid);
-            let mcp_vals: Vec<Value> = mcp_specs
-                .into_iter()
-                .filter_map(|s| serde_json::to_value(s).ok())
-                .collect();
+            let mut mcp_vals: Vec<Value> = Vec::new();
+            for handle in &handles {
+                for spec in mcp_pool.mcp_servers_for(handle, resume_sid) {
+                    if let Ok(value) = serde_json::to_value(spec) {
+                        mcp_vals.push(value);
+                    }
+                }
+            }
             let open_res = if let Some(rsid) = resume_sid {
                 driver
                     .load_session(
@@ -1762,15 +2086,29 @@ impl TurnEngine {
             let opened = match open_res {
                 Ok(s) => s,
                 Err(e) => {
-                    mcp_pool.release_pending_attach(&pool.token);
+                    for handle in &handles {
+                        mcp_pool.release_pending_attach(&handle.token);
+                    }
                     return Err(e);
                 }
             };
 
             let sid = opened.session_id;
             self.record_session_backend(&sid, &backend.id);
-            mcp_pool.attach_session_mcp(&sid, &pool.token, &tools, Some(cp_snap.clone()), None);
-            mcp_pool.release_pending_attach(&pool.token);
+            if multi_plane {
+                mcp_pool.bind_session_planes(&sid, &handles, &tools, Some(cp_snap.clone()), None);
+            } else if let Some(primary) = handles.first() {
+                mcp_pool.attach_session_mcp(
+                    &sid,
+                    &primary.token,
+                    &tools,
+                    Some(cp_snap.clone()),
+                    None,
+                );
+            }
+            for handle in &handles {
+                mcp_pool.release_pending_attach(&handle.token);
+            }
             mcp_pool.mark_session_live(&sid);
             if let Ok(mut b) = self.busy_sessions.lock() {
                 b.insert(sid.clone());
@@ -1792,10 +2130,22 @@ impl TurnEngine {
                 return Err(DriverError::ClientGone);
             }
 
-            if ready_wait_ms > 0 && mcp_pool.get_pool_held_fp(&pool.token).is_none() {
-                let (ready, aborted, waited_ms) = mcp_pool
-                    .wait_for_mcp_ready(&pool.token, ready_wait_ms, aborted_flag)
-                    .await;
+            let tokens: Vec<String> = handles.iter().map(|handle| handle.token.clone()).collect();
+            let any_held_missing = || {
+                tokens
+                    .iter()
+                    .any(|token| mcp_pool.get_pool_held_fp(token).is_none())
+            };
+            if ready_wait_ms > 0 && any_held_missing() {
+                let (ready, aborted, waited_ms) = if tokens.len() == 1 {
+                    mcp_pool
+                        .wait_for_mcp_ready(&tokens[0], ready_wait_ms, aborted_flag)
+                        .await
+                } else {
+                    mcp_pool
+                        .wait_for_pools_ready(&tokens, ready_wait_ms, aborted_flag)
+                        .await
+                };
                 if aborted || aborted_flag.load(Ordering::Acquire) {
                     if let Ok(mut b) = self.busy_sessions.lock() {
                         b.remove(&sid);
@@ -1807,7 +2157,7 @@ impl TurnEngine {
                     }
                     return Err(DriverError::ClientGone);
                 }
-                if !ready || mcp_pool.get_pool_held_fp(&pool.token).is_none() {
+                if !ready || any_held_missing() {
                     if let Ok(mut b) = self.busy_sessions.lock() {
                         b.remove(&sid);
                     }
@@ -2520,6 +2870,31 @@ impl TurnEngine {
             };
         }
 
+        let header_planes: Option<Vec<ExecutionPlaneSpec>> = if self.cfg.features.multi_plane {
+            match self.resolve_header_planes(&headers, &backend_slot) {
+                Some(Ok(planes)) => Some(planes),
+                Some(Err(err)) => {
+                    let (status, code) = plane_error_parts(&err);
+                    self.logger.record(json!({
+                        "rid": rid,
+                        "backend": backend_slot.id,
+                        "model": m.id,
+                        "status": status.as_u16(),
+                        "ms": now_ms() - t0,
+                        "err": format!("plane_rejected:{err}"),
+                    }));
+                    return HttpOutcome::Json {
+                        status,
+                        headers: Vec::new(),
+                        body: format_error_body(protocol, status.as_u16(), code, &err.to_string()),
+                    };
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+
         if let Some(eph_kind) = ephemeral_kind(&body, &headers) {
             return self
                 .handle_ephemeral(
@@ -2601,6 +2976,7 @@ impl TurnEngine {
             gate_key,
             gate_token,
             client_session_fp,
+            header_planes,
             client_abort,
         )
         .await
@@ -2623,6 +2999,7 @@ impl TurnEngine {
         gate_key: String,
         gate_token: u64,
         client_session_fp: String,
+        header_planes: Option<Vec<ExecutionPlaneSpec>>,
         client_abort: Arc<ClientAbort>,
     ) -> HttpOutcome {
         let driver = backend_slot.driver.clone();
@@ -2642,6 +3019,7 @@ impl TurnEngine {
         let chain = chain_of(&fps);
         let legacy_chain = legacy_chain_of(&messages);
         let scope = conversation_scope(&opening, &client_session_fp);
+        let opening_summary = opening_summary_of(&messages);
 
         let resolve_branch = || -> Option<BranchRecord> {
             self.book.resolve(
@@ -2803,7 +3181,8 @@ impl TurnEngine {
                                 );
                             }
                             let resume_tok = mcp_pool.get_session_pool_token(&sid);
-                            let latest_cp = control_plane_for(&body, mcp_only);
+                            let live_planes = mcp_pool.session_planes(&sid);
+                            let latest_cp = control_plane_for_planes(&body, mcp_only, &live_planes);
                             let mut latest_cp_hash = None;
                             let mut notify_pool_tok = None;
                             if let Some(tok) = &resume_tok {
@@ -2816,8 +3195,16 @@ impl TurnEngine {
                                         extracted_at: now_ms(),
                                     },
                                 );
-                                let h =
-                                    mcp_pool.bind_session_mcp(&sid, tok, &body, latest_cp.clone());
+                                let h = if live_planes.is_empty() {
+                                    mcp_pool.bind_session_mcp(&sid, tok, &body, latest_cp.clone())
+                                } else {
+                                    let tools = mcp_tools_for_planes(&body, &live_planes);
+                                    mcp_pool.refresh_session_planes(
+                                        &sid,
+                                        &tools,
+                                        Some(latest_cp.clone()),
+                                    )
+                                };
                                 if let Some(held) = mcp_pool.get_pool_held_fp(tok)
                                     && held != h
                                 {
@@ -3272,6 +3659,36 @@ impl TurnEngine {
                 .unwrap_or_default()
         };
 
+        let target_planes: Vec<ExecutionPlaneSpec> = if self.cfg.features.multi_plane {
+            match self.effective_turn_planes(
+                header_planes.as_deref(),
+                branch.as_ref(),
+                &saved_client_fp,
+                &backend_slot,
+            ) {
+                Ok(planes) => planes,
+                Err(err) => {
+                    let (status, code) = plane_error_parts(&err);
+                    self.release_gate(&gate_key, gate_token);
+                    self.logger.record(json!({
+                        "rid": rid,
+                        "backend": backend_slot.id,
+                        "model": m.id,
+                        "status": status.as_u16(),
+                        "ms": now_ms() - t0,
+                        "err": format!("plane_rejected:{err}"),
+                    }));
+                    return HttpOutcome::Json {
+                        status,
+                        headers: Vec::new(),
+                        body: format_error_body(protocol, status.as_u16(), code, &err.to_string()),
+                    };
+                }
+            }
+        } else {
+            Vec::new()
+        };
+
         if let Some(b) = &branch {
             if let Ok(mut bs) = self.busy_sessions.lock() {
                 bs.insert(b.session_id.clone());
@@ -3283,7 +3700,7 @@ impl TurnEngine {
             }
         }
 
-        let cp = control_plane_for(&body, mcp_only);
+        let cp = control_plane_for_planes(&body, mcp_only, &target_planes);
         let session_reloaded = branch
             .as_ref()
             .is_some_and(|b| !mcp_pool.is_session_live(&b.session_id) && context_block_available);
@@ -3381,6 +3798,7 @@ impl TurnEngine {
                 backend_id: backend_slot.id.clone(),
                 scope: scope.clone(),
                 opening: opening.clone(),
+                opening_summary: opening_summary.clone(),
                 client_session_fp: saved_client_fp.clone(),
                 model: m.id.clone(),
                 instructions_fp: turn.instructions_fp.clone(),
@@ -3509,6 +3927,7 @@ impl TurnEngine {
                         .open_stateful_session(
                             &backend_slot,
                             &body,
+                            &target_planes,
                             &cp,
                             &m.id,
                             None,
@@ -3516,12 +3935,14 @@ impl TurnEngine {
                             &rid,
                         )
                         .await?;
+                    this.record_plane_binding(&session_id, &saved_client_fp, &target_planes);
                     active_for_task.inner.lock().unwrap().session_id = session_id.clone();
                 } else if !mcp_pool.is_session_live(&session_id) {
                     match this
                         .open_stateful_session(
                             &backend_slot,
                             &body,
+                            &target_planes,
                             &cp,
                             &m.id,
                             Some(&session_id),
@@ -3532,6 +3953,11 @@ impl TurnEngine {
                     {
                         Ok(loaded_sid) => {
                             session_id = loaded_sid;
+                            this.record_plane_binding(
+                                &session_id,
+                                &saved_client_fp,
+                                &target_planes,
+                            );
                             let mut inner = active_for_task.inner.lock().unwrap();
                             inner.session_id = session_id.clone();
                             inner.base_log.insert("loaded".into(), json!(1));
@@ -3561,6 +3987,7 @@ impl TurnEngine {
                                 .open_stateful_session(
                                     &backend_slot,
                                     &body,
+                                    &target_planes,
                                     &cp,
                                     &m.id,
                                     None,
@@ -3568,6 +3995,11 @@ impl TurnEngine {
                                     &rid,
                                 )
                                 .await?;
+                            this.record_plane_binding(
+                                &session_id,
+                                &saved_client_fp,
+                                &target_planes,
+                            );
                             let mut inner = active_for_task.inner.lock().unwrap();
                             inner.session_id = session_id.clone();
                             inner.instructions_fp = turn.instructions_fp.clone();
@@ -3588,9 +4020,97 @@ impl TurnEngine {
                         }
                     }
                 } else {
-                    mcp_pool.touch_session_activity(&session_id);
-                    if branch.as_ref().is_some_and(|b| b.model != m.id) {
-                        driver.set_model(&session_id, &m.id).await?;
+                    let live_fp = mcp_pool.live_planes_fp(&session_id);
+                    let wanted_fp =
+                        (!target_planes.is_empty()).then(|| planes_fingerprint(&target_planes));
+                    if this.cfg.features.multi_plane && live_fp != wanted_fp {
+                        match this
+                            .open_stateful_session(
+                                &backend_slot,
+                                &body,
+                                &target_planes,
+                                &cp,
+                                &m.id,
+                                Some(&session_id),
+                                &active_for_task.aborted_flag,
+                                &rid,
+                            )
+                            .await
+                        {
+                            Ok(loaded_sid) => {
+                                session_id = loaded_sid;
+                                this.record_plane_binding(
+                                    &session_id,
+                                    &saved_client_fp,
+                                    &target_planes,
+                                );
+                                let mut inner = active_for_task.inner.lock().unwrap();
+                                inner.session_id = session_id.clone();
+                                inner.base_log.insert("remounted".into(), json!(1));
+                            }
+                            Err(DriverError::ClientGone) => {
+                                mcp_pool.release_live_session(&session_id, "client_gone");
+                                return Err(DriverError::ClientGone);
+                            }
+                            Err(_) => {
+                                mcp_pool.release_live_session(&session_id, "resume_rebuild");
+                                turn = build_turn(
+                                    &body,
+                                    &TurnBuildOptions {
+                                        first: true,
+                                        start: 0,
+                                        include_assistant: true,
+                                        control_plane: cp.text.clone(),
+                                        control_plane_fp: Some(cp.fp.clone()),
+                                        runtime_hint,
+                                        context_block_available,
+                                        ..Default::default()
+                                    },
+                                    &budgets,
+                                )
+                                .await;
+                                session_id = this
+                                    .open_stateful_session(
+                                        &backend_slot,
+                                        &body,
+                                        &target_planes,
+                                        &cp,
+                                        &m.id,
+                                        None,
+                                        &active_for_task.aborted_flag,
+                                        &rid,
+                                    )
+                                    .await?;
+                                this.record_plane_binding(
+                                    &session_id,
+                                    &saved_client_fp,
+                                    &target_planes,
+                                );
+                                let mut inner = active_for_task.inner.lock().unwrap();
+                                inner.session_id = session_id.clone();
+                                inner.instructions_fp = turn.instructions_fp.clone();
+                                inner.control_plane_fp = cp.fp.clone();
+                                inner.base_log.insert("how".into(), json!("branch"));
+                                inner.base_log.insert("why".into(), json!("session-gone"));
+                                inner.base_log.insert("start".into(), json!(0));
+                                inner.base_log.insert("sent".into(), json!(turn.stats.sent));
+                                inner
+                                    .base_log
+                                    .insert("bytes".into(), json!(turn.stats.bytes));
+                                inner
+                                    .base_log
+                                    .insert("prompt_bytes".into(), json!(turn.stats.bytes));
+                                inner.base_log.insert(
+                                    "dropped_blocks".into(),
+                                    json!(turn.stats.dropped_blocks),
+                                );
+                            }
+                        }
+                    } else {
+                        mcp_pool.touch_session_activity(&session_id);
+                        if branch.as_ref().is_some_and(|b| b.model != m.id) {
+                            driver.set_model(&session_id, &m.id).await?;
+                        }
                     }
                 }
                 Ok(())
@@ -3610,9 +4130,18 @@ impl TurnEngine {
             if let Ok(mut ts) = this.turns_by_scope.lock() {
                 ts.insert(scope.clone(), active_for_task.clone());
             }
+            if let Ok(mut os) = this.opening_summaries.lock() {
+                os.insert(session_id.clone(), opening_summary.clone());
+            }
 
             if let Some(pool_tok) = mcp_pool.get_session_pool_token(&session_id) {
-                let hash = mcp_pool.bind_session_mcp(&session_id, &pool_tok, &body, cp.clone());
+                let live_planes = mcp_pool.session_planes(&session_id);
+                let hash = if live_planes.is_empty() {
+                    mcp_pool.bind_session_mcp(&session_id, &pool_tok, &body, cp.clone())
+                } else {
+                    let tools = mcp_tools_for_planes(&body, &live_planes);
+                    mcp_pool.refresh_session_planes(&session_id, &tools, Some(cp.clone()))
+                };
                 mcp_pool.set_runtime_context(
                     &session_id,
                     RuntimeSlot {
@@ -4811,6 +5340,12 @@ impl TurnEngine {
         );
         info.insert("models".into(), json!(models_count));
         info.insert("cooling".into(), json!(cooling));
+        info.insert(
+            "features".into(),
+            serde_json::to_value(self.cfg.features).unwrap_or(Value::Null),
+        );
+        info.insert("executionPlanes".into(), self.execution_planes_health());
+        info.insert("interceptors".into(), self.interceptors_health());
 
         if let Some(pool) = &self.mcp_pool {
             let ps = pool.get_health_stats();
@@ -5010,6 +5545,88 @@ impl TurnPoolHooks for TurnEngine {
                 driver.close_session(&session_id, 10_000).await;
             });
         }
+    }
+}
+
+impl SessionRuntimeInspector for TurnEngine {
+    fn live_sessions(&self) -> Vec<LiveSessionRuntimeInfo> {
+        let mut out: Vec<LiveSessionRuntimeInfo> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let active: Vec<(String, String, Option<String>, bool)> = self
+            .active_turns
+            .lock()
+            .map(|turns| {
+                turns
+                    .iter()
+                    .filter_map(|(sid, turn)| {
+                        let inner = turn.inner.lock().ok()?;
+                        (!sid.is_empty()).then(|| {
+                            (
+                                sid.clone(),
+                                inner.opening_summary.clone(),
+                                (!inner.client_session_fp.is_empty())
+                                    .then(|| inner.client_session_fp.clone()),
+                                !inner.finished,
+                            )
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let summaries: HashMap<String, String> = self
+            .opening_summaries
+            .lock()
+            .map(|map| map.clone())
+            .unwrap_or_default();
+        let branch_fps: HashMap<String, String> = self
+            .book
+            .all()
+            .into_iter()
+            .filter_map(|branch| {
+                branch
+                    .client_session_fp
+                    .filter(|fp| !fp.is_empty())
+                    .map(|fp| (branch.session_id, fp))
+            })
+            .collect();
+        let pool_sessions: Vec<String> = self
+            .mcp_pool
+            .as_ref()
+            .map(|pool| pool.get_session_ids())
+            .unwrap_or_default();
+        let live_fp = |sid: &str| -> Option<String> {
+            self.mcp_pool
+                .as_ref()
+                .and_then(|pool| pool.live_planes_fp(sid))
+        };
+        for (sid, summary, fp, in_flight) in active {
+            seen.insert(sid.clone());
+            out.push(LiveSessionRuntimeInfo {
+                session_id: sid.clone(),
+                opening_summary: if summary.is_empty() {
+                    summaries.get(&sid).cloned().unwrap_or_default()
+                } else {
+                    summary
+                },
+                client_session_fp: fp.or_else(|| branch_fps.get(&sid).cloned()),
+                in_flight,
+                live_planes_fp: live_fp(&sid),
+            });
+        }
+        for sid in pool_sessions {
+            if !seen.insert(sid.clone()) {
+                continue;
+            }
+            out.push(LiveSessionRuntimeInfo {
+                session_id: sid.clone(),
+                opening_summary: summaries.get(&sid).cloned().unwrap_or_default(),
+                client_session_fp: branch_fps.get(&sid).cloned(),
+                in_flight: false,
+                live_planes_fp: live_fp(&sid),
+            });
+        }
+        out.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+        out
     }
 }
 

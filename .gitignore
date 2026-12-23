@@ -7,14 +7,17 @@ config.toml
 config.json
 api_key
 sessions.json
+session_planes.json
 sessions.archive.gz
 tasks.json
 cooldown.json
+cooldown-*.json
 requests.jsonl
 /spill/
 /context/
 /traces/
 /workspace/
+/openspec/
 .env
 .env.*
 __pycache__/
