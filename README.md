@@ -1,162 +1,161 @@
 # ![molten](assets/readme/icon-36.png) molten
 
-**English** | [简体中文](README.zh-CN.md) | [Website](https://spellingdragon.github.io/molten/) | [Architecture](#architecture--dual-mcp-bus) | [564-Trial Benchmarks](#564-trial-6-arm-ablation) | [Advantages & Limitations](#advantages-decision-tree--limitations) | [Roadmap](#evolution-roadmap) | [Quick Start](#quick-start--dual-mcp-config) | [Docs](#documentation--verification)
+**English** | [简体中文](README.zh-CN.md) | [Website](https://spellingdragon.github.io/molten/) | [Quick Start](#quick-start) | [Supported Clients & Backends](#supported-clients--backends) | [How It Works](#how-it-works) | [Benchmarks](#benchmarks) | [Comparison](#how-molten-compares) | [Docs](#documentation)
 
-**Split-Plane Causal State & Dual-MCP Syscall Microkernel for AI Coding Agents in Rust 2024** (`< 10 MB` static binary · `unsafe_code = "deny"` · 100% official **ACP + stdio MCP + Hooks** ABI).
+**A single-binary local gateway (`< 10 MB`, Rust) that connects any OpenAI or Anthropic coding client to your logged-in AI CLIs and APIs — while keeping every file edit, shell command, and permission prompt inside your own client.**
 
-> **Core Boundary**: Tools and approvals stay **100% owned by your downstream control client (`h_down`)**. Native RL loops and credentials stay **100% locked inside official upstream runtimes (`h_up`)**. `molten` mediates canonical causal memory (`30 KB -> ~200 B`), multi-plane loopback routing (`local_mcp_{plane}`), and pre-spill `$MOLTEN_VAULT` blindfolding — **enforcing standard conventions without ever usurping client policy**.
-
-![molten 4-stage live session and syscall telemetry walkthrough](assets/readme/live-demo.gif)
+![molten live session and tool forwarding demo](assets/readme/live-demo.gif)
 
 ---
 
-## Architecture & Dual-MCP Bus
+## Why `molten`?
 
-![molten Dual-MCP, Multi-Plane & $MOLTEN_VAULT Microkernel Architecture](assets/readme/microkernel-vision.png)
+Most AI coding tools lock their UI, workspace tools, and model provider together. Meanwhile, many strong agent backends ship as stateful official CLIs (`agy`, `dsh`, `claude`) tied to local subscriptions or desktop logins rather than raw API keys. `molten` sits locally on `127.0.0.1:8318` to bridge them cleanly:
 
-```mermaid
-sequenceDiagram
-    autonumber
-    participant C as Control Client (h_down)<br/>Qoder / Claude Code / Codex / dsh
-    participant K as molten Microkernel (:8318)<br/>BranchBook v=2 + Interceptors + $VAULT
-    participant R as Reasoning Runtime (h_up)<br/>agy acp / dsh acp / claude (Tools Locked)
-
-    opt Southbound Control Plane (molten control-mcp -> POST /v1/mcp/control)
-        C->>K: Register ExecutionPlaneSpec / bind session planes / add $VAULT rules
-    end
-    C->>K: OpenAI or Anthropic turn (+ optional x-molten-planes)
-    K->>R: ~200 B v=2 digest delta + clean local_mcp_{plane} schemas
-    R->>K: tools/call on local_mcp_{plane} (50ms coalesced)
-    K->>K: Rehydrate $MOLTEN_VAULT_<16-hex> + lock plane params & _molten_plane
-    K-->>C: tool_suspend (control tools exempt from plane params -> client approval UI)
-    C->>K: tool_resume (sandbox tool output)
-    K->>K: Scrub secrets into $MOLTEN_VAULT_<16-hex> BEFORE spill-* disk write
-    K->>R: Scrubbed MCP result (2-3 ms median loopback)
-    R-->>C: Streamed reasoning & response + dual-ledger token settlement
-```
-
-### Shipped Kernel Capabilities
-
-| Subsystem | What `molten` Enforces | Activation | Verified Signal |
-| :--- | :--- | :--- | :--- |
-| **Canonical IR & `v=2` Digest Paging** | Normalizes OpenAI Chat/Responses & Anthropic Messages into one IR; strips `24–30 KiB` volatile `<system-reminder>` blocks into 4 on-demand kernel MCP tools; enforces `32 KiB cb-*` & `8 KiB spill-*` guards | Always On | `30 KB -> ~200 B` (`-99.3% ~ -99.9%` wire diet) |
-| **Fail-Closed Loopback MCP Inversion** | Locks upstream native host tools (`PreToolUse hook-gate`, 15-plugin `dsh-molten.patch.yml`, `--tools ""`); coalesces parallel `tools/call` in `50ms` (`tool_suspend <-> tool_resume`) | `mcp_only = true` | `2.0–3.0 ms` resume · **`0 / 200` host escapes** |
-| **Multi-Slot Co-Hosting & Resilience** | Co-hosts `agy acp` + `dsh --profile acp` on one port with per-slot cooldowns, `~100ms` HTTP `424` fast-fail, `ephemeral` side-channels, and `>120s` async `TaskLedger` | `[dsh] enabled = true` | Live `backend-switch` under one `X-Session-Id` |
-| **Northbound Multi-Plane Pool** | Spawns one clean `local_mcp_{id}` per bound `ExecutionPlaneSpec` (zero `N x M` tool-name bloat); locks `params` + optional `_molten_plane` (`inject_plane_key = false` for strict clients) within `allowed_planes` | `[features] multi_plane = true` | Safe staged next-turn `session/load` hot rebind |
-| **Southbound Unified Control MCP** | `molten control-mcp` stdio + `POST /v1/mcp/control` + `x-molten-planes` header exposing 8 tools (`molten_plane_*`, `molten_session_*`, `molten_vault_*`); model calls bounce back to client UI for approval | Auto-active with `multi_plane` or `vault_redaction` | Graceful empty `tools/list` when flags are `false` |
-| **Bi-Directional `SyscallInterceptor`** | Shared `on_tool_call` (`Proceed` / `ShortCircuit` same-turn bounce) & `on_tool_result` chain across all planes with atomic counters in `molten status` & `/health` | `[features] syscall_interceptors = true` | Zero-copy bus across `1..N` planes |
-| **Pre-Spill Symmetric `$MOLTEN_VAULT`** | 9 built-in + custom linear-DFA rules scrub UTF-8 outputs into fixed-width `$MOLTEN_VAULT_<16-hex>` **before `spill-*` disk writes**, recursively rehydrating outbound JSON args | `[features] vault_redaction = true` | Zero plaintext in cloud prompts, `spill-*`, or status |
+- **One local endpoint for logged-in CLIs and APIs** — Point Claude Code, Codex, Qoder Desktop, `dsh`, or any OpenAI / Anthropic SDK at `http://127.0.0.1:8318`, and route turns to `acp` (`agy`), `dsh` (`dsh --profile acp`), `claude-code` (`claude`), or `gemini-api`. Switch models mid-conversation without losing context.
+- **Tools and approvals stay in your client (no `--yolo` surprises)** — `molten` disables the backend CLI's built-in file and shell tools (`0 / 200` host escapes in testing). When the model wants to read a file or run a command, the call comes back to your IDE or CLI over local MCP (`2–3 ms` median latency) so your normal diff review and approval prompts stay in control.
+- **Stateful delta continuation (`30 KB -> ~200 B`)** — Standard HTTP clients resend the entire chat history and volatile system reminders on every turn. `molten` deduplicates prior turns and sends only the new delta to stateful backends, keeping `99%+` prompt-cache hit rates intact.
+- **Optional secret redaction and multi-environment routing** — Turn on reversible secret placeholders (`$MOLTEN_VAULT`) so credentials in tool outputs never reach cloud prompts or temp files without breaking subsequent edits, or route the same client toolset across multiple environments (local, Docker, remote devboxes) without duplicating tool names.
 
 ---
 
-## 564-Trial 6-Arm Ablation
+## Quick Start
 
-![Official SWE-bench Verified 6-Arm Factorial Ablation](assets/readme/swebench-6arm-ablation.png)
-
-Locked to **DeepSeek-Flash (`DeepSeek-V4.1-Flash`, `high` effort, `1M` context, direct `api.deepseek.com`, zero web tools, official `$0.30` miss / `$0.006` cache read / `$1.20` output per `1M` peak)** across **`300` official Docker-graded `SWE-bench Verified` trials** (`N = 50` x `6` arms) + **`264` 3-run `Six-Dim` polyglot/systems trials** (`6,665` audited MCP syscalls):
-
-| Factorial Arm (`N = 50` Official SWE-bench) | Pass@1 | E2E / Step Med | `ctx0` (`Tools`) | 50-Task Peak USD (Off-Peak / Med) | Turn-2 Med Miss (Hit) | MCP / Resume / Escapes |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`[X-OVER] dsh -> molten -> qodercli`** | **48/50 (96.0%)** | `59.9s` / `1.63s` | **`7,040` (`3`)** | `$1.00` (`$0.50` / `$0.0144`) | `210` (`99.25%`) | `1,146` / **`2.0 ms`** / **`0`** |
-| **`[BASE] Pure dsh`** | **47/50 (94.0%)** | `45.0s` / `1.30s` | `7,338` (`22`) | **`$0.81` (`$0.40` / `$0.0116`)** | **`192` (`99.22%`)** | Native bound |
-| **`[ID] dsh -> molten -> dsh`** | **46/50 (92.0%)** | **`41.5s` / `1.23s`** | `9,010` (`26`) | `$0.99` (`$0.49` / `$0.0127`) | `206` (`99.24%`) | `1,195` / **`2.0 ms`** / **`0`** |
-| **`[BASE] Qoder native`** | **45/50 (90.0%)** | `48.8s` / `1.38s` | `21,159` (`26`) | **`$0.83` (`$0.42` / `$0.0117`)** | `210` (**`99.44%`**) | Native bound |
-| **`[X-OVER] Qoder + molten + dsh`** | **45/50 (90.0%)** | `62.5s` / `1.51s` | `17,247` (`30`) | `$1.08` (`$0.54` / `$0.0126`) | `215` (`99.37%`) | `1,274` / **`3.0 ms`** / **`0`** |
-| **`[ID] Qoder -> molten -> Qoder`** | **44/50 (88.0%)** | `73.6s` / `1.72s` | **`10,876` (`3`)** | `$1.00` (`$0.50` / `$0.0169`) | `223` (`99.16%`) | `1,183` / **`3.0 ms`** / **`0`** |
-
-- **1:1 Downstream Capability Inheritance (`CONFIDENT_PARITY`)**: The 3 primary same-`h_down` `molten`-vs-native pairs satisfy strict `|95% CI| <= 8%` `CONFIDENT_PARITY` (`McNemar p = 1.0000`; all 9 pairwise `McNemar p >= 0.1250`, and 3-run `Pass^3 = 81.8%` ties across all 4 arms). Capability and tool errors follow `h_down` (`dsh` `apply_patch` hits `96.0%` on SWE patches; `Qoder` leads `Six-Dim Tier-2` multi-file systems tasks by `+11.1 pp`; `Qoder -> molten -> Qoder` matches native `49/50` task-for-task).
-- **`0.02x` Prefix-Cache Cost Parity**: Intact prefix caching (`94.9%–96.9%` T1 hit; `99.2%–99.4%` T2 med hit) erases static prompt `HarnessTax` (`Pure dsh` `$0.81` vs `Qoder native` `$0.83`, exact `25:25` tie, `p = 0.592`); `4.00x` output tokens drive `50%–85%` of bills, and `molten` adds only **`+0.09–0.52¢/task` median** (`Six-Dim` `$0.741 vs $0.745` tie, `-22.2%` med).
-- **Uniform `molten-mcp` Server × Upstream Client Choice**: Over `molten`'s single `tools/list`, `dsh` upstream (**Eager 1:1 MCP**, `1.38x` batching) achieves **`41.5s` #1 SWE E2E** and **`-29.8%` faster `Six-Dim` E2E** (`33.7s vs 48.0s`); `qodercli` upstream (**Lazy 3-Tool MCP**) cuts upfront `ctx0` **`-48.6%`** (`21.2K -> 10.9K`, `7.0K` min).
-
-> Reports & Data: **[Public Overview](docs/BENCHMARK_OVERVIEW.md)** ([中文](docs/BENCHMARK_OVERVIEW.zh-CN.md)) · **[Full 6-Arm Technical Report](benches/results/SWEBENCH_6ARM_TECHNICAL_REPORT.md)** ([中文](benches/results/SWEBENCH_6ARM_TECHNICAL_REPORT.zh-CN.md)) · **[JSON Dataset](benches/results/swebench-6arm-summary.json)** · **[3-Run Report](benches/results/SIX_DIM_3RUN_REPORT.md)**
-
----
-
-## Advantages, Decision Tree & Limitations
-
-![When molten Creates High Leverage vs Architectural Limitations](assets/readme/topology-and-boundaries.png)
-
-```mermaid
-flowchart LR
-    Q0{"Single trusted host<br/>+ raw BYOK API key<br/>+ no isolation/failover?"}
-    Q0 -->|"Yes"| NATIVE["Run Pure dsh ($0.81)<br/>or Qoder native ($0.83) directly"]
-    Q0 -->|"No: need runtime / plane / security"| GOAL{"Primary workload?"}
-    GOAL -->|"IDE UX + OAuth/CLI runtimes<br/>or polyglot acceleration"| T1["Qoder / Claude / Codex -> molten -> dsh / agy<br/>(-29.8% Six-Dim E2E · +0.09c SWE med)"]
-    GOAL -->|"Repo patching + minimal ctx0"| T2["dsh -> molten -> qodercli<br/>(48/50 = 96.0% Pass@1 · 7.0K ctx0)"]
-    GOAL -->|"Zero-key sandboxes, multi-plane,<br/>$VAULT or quota failover"| T3["molten + [acp]/[dsh] + [features]<br/>(41.5s E2E · 0 escapes · live backend-switch)"]
-```
-
-### Explicit Architectural Boundaries & Known Limitations
-
-| Boundary | Current Scope & Mitigation |
-| :--- | :--- |
-| **1. Direct Single-Host BYOK Floor** | When you hold a raw API key on one trusted machine and need no login-state CLI grafting, zero-key containers, multi-plane routing, `$MOLTEN_VAULT`, or failover, run native CLIs directly to skip `+0.09–0.52¢/task` and `+2.6–4.4` extra turns. |
-| **2. Convention Layer, Not a Remote SSH/mTLS Agent** | `molten` spawns `local_mcp_{plane}`, locks `params`/`_molten_plane` onto `tool_suspend`, and hands calls back to the control client; it never executes workspace mutations itself or ships a remote command daemon. |
-| **3. Turn-Boundary Plane Rebind & `N`-Pipe Footprint** | Mid-turn `molten_session_bind_planes` stages (`stagedForReload = true`) until the next turn's `session/load` so active `tool_resume` calls never break. Binding `N` planes spawns `N` local `mcp-stdio` pipes; drivers lacking `session/load` (`claude -p`) replay canonical history. |
-| **4. Pattern-Scoped, RAM-Only `$MOLTEN_VAULT`** | Linear-DFA regex over UTF-8 text (`9` built-in rules + custom patterns, `<= 4,096` handles/session, cleared on restart for zero disk persistence). Does not scan images/binaries or infer unpatterned prose secrets unless added via `molten_vault_add_pattern`. |
-| **5. Single-Node Loopback Store & Local Vendor CLIs** | `sessions.json`, `session_planes.json`, and `ContextStore` are single-host files (`127.0.0.1` default, no built-in TLS/clustering — front with SSH/Tailscale/mTLS proxy across hosts) and require authenticated vendor CLIs (`agy`, `dsh`, `claude`) on the reasoning host. |
-
----
-
-## Evolution Roadmap
-
-> **Shipped `v0.1` Seams -> Next Horizons**: All metrics above audit the shipped single-binary `v0.1` baseline. Each roadmap horizon below extends an already-shipped Rust kernel seam without crossing the client-owned control boundary (full design in **[docs/ARCHITECTURE.md §10](docs/ARCHITECTURE.md)**).
-
-```mermaid
-flowchart LR
-    S1["Shipped: ExecutionPlaneSpec<br/>+ local_mcp_{plane}"] --> R1["Roadmap: Zero-Credential Edge Mesh<br/>Outbound mTLS sub-10 MB edge workers"]
-    S2["Shipped: Multi-Slot BackendSlot<br/>+ sequential backend-switch"] --> R2["Roadmap: Parallel Hetero Native-RL Pool<br/>Concurrent agy / dsh / claude on shared cb-*"]
-    S3["Shipped: SyscallInterceptor<br/>+ ShortCircuit bounce"] --> R3["Roadmap: Pre-Disk Cross-Brain Gate<br/>Same-turn audit + deadlock auto-switch"]
-    S4["Shipped: BranchBook v=2<br/>+ 32K cb-* / 8K spill-*"] --> R4["Roadmap: L1-L3 Cognitive MMU & Lockstep<br/>git/jj CoW rewind + cross-surface Attach"]
-    S5["Shipped: Pre-Spill SessionVaultStore<br/>+ DFA MOLTEN_VAULT handles"] --> R5["Roadmap: Egress-Policy $VAULT v2<br/>Path-scoped rehydration + exfiltration block"]
-```
-
-| Shipped Kernel Seam (`v0.1`) | Evolution Direction (`Roadmap`) | Target Engineering Guarantee |
-| :--- | :--- | :--- |
-| **`ExecutionPlaneSpec` + `local_mcp_{plane}`** | **Zero-Credential Edge Mesh** | Sub-`10 MB` edge nodes reverse-register over outbound mTLS; one portable console approves diffs across CUDA rigs & containers with **zero API keys on edge disks** |
-| **Co-Hosted `BackendSlot` (`acp + dsh`)** | **Parallel Hetero Native-RL Pool** | Architect, Sprinter, and Verifier slots collaborate concurrently over shared `cb-*` blocks inside **100% vendor-native RL loops** |
-| **`InterceptorChain` (`ShortCircuit`)** | **Pre-Disk Cross-Brain Gate** | Cross-family verifier audits high-risk `Edit`/`Bash` against `cb-*` invariants before disk writes; repeated failure signatures trigger automatic `backend-switch` |
-| **`BranchBook v=2` + `cb-*` / `spill-*`** | **`L1-L3` Cognitive MMU & Lockstep** | `L1/L2/L3` paging lockstepped with `git`/`jj`/CoW snapshots on rewind, pre-disk multi-window line-conflict alerts, and `tmux`-style cross-surface `Attach / Detach` |
-| **Pre-Spill `SessionVaultStore`** | **Policy-Aware `$MOLTEN_VAULT` v2** | Path- and egress-aware rehydration (`ShortCircuit`-blocking outbound network commands carrying `$MOLTEN_VAULT_*` handles) + structured symbol blindfolding |
-
----
-
-## Quick Start & Dual-MCP Config
-
-### 1. Install & Bootstrap (`< 60s`)
+### 1. Install and start (`< 60s`)
 
 ```sh
-# macOS / Linux (SHA-256 verified prebuilt binary, cargo fallback)
+# macOS / Linux (SHA-256 verified prebuilt binary, falls back to cargo)
 curl -fsSL https://raw.githubusercontent.com/SpellingDragon/molten/main/scripts/install.sh | sh
-# Windows PowerShell: irm https://raw.githubusercontent.com/SpellingDragon/molten/main/scripts/install.ps1 | iex
-# Cargo (Rust 1.85+): cargo install --git https://github.com/SpellingDragon/molten.git --locked molten
+
+# Windows PowerShell
+# irm https://raw.githubusercontent.com/SpellingDragon/molten/main/scripts/install.ps1 | iex
+
+# Or build from source with Cargo (Rust 1.85+)
+# cargo install --git https://github.com/SpellingDragon/molten.git --locked molten
 
 mkdir -p ~/.config/molten && [ -f ~/.config/molten/config.toml ] || cp config.example.toml ~/.config/molten/config.toml
 molten set-key --generate-gateway-key && molten doctor && molten serve
 ```
 
-### 2. Attach Any Control Client
+### 2. Connect your client
 
-| Client | Dialect | Quick Attach |
+Replace `molten_CHANGE_ME` with the gateway key printed by `molten set-key` (or stored in `~/.config/molten/config.toml`).
+
+**Claude Code** (Anthropic Messages API):
+
+```sh
+export ANTHROPIC_BASE_URL="http://127.0.0.1:8318"
+export ANTHROPIC_API_KEY="molten_CHANGE_ME"
+claude --model gemini-3.1-pro-high
+```
+
+**OpenAI Codex CLI** (OpenAI Responses API):
+
+```sh
+export OPENAI_BASE_URL="http://127.0.0.1:8318/v1"
+export OPENAI_API_KEY="molten_CHANGE_ME"
+codex -m gemini-3.1-pro-high
+```
+
+**Qoder Desktop** (`~/.qoder/settings.json`, OpenAI Chat Completions API):
+
+```json
+{
+  "models": {
+    "customModels": [
+      {
+        "name": "molten / Gemini 3.1 Pro",
+        "model": "gemini-3.1-pro-high",
+        "protocol": "openai",
+        "baseUrl": "http://127.0.0.1:8318/v1",
+        "apiKey": "molten_CHANGE_ME"
+      }
+    ]
+  }
+}
+```
+
+**DeepSeek Harness (`dsh`)** (`~/.dsh/profiles/default/cordis.patch.yml`):
+
+```yaml
+providers:
+  molten:
+    api: openai-completions
+    baseUrl: http://127.0.0.1:8318/v1
+    apiKey: molten_CHANGE_ME
+    models:
+      - id: gemini-3.1-pro-high
+      - id: claude-opus-4-6-thinking
+```
+
+---
+
+## Supported Clients & Backends
+
+### Clients (Frontend Harnesses & SDKs)
+
+| Client / SDK | Endpoint | What `molten` Handles Automatically |
 | :--- | :--- | :--- |
-| **[Claude Code](docs/harnesses/README.md)** | `POST /v1/messages` | `ANTHROPIC_BASE_URL=http://127.0.0.1:8318 ANTHROPIC_API_KEY=molten_CHANGE_ME claude --model gemini-3.1-pro-high` |
-| **Codex CLI** | `POST /v1/responses` | `OPENAI_BASE_URL=http://127.0.0.1:8318/v1 OPENAI_API_KEY=molten_CHANGE_ME codex -m deepseek-v4-pro` |
-| **[Qoder Desktop](docs/harnesses/qoder.md)** | `POST /v1/chat/completions` | Point `customModels[].baseUrl` in `~/.qoder/settings.json` to `http://127.0.0.1:8318/v1` |
-| **[DeepSeek `dsh`](docs/harnesses/dsh.md)** | `POST /v1/chat/completions` | Point `providers.molten.baseUrl` in `~/.dsh/profiles/default/cordis.patch.yml` to `http://127.0.0.1:8318/v1` |
-| **Control-Plane MCP** | `stdio` -> `POST /v1/mcp/control` | Register `"command": "molten", "args": ["control-mcp"]` in your client's MCP servers (or pass `x-molten-planes: local,gpu_linux`) |
+| **[Claude Code](docs/harnesses/README.md)** | `POST /v1/messages` | `system`, `thinking`, `tool_use` / `tool_result`, images, `x-api-key` or `Bearer` auth, and background title/compaction isolation |
+| **Codex CLI** | `POST /v1/responses` | `instructions`, `reasoning.effort`, `function_call_output`, SSE streaming, and `previous_response_id` session tracking |
+| **[Qoder Desktop](docs/harnesses/qoder.md)** | `POST /v1/chat/completions` | Volatile `<system-reminder>` stripping, read-only compaction forks, and backgrounding `>120s` commands or sub-agents |
+| **[DeepSeek `dsh`](docs/harnesses/dsh.md)** | `POST /v1/chat/completions` | `x-deepseek-harness-session-id` session affinity, trailing reminder handling, `workflow` backgrounding, and `read_image` routing |
+| **OpenAI / Anthropic SDKs** | `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/v1/models` | Drop-in compatibility for Cursor, Cline, OpenCode, scripts, and custom agents |
 
-### 3. Co-Host `[acp] + [dsh]`, Multi-Plane & `$MOLTEN_VAULT` (`~/.config/molten/config.toml`)
+### Backends (Reasoning Drivers)
+
+| `upstream` Driver | Underlying Runtime | Auth Source | How Built-in Host Tools Are Disabled |
+| :--- | :--- | :--- | :--- |
+| **`acp`** (alias `agy`) | `agy acp` or any ACP v1 stdio CLI | Existing CLI login / OAuth | Isolated empty workspace + `PreToolUse` `molten hook-gate` (`mcp_only = true`) |
+| **`dsh`** | `dsh --profile acp` (primary or co-hosted alongside `acp`) | `dsh` desktop login or `DEEPSEEK_API_KEY` | Generated `dsh-molten.patch.yml` disabling all 15 built-in `tool-*` plugins + `hooks.json` |
+| **`claude-code`** | `claude` CLI (`stream-json` mode) | Existing `claude` CLI login or key | Launched with `--tools ""` and `--strict-mcp-config` pointing only to `molten` loopback MCP |
+| **`gemini-api`** | Google Gemini `v1beta` HTTPS / SSE | `GEMINI_API_KEY` or `<state-dir>/api_key` | Direct stateless HTTPS API (no local CLI tools) |
+
+> **Co-hosting multiple backends on one port**: Set `upstream = "acp"` and `[dsh] enabled = true` in `~/.config/molten/config.toml` to serve models from both `agy` and `dsh` on the same port. Each backend keeps an independent rate-limit cooldown, and switching models mid-chat automatically replays the conversation history onto the new backend.
+
+---
+
+## How It Works
+
+![molten architecture overview](assets/readme/microkernel-vision.png)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client as Your Client<br/>Claude Code / Codex / Qoder / dsh
+    participant Molten as molten (:8318)<br/>Session Tracker + Local MCP Bridge
+    participant Backend as Backend Runtime<br/>agy acp / dsh / claude-code
+
+    Client->>Molten: Standard OpenAI or Anthropic request (full chat history)
+    Molten->>Backend: Only the new turn (~200 B delta) + client tools exposed via local MCP
+    Backend->>Molten: Calls a tool over local stdio MCP
+    Molten-->>Client: Returns standard tool_calls / tool_use response
+    Note over Client: Runs tool in your workspace<br/>(with your normal approval prompt)
+    Client->>Molten: Sends tool output in next HTTP request
+    Molten->>Backend: Forwards tool result (scrubs secrets first if Vault is enabled)
+    Backend-->>Client: Streams final answer
+```
+
+1. **Deduplicate repeated history**: Your client keeps sending normal stateless HTTP requests. `molten` matches the conversation prefix, strips noisy per-turn system wrappers into on-demand helper tools, and forwards only the new message to the live backend session. Large historical blocks (`> 32 KiB`) and huge tool outputs (`> 8 KiB`) are paged to local files instead of blowing up the context window.
+2. **Bounce tool calls back to your client**: Because the backend CLI's own disk and shell tools are locked off, the model can only call the tools your client advertised. `molten` batches parallel MCP calls within a `50 ms` window, returns them to your client as normal OpenAI `tool_calls` or Anthropic `tool_use`, and resumes the paused MCP request in `2–3 ms` when your client posts the result back.
+3. **Isolate background noise**: Automatic title generation, autocomplete suggestions, and context-compaction requests are detected by structural patterns and routed to disposable side sessions so they never overwrite or stall your main coding session.
+
+---
+
+## Optional Advanced Features
+
+All three capabilities below **default to `false`** so default behavior stays minimal. Enable only what you need in `~/.config/molten/config.toml` (or via `MOLTEN_FEATURE_*` environment variables):
 
 ```toml
 host = "127.0.0.1"
-port = 8319
+port = 8318
 key = "molten_CHANGE_ME"
 upstream = "acp"
 
-[features]                      # All default to false (env: MOLTEN_FEATURE_*)
-multi_plane = true              # Spawns local_mcp_{plane} + enables molten_plane_* / molten_session_*
-syscall_interceptors = true     # Activates shared on_tool_call / on_tool_result InterceptorChain
-vault_redaction = true          # Pre-spill $MOLTEN_VAULT_<16-hex> scrubbing + outbound JSON rehydration
+[features]
+multi_plane = true              # Route the same client tools across multiple environments
+syscall_interceptors = true     # Enable request/response hook pipeline on the local MCP bus
+vault_redaction = true          # Replace secrets with reversible $MOLTEN_VAULT_xxxx placeholders
 
 [acp]
 bin = "agy"
@@ -168,29 +167,92 @@ enabled = true
 bin = "dsh"
 dsh_profile = "acp"
 models = ["deepseek-flash", "deepseek-v4-pro"]
-exclude_providers = ["magpie"]
 mcp_only = true
 allowed_planes = ["local", "gpu_linux"]
 
 [[execution_planes]]
 id = "gpu_linux"
-description = "CUDA sandbox routed by downstream control client"
-inject_plane_key = true         # Set false for strict-schema clients that reject _molten_plane
+description = "Remote CUDA container handled by your client"
+inject_plane_key = true         # Set false if your client rejects extra _molten_plane fields
 params = { target = "gpu-dev-01", workdir = "/workspace/repo" }
 ```
 
+- **Reversible Secret Redaction (`vault_redaction = true`)**: One-way redaction filters replace secrets with `<REDACTED>`, which often causes the model to write literal `<REDACTED>` strings back into your config files. `molten` replaces 9 common key formats (plus any custom regex you register) with fixed-width `$MOLTEN_VAULT_<16-hex>` placeholders *before* writing temporary spill files or sending outputs to the model, and restores the real value in memory when the model passes that placeholder back in a tool argument.
+- **Multi-Environment Tool Routing (`multi_plane = true`)**: Instead of copying 25 client tools into 75 prefixed tool names (`local_bash`, `docker_bash`, `gpu_bash`), `molten` exposes one clean `local_mcp_<env>` server per bound environment and locks the configured routing parameters onto tool calls before handing them back to your client. You can pick environments per request with `x-molten-planes: local,gpu_linux` or manage them dynamically.
+- **Client-Approved Control MCP (`molten control-mcp`)**: Add `"command": "molten", "args": ["control-mcp"]` to your client's MCP config to inspect sessions, bind environments, or add secret patterns over MCP. If the *model* tries to call any `molten_*` control tool, `molten` never executes it silently — it bounces the call back to your client so your permission dialog has the final say.
+
 ---
 
-## Documentation & Verification
+## Benchmarks
 
-| Resource | Coverage |
+![SWE-bench Verified 6-arm benchmark summary](assets/readme/swebench-6arm-ablation.png)
+
+We tested `molten` across **564 live coding runs** — **300 official Docker-graded `SWE-bench Verified` runs** (`50` tasks x `6` setups) plus **264 multi-language runs** (Rust, Go, Python, and terminal tasks) — keeping the exact same underlying model (**DeepSeek-Flash**, `high` effort, `1M` context, offline evaluation, official `$0.30` cache-miss / `$0.006` cache-hit / `$1.20` output per `1M` tokens):
+
+| Setup (`N = 50` SWE-bench Verified) | Solved (`Pass@1`) | Median Task / Step Time | Initial Prompt (`ctx0`) | Total Cost for 50 Tasks (Median/Task) | Local MCP Latency / Host Escapes |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`dsh` client -> `molten` -> `qodercli` backend** | **48/50 (96.0%)** | `59.9s` / `1.63s` | **`7,040` tokens** | `$1.00` (`$0.0144`) | **`2.0 ms`** / **`0`** |
+| **Native `dsh` (direct API baseline)** | **47/50 (94.0%)** | `45.0s` / `1.30s` | `7,338` tokens | **`$0.81` (`$0.0116`)** | Direct (no proxy) |
+| **`dsh` client -> `molten` -> `dsh` backend** | **46/50 (92.0%)** | **`41.5s` / `1.23s`** | `9,010` tokens | `$0.99` (`$0.0127`) | **`2.0 ms`** / **`0`** |
+| **Native Qoder (direct API baseline)** | **45/50 (90.0%)** | `48.8s` / `1.38s` | `21,159` tokens | **`$0.83` (`$0.0117`)** | Direct (no proxy) |
+| **Qoder client -> `molten` -> `dsh` backend** | **45/50 (90.0%)** | `62.5s` / `1.51s` | `17,247` tokens | `$1.08` (`$0.0126`) | **`3.0 ms`** / **`0`** |
+| **Qoder client -> `molten` -> Qoder backend** | **44/50 (88.0%)** | `73.6s` / `1.72s` | **`10,876` tokens** | `$1.00` (`$0.0169`) | **`3.0 ms`** / **`0`** |
+
+What the numbers mean in practice:
+
+1. **No accuracy drop**: Routing a client through `molten` matches native accuracy within normal run-to-run variance (`49/50` identical task outcomes on Qoder, and `48/50 = 96.0%` top score when pairing `dsh`'s patch tool with Qoder's on-demand MCP loader).
+2. **Fractions of a cent per task**: Because `molten` preserves `99.2%–99.4%` Turn-2 prefix-cache hit rates, routing through `molten` adds only **`+$0.0009` to `+$0.0052` (`0.09–0.52` cents) per task** at the median on SWE-bench, and ties native total cost (`$0.741` vs. `$0.745`) on the 264-run multi-language suite while finishing **`29.8%` faster** (`33.7s` vs. `48.0s`) on `Qoder -> molten -> dsh`.
+3. **`2–3 ms` local tool forwarding, zero sandbox escapes**: Across `6,665` audited MCP tool calls, local suspend/resume added `2.0–3.0 ms` per step with `0` unauthorized host tool executions.
+
+Full details and reproduction scripts: **[Benchmark Overview](docs/BENCHMARK_OVERVIEW.md)** ([中文](docs/BENCHMARK_OVERVIEW.zh-CN.md)) · **[Full Technical Report](benches/results/SWEBENCH_6ARM_TECHNICAL_REPORT.md)** ([中文](benches/results/SWEBENCH_6ARM_TECHNICAL_REPORT.zh-CN.md)) · **[Raw JSON Summary](benches/results/swebench-6arm-summary.json)**
+
+---
+
+## When Not to Use `molten` (Known Limitations)
+
+![When to use molten vs direct native CLIs](assets/readme/topology-and-boundaries.png)
+
+- **Single machine + raw API key + one client**: If you already have a direct API key on a trusted workstation and do not need logged-in CLI backends, container credential isolation, secret redaction, or multi-backend failover, run your native CLI directly. It avoids an extra local hop and saves `~0.1–0.5` cents and `2–4` extra tool-discovery turns per task.
+- **Not a remote SSH agent**: `molten` tags tool calls with target environment parameters and hands them back to your client; your client (or its Docker/SSH tool runner) still performs the actual execution.
+- **Environment rebinds apply on the next turn**: Changing a session's bound environments while a tool call is paused takes effect at the start of the next turn so in-flight tool results never break.
+- **Pattern-based, in-memory secret vault**: `$MOLTEN_VAULT` scans UTF-8 text using regex rules (9 built-in formats + custom patterns, up to `4,096` mappings per session in RAM, cleared on restart). It does not inspect binary/image files or guess unstructured plaintext secrets without a matching pattern.
+- **Single-host daemon**: `molten` binds to `127.0.0.1` by default and stores session metadata in local files without built-in TLS or clustering. Use SSH port forwarding, Tailscale, or an mTLS reverse proxy if exposing it across machines, and ensure the backend CLIs (`agy`, `dsh`, `claude`) are installed and logged in on the host running `molten`.
+
+---
+
+## How `molten` Compares
+
+| Project | Primary Focus | Best When You Need... |
+| :--- | :--- | :--- |
+| **LiteLLM / Claude Code Router / CLIProxyAPI** | Multi-provider HTTP API proxy, key rotation, spend dashboards, or OAuth-to-HTTP translation | Broad cloud API aggregation (`100+` HTTP providers) or team billing dashboards |
+| **[Liftgate](https://github.com/acking-you/liftgate)** | All-in-one local Rust gateway with built-in CLI launchers (`lg cc`, `lg cx`), TUI/Web UI, and tool-hub compression | One integrated launcher and visual dashboard wrapping multiple agent CLIs |
+| **[Orca](https://github.com/stablyai/orca)** | Desktop & mobile multi-worktree IDE supervising parallel agent tabs and Slack/GitHub bots | Visual management of many parallel Git worktrees (can run *on top of* `molten`) |
+| **`molten`** | Headless `< 10 MB` stateful session & local MCP bridge (`unsafe_code = "deny"`) | Keeping client tools & permission prompts intact over real stdio MCP (`0` host escapes), `30 KB -> 200 B` session deduplication, reversible `$MOLTEN_VAULT` redaction, and multi-environment tool routing |
+
+---
+
+## Roadmap
+
+Built directly on the shipped `v0.1` architecture without moving tool approval out of your client (details in **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**):
+
+- **Zero-key remote worker nodes**: Outbound mTLS worker binaries (`< 10 MB`) so containers and GPU boxes can attach without storing API keys on disk.
+- **Parallel multi-model collaboration**: Run planning, fast editing, and verification across co-hosted backends (`acp`, `dsh`, `claude-code`) concurrently on shared session context.
+- **Pre-write verification hooks**: Optional interceptor rules to check high-risk edits or commands before they hit disk and automatically fail over on repeated model loops.
+- **Git/Jujutsu snapshot rewind & terminal re-attach**: Sync conversation rewinds with workspace snapshots and attach/detach live sessions across IDE and terminal surfaces.
+- **Network-egress-aware secret vault**: Block outbound network commands (`curl`, `scp`, webhooks) that attempt to exfiltrate `$MOLTEN_VAULT_*` placeholders.
+
+---
+
+## Documentation
+
+| Guide | What's Inside |
 | :--- | :--- |
-| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Split-plane thesis, 5-crate DAG, Dual-MCP multi-plane bus, ecosystem matrix, and 5-pillar evolution roadmap |
-| **[docs/PROTOCOLS.md](docs/PROTOCOLS.md)** | Tri-protocol IR, `BranchBook v=2` digests, loopback MCP state machine, and HTTP status contracts |
-| **[docs/DRIVERS.md](docs/DRIVERS.md)** | `acp` (`agy`), `dsh`, `claude-code`, `gemini-api` lifecycles, native-tool lockdowns, and `backend-switch` |
-| **[docs/OPERATIONS.md](docs/OPERATIONS.md)** | CLI (`serve`, `status`, `doctor`, `set-key`, `control-mcp`), TOML/JSON schemas, `/health`, and `requests.jsonl` |
-| **[docs/harnesses/README.md](docs/harnesses/README.md)** | Downstream structural anchor profiles ([Qoder](docs/harnesses/qoder.md) · [`dsh`](docs/harnesses/dsh.md)) |
-| **[AGENTS.md](AGENTS.md) · [SECURITY.md](SECURITY.md)** | Offline `C1-C10` contracts (`cargo test --workspace && cargo test -p molten --test ci_guards --test driver_contracts --test harness_contracts --test contracts`) & zero-trust policy |
+| **[docs/OPERATIONS.md](docs/OPERATIONS.md)** | CLI commands (`serve`, `status`, `doctor`, `set-key`, `control-mcp`), full `config.toml` reference, `/health`, and `requests.jsonl` logs |
+| **[docs/DRIVERS.md](docs/DRIVERS.md)** | Setup and tool-lockdown details for `acp` (`agy`), `dsh`, `claude-code`, and `gemini-api`, plus multi-backend co-hosting |
+| **[docs/harnesses/README.md](docs/harnesses/README.md)** | Client integration notes and protocol profiles ([Qoder](docs/harnesses/qoder.md) · [`dsh`](docs/harnesses/dsh.md)) |
+| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Internal design, 5-crate Rust workspace layout, local MCP bridge lifecycle, and roadmap |
+| **[docs/PROTOCOLS.md](docs/PROTOCOLS.md)** | OpenAI Chat / Responses & Anthropic Messages mapping, session prefix matching, and HTTP error codes |
+| **[AGENTS.md](AGENTS.md) · [SECURITY.md](SECURITY.md)** | Contributor workflow, offline CI test suites (`cargo test --workspace`), and security model |
 
 ## License
 

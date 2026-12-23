@@ -1,24 +1,24 @@
-# Molten 基准评测总览与拓扑选型指南（公众阅读版）
+# Molten 评测总览与连接方式选型指南
 
-[English](BENCHMARK_OVERVIEW.md) | **简体中文** | [6 臂完整技术报告](../benches/results/SWEBENCH_6ARM_TECHNICAL_REPORT.zh-CN.md) | [3 轮 264 场多套件报告](../benches/results/SIX_DIM_3RUN_REPORT.md)
+[English](BENCHMARK_OVERVIEW.md) | **简体中文** | [六组对比完整技术报告](../benches/results/SWEBENCH_6ARM_TECHNICAL_REPORT.zh-CN.md) | [3 轮 264 场多语言报告](../benches/results/SIX_DIM_3RUN_REPORT.md)
 
-![SWE-bench Verified 官方真题六臂正交消融实测](../assets/readme/swebench-6arm-ablation.zh-CN.png)
+![SWE-bench Verified 官方真题六组对比实测](../assets/readme/swebench-6arm-ablation.zh-CN.png)
 
-## 1. 系统背景、评估边界与“2x2 + 2”六臂正交设计
+## 1. 参测工具与为什么要测六组连接方式
 
-### 参测系统背景
+### 参测工具说明
 
-当前主流 AI 编码 Harness 围绕两类互补的工程目标演进：
+当前常见的 AI 编码工具大致分为两类设计取向：
 
-- **全功能集成开发 Harness（`Qoder CLI 1.1.112`）**：集成工作区语义检索、跨会话长期记忆、项目规则、10 个插件与 71 项技能、人工 Diff 审批闭环，并内置 **Lazy 3-Tool 按需 MCP 客户端网关**（`mcp_list`、`mcp_get`、`mcp_call`），直连时携带 `26` 个内置非联网工具（首步 `ctx0 = 21,159` tokens）。
-- **精简有状态终端运行时（`DeepSeek Harness` / `dsh`）**：围绕紧凑 `22` 工具面（含 `apply_patch`，首步 `ctx0 = 7,338` tokens）、严格的只追加多轮会话、单步 `1.38` 工具并发批处理，以及 **Eager 1:1 扁平注入 MCP 客户端**（`mcp__local_mcp__*`）深度优化。
-- **本地分平面控制微内核（`molten`，已发布 v0.1 二进制）**：`< 10 MB` 的本地 Rust 守护进程（`:8319`），向下兼容标准 OpenAI / Anthropic HTTP 客户端（`h_down`），向上连接有状态 ACP / CLI 运行时（`h_up`），将下游工具**统一封装为单一标准回环 stdio MCP Server**，并经由 `BranchBook v=2` 前缀摘要链消除多轮 HTTP 重复传输。
+- **全功能 IDE / CLI 客户端（`Qoder CLI 1.1.112`）**：集成工作区检索、跨会话长期记忆、项目规则、10 个插件与 71 项技能、Diff 审查闭环，并采用 **按需加载的 3 工具 MCP 客户端**（`mcp_list`、`mcp_get`、`mcp_call`），直连时自带 `26` 个本地工具（首轮上下文 `21,159` tokens）。
+- **紧凑型有状态终端工具（`DeepSeek Harness` / `dsh`）**：围绕精简的 `22` 个本地工具（含 `apply_patch`，首轮上下文 `7,338` tokens）、只追加多轮会话、单步 `1.38` 工具并发调用，以及 **首轮一次性加载全部 MCP 工具**（`mcp__local_mcp__*`）进行优化。
+- **本地有状态会话与 MCP 桥接网关（`molten`，已发布 `v0.1` 二进制）**：`< 10 MB` 的本地 Rust 守护进程（`:8319`），前端接收标准 OpenAI / Anthropic 客户端请求，后端连接有状态 ACP / CLI 运行时，把前端客户端的工具**统一包装为标准本地 stdio MCP 服务**，并自动去除多轮 HTTP 请求中的重复历史消息。
 
-> **评估职责边界**：本文与 **[6 臂完整技术报告](../benches/results/SWEBENCH_6ARM_TECHNICAL_REPORT.zh-CN.md)** 严格限定于评估**已发布单机版 `molten` v0.1 内核（`commit 71be44fc`）的任务效果与系统效率**，不对超出 564 场本地实测范围的远期跨机路线图做外推背书。
+> **评测范围说明**：本文与 **[六组对比完整技术报告](../benches/results/SWEBENCH_6ARM_TECHNICAL_REPORT.zh-CN.md)** 严格评测**已发布单机版 `molten` v0.1（`commit 71be44fc`）的真实任务通过率与运行开销**。
 
-### 为什么需要六臂正交实验
+### 为什么需要六组交叉对照
 
-仅对比 `Client A` 与 `Client A + Proxy + Runtime B` 会混杂**微内核虚拟化开销**、**下游工具摩擦（`h_down`）**与**上游推理/MCP 消费策略（`h_up`）**。为此，我们在严格锁定同一底层模型（**DeepSeek-Flash / `DeepSeek-V4.1-Flash`**，`high` 推理强度，`max_tokens = 256,000`，`1M` 上下文，直连 `api.deepseek.com`，全链路禁网，按官方峰值 `$0.30 / $0.006 / $1.20` 每百万 Token 精确核算）下完成了 **564 场真机实测**：
+如果只测“客户端 A 直连”与“客户端 A -> `molten` -> 后端 B”，会把 **`molten` 自身的转发开销**、**前端修改文件的工具差异**以及**后端加载 MCP 工具的方式差异**混在一起无法区分。因此，我们在严格锁定同一底层模型（**DeepSeek-Flash / `DeepSeek-V4.1-Flash`**，`high` 档位，`max_tokens = 256,000`，`1M` 上下文，直连 `api.deepseek.com`，全程断网离线判分，按官方峰值 `$0.30 / $0.006 / $1.20` 每百万 Token 计费）下完成了 **564 场真机测试**：
 
 - **套件 1 — 官方 `SWE-bench/SWE-bench_Verified`（分层抽样 `N = 50` 题 x `6` 臂 = `300` 场 + `296` 场二轮续接）**：未改动 `swebench` 官方 Docker 容器判分（`30` `arm64` + `20` `x86_64`）。
 - **套件 2 — 多语言 3 轮稳定性套件（`22` 题 x `4` 臂 x `3` 轮 = `264` 场 + `241` 场二轮续接）**：涵盖 **Aider Polyglot**（Rust/Go/Python）、**Terminal-Bench 2.1** 与 **Terminal-Bench Frontier v4**。

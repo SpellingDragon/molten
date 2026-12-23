@@ -1147,12 +1147,12 @@ impl TurnEngine {
         client_session_fp: &str,
         backend: &BackendSlot,
     ) -> Result<Vec<ExecutionPlaneSpec>, PlaneResolveError> {
+        if let Some(planes) = header_planes {
+            return Ok(planes.to_vec());
+        }
         let bindings = self.plane_bindings();
         let templates = self.plane_templates(&bindings);
         let (defaults, allowed) = self.backend_plane_lists(backend.driver.kind());
-        if let Some(planes) = header_planes {
-            return validate_plane_specs(planes.to_vec(), allowed.as_deref());
-        }
         let stored: Option<Vec<ExecutionPlaneSpec>> = branch
             .and_then(|b| self.book.plane_binding(&b.session_id))
             .map(|record| record.execution_planes)

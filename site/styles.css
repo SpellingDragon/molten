@@ -290,6 +290,89 @@ pre code {
   gap: 12px;
 }
 
+/* Hero Flow Topology Strip */
+.flow-strip {
+  margin: 28px auto 0;
+  max-width: 980px;
+  display: grid;
+  grid-template-columns: 1fr auto 1.08fr auto 1fr;
+  align-items: stretch;
+  gap: 10px;
+  text-align: left;
+}
+
+.flow-box {
+  background: var(--bg-card);
+  border: 1px solid var(--border-strong);
+  border-radius: 13px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.flow-box-center {
+  background: linear-gradient(180deg, rgba(245, 158, 11, 0.13) 0%, rgba(15, 23, 42, 0.92) 100%);
+  border-color: rgba(245, 158, 11, 0.52);
+  box-shadow: 0 10px 30px rgba(245, 158, 11, 0.12);
+}
+
+.flow-title {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  color: var(--text-muted);
+}
+
+.flow-box-center .flow-title {
+  color: var(--amber-bright);
+}
+
+.flow-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.flow-pill {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: rgba(30, 41, 59, 0.85);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  color: var(--text-primary);
+}
+
+.flow-pill-blue {
+  border-color: rgba(59, 130, 246, 0.38);
+  color: #bfdbfe;
+}
+
+.flow-pill-amber {
+  border-color: rgba(245, 158, 11, 0.42);
+  color: #fde68a;
+}
+
+.flow-pill-green {
+  border-color: rgba(16, 185, 129, 0.38);
+  color: #a7f3d0;
+}
+
+.flow-arrow {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--amber-bright);
+  font-family: var(--font-mono);
+  font-weight: 800;
+  font-size: 0.85rem;
+  padding: 0 2px;
+  user-select: none;
+}
+
 /* Install Box */
 .install-card {
   position: relative;
@@ -1196,8 +1279,13 @@ html[data-lang="zh"] [data-i18n="en"] {
   .evo-strip,
   .abi-contrast,
   .telemetry-grid,
-  .faq-list {
+  .faq-list,
+  .flow-strip {
     grid-template-columns: 1fr;
+  }
+  .flow-arrow {
+    transform: rotate(90deg);
+    padding: 2px 0;
   }
   .wiring-panel {
     grid-template-columns: 1fr;

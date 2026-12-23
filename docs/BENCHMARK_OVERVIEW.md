@@ -1,24 +1,24 @@
-# Molten Benchmark Overview & Topology Selection Guide (Public Edition)
+# Molten Benchmark Overview & Setup Selection Guide
 
-**English** | [简体中文](BENCHMARK_OVERVIEW.zh-CN.md) | [Full 6-Arm Technical Report](../benches/results/SWEBENCH_6ARM_TECHNICAL_REPORT.md) | [3-Run 264-Trial Report](../benches/results/SIX_DIM_3RUN_REPORT.md)
+**English** | [简体中文](BENCHMARK_OVERVIEW.zh-CN.md) | [Full 6-Setup Technical Report](../benches/results/SWEBENCH_6ARM_TECHNICAL_REPORT.md) | [3-Run 264-Trial Report](../benches/results/SIX_DIM_3RUN_REPORT.md)
 
-![Official SWE-bench Verified 6-Arm Factorial Ablation](../assets/readme/swebench-6arm-ablation.png)
+![Official SWE-bench Verified 6-Setup Benchmark Summary](../assets/readme/swebench-6arm-ablation.png)
 
-## 1. Background, Scope & Why Six Arms Are Required
+## 1. What We Tested & Why We Tested Six Setups
 
-### System Background
+### Systems Under Test
 
-Modern AI coding harnesses optimize around two complementary engineering goals:
+Modern AI coding tools fall into two common styles:
 
-- **Full-Featured Interactive Engineering Harnesses (`Qoder CLI 1.1.112`)**: Built for full-lifecycle workspace workflows — semantic indexing, persistent cross-session memory, custom rules, `10` active plugins, `71` skills, human-in-the-loop diff approvals, and a built-in **Lazy 3-Tool MCP Client Gateway** (`mcp_list`, `mcp_get`, `mcp_call`) alongside `26` built-in native tools (`ctx0 = 21,159` tokens).
-- **Streamlined Stateful Terminal Harnesses (`DeepSeek Harness` / `dsh`)**: Co-designed tightly with the underlying model around a compact `22`-tool surface (`apply_patch`, `ctx0 = 7,338` tokens), strict append-only multi-turn sessions, `1.38`-tool/call parallel batching, and an **Eager 1:1 MCP Client** (`mcp__local_mcp__*`) under native ACP (`--profile acp`) / headless loops.
-- **Local Split-Plane Microkernel (`molten`, shipped v0.1 binary)**: A `< 10 MB` local Rust daemon (`:8319`) connecting OpenAI/Anthropic-compatible downstream clients (`h_down`) with stateful upstream ACP/CLI runtimes (`h_up`), uniformly exposing downstream tools via one loopback stdio MCP server (`molten mcp-stdio`) and deduplicating multi-turn HTTP payloads via `BranchBook v=2` prefix digests.
+- **Full-Featured IDE / CLI Clients (`Qoder CLI 1.1.112`)**: Includes workspace search, cross-session memory, custom rules, `10` active plugins, `71` skills, diff review prompts, and an **on-demand 3-tool MCP loader** (`mcp_list`, `mcp_get`, `mcp_call`) alongside `26` built-in local tools (`21,159` initial prompt tokens).
+- **Compact Terminal Agents (`DeepSeek Harness` / `dsh`)**: Built around a smaller `22`-tool surface (`apply_patch`, `7,338` initial prompt tokens), append-only multi-turn sessions, `1.38`-tool/call parallel batching, and an **upfront 1:1 MCP loader** (`mcp__local_mcp__*`) in `--profile acp` mode.
+- **Local Gateway (`molten`, shipped `v0.1` binary)**: A `< 10 MB` local Rust daemon (`:8319`) that connects OpenAI/Anthropic coding clients on the frontend to stateful ACP/CLI runtimes on the backend, forwards client tools over a single local stdio MCP server (`molten mcp-stdio`), and deduplicates repeated multi-turn HTTP chat history.
 
-> **Evaluation Scope**: Both this overview and the [Full 6-Arm Technical Report](../benches/results/SWEBENCH_6ARM_TECHNICAL_REPORT.md) evaluate **strictly the task effectiveness and systems efficiency of the shipped local `molten` v0.1 kernel (`commit 71be44fc`)**, making zero claims regarding future multi-host roadmap features beyond what the 564 audited local trials directly measure.
+> **Evaluation Scope**: This overview and the [Full Technical Report](../benches/results/SWEBENCH_6ARM_TECHNICAL_REPORT.md) measure strictly the **shipped single-machine `molten` v0.1 binary (`commit 71be44fc`)** across 564 live runs.
 
-### Why Six Arms Eliminate Confounders
+### Why Six Setups Separate Gateway Overhead from Tool Differences
 
-Comparing only `Client A` vs. `Client A + Proxy + Runtime B` cannot separate **microkernel virtualization overhead**, **downstream execution tool friction (`h_down`)**, and **upstream reasoning/MCP client strategy (`h_up`)**. We therefore evaluated all six cells of the `2x2 + 2` factorial matrix across **564 live agent trials** under locked **DeepSeek-Flash (`DeepSeek-V4.1-Flash`, `high` effort, `max_tokens = 256,000`, `1M` context, direct `api.deepseek.com`, zero web tools, official `$0.30 / $0.006 / $1.20` per `1M` peak pricing)**:
+Comparing only `Client A` against `Client A -> molten -> Backend B` mixes together three different effects: **`molten`'s own gateway overhead**, **which frontend tools execute edits**, and **how the backend loads MCP tools**. To separate them cleanly, we ran all six combinations across **564 live coding runs** using the exact same model (**DeepSeek-Flash / `DeepSeek-V4.1-Flash`**, `high` effort, `max_tokens = 256,000`, `1M` context, direct `api.deepseek.com`, offline grading, official `$0.30 / $0.006 / $1.20` per `1M` peak pricing):
 
 - **Suite 1 — Official `SWE-bench/SWE-bench_Verified` (`N = 50` stratified tasks x `6` arms = `300` trials + `296` Turn-2 continuations)**: graded strictly inside unmodified `swebench` Docker containers (`30` `arm64` + `20` `x86_64`).
 - **Suite 2 — Multi-Language 3-Run Stability Suite (`22` tasks x `4` arms x `3` runs = `264` trials + `241` continuations)**: **Aider Polyglot** (Rust/Go/Python), **Terminal-Bench 2.1**, and **Terminal-Bench Frontier v4** Docker verifiers.

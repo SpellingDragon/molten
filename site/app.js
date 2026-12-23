@@ -14,8 +14,8 @@
   };
 
   var TITLES = {
-    en: "molten — Split-Plane Causal State & Dual-MCP Syscall Microkernel",
-    zh: "molten — 分平面因果状态与双面 MCP 系统调用微内核"
+    en: "molten — Local Gateway for AI Coding Clients & Logged-in CLIs",
+    zh: "molten — 连接 AI 编码客户端与本机推理 CLI 的本地网关"
   };
 
   function detectInitialLang() {
