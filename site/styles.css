@@ -241,7 +241,7 @@ pre code {
 
 .hero-head {
   position: relative;
-  max-width: 960px;
+  max-width: 1040px;
   margin: 0 auto;
   text-align: center;
 }
@@ -264,8 +264,8 @@ pre code {
 
 .hero h1 {
   margin: 20px 0 16px;
-  font-size: clamp(1.9rem, 4vw, 3.15rem);
-  line-height: 1.17;
+  font-size: clamp(1.82rem, 3.55vw, 2.82rem);
+  line-height: 1.2;
   font-weight: 800;
   letter-spacing: -0.03em;
   text-wrap: balance;
@@ -277,9 +277,69 @@ pre code {
 
 .hero-sub {
   margin: 0 auto;
-  max-width: 850px;
-  font-size: clamp(1rem, 1.65vw, 1.13rem);
+  max-width: 900px;
+  font-size: clamp(1rem, 1.6vw, 1.11rem);
   color: var(--text-secondary);
+}
+
+/* Dual-Timeframe Vision Strip in Hero */
+.vision-dual {
+  margin: 24px auto 0;
+  max-width: 980px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  text-align: left;
+}
+
+.vision-dual-card {
+  border-radius: 13px;
+  padding: 14px 18px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.vision-dual-now {
+  border-color: rgba(16, 185, 129, 0.44);
+  background: linear-gradient(180deg, rgba(16, 185, 129, 0.09) 0%, rgba(15, 23, 42, 0.88) 100%);
+}
+
+.vision-dual-next {
+  border-color: rgba(245, 158, 11, 0.48);
+  background: linear-gradient(180deg, rgba(245, 158, 11, 0.11) 0%, rgba(15, 23, 42, 0.88) 100%);
+}
+
+.vision-dual-tag {
+  font-family: var(--font-mono);
+  font-size: 0.73rem;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+}
+
+.vision-dual-card code {
+  white-space: nowrap;
+}
+
+.vision-dual-now .vision-dual-tag {
+  color: var(--green-bright);
+}
+
+.vision-dual-next .vision-dual-tag {
+  color: var(--amber-bright);
+}
+
+.vision-dual-card p {
+  margin: 0;
+  font-size: 0.88rem;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+
+.vision-dual-card strong {
+  color: var(--text-primary);
 }
 
 .hero-cta-row {
@@ -640,12 +700,17 @@ pre code {
   color: var(--text-muted);
 }
 
-.wall-cell strong {
+.wall-cell > strong:first-child {
   display: block;
   font-family: var(--font-mono);
   font-size: 0.77rem;
   margin-bottom: 4px;
   color: var(--red-bright);
+}
+
+.wall-cell b {
+  color: var(--text-primary);
+  font-weight: 700;
 }
 
 .wall-cell.wall-molten {
@@ -654,7 +719,7 @@ pre code {
   color: var(--text-secondary);
 }
 
-.wall-cell.wall-molten strong {
+.wall-cell.wall-molten > strong:first-child {
   color: var(--amber-bright);
 }
 
@@ -673,6 +738,51 @@ pre code {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.horizon-card.horizon-span-2 {
+  grid-column: 1 / -1;
+}
+
+.horizon-seams {
+  margin-top: 4px;
+  padding: 12px 14px;
+  border-radius: 11px;
+  background: rgba(6, 9, 17, 0.78);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 0.85rem;
+  line-height: 1.55;
+}
+
+.horizon-seam-row {
+  color: var(--text-secondary);
+}
+
+.seam-badge {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  padding: 2px 7px;
+  border-radius: 5px;
+  margin-right: 6px;
+  vertical-align: baseline;
+}
+
+.seam-shipped {
+  background: var(--green-soft);
+  color: var(--green-bright);
+  border: 1px solid rgba(16, 185, 129, 0.36);
+}
+
+.seam-next {
+  background: var(--amber-soft);
+  color: var(--amber-bright);
+  border: 1px solid rgba(245, 158, 11, 0.38);
 }
 
 .horizon-top {
@@ -1280,7 +1390,8 @@ html[data-lang="zh"] [data-i18n="en"] {
   .abi-contrast,
   .telemetry-grid,
   .faq-list,
-  .flow-strip {
+  .flow-strip,
+  .vision-dual {
     grid-template-columns: 1fr;
   }
   .flow-arrow {

@@ -1,16 +1,20 @@
-# 架构设计：本地有状态会话续接与 MCP 工具桥接
+# 架构设计：AI Agent 运行时内核——解耦控制端、原生推理与工具执行
 
-`molten` 是面向 AI 编码客户端与本地推理 CLI 的**轻量级有状态会话与本地 MCP 工具桥接网关**。围绕统一的会话前缀索引（`BranchBook` + `ContextStore`）与本地回环 MCP 通道，它将**前端编码客户端（IDE / CLI / SDK）**与**后端推理运行时（本机已登录的官方 CLI 或 HTTPS API）**解耦：文件读写、环境分发与权限确认 **100% 留在你的客户端**，模型推理循环与本地登录凭据 **100% 留在后端官方 CLI**，`molten` 仅负责协议互转、多轮历史去重、多环境工具路由约定与可逆密钥脱敏，绝不越权代管客户端策略。
+`molten` 是面向 AI Agent 的**轻量级有状态会话与工具调用总线运行时内核**（单一 `< 10 MB` Rust 静态二进制，`unsafe_code = "deny"`）。它永久驻留在**“有状态会话记忆（`BranchBook` + `ContextStore`）”与“每一次工具系统调用（`local_mcp_<env>` + `SyscallInterceptor`）”的唯一闭环交汇点**上，将传统单机编码工具中 1:1 焊死在同一进程里的**控制端界面**、**原生推理运行时**与**工作区工具执行**彻底拆开：
 
-传统编码工具往往把界面、本地读写工具与单一厂商模型绑死在单个进程内，而许多主力 Agent 后端是通过官方有状态 CLI（如 `agy acp`、`dsh --profile acp`、`claude` CLI）交付的。单纯靠“无状态 HTTP 转发 + 外挂 MCP”无法打通：无状态 HTTP 代理无法连接只走 stdio 登录态的 ACP 运行时，也无法拦截工具输出做写盘前脱敏；外挂 MCP 则接管不了客户端自带的 `Read`/`Edit`/`Bash`，也消不掉每轮重传的几十 KB 历史消息。`molten` 完全基于**官方公开的 ACP、stdio MCP 与 `PreToolUse` Hooks 接口**，衔接会话增量续接与本地工具挂起恢复（`tool_suspend` <-> `tool_resume`）。协议逐字段映射见 [PROTOCOLS.md](PROTOCOLS.md)，后端驱动细节见 [DRIVERS.md](DRIVERS.md)，运维配置见 [OPERATIONS.md](OPERATIONS.md)，564 场实测基准见 [BENCHMARK_OVERVIEW.zh-CN.md](BENCHMARK_OVERVIEW.zh-CN.md)。
+- **今天在单机（`v0.1` 已发布）**：将任意 OpenAI / Anthropic 控制客户端（Claude Code、Codex、Qoder Desktop、`dsh`、SDK）接入本机已登录的官方有状态推理运行时（`agy acp`、`dsh --profile acp`、`claude` 以及 `gemini-api`）。每个模型都运行在它出厂原生的有状态推理循环内，而文件读写、多环境路由与权限确认弹窗 **100% 留在你的客户端**，登录凭据 **100% 留在官方 CLI**。
+- **走向的终局（三端跨空间解耦）**：手握一个随身控制端下达意图与集中审阅，可信算力母机并行调度异构专长原生推理池，同一 `< 10 MB` 二进制化作**零密钥执行节点**经出站 mTLS 接入任意 GPU 服务器、临时容器与边缘设备——实现**控制、推理、执行三端跨空间分离，一端统御全域 Agent**。
 
-## 1. 核心工程问题：为什么不能直接转发或裸开 `--yolo`
+`molten` 完全基于**官方公开的 ACP、stdio MCP 与 `PreToolUse` Hooks 接口**，衔接会话增量续接与本地工具挂起恢复（`tool_suspend` <-> `tool_resume`）。协议逐字段映射见 [PROTOCOLS.md](PROTOCOLS.md)，后端驱动细节见 [DRIVERS.md](DRIVERS.md)，运维配置见 [OPERATIONS.md](OPERATIONS.md)，564 场实测基准见 [BENCHMARK_OVERVIEW.zh-CN.md](BENCHMARK_OVERVIEW.zh-CN.md)。
 
-当前端编码客户端（持有工作区工具、Diff 视图与权限确认弹窗）需要调用后端有状态推理 CLI（持有长会话上下文与本地登录态）时，粗糙拼接会立刻遇到三类实际问题：
+## 1. 核心架构命题：为什么散装工具拼不出三端解耦？
 
-1. **执行权脑裂与越权风险**：上游推理 CLI 自带原生读写、Shell 与子代理执行栈。若以 `--yolo` / `--dangerously-skip-permissions` 放行，上游会绕过客户端沙箱私自改盘；若靠提示词拼接伪造 XML 模拟工具，则会破坏原生工具分布并在长流式输出中频发语法崩流。
-2. **上下文漂移与有损压缩失忆**：下游客户端按无状态契约每轮重烘焙 `24-30 KiB` 的日期、技能目录与钩子提醒（`<system-reminder>`），直接击碎上游热会话前缀哈希并造成双重历史膨胀；一旦会话突破窗口阈值触发客户端单向有损压缩，早期精确接口签名、设计约束与报错栈即永久丢失。
-3. **跨协议割裂与旁路会话污染**：不同控制外壳分别采用 OpenAI Chat Completions、OpenAI Responses 或 Anthropic Messages 协议，并在同一通道并发混发标题生成、输入建议、自动评审、进度报告与压缩检查点；若不经内核级结构锚点剥离，旁路请求会直接篡改或抢占唯一活跃的有状态主推理分支。
+前沿 Agent 能力早已不再只是“一个无状态 HTTP Token 接口”——各大实验室交付的是**模型与自家有状态推理循环（Harness）联合强化学习训练的整体**（如 `agy`、`dsh`、`claude`、`codex`）。然而当前主流工具仍把交互界面、会话记忆、本地工具与单一厂商模型焊死在单机单体窗口中。一旦开发者试图跨栈组合，无论是直接硬连还是用外部散装组件拼凑，都会撞上四道物理断裂墙：
+
+1. **脱离原生循环的能力退化 vs. `--yolo` 越权脑裂**：若为了保留熟悉的 IDE 而退回调用无状态裸 HTTP API，模型便脱离了出厂联合训练的有状态推理循环，长程规划与工具步进稳定性明显折损，且无法复用桌面订阅登录态；反之，若直接拉起另一家官方 CLI 并以 `--yolo` / `--dangerously-skip-permissions` 放行其内置读写与 Shell 工具，后端进程就会绕过客户端 Diff 视图与权限弹窗直接改脏工作区；若用系统提示词伪造 XML 文本模拟工具，又会在长流式输出中频发格式崩流。
+2. **无状态重传击穿缓存与单向压缩失忆**：无状态 HTTP 客户端每轮重发 `24-30 KiB` 的历史对话、动态时间戳与 `<system-reminder>` 块，直接打碎后端有状态会话的前缀缓存并造成双重历史膨胀；一旦会话突破窗口触发客户端单向有损摘要压缩，早期精确接口定义、设计约束与报错栈即永久丢失。
+3. **跨协议割裂与后台杂项请求污染主会话**：不同客户端分别讲 OpenAI Chat Completions、OpenAI Responses 与 Anthropic Messages 方言，并在同一通道并发混发标题生成、输入建议、自动评审与上下文压缩请求；若无内核级结构锚点识别与临时旁路隔离，后台杂项调用会直接污染甚至打断唯一活跃的有状态主推理会话。
+4. **外部散装工具（HTTP 网关 + 外挂 MCP + 多分支工作台）的边界断裂**：无状态 HTTP 网关（如 LiteLLM / CCR）只看得到单次请求包，触碰不到工具执行闭环，也连不上 stdio 登录态 CLI；外挂 MCP 只能新增扩展工具，接管不了客户端内置的 `Read`/`Edit`/`Bash` 与写盘前脱敏；多分支工作台（如 Orca）擅长管理多个 Git Worktree 终端标签页，却跨不过各家 CLI 封闭的私有会话记忆。唯有站在**会话记忆**与**每次工具调用**交汇点上的运行时内核，才能把三端真正闭环解耦。
 
 ## 2. 分平面控制流反转
 
@@ -137,19 +141,19 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-  subgraph Client["下游控制客户端 (h_down · 拥有工具与终审权)"]
+  subgraph Client["控制端客户端 (拥有工具与终审权)"]
     C_HTTP["OpenAI / Anthropic 请求<br/>(+ 可选 x-molten-planes 头)"]
     C_CMCP["molten control-mcp (stdio)<br/>-> POST /v1/mcp/control"]
     C_EXEC["客户端工具沙箱与权限审批 UI"]
   end
 
-  subgraph Kernel["molten 微内核 (:8318)"]
+  subgraph Kernel["molten 运行时内核 (:8318)"]
     K_CTRL["ControlMcpState<br/>8 项状态工具 + allowed_planes 上限"]
     K_POOL["McpPoolManager<br/>local_mcp_{plane_1..N}"]
     K_INT["InterceptorChain + SessionVaultStore<br/>写 spill-* 前脱敏 / 出站 JSON 还原"]
   end
 
-  subgraph Upstream["上游推理运行时 (h_up)"]
+  subgraph Upstream["原生有状态推理运行时"]
     U_RT["agy acp / dsh acp / claude<br/>(原生宿主工具已锁死)"]
   end
 
@@ -222,28 +226,28 @@ flowchart LR
 | **5. 配额感知与职责边界** | 单一服务内闭环 | 桌面状态栏后台执行 `agy -p /usage`、额度轮询与本地价格表估算；支持覆写本机 `agy` 凭证存储切换登录态（受限于 `agy` 单机单登录态，不支持多账号并发隔离） | 内置 `lg quota`、多实例路由图与定时额度预热任务 | **最小语义内核边界**：暴露标准 `GET /v1/quota`、C9 双账本精确结算（`window_usage` + `magpie_deferred`）、`~100ms` HTTP `424` 缺凭据快败与 `magpie*`/`molten/*` 防自环过滤，与上层聚合器正交协同 |
 | **6. 适用场景与正交组合性** | 单机已持裸 BYOK Key 且无隔离/热备需求时的最低成本直连选择 | 迁入统一桌面+手机 Agent 工作台、并行管理多 Worktree 与远程 SSH/Bot Worker | 用单一命令行启动器加内置 Web 仪表盘接管多款 CLI | **将因果会话记忆与双面 MCP 系统调用总线抽离为工作站常驻微内核**；支撑全功能 IDE 挂载无裸 Key 登录态 CLI、零凭据容器隔离、多执行面 `local_mcp_{plane}`、`$MOLTEN_VAULT` 盲态脱敏与双槽热备，亦可位于 Orca 下层正交叠合 |
 
-## 10. 后续演进路线图
+## 10. 顶层架构愿景：从单机分平面闭环走向三端跨空间解耦
 
-> **范围声明（当前已发布版本 vs. 后续计划）**：第 1 至 9 节以及 [564 场实测评测总览](BENCHMARK_OVERVIEW.zh-CN.md) 严格对应当前已发布的 `v0.1` 单机静态二进制。以下五项能力属于建立在现有模块接口（`ExecutionPlaneSpec`、`BackendSlot`、`InterceptorChain`、`BranchBook` + `ContextStore`、`SessionVaultStore`）之上的**后续计划（Roadmap）**，始终遵循“工具与审批归客户端、推理归后端 CLI、协议与状态归 `molten`”的职责边界。
+> **范围声明（`v0.1` 已交付底座 vs. 演进终局）**：第 2 至 9 节以及 [564 场实测评测总览](BENCHMARK_OVERVIEW.zh-CN.md) 严格对应当前已发布的 `v0.1` 单一静态二进制。`v0.1` 并非孤立的协议补丁，而是为下一代 **“控制端 × 原生推理池 × 全域零密钥执行节点”三端解耦 Agent 基础设施** 铺设的五大内核级接缝（`ExecutionPlaneSpec`、`BackendSlot`、`InterceptorChain`、`BranchBook` + `ContextStore`、`SessionVaultStore`）。
 
 ```mermaid
 flowchart LR
-  subgraph SHIPPED["当前已落地模块 (v0.1 Shipped)"]
+  subgraph SHIPPED["v0.1 已交付内核底座 (Shipped Seams)"]
     direction TB
-    S1["1. ExecutionPlaneSpec + local_mcp_{plane}<br/>目标环境参数锁定 + allowed_planes + control-mcp"]
-    S2["2. 单端口多 BackendSlot 并存<br/>agy acp / dsh acp / claude + 会话中途切换"]
-    S3["3. 本地 MCP 请求/结果拦截链<br/>on_tool_call (ShortCircuit) + on_tool_result"]
-    S4["4. BranchBook v=2 + ContextStore<br/>30 KB -> ~200 B 增量去重 + 32K/8K 文件分页"]
-    S5["5. 写临时文件前可逆密钥脱敏<br/>正则匹配 -> 定长 MOLTEN_VAULT 占位符与参数还原"]
+    S1["1. ExecutionPlaneSpec + local_mcp_{plane}<br/>环境参数锁定注入 + allowed_planes + control-mcp"]
+    S2["2. 单端口多 BackendSlot 隔离共驻<br/>agy acp / dsh acp / claude + 同会话热迁移"]
+    S3["3. 全环境双向 SyscallInterceptor 总线<br/>on_tool_call (ShortCircuit) + on_tool_result"]
+    S4["4. BranchBook v=2 + ContextStore<br/>30 KB -> ~200 B 增量续接 + 32K/8K 无损分页"]
+    S5["5. 写盘前对称可逆 MOLTEN_VAULT<br/>正则匹配 -> 定长句柄置换与 JSON 参数内存还原"]
   end
 
-  subgraph ROADMAP["后续演进计划 (Roadmap)"]
+  subgraph VISION["五大系统级架构愿景 (Architecture Vision)"]
     direction TB
-    R1["A. 零密钥远端工作节点<br/>10 MB 内轻量节点出站 mTLS 反向接入 · 远端磁盘零密钥"]
-    R2["B. 多后端模型并行协作<br/>共享同一会话上下文并发执行规划、改码与交叉检查"]
-    R3["C. 写盘前高危校验与卡死自动切换<br/>落盘前拦截高危操作自修 · 连续重复报错自动切备用后端"]
-    R4["D. 结合 Git/jj 快照的回滚与跨终端接续<br/>对话回退同步对齐代码快照 · IDE 与终端随时接续会话"]
-    R5["E. 防公网外泄增强版密钥保护<br/>按目标环境受控还原 · 自动拦截携带占位符的外联请求"]
+    R1["A. 控制 · 推理 · 执行三端跨空间分离<br/>随身控台审批 · 算力母机推理 · <10 MB 零密钥节点出站 mTLS 撒向全域"]
+    R2["B. 异构专长模型在各自原生循环内共享记忆并行协同<br/>规划 / 高吞吐改码 / 异构挑刺 / 内网模型并发分工，破除同质盲区与单号限流"]
+    R3["C. 落盘与弹窗前的总线级跨模型自检与卡死自动换脑<br/>高危操作写盘前异构快审当轮打回自修 · 重复失败死循环自动热切备用后端"]
+    R4["D. tmux 式跨客户端热接管与 Git/jj 代码快照同步回滚<br/>桌面 IDE 与终端/移动端无缝 Attach 同一热会话 · 对话回退原子对齐代码快照"]
+    R5["E. 零明文盲态编码与防公网外泄策略保险箱<br/>云端模型盲态修改生产配置 · 按环境受控还原并直接阻断携占位符外联命令"]
   end
 
   S1 --> R1
@@ -253,15 +257,15 @@ flowchart LR
   S5 --> R5
 ```
 
-### 五个演进方向与现有模块对应关系
+### 五大系统级图景与 `v0.1` 内核底座一一对应表
 
-| 演进方向 | 当前已落地的代码基础（`v0.1`） | 后续目标与工程机制（Roadmap） |
+| 系统级架构愿景 | `v0.1` 已交付的真实内核底座 | 正在打开的下一代工程形态 |
 |---|---|---|
-| **1. 零密钥远端工作节点** | 会话级 `ExecutionPlaneSpec` 绑定、独立 `local_mcp_{id}` 环境挂载、发回客户端时锁定注入 `params`/`_molten_plane` 以及 `allowed_planes` 白名单（当前由客户端执行分发） | 支持远端 Linux CUDA 机器、临时容器或内网开发机使用同一 `< 10 MB` 二进制发起**出站 mTLS 反向连接**；开发者在本地客户端统一审批 Diff，**远端节点磁盘不存任何 API Key 或登录凭据** |
-| **2. 多后端模型并行协作** | 单端口并存挂载 `agy acp`、`dsh --profile acp`、`claude -p` 等多 `BackendSlot`，支持同一 `X-Session-Id` 串行切换后端与 `ContextStore`（`cb-*`）上下文共享 | 从串行切换扩展为围绕同一会话上下文的并行分工：规划后端、快速改码后端与复核后端并发协同，降低单模型盲区与单一账号限流瓶颈 |
-| **3. 写盘前高危校验与卡死自动切换** | 覆盖全环境的 `InterceptorChain`（`on_tool_call` 支持 `InterceptDecision::ShortCircuit` 当轮原路打回，`on_tool_result` 记录输出与统计计数） | 在拦截链上提供可选的写前校验与循环卡死检测：高危 `Edit`/`Bash` 在落盘前触发快速校验并当轮打回修正；连续多轮命中同一测试失败特征时自动切换到备用后端 |
-| **4. 结合 Git/jj 快照的回滚与跨终端接续** | `BranchBook v=2` 前缀去重（`30 KB -> ~200 B`）、`32 KiB cb-*` / `8 KiB spill-*` 文件分页、`kept-reply.txt` 断流重放与多协议转换 | 将多轮对话分叉回退与 `git`/`jj` 工作区快照联动（回退对话时同步恢复代码状态，多窗口改同一文件行时提前提示），并支持同一活跃会话在 IDE 与命令行终端之间像 `tmux` 一样随时接续（Attach / Detach） |
-| **5. 防公网外泄增强版密钥保护** | `SessionVaultStore` 在写 `spill-*` 临时文件前按 9 类内置规则 + 自定义正则替换为定长 `$MOLTEN_VAULT_<16-hex>` 占位符，并在发回客户端前递归还原 JSON 参数 | 增加目标路径与网络出站策略限制：仅对受信任目标环境还原真实凭据，对携带 `$MOLTEN_VAULT_*` 占位符执行 `curl`/Webhook 等公网外发的命令直接由拦截器阻断 |
+| **1. 控制 · 推理 · 执行三端跨空间分离，一端统御全域节点** | 会话级 `ExecutionPlaneSpec` 环境绑定、零工具名膨胀的独立 `local_mcp_{id}` 派生、`tool_suspend` 时锁定注入 `params`/`_molten_plane`、`allowed_planes` 白名单与人类终审 `molten control-mcp` | 控制端在笔记本或手机上统一审阅 Diff 与点批准；账号登录态与重算力留在可信母机；同一 `< 10 MB` 二进制化作**零密钥执行节点**经**出站 mTLS 反向连接**接入远端 Linux CUDA 训练机、临时容器与内网主机（**边缘节点磁盘零 API Key 或登录凭据留存**），一段会话跨多机协同改码编译 |
+| **2. 多专长模型在“各自出厂原生循环”内共享记忆并行协同** | 单端口隔离共驻 `agy acp`、`dsh --profile acp`、`claude -p` 等多 `BackendSlot`，独立限流冷却账本与同一 `X-Session-Id` 下的 `backend-switch` 热迁移及 `ContextStore`（`cb-*`）上下文共享 | 告别同质 CLI 多开导致的思维盲区共振与单一厂商 5 小时/周配额断电：从串行切模升级为围绕同一会话记忆的并行协同——架构规划模型、高吞吐并行改码模型、跨家族挑刺验证模型与内网涉密模型**全部跑在各自厂商联合训练的原生有状态循环内**并发分工 |
+| **3. 落盘与弹窗前的总线级跨模型自检与卡死自动换脑** | 覆盖全部执行面且无需修改闭源客户端代码的双向 `InterceptorChain`（`on_tool_call` 支持 `InterceptDecision::ShortCircuit` 当轮原路打回，`on_tool_result` 统一观测输出与失败特征） | 当主模型发出高危 `Edit`/`Bash` 时，在**磁盘尚未改脏、审批弹窗尚未打断开发者**之前，由工具总线唤醒轻量异构审查模型对照前序约束做毫秒级核查，违规直接 `ShortCircuit` 打回主模型**当轮自修**；连续多轮命中同一测试失败指纹陷入死循环时自动切换备用后端破局 |
+| **4. `tmux` 式跨客户端会话热接管与 Git/jj 快照原子回滚** | 网关侧持久化的 `BranchBook v=2` 会话树（`30 KB -> ~200 B`）、无损 `32 KiB cb-*` / `8 KiB spill-*` 分页、后台长任务台账、`kept-reply.txt` 断流重放与 OpenAI <-> Anthropic 实时方言互转 | 会话生命归属运行时内核而非单个窗口：工位上用 Qoder Desktop 审完前 40 轮图形 Diff，离开工位用终端 `claude` / `codex` 或移动控台即可跨协议无缝 `Attach` 同一热推理会话；对话分叉回退与 `git`/`jj` 工作区快照原子同步，多分支并发改同一文件行时在写盘前提前预警 |
+| **5. 零明文“盲态编码”与防公网外泄策略保险箱** | `SessionVaultStore` 在写入 `spill-*` 临时文件或发上云端前，按 9 类内置凭据规则 + 自定义线性正则置换为定长 `$MOLTEN_VAULT_<16-hex>` 句柄，并在发回客户端前递归还原 JSON 参数 | 让云端大模型在**全程看不见真实密钥与内网敏感拓扑**的前提下安全完成生产配置重构；引入按目标环境与路径的受控还原策略，并对携带 `$MOLTEN_VAULT_*` 占位符执行 `curl` / Webhook 等向公网外泄的命令直接由总线 `ShortCircuit` 阻断 |
 
 
 

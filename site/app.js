@@ -14,8 +14,8 @@
   };
 
   var TITLES = {
-    en: "molten — Local Gateway for AI Coding Clients & Logged-in CLIs",
-    zh: "molten — 连接 AI 编码客户端与本机推理 CLI 的本地网关"
+    en: "molten — AI Agent Runtime Kernel: Decouple Control, Native Reasoning & Execution",
+    zh: "molten — AI Agent 运行时内核：解耦控制端、原生推理与工具执行"
   };
 
   function detectInitialLang() {
