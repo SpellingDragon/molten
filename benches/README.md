@@ -28,8 +28,8 @@ This directory contains the reproducible evaluation harnesses and audited report
 Evaluates 50 deterministically stratified `SWE-bench/SWE-bench_Verified` tasks (`seed = 42` across 10 repositories and 3 difficulty tiers; 30 `arm64` + 20 `x86_64` official Docker evaluation images) with persistent per-arm `--config-dir` / `DSH_HOME` fixtures:
 
 1. **2x Direct Baselines**: `dsh_single` / `Pure dsh` (`47/50 = 94.0%`, `$0.81` peak / `$0.40` off-peak, `$0.0116` med) and `qoder_native` (`45/50 = 90.0%`, `$0.83` peak / `$0.42` off-peak, `$0.0117` med — exact `25:25` head-to-head cost tie with `Pure dsh`, `Wilcoxon p = 0.592`, `96.93%` cache hit).
-2. **2x Same-Harness Identity Controls**: `dsh_molten_dsh` (`46/50 = 92.0%`, **`41.5 s` #1 fastest E2E median**, `1.23 s` real step median, `$0.99` peak / `$0.0127` med = `+0.11c/task` tax) and `qoder_molten_qoder` (`44/50 = 88.0%`, `49/50` 1:1 match with `qoder_native`, `CONFIDENT_PARITY`, `ctx0 -48.6%` via Qoder's 3-tool lazy MCP gateway, `$1.00` peak).
-3. **2x Cross-Harness Topologies**: `dsh_molten_qoder` (**`48/50 = 96.0%` #1 Pass@1**, `30/30` on `arm64`, `7,040` minimal `ctx0`, `CONFIDENT_PARITY`, `$1.00` peak) and `qoder_molten_dsh` (`45/50 = 90.0%`, `CONFIDENT_PARITY` `0.0% [-6%, +6%]`, `$1.08` peak / `$0.0126` med = `+0.09c/task` median delta).
+2. **2x Same-Harness Identity Controls**: `dsh_molten_dsh` (`46/50 = 92.0%` vs. `47/50` `Pure dsh`, `McNemar p = 1.0000`, **`41.5 s` #1 fastest E2E median**, `1.23 s` real step median, `$0.99` peak / `$0.0127` med = `+0.11c/task` tax) and `qoder_molten_qoder` (`44/50 = 88.0%`, `49/50` 1:1 match with `qoder_native`, `CONFIDENT_PARITY` `p = 1.0000`, `ctx0 -48.6%` via Qoder's 3-tool lazy MCP gateway, `$1.00` peak).
+3. **2x Cross-Harness Topologies**: `dsh_molten_qoder` (`48/50 = 96.0%`, `30/30` on `arm64`, `7,040` minimal `ctx0`, `CONFIDENT_PARITY` `+2.0% [-4%, +8%]` `p = 1.0000` vs. `Pure dsh`, `$1.00` peak) and `qoder_molten_dsh` (`45/50 = 90.0%`, `CONFIDENT_PARITY` `0.0% [-6%, +6%]` `p = 1.0000` vs. `qoder_native`, `$1.08` peak / `$0.0126` med = `+0.09c/task` median delta).
 
 ```sh
 cargo build --release --bin molten

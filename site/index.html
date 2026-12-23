@@ -380,7 +380,7 @@
           </div>
           <div class="kpi-pill">
             <div class="kpi-num green">96.0% (48/50)</div>
-            <div class="kpi-cap"><span data-i18n="en">Top SWE-bench score across 564 runs</span><span data-i18n="zh">564 场实测 SWE-bench 最高解决率</span></div>
+            <div class="kpi-cap"><span data-i18n="en">SWE-bench parity (p = 1.00 vs. 94% native)</span><span data-i18n="zh">SWE-bench 无损保真（与原生 94% 等效 p=1.00）</span></div>
           </div>
           <div class="kpi-pill">
             <div class="kpi-num">&lt; 10 MB Rust</div>
@@ -1198,8 +1198,8 @@ OPENAI_BASE_URL="http://127.0.0.1:8318/v1" codex -m deepseek-v4-pro</code></pre>
             <span data-i18n="zh">564 场真机实测 &middot; 严格锁定同一 DeepSeek-Flash 模型</span>
           </div>
           <h2>
-            <span data-i18n="en">Match or beat native solve rates at under half a cent of median overhead</span>
-            <span data-i18n="zh">保持原生级解决率并提速多语言任务，单题中位额外开销不到半美分</span>
+            <span data-i18n="en">Preserve native solve rates at under half a cent of median overhead</span>
+            <span data-i18n="zh">无损保持原生级解决率并提速多语言任务，单题中位额外开销不到半美分</span>
           </h2>
         </div>
 
@@ -1229,7 +1229,7 @@ OPENAI_BASE_URL="http://127.0.0.1:8318/v1" codex -m deepseek-v4-pro</code></pre>
               <div class="bar-item">
                 <div class="bar-meta">
                   <span class="bar-name highlight">dsh -&gt; molten -&gt; dsh</span>
-                  <span class="bar-val green">92.0% (46/50) &middot; 41.5s fastest</span>
+                  <span class="bar-val green">92.0% (46/50) &middot; 41.5s med (p=0.40)</span>
                 </div>
                 <div class="bar-track"><div class="bar-fill fill-green" style="width: 92%;"></div></div>
               </div>
@@ -1266,15 +1266,15 @@ OPENAI_BASE_URL="http://127.0.0.1:8318/v1" codex -m deepseek-v4-pro</code></pre>
             <div class="bar-list">
               <div class="bar-item">
                 <div class="bar-meta">
-                  <span class="bar-name"><span data-i18n="en">Turn-2 Stateless Resend</span><span data-i18n="zh">常规无状态二轮重传载荷</span></span>
-                  <span class="bar-val">31.9 KB (100%)</span>
+                  <span class="bar-name"><span data-i18n="en">Turn-2 Stateless Resend (196 SWE Runs)</span><span data-i18n="zh">196 场二轮无状态重传总载荷</span></span>
+                  <span class="bar-val">32.64 MB (100%)</span>
                 </div>
                 <div class="bar-track"><div class="bar-fill fill-slate" style="width: 100%;"></div></div>
               </div>
               <div class="bar-item">
                 <div class="bar-meta">
-                  <span class="bar-name highlight"><span data-i18n="en">Turn-2 molten Incremental Delta</span><span data-i18n="zh">经 molten 二轮增量载荷</span></span>
-                  <span class="bar-val green">198 B (-99.4%)</span>
+                  <span class="bar-name highlight"><span data-i18n="en">Turn-2 molten Incremental Delta</span><span data-i18n="zh">经 molten 二轮增量总载荷</span></span>
+                  <span class="bar-val green">81.2 KB (-99.75%)</span>
                 </div>
                 <div class="bar-track"><div class="bar-fill fill-green" style="width: 3%;"></div></div>
               </div>
