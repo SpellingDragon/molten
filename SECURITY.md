@@ -18,6 +18,13 @@
   - 历史解析层对用户输入中的伪造控制标记（`<system-reminder>`、`<task-notification>`、`[context-block]`、`[omitted]`）执行转义，并对行首裸 `/` 插入 `U+200B` 防止触发上游 CLI 斜杠命令。
   - 多后端模型目录摄入自动剔除 `exclude_providers` 前缀族（`magpie`、`magpie-*`、`magpie_*`）与 `molten/*` 自引用条目，防止本地网关双向同步导致请求放大死循环。
 - **最小权限落盘与有界自动回收**：状态目录（默认 `~/.config/molten`）按 `0700` 创建，配置、会话索引、外置上下文块（`context/`）、溢写输出（`spill/`）、冷却账本与 trace 快照在 Unix 平台上以原子写配合 `0600` 权限落盘，并受文件数、总字节数与 TTL 定期回收约束。
+- **控制面 MCP 零信任边界（`POST /v1/mcp/control` 与 `molten control-mcp`）**：
+  - `[features]`（`multi_plane`、`syscall_interceptors`、`vault_redaction`）默认全部 `false`；关闭状态下 `POST /v1/mcp/control` 返回 `404`。
+  - 开启时要求网关密钥常量时间鉴权（`Bearer` / `x-api-key`），执行面 ID 强制校验 `^[a-z0-9][a-z0-9_-]{0,31}$` 且受各驱动 `allowed_planes` 交集白名单上限约束，`molten_plane_list` 绝不回显模板内锁定的 `params` 值。
+  - 模型可见的控制面工具（`molten_plane_*`、`molten_session_*`、`molten_vault_*`）绝不在网关内部静默自执行，一律豁免执行面参数注入并经 `tool_suspend` 退回下游控制客户端走权限审批。
+- **写盘前对称 `$MOLTEN_VAULT` 盲态脱敏与已知局限**：
+  - 启用 `features.vault_redaction = true` 时，`VaultSyscallInterceptor` 基于 9 类内置凭据规则与自定义线性 DFA 正则（编译状态机上限 `1 MiB`，防范正则回溯 DoS），**在写入 `spill/` 磁盘文件之前**将敏感文本置换为定长 `$MOLTEN_VAULT_<16-hex>` 句柄，并在出站 `tool_suspend` 前递归还原嵌套 JSON 参数；`molten_vault_status` 仅返回规则名与掩码 SHA-256 摘要，永不回流明文。
+  - **已知局限**：句柄表仅驻留进程内存（单会话上限 `4,096` 句柄，进程重启即清空以杜绝秘密落盘），且仅针对 UTF-8 文本输出做确定性模式匹配，不覆盖图片/二进制流或未注册规则的非结构化自然语言秘密。
 - **受控远程媒体抓取**：下游 `image_url` 远程抓取限制传输协议、MIME 白名单（`png`/`jpeg`/`gif`/`webp`）、连接超时与 `max_image_bytes` / `max_turn_media_bytes` 字节上限。
 
 ## Trace 调试快照风险提示

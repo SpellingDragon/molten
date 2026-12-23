@@ -1,4 +1,8 @@
-# Molten Coding Harness Ablation Report
+# Molten Tier-1 16-Task Pairwise Smoke Baseline Report (Suite 3)
+
+> **Suite Scope & Authoritative Reports**: This file records the fast 1-run, 16-task **Tier-1 standard smoke regression baseline** (`benches/harness_ablation.py`, `32` trials, without provider-side token/USD metering or Tier-2 Frontier systems tasks). For full statistical equivalence tests (`McNemar` / `Wilcoxon` / `Pass^3`), `0.02x` prefix-cache USD cost attribution, and 6-arm factorial disaggregation across **564 live trials**, see:
+> - **Suite 1 (300 Official `SWE-bench Verified` 6-Arm Trials)**: [SWEBENCH_6ARM_TECHNICAL_REPORT.md](SWEBENCH_6ARM_TECHNICAL_REPORT.md) ([简体中文](SWEBENCH_6ARM_TECHNICAL_REPORT.zh-CN.md)) · [swebench-6arm-summary.json](swebench-6arm-summary.json)
+> - **Suite 2 (264 Multi-Language 3-Run 6-Dim Stability Trials)**: [SIX_DIM_3RUN_REPORT.md](SIX_DIM_3RUN_REPORT.md)
 
 ## 1. Experimental Protocol
 

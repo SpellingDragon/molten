@@ -1,6 +1,6 @@
 # 协议与核心管线规范
 
-本文定义 `molten` 的下游三协议归一化、模型与后端前缀解析、`BranchBook` `v=2` 状态机、32 KiB / 8 KiB 双守卫、回环 MCP 聚合与工具挂起恢复、4 个内建控制面工具、双账本用量对账以及 HTTP 错误状态码契约。架构概览见 [ARCHITECTURE.md](ARCHITECTURE.md)，上游驱动细节见 [DRIVERS.md](DRIVERS.md)。
+本文定义 `molten` 的下游三协议归一化、模型与后端前缀解析、`BranchBook` `v=2` 状态机、32 KiB / 8 KiB 双守卫、回环 MCP 聚合与工具挂起恢复、4 个内建按需读取工具、按需启用的双面 MCP 多执行面与 `$MOLTEN_VAULT` 拦截协议、双账本用量对账以及 HTTP 错误状态码契约。架构概览见 [ARCHITECTURE.md](ARCHITECTURE.md)，上游驱动细节见 [DRIVERS.md](DRIVERS.md)。
 
 ## 1. 下游多协议投影
 
@@ -125,7 +125,29 @@ stateDiagram-v2
 - **工具读图分类（C6）**：识别 `read_image` / `read_file` 及客户端合成追问（如 `Attached image(s) from tool result:`）。当驱动 `image_direct = true` 时直接经 `tool_resume` 带图回传；当 `image_direct = false` 时分类为 `tool_interrupt`（`why = "tool-image"`），避免误归类为普通 `queued-user` 打断。
 - **长耗时工具 120s 护栏（C7）**：`molten-core::anchors::async_tool_args` 自动将 `Agent` 与 `workflow` 置为 `run_in_background: true`；`Bash` 超 `120,000 ms` 且支持后台参数时转后台，缺省或超限超时统一钳制至 `120,000 ms`；`bash` / `pwsh` 的 `timeoutMs`、`wait_agent` 与 `job_output(wait:true)` 的 `timeout_ms` 均钳制至 `<= 120,000 ms`。只读与编辑工具位于 `NON_BG_TOOLS` 白名单（`Read`、`Read_Image`、`Grep`、`Glob`、`Edit`、`Write`、`Str_Replace_Editor`、`Apply_Patch`、`NotebookEdit`、`WebFetch`、`Web_Fetch`、`WebSearch`、`Web_Search`），绝不被篡改为后台任务。
 
-## 5. 双账本用量对账（C9）
+## 5. 双面 MCP 多执行面路由、`SyscallInterceptor` 与 `$MOLTEN_VAULT` 协议（按需启用）
+
+当通过 `[features]`（或 `MOLTEN_FEATURE_*` 环境变量）显式启用 `multi_plane`、`syscall_interceptors` 或 `vault_redaction` 时，协议层扩展如下（默认全 `false` 时保持单一匿名 `local_mcp_{hash}` 直通，零行为差异）：
+
+### 北向多执行面 `local_mcp_{plane}` 与请求头约定（`features.multi_plane`）
+
+- **执行面声明优先级**：单次请求头 `x-molten-planes-json`（内联 `ExecutionPlaneSpec` 数组）或 `x-molten-planes`（逗号分隔模板 ID，如 `local,gpu_linux`） -> 会话持久化绑定（`session_planes.json`） -> 目标驱动 `default_planes`；所有平面 ID 必须匹配 `^[a-z0-9][a-z0-9_-]{0,31}$` 且位于驱动 `allowed_planes` 白名单上限内（越界或未知模板返回 `400 Bad Request`）。
+- **Schema 净化与 `tool_suspend` 参数锁定**：对每个绑定的 `ExecutionPlaneSpec { id, description, params, inject_plane_key }`（`inject_plane_key` 默认 `true`），`McpPoolManager` 派生具名回环 `local_mcp_{id}`，从常规客户端工具 `inputSchema` 中剥离 `_molten_plane` 与锁定的 `params` 键；在 `tool_suspend` 回传控制客户端时强制覆盖写入 `params`，并在 `inject_plane_key = true` 时注入 `"_molten_plane": "{id}"`（`inject_plane_key = false` 时移除该键以兼容严格 Schema 校验客户端）。
+
+### 南向统一控制面 MCP（`POST /v1/mcp/control` 与 `molten control-mcp`）
+
+- **鉴权与开关退化**：`POST /v1/mcp/control` 接受标准 JSON-RPC 2.0 请求（`initialize`、`ping`、`tools/list`、`tools/call`），要求网关密钥鉴权（`Authorization: Bearer` 或 `x-api-key`，请求体上限 `1 MiB`）。当 `multi_plane` 与 `vault_redaction` 均关闭时返回 HTTP `404`；`molten control-mcp` stdio 子命令遇到 `404` 时平滑返回空 `tools: []`，确保常驻配置的客户端不报错。
+- **8 项状态工具与零信任审批回弹**：
+  - `multi_plane = true` 时暴露：`molten_plane_list`（绝不回显 `params` 值）、`molten_plane_upsert`、`molten_plane_delete`、`molten_session_list`、`molten_session_bind_planes`（在途 `tool_suspend` 期间调用返回 `stagedForReload: true`，待下一轮入口检测 `planes_fp != live_planes_fp` 自动 `session/load` 热重挂）。
+  - `vault_redaction = true` 时暴露：`molten_vault_status`（仅返回句柄名、规则名与掩码 SHA-256 摘要，零秘密明文）、`molten_vault_add_pattern`（`1 MiB` 线性 DFA 上限）、`molten_vault_set_policy`（会话开关与 `exempt_tools`）。
+  - 当客户端挂载了 `molten control-mcp` 并将上述 8 项工具随 `body.tools` 发往北向推理模型时，内核识别 `is_molten_control_tool`：原样保留其 Schema、豁免注入 `_molten_plane` 与 `params`，并在模型调用时经 `tool_suspend` 原样退回客户端走人类审批 UI，绝不在网关内静默自执行。
+
+### `SyscallInterceptor` 链与写盘前 `$MOLTEN_VAULT`（`features.syscall_interceptors` / `vault_redaction`）
+
+- **双向拦截钩子**：出站 `on_tool_call(&SyscallContext, &mut Value)` 在工具挂起前运行（可改写参数，或返回 `InterceptDecision::ShortCircuit` 当轮直接以结构化 MCP 结果打回 `mcp-stdio`）；入站 `on_tool_result(&SyscallContext, &mut ToolResultMutation)` 在 `format_tool_output` 写 `spill/` 文件之前运行。
+- **定长句柄盲化与递归还原**：`VaultSyscallInterceptor` 对非豁免工具的入站 UTF-8 文本扫描 9 类内置凭据格式（PEM 私钥、URL Basic Auth、`sk-*`、`AIza*`、AWS `AKIA*`、GitHub `ghp_*`/`github_pat_*`、Slack `xox*`、JWT、`Bearer`）及自定义正则，在写 `spill/` 前置换为定长 16 位大写十六进制句柄 `$MOLTEN_VAULT_<16-hex>`（单会话跨执行面共享、上限 `4,096` 个纯内存句柄，无前缀碰撞），并在出站 `on_tool_call` 递归还原嵌套 JSON 字符串中的句柄。
+
+## 6. 双账本用量对账（C9）
 
 在 `molten-core::translate::window_usage` 中，每一帧响应同时满足下游客户端上下文仪表与前置计费网关（如 `magpie`）的不同语义需求：
 
@@ -134,16 +156,16 @@ stateDiagram-v2
   - 在 `tool_suspend` / `tool_replay` 等尚未取得上游终局真实用量的中间帧，估算值记入 `magpie_estimated`，延后结算额记入 `magpie_deferred`，使计费网关对中间挂起帧记零。
   - 在终局完成帧拿到上游上报的真实 token 用量后，按累计已记账差额精确冲抵，确保整条 `tool_suspend -> tool_replay -> tool_resume` 多轮工具链的账本总和严格等于上游真实消耗。
 
-## 6. HTTP 状态码与错误语义契约
+## 7. HTTP 状态码与错误语义契约
 
 所有错误响应均按当前请求所属下游协议（OpenAI 或 Anthropic 错误信封结构）格式化返回：
 
 | HTTP 状态码 | 触发条件 | 下游/网关处理语义 |
 |---|---|---|
-| `400 Bad Request` | 非法 JSON、缺少必填协议字段或请求 `n > 1` | 客户端修正请求参数，不可原样重试 |
+| `400 Bad Request` | 非法 JSON、缺少必填协议字段、请求 `n > 1` 或 `x-molten-planes*` 引用未知/越界执行面 | 客户端修正请求参数，不可原样重试 |
 | `401 Unauthorized` | 缺失或错误的网关鉴权密钥（`Authorization` / `x-api-key`） | 检查网关 `key` 配置 |
 | `403 Forbidden` | 非回环 IP 访问 `/internal/mcp` 或 `/internal/hook` | 内部端点仅限本机回环子进程调用 |
-| `404 Not Found` | 在无状态 `gemini-api` 模式下请求 `GET /v1/quota` | 当前驱动无订阅配额窗口概念 |
+| `404 Not Found` | 在无状态 `gemini-api` 模式下请求 `GET /v1/quota`，或在未启用 `multi_plane` / `vault_redaction` 时请求 `POST /v1/mcp/control` | 当前驱动或特性开关未开启对应端点 |
 | `413 Payload Too Large` | 入站请求体超过 `max_inbound_bytes`（默认 `256 MiB`） | 缩减单次请求历史或媒体体积 |
 | `424 Failed Dependency` | 上游运行时缺失 API Key / 未登录（`no api key`、`missing_credential`、`not authenticated`）或上游返回 `401`/`403` 账号拒绝 | **快速失败不盲目重试**；对 `401`/`403` 对该后端槽位冷却 `600s`，前置网关应立即告警或切流至其他提供方 |
 | `429 Too Many Requests` | 同会话并发门禁冲突、节流排队超过 `queue_timeout_ms` 或上游触发速率/配额限制（附 `Retry-After` 头） | 按 `Retry-After` 秒数退避重试或切换模型/后端 |

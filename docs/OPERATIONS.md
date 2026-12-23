@@ -18,6 +18,9 @@ molten set-key [--config <path>] [--dir <dir>] [--generate-gateway-key] [--key <
 
 # 离线自检配置文件、状态目录权限、主/副后端可执行文件与钩子写盘能力
 molten doctor [--config <path>] [--dir <dir>] [--json]
+
+# 将客户端 stdio JSON-RPC 2.0 桥接至南向统一控制面端点 POST /v1/mcp/control
+molten control-mcp [--config <path>] [--dir <dir>] [--timeout-ms <ms>]
 ```
 
 内部自举子命令（由 `molten` 主进程按需派生，运维无需手动执行）：
@@ -33,6 +36,9 @@ molten doctor [--config <path>] [--dir <dir>] [--json]
 | `MOLTEN_LOG` | `BRIDGE_LOG` | `<state-dir>/molten.log` | 主进程结构化 JSON 日志路径 |
 | `MOLTEN_TRACE_DIR` | `BRIDGE_TRACE_DIR` | `<state-dir>/traces` | 设置为非空路径时启用三阶段 trace 快照落盘 |
 | `GEMINI_API_KEY` | - | 无 | `gemini-api` 驱动默认读取的 API Key 环境变量（可经 `gemini_api.api_key_env` 自定义） |
+| `MOLTEN_FEATURE_MULTI_PLANE` | - | `false` | 覆盖 `features.multi_plane`（`1/true/yes/on` 开启北向多 `local_mcp_{plane}` 与南向执行面/会话控制工具） |
+| `MOLTEN_FEATURE_SYSCALL_INTERCEPTORS` | - | `false` | 覆盖 `features.syscall_interceptors`（开启跨执行面 `InterceptorChain` 双向钩子） |
+| `MOLTEN_FEATURE_VAULT_REDACTION` | - | `false` | 覆盖 `features.vault_redaction`（开启写 `spill/` 前 `$MOLTEN_VAULT_<16-hex>` 盲化还原与南向 Vault 控制工具） |
 
 ## 2. 配置参考
 
@@ -65,6 +71,8 @@ molten doctor [--config <path>] [--dir <dir>] [--json]
 | `max_turn_media_bytes` | `12582912`（12 MiB） | 单轮媒体总字节上限 |
 | `upstream`（alias `driver`） | `"acp"` | 主推理驱动：`acp`（`agy`）、`dsh`（`deepseek-harness` / `deepseek`）、`claude-code`（`claude`）、`gemini-api`（`apikey` / `gemini`） |
 | `capabilities` | `null` | 顶层能力覆写（`image_direct`、`safe_shutdown`），优先级低于各驱动段内的 `capabilities` |
+| `features` | 全 `false` | 按需特性开关段：`multi_plane`、`syscall_interceptors`、`vault_redaction`（默认全部 `false` 零行为扰动） |
+| `execution_planes` | `[]` | 静态执行面模板列表（支持 `[[execution_planes]]` 数组或 `{ <id> = { ... } }` 映射表；含 `id`、`description`、`params`、`inject_plane_key`）；`[acp]`、`[dsh]`、`[claude]` 各驱动段均支持可选 `default_planes` 与 `allowed_planes` 白名单 |
 
 ### `[acp]` 段（alias `[agy]`）
 
@@ -167,7 +175,8 @@ molten doctor [--config <path>] [--dir <dir>] [--json]
 | `POST /v1/messages/count_tokens` | 网关密钥（`x-api-key` 或 `Bearer`） | Anthropic Token 估算接口 |
 | `GET /v1/models`（`/models`） | 网关密钥 | 聚合基础模型清单（`owned_by` 按模型/后端标记 `google`、`deepseek` 或 `anthropic`） |
 | `GET /v1/quota` | 网关密钥 | 主有状态驱动订阅额度快照（`gemini-api` 返回 `404`） |
-| `GET /health` | 免鉴权诊断 | 存活、排空、`backends[]` 槽位状态、MCP 会话池与清理统计 |
+| `POST /v1/mcp/control` | 网关密钥（`Bearer` 或 `x-api-key`） | 南向统一控制面 MCP JSON-RPC 2.0 端点（仅在启用 `features.multi_plane` 或 `features.vault_redaction` 时激活，否则返回 `404`） |
+| `GET /health` | 免鉴权诊断 | 存活、排空、`backends[]` 槽位、`features`、`executionPlanes`、`interceptors`、MCP 会话池与清理统计 |
 | `POST /internal/mcp` | 仅限回环 IP + `x-molten-mcp-token` | 回环 MCP 工具调用挂起、恢复与控制通道 |
 | `POST /internal/hook` | 仅限回环 IP | `molten hook-gate` `PreToolUse` 封锁裁决通道 |
 
@@ -202,6 +211,25 @@ molten doctor [--config <path>] [--dir <dir>] [--json]
   "protocols": ["openai-chat", "openai-responses", "anthropic-messages"],
   "models": 10,
   "cooling": false,
+  "features": {
+    "multiPlane": false,
+    "syscallInterceptors": false,
+    "vaultRedaction": false
+  },
+  "executionPlanes": {
+    "enabled": false,
+    "allowedPlanes": null,
+    "templates": [],
+    "bindings": []
+  },
+  "interceptors": {
+    "enabled": false,
+    "interceptors": 0,
+    "calls": 0,
+    "shortCircuits": 0,
+    "results": 0,
+    "mutations": 0
+  },
   "branches": 3,
   "live": ["sess-a1b2"],
   "liveCount": 1,

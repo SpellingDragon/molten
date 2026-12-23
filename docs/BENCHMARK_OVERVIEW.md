@@ -52,9 +52,9 @@ flowchart LR
 
 ### Question 1: Does inserting `molten` change coding capability?
 
-**No — capability is statistically equivalent (`CONFIDENT_PARITY`) and tracks the downstream tool surface (`h_down`) 1:1 across `molten`:**
+**No — capability is statistically equivalent (`CONFIDENT_PARITY` across the 3 primary `molten`-vs-native `h_down` pairs with `|95% CI| <= 8%` and `McNemar p = 1.0000`; all 9 pairwise `McNemar p >= 0.1250`) and tracks the downstream tool surface (`h_down`) 1:1 across `molten`:**
 
-- On `SWE-bench Verified` (`N = 50`), `dsh -> molten -> qodercli` achieved **#1 Pass@1 at `48/50 (96.0%)`** (`30/30` on `arm64`, `18/20` on `x86_64`), while `Qoder + molten + dsh` matched `Qoder native` at **`45/50 (90.0%)`** (`0.0% [-6.0%, +6.0%]`, `McNemar p = 1.0000`) and `Qoder -> molten -> Qoder` matched `Qoder native` on **49 out of 50 tasks 1-for-1** (`44/50`, `McNemar p = 1.0000`).
+- On `SWE-bench Verified` (`N = 50`), `dsh -> molten -> qodercli` achieved **#1 Pass@1 at `48/50 (96.0%)`** (`30/30` on `arm64`, `18/20` on `x86_64`, `+2.0% [-4.0%, +8.0%]` vs. `Pure dsh`), while `Qoder + molten + dsh` matched `Qoder native` at **`45/50 (90.0%)`** (`0.0% [-6.0%, +6.0%]`, `McNemar p = 1.0000`), `dsh -> molten -> dsh` matched `Pure dsh` within `46/50` vs. `47/50` (`McNemar p = 1.0000`), and `Qoder -> molten -> Qoder` matched `Qoder native` on **49 out of 50 tasks 1-for-1** (`44/50`, `-2.0% [-6.0%, +0.0%]`, `McNemar p = 1.0000`).
 - Tool error rates and domain strengths follow `h_down` rather than `h_up`: `h_down = dsh` (`apply_patch`, `0.10%–0.61%` tool errors) leads on surgical Python patches, whereas `h_down = Qoder` (`4.24%–6.65%` tool errors) reverses and leads by **`+11.1 pp` on `Six-Dim Tier-2` hard multi-file systems tasks** (`9/18 = 50.0%` on both Qoder-downstream arms vs. `7/18 = 38.9%` on both `dsh`-downstream arms; 3-run `Pass^3 = 18/22 = 81.8%` across all 4 arms).
 
 ### Question 2: What actually drives API cost under modern `0.02x` prefix-cache pricing?
@@ -73,7 +73,7 @@ flowchart LR
 
 ### Question 4: What is `molten`'s own wire, latency, and security footprint?
 
-Across `6,665` live MCP syscalls (`4,798` SWE-bench + `1,867` Six-Dim), loopback `tool_resume` median measured **`2.0–3.0 ms`** (`< 0.2%` of LLM step duration), Turn-1 inbound HTTP bytes dropped **`-99.30% ~ -99.52%`** (`750.85 MB -> 4.15 MB`), Turn-2 continuations dropped **`-99.60% ~ -99.89%`** (`32.65 MB -> 81.1 KB`), and audited host escapes measured **`0 / 200`**.
+Across `6,665` live MCP syscalls (`4,798` SWE-bench + `1,867` Six-Dim), loopback `tool_resume` median measured **`2.0–3.0 ms`** (`< 0.2%` of LLM step duration), Turn-1 inbound HTTP bytes dropped **`-99.30% ~ -99.52%`** (`750.84 MB -> 4.15 MB`), Turn-2 continuations dropped **`-99.60% ~ -99.89%`** (`32.65 MB -> 81.1 KB`), and audited host escapes measured **`0 / 200`**.
 
 ---
 

@@ -1,6 +1,6 @@
 # ![molten](assets/readme/icon-36.png) molten
 
-**English** | [简体中文](README.zh-CN.md) | [Website](https://spellingdragon.github.io/molten/) | [Architecture](#architecture--dual-mcp-bus) | [564-Trial Benchmarks](#564-trial-6-arm-ablation) | [Advantages & Limitations](#advantages-decision-tree--limitations) | [Quick Start](#quick-start--dual-mcp-config) | [Docs](#documentation--verification)
+**English** | [简体中文](README.zh-CN.md) | [Website](https://spellingdragon.github.io/molten/) | [Architecture](#architecture--dual-mcp-bus) | [564-Trial Benchmarks](#564-trial-6-arm-ablation) | [Advantages & Limitations](#advantages-decision-tree--limitations) | [Roadmap](#evolution-roadmap) | [Quick Start](#quick-start--dual-mcp-config) | [Docs](#documentation--verification)
 
 **Split-Plane Causal State & Dual-MCP Syscall Microkernel for AI Coding Agents in Rust 2024** (`< 10 MB` static binary · `unsafe_code = "deny"` · 100% official **ACP + stdio MCP + Hooks** ABI).
 
@@ -64,7 +64,7 @@ Locked to **DeepSeek-Flash (`DeepSeek-V4.1-Flash`, `high` effort, `1M` context, 
 | **`[X-OVER] Qoder + molten + dsh`** | **45/50 (90.0%)** | `62.5s` / `1.51s` | `17,247` (`30`) | `$1.08` (`$0.54` / `$0.0126`) | `215` (`99.37%`) | `1,274` / **`3.0 ms`** / **`0`** |
 | **`[ID] Qoder -> molten -> Qoder`** | **44/50 (88.0%)** | `73.6s` / `1.72s` | **`10,876` (`3`)** | `$1.00` (`$0.50` / `$0.0169`) | `223` (`99.16%`) | `1,183` / **`3.0 ms`** / **`0`** |
 
-- **1:1 Downstream Capability Inheritance (`CONFIDENT_PARITY`)**: Pass@1 (`McNemar p >= 0.125`, `Pass^3 = 81.8%` across all 4 arms) and tool errors follow `h_down` (`dsh` `apply_patch` hits `96.0%` on SWE patches; `Qoder` leads `Six-Dim Tier-2` multi-file systems tasks by `+11.1 pp`; `Qoder -> molten -> Qoder` matches native `49/50` task-for-task).
+- **1:1 Downstream Capability Inheritance (`CONFIDENT_PARITY`)**: The 3 primary same-`h_down` `molten`-vs-native pairs satisfy strict `|95% CI| <= 8%` `CONFIDENT_PARITY` (`McNemar p = 1.0000`; all 9 pairwise `McNemar p >= 0.1250`, and 3-run `Pass^3 = 81.8%` ties across all 4 arms). Capability and tool errors follow `h_down` (`dsh` `apply_patch` hits `96.0%` on SWE patches; `Qoder` leads `Six-Dim Tier-2` multi-file systems tasks by `+11.1 pp`; `Qoder -> molten -> Qoder` matches native `49/50` task-for-task).
 - **`0.02x` Prefix-Cache Cost Parity**: Intact prefix caching (`94.9%–96.9%` T1 hit; `99.2%–99.4%` T2 med hit) erases static prompt `HarnessTax` (`Pure dsh` `$0.81` vs `Qoder native` `$0.83`, exact `25:25` tie, `p = 0.592`); `4.00x` output tokens drive `50%–85%` of bills, and `molten` adds only **`+0.09–0.52¢/task` median** (`Six-Dim` `$0.741 vs $0.745` tie, `-22.2%` med).
 - **Uniform `molten-mcp` Server × Upstream Client Choice**: Over `molten`'s single `tools/list`, `dsh` upstream (**Eager 1:1 MCP**, `1.38x` batching) achieves **`41.5s` #1 SWE E2E** and **`-29.8%` faster `Six-Dim` E2E** (`33.7s vs 48.0s`); `qodercli` upstream (**Lazy 3-Tool MCP**) cuts upfront `ctx0` **`-48.6%`** (`21.2K -> 10.9K`, `7.0K` min).
 
@@ -95,6 +95,29 @@ flowchart LR
 | **3. Turn-Boundary Plane Rebind & `N`-Pipe Footprint** | Mid-turn `molten_session_bind_planes` stages (`stagedForReload = true`) until the next turn's `session/load` so active `tool_resume` calls never break. Binding `N` planes spawns `N` local `mcp-stdio` pipes; drivers lacking `session/load` (`claude -p`) replay canonical history. |
 | **4. Pattern-Scoped, RAM-Only `$MOLTEN_VAULT`** | Linear-DFA regex over UTF-8 text (`9` built-in rules + custom patterns, `<= 4,096` handles/session, cleared on restart for zero disk persistence). Does not scan images/binaries or infer unpatterned prose secrets unless added via `molten_vault_add_pattern`. |
 | **5. Single-Node Loopback Store & Local Vendor CLIs** | `sessions.json`, `session_planes.json`, and `ContextStore` are single-host files (`127.0.0.1` default, no built-in TLS/clustering — front with SSH/Tailscale/mTLS proxy across hosts) and require authenticated vendor CLIs (`agy`, `dsh`, `claude`) on the reasoning host. |
+
+---
+
+## Evolution Roadmap
+
+> **Shipped `v0.1` Seams -> Next Horizons**: All metrics above audit the shipped single-binary `v0.1` baseline. Each roadmap horizon below extends an already-shipped Rust kernel seam without crossing the client-owned control boundary (full design in **[docs/ARCHITECTURE.md §10](docs/ARCHITECTURE.md)**).
+
+```mermaid
+flowchart LR
+    S1["Shipped: ExecutionPlaneSpec<br/>+ local_mcp_{plane}"] --> R1["Roadmap: Zero-Credential Edge Mesh<br/>Outbound mTLS sub-10 MB edge workers"]
+    S2["Shipped: Multi-Slot BackendSlot<br/>+ sequential backend-switch"] --> R2["Roadmap: Parallel Hetero Native-RL Pool<br/>Concurrent agy / dsh / claude on shared cb-*"]
+    S3["Shipped: SyscallInterceptor<br/>+ ShortCircuit bounce"] --> R3["Roadmap: Pre-Disk Cross-Brain Gate<br/>Same-turn audit + deadlock auto-switch"]
+    S4["Shipped: BranchBook v=2<br/>+ 32K cb-* / 8K spill-*"] --> R4["Roadmap: L1-L3 Cognitive MMU & Lockstep<br/>git/jj CoW rewind + cross-surface Attach"]
+    S5["Shipped: Pre-Spill SessionVaultStore<br/>+ DFA MOLTEN_VAULT handles"] --> R5["Roadmap: Egress-Policy $VAULT v2<br/>Path-scoped rehydration + exfiltration block"]
+```
+
+| Shipped Kernel Seam (`v0.1`) | Evolution Direction (`Roadmap`) | Target Engineering Guarantee |
+| :--- | :--- | :--- |
+| **`ExecutionPlaneSpec` + `local_mcp_{plane}`** | **Zero-Credential Edge Mesh** | Sub-`10 MB` edge nodes reverse-register over outbound mTLS; one portable console approves diffs across CUDA rigs & containers with **zero API keys on edge disks** |
+| **Co-Hosted `BackendSlot` (`acp + dsh`)** | **Parallel Hetero Native-RL Pool** | Architect, Sprinter, and Verifier slots collaborate concurrently over shared `cb-*` blocks inside **100% vendor-native RL loops** |
+| **`InterceptorChain` (`ShortCircuit`)** | **Pre-Disk Cross-Brain Gate** | Cross-family verifier audits high-risk `Edit`/`Bash` against `cb-*` invariants before disk writes; repeated failure signatures trigger automatic `backend-switch` |
+| **`BranchBook v=2` + `cb-*` / `spill-*`** | **`L1-L3` Cognitive MMU & Lockstep** | `L1/L2/L3` paging lockstepped with `git`/`jj`/CoW snapshots on rewind, pre-disk multi-window line-conflict alerts, and `tmux`-style cross-surface `Attach / Detach` |
+| **Pre-Spill `SessionVaultStore`** | **Policy-Aware `$MOLTEN_VAULT` v2** | Path- and egress-aware rehydration (`ShortCircuit`-blocking outbound network commands carrying `$MOLTEN_VAULT_*` handles) + structured symbol blindfolding |
 
 ---
 
@@ -162,7 +185,7 @@ params = { target = "gpu-dev-01", workdir = "/workspace/repo" }
 
 | Resource | Coverage |
 | :--- | :--- |
-| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Split-plane thesis, 5-crate DAG, `BackendSlot` isolation, `cb-*` / `spill-*` paging, and ecosystem matrix |
+| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Split-plane thesis, 5-crate DAG, Dual-MCP multi-plane bus, ecosystem matrix, and 5-pillar evolution roadmap |
 | **[docs/PROTOCOLS.md](docs/PROTOCOLS.md)** | Tri-protocol IR, `BranchBook v=2` digests, loopback MCP state machine, and HTTP status contracts |
 | **[docs/DRIVERS.md](docs/DRIVERS.md)** | `acp` (`agy`), `dsh`, `claude-code`, `gemini-api` lifecycles, native-tool lockdowns, and `backend-switch` |
 | **[docs/OPERATIONS.md](docs/OPERATIONS.md)** | CLI (`serve`, `status`, `doctor`, `set-key`, `control-mcp`), TOML/JSON schemas, `/health`, and `requests.jsonl` |

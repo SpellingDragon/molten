@@ -1,6 +1,6 @@
 # ![molten](assets/readme/icon-36.png) molten
 
-[English](README.md) | **简体中文** | [官方网站](https://spellingdragon.github.io/molten/?lang=zh) | [双面 MCP 架构](#双面-mcp-与多执行面微内核架构) | [564 场实测](#564-场六臂正交消融实证) | [优势与局限](#核心优势选型决策树与已知局限) | [60 秒接入](#60-秒安装与双面-mcp-配置) | [文档与门禁](#技术规范与契约门禁)
+[English](README.md) | **简体中文** | [官方网站](https://spellingdragon.github.io/molten/?lang=zh) | [双面 MCP 架构](#双面-mcp-与多执行面微内核架构) | [564 场实测](#564-场六臂正交消融实证) | [优势与局限](#核心优势选型决策树与已知局限) | [演进路线](#微内核演进路线图) | [60 秒接入](#60-秒安装与双面-mcp-配置) | [文档与门禁](#技术规范与契约门禁)
 
 **基于 Rust 2024 的分平面因果状态与双面 MCP 系统调用微内核**（`< 10 MB` 单一静态二进制 · `unsafe_code = "deny"` · 100% 官方 **ACP + stdio MCP + Hooks** 扩展契约）。
 
@@ -64,7 +64,7 @@ sequenceDiagram
 | **`[交叉] Qoder + molten + dsh`** | **45/50 (90.0%)** | `62.5s` / `1.51s` | `17,247` (`30`) | `$1.08` (`$0.54` / `$0.0126`) | `215` (`99.37%`) | `1,274` / **`3.0 ms`** / **`0`** |
 | **`[同源] Qoder -> molten -> Qoder`** | **44/50 (88.0%)** | `73.6s` / `1.72s` | **`10,876` (`3`)** | `$1.00` (`$0.50` / `$0.0169`) | `223` (`99.16%`) | `1,183` / **`3.0 ms`** / **`0`** |
 
-- **下游工具面 1:1 无损透传（`CONFIDENT_PARITY`）**：解决率（`McNemar p >= 0.125`，三轮 `Pass^3 = 81.8%` 四臂持平）与报错率严格跟随 `h_down`（存量补丁题 `dsh` `apply_patch` 达 `96.0%`；`Six-Dim Tier-2` 多文件高难系统题 `Qoder` 下游反超 `+11.1 pp`；`Qoder -> molten -> Qoder` 与原生 `49/50` 题逐题一致）。
+- **下游工具面 1:1 无损透传（`CONFIDENT_PARITY`）**：3 组核心同下游 `molten` vs. 原生配对严格满足 `|95% CI| <= 8%` `CONFIDENT_PARITY`（`McNemar p = 1.0000`；全矩阵 9 组两两 `McNemar p >= 0.1250`，三轮 `Pass^3 = 81.8%` 四臂持平）。解决率与报错率严格跟随 `h_down`（存量补丁题 `dsh` `apply_patch` 达 `96.0%`；`Six-Dim Tier-2` 多文件高难系统题 `Qoder` 下游反超 `+11.1 pp`；`Qoder -> molten -> Qoder` 与原生 `49/50` 题逐题一致）。
 - **`0.02x` 前缀缓存成本平权**：跨会话缓存不断裂时（首轮命中 `94.9%–96.9%`，二轮中位命中 `99.2%–99.4%`），`Pure dsh`（`$0.81`）与 `Qoder native`（`$0.83`）静态提示词税彻底消失（逐题 `25:25` 打平，`p = 0.592`）；`4.00x` 输出占总账单 `50%–85%`，`molten` 单题中位税仅 **`+0.09–0.52` 美分**（`Six-Dim` 总费 `$0.741 vs $0.745` 打平，单题中位低 `-22.2%`）。
 - **统一 `molten-mcp` 暴露 × 上游客户端消费折中**：`dsh` 上游（**Eager 1:1 扁平注入**，`1.38x` 并发批处理）获 **`41.5s` 最快 SWE 中位**并使 `Six-Dim` **中位提速 `-29.8%`**（`33.7s vs 48.0s`）；`qodercli` 上游（**Lazy 3-Tool 按需网关**）将首步 `ctx0` 削减 **`-48.6%`**（`21.2K -> 10.9K`，最低 `7.0K`）。
 
@@ -95,6 +95,29 @@ flowchart LR
 | **3. 回合边界热重挂与 `N` 管道开销** | 在途 `tool_suspend` 期间调用 `molten_session_bind_planes` 会暂存（`stagedForReload = true`）至**下一轮入口**经 `session/load` 生效以防断链；绑定 `N` 个执行面建立 `N` 条本地 `mcp-stdio` 管道，无 `session/load` 的驱动（`claude -p`）回退为历史重放。 |
 | **4. 文本模式匹配与纯内存 `$MOLTEN_VAULT`** | 仅对 UTF-8 文本输出执行线性 DFA 正则扫描（`9` 类内置规则 + 自定义正则，单会话上限 `4,096` 句柄，进程重启即清空以杜绝秘密落盘）；不解析图片/二进制流，无固定特征的口语秘密需经 `molten_vault_add_pattern` 显式增补。 |
 | **5. 单节点本地存储与官方 CLI 依赖** | `sessions.json`、`session_planes.json` 与 `ContextStore` 为单机文件（默认绑 `127.0.0.1`，无内置分布式共识或原生 TLS 终结，跨机请前置 SSH 隧道、Tailscale 或 mTLS 反代），且依赖推理主机已安装并登录官方 CLI（`agy`、`dsh`、`claude`）。 |
+
+---
+
+## 微内核演进路线图
+
+> **已落地接缝 -> 演进方向**：上文实测数据严格对应当前 `v0.1` 单机静态二进制；以下五大方向均直接生长在已落地的 Rust 微内核接缝之上，且严守“控制权归客户端”边界（完整架构推导见 **[docs/ARCHITECTURE.md §10](docs/ARCHITECTURE.md)**）。
+
+```mermaid
+flowchart LR
+    S1["已落地: ExecutionPlaneSpec<br/>+ local_mcp_{plane}"] --> R1["演进: 零凭据异地边缘网格<br/>10 MB 内节点出站 mTLS 反向挂载"]
+    S2["已落地: 多 BackendSlot 共驻<br/>+ 串行 backend-switch"] --> R2["演进: 异构原生 RL 并行协同池<br/>共享 cb-* 跨 agy / dsh / claude 并发"]
+    S3["已落地: SyscallInterceptor<br/>+ ShortCircuit 当轮打回"] --> R3["演进: 写盘前跨脑门禁与死锁切脑<br/>落盘前异构复核 + 重复报错自动切栈"]
+    S4["已落地: BranchBook v=2<br/>+ 32K cb-* / 8K spill-*"] --> R4["演进: L1-L3 认知 MMU 与锁步快照<br/>绑定 git/jj 快照回滚 + 跨端 Attach"]
+    S5["已落地: 写盘前 SessionVaultStore<br/>+ DFA MOLTEN_VAULT 句柄"] --> R5["演进: 出站策略感知 $VAULT v2<br/>按沙箱受控还原 + 阻断携柄公网外泄"]
+```
+
+| 当前已落地内核接缝（`v0.1` Shipped） | 下一阶段演进方向（`Roadmap`） | 目标工程保证 |
+| :--- | :--- | :--- |
+| **`ExecutionPlaneSpec` + `local_mcp_{plane}`** | **零凭据异地边缘执行网格** | `< 10 MB` 边缘节点经出站 mTLS 反向注册接入总线；单一随身控制端跨机统御 CUDA 机器与容器，**边缘磁盘零 API Key 留存** |
+| **同进程多 `BackendSlot`（`acp + dsh`）** | **共享 `cb-*` 异构原生 RL 并行池** | 架构规划槽、多路快改槽与异构复核槽围绕同一 `cb-*` 因果内存并发协同，**100% 运行于各厂商原生 RL 循环** |
+| **`InterceptorChain`（`ShortCircuit`）** | **写盘前跨脑门禁与死锁自动切脑** | 高危 `Edit`/`Bash` 落盘前对照 `cb-*` 不变量异构复核并当轮打回自修；连续命中同一失败签名时自动触发 `backend-switch` |
+| **`BranchBook v=2` + `cb-*` / `spill-*`** | **`L1-L3` 认知 MMU 与快照锁步** | 三级认知分页与 `git`/`jj`/CoW 快照锁步回滚、多窗口重叠行写前预警，以及跨 IDE / CLI / 移动端的 `tmux` 式 `Attach / Detach` |
+| **写盘前 `SessionVaultStore`** | **策略感知的第二代 `$MOLTEN_VAULT`** | 按目标沙箱路径与网络出站策略受控还原（直接 `ShortCircuit` 阻断携带 `$MOLTEN_VAULT_*` 的公网外联命令）与结构化符号盲态 |
 
 ---
 
@@ -162,7 +185,7 @@ params = { target = "gpu-dev-01", workdir = "/workspace/repo" }
 
 | 文档入口 | 覆盖范围 |
 | :--- | :--- |
-| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | 分平面微内核命题、5-crate 单向依赖、`BackendSlot` 隔离、`cb-*`/`spill-*` 分页与生态对比 |
+| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | 分平面微内核命题、5-crate 依赖、双面 MCP 多执行面总线、生态对比与五维演进路线图 |
 | **[docs/PROTOCOLS.md](docs/PROTOCOLS.md)** | 三协议因果 IR、`BranchBook v=2` 摘要链、回环 MCP 状态机与 HTTP 状态码契约 |
 | **[docs/DRIVERS.md](docs/DRIVERS.md)** | `acp`（`agy`）、`dsh`、`claude-code`、`gemini-api` 驱动机制、原生工具封锁与 `backend-switch` 热迁移 |
 | **[docs/OPERATIONS.md](docs/OPERATIONS.md)** | CLI（`serve`、`status`、`doctor`、`set-key`、`control-mcp`）、TOML/JSON 配置、`/health` 与 `requests.jsonl` |

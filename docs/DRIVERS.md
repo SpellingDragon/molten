@@ -126,7 +126,8 @@ flowchart LR
 
 1. 在 `crates/molten-core/src/config.rs` 的 `UpstreamKind` 与 `MoltenConfig` 中增加驱动枚举值、别名解析、配置结构体及 `validate` 校验。
 2. 在 `crates/molten-drivers` 新建模块实现 `ReasoningDriver` trait：
-   - 遵守 `unsafe_code = "deny"`。
+   - 遵守工作区 `unsafe_code = "deny"`（仅 `molten-drivers` 内部 Unix 进程组信号模块 `proc_group` 受控封装 `setsid`/`kill`）。
+   - 若支持 `features.multi_plane` 多执行面热改绑，优先实现 `session/load` / `session/resume` 重挂新 `mcpServers` 列表（不支持热加载的 CLI 驱动如 `claude-code` 由 `TurnEngine` 自动回退为规范化历史重放），并在驱动配置结构中接入 `default_planes` 与 `allowed_planes` 校验。
    - 若上游运行时具备原生宿主工具，必须实现默认开启的封锁策略（参数禁用、补丁禁用或 `PreToolUse` 钩子门禁）。
    - 根据上游 MCP 客户端是否在每次调用透传 `_meta`，正确设置 `uses_per_session_mcp_pool()`。
    - 准确上报能力快照（`image_direct`、`safe_shutdown`）与终局真实 token 用量（支撑 C6 与 C9）。

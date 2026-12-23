@@ -49,7 +49,7 @@ All four harness / control-plane topologies were evaluated on the exact same bas
 | | **3-Run Total Peak USD (Per-Run Peak / Off-Peak)** | `$2.2338` (**`$0.7446`** / `$0.3723`) | `$2.2229` (**`$0.7410`** / `$0.3705`) | **`$1.7810` (`$0.5937` / `$0.2968`)** | `$2.3101` (`$0.7700` / `$0.3850`) |
 | | **Per-Trial Median Peak USD** | `$0.0108` | **`$0.0084` (`-22.2%`)** | **`$0.0082`** | `$0.0125` |
 | | Turn-2 Uncached Input (Per-Run / Cache Hit %) | `11,964` (`3,988` / **`99.53%`**) | `16,480` (`5,493` / `99.33%`) | **`11,851` (`3,950` / `99.32%`)** | `11,901` (`3,967` / `99.41%`) |
-| **5 & 6. Kernel** | Audited MCP Calls / `tool_resume` / Escapes | Native bound | `3.0 ms` / **`0` escapes** | Native bound | `1.5–2.0 ms` / **`0` escapes** |
+| **5 & 6. Kernel** | Audited MCP Calls / `tool_resume` / Escapes | Native bound | `918` / `3.0 ms` / **`0` escapes** | Native bound | `949` / `1.5–2.0 ms` / **`0` escapes** |
 
 ### 3.2 Tier-1 Standard vs. Tier-2 Hard/Frontier Stratification
 

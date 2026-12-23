@@ -84,6 +84,14 @@
               "@type": "Answer",
               "text": "Across 50 SWE-bench Verified tasks under 0.02x prefix-cache pricing, Pure dsh ($0.81) and Qoder native ($0.83) tie 25:25 on cost (Wilcoxon p = 0.592). On a single trusted workstation where you hold a raw BYOK API key and need no OAuth/CLI runtime attachment, zero-key container sandboxes, multi-plane routing, $MOLTEN_VAULT, or multi-slot failover, running native directly is the raw cost and latency floor."
             }
+          },
+          {
+            "@type": "Question",
+            "name": "What is shipped in molten v0.1 today versus on the microkernel evolution roadmap?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Shipped today in v0.1: tri-protocol canonical IR, BranchBook v=2 digests (30 KB -> ~200 B), 32 KiB cb-* / 8 KiB spill-* paging, fail-closed loopback MCP inversion (0/200 host escapes), co-hosted acp + dsh BackendSlots with sequential backend-switch, multi-plane local_mcp_{plane} parameter locking, molten control-mcp, bi-directional SyscallInterceptor (ShortCircuit), and pre-spill DFA $MOLTEN_VAULT handles. Evolution roadmap built atop those exact seams: outbound mTLS zero-credential edge planes, concurrent heterogeneous native-RL workers on shared cb-* memory, pre-disk cross-brain verification & deadlock auto-switch, git/jj snapshot-lockstepped L1-L3 Cognitive MMU with cross-surface Attach/Detach, and egress-policy-aware $MOLTEN_VAULT v2."
+            }
           }
         ]
       }
@@ -435,9 +443,27 @@
             <details class="horizon-detail">
               <summary><span data-i18n="en">Inspect Wire Diet &amp; Fast-Fail Guarantees</span><span data-i18n="zh">查看实测带宽压降与快败防环保证</span></summary>
               <div class="horizon-detail-body">
-                <div><strong data-i18n="en">Audited Across 6,665 Live MCP Calls:</strong><strong data-i18n="zh">6,665 次真实 MCP 调用核验：</strong> <span data-i18n="en">Turn-1 inbound bytes dropped <code>-99.30%~-99.52%</code> (<code>750.85 MB -&gt; 4.15 MB</code>), Turn-2 continuations dropped <code>-99.60%~-99.89%</code> (<code>32.65 MB -&gt; 81.1 KB</code>), missing credentials fast-fail as HTTP <code>424</code> in ~100 ms, and <code>magpie*</code> / <code>molten/*</code> routes are filtered for loop immunity.</span><span data-i18n="zh">200 场 SWE-bench 桥接会话首轮入站压降 <code>-99.30%~-99.52%</code>（<code>750.85 MB -&gt; 4.15 MB</code>），二轮续接压降 <code>-99.60%~-99.89%</code>（<code>32.65 MB -&gt; 81.1 KB</code>），缺凭据约 100ms 快败返回 HTTP <code>424</code> 并内置双向防自环。</span></div>
+                <div><strong data-i18n="en">Audited Across 6,665 Live MCP Calls:</strong><strong data-i18n="zh">6,665 次真实 MCP 调用核验：</strong> <span data-i18n="en">Turn-1 inbound bytes dropped <code>-99.30%~-99.52%</code> (<code>750.84 MB -&gt; 4.15 MB</code>), Turn-2 continuations dropped <code>-99.60%~-99.89%</code> (<code>32.65 MB -&gt; 81.1 KB</code>), missing credentials fast-fail as HTTP <code>424</code> in ~100 ms, and <code>magpie*</code> / <code>molten/*</code> routes are filtered for loop immunity.</span><span data-i18n="zh">200 场 SWE-bench 桥接会话首轮入站压降 <code>-99.30%~-99.52%</code>（<code>750.84 MB -&gt; 4.15 MB</code>），二轮续接压降 <code>-99.60%~-99.89%</code>（<code>32.65 MB -&gt; 81.1 KB</code>），缺凭据约 100ms 快败返回 HTTP <code>424</code> 并内置双向防自环。</span></div>
               </div>
             </details>
+          </article>
+        </div>
+
+        <div class="evo-strip" id="roadmap">
+          <article class="evo-step evo-live">
+            <div class="evo-badge"><span data-i18n="en">Stage 1 &middot; Shipped Core</span><span data-i18n="zh">第一阶段 &middot; 已落地常驻核心</span></div>
+            <h4><span data-i18n="en">Split-Plane IR, <code>v=2</code> Digests &amp; Multi-Slot</span><span data-i18n="zh">分平面因果 IR、<code>v=2</code> 摘要链与多槽共驻</span></h4>
+            <p><span data-i18n="en"><code>30 KB -&gt; ~200 B</code> delta continuations, <code>32K cb-*</code> / <code>8K spill-*</code> guards, <code>0 / 200</code> host escapes, and live <code>acp + dsh</code> <code>backend-switch</code>.</span><span data-i18n="zh"><code>30 KB -&gt; ~200 B</code> 增量续接、<code>32K cb-*</code> / <code>8K spill-*</code> 双守卫、<code>0 / 200</code> 宿主逃逸与同会话双槽 <code>backend-switch</code> 热切。</span></p>
+          </article>
+          <article class="evo-step evo-live">
+            <div class="evo-badge"><span data-i18n="en">Stage 2 &middot; Shipped Dual-MCP Seams</span><span data-i18n="zh">第二阶段 &middot; 已落地双面 MCP 接缝</span></div>
+            <h4><span data-i18n="en"><code>local_mcp_{plane}</code>, Interceptors &amp; <code>$MOLTEN_VAULT</code></span><span data-i18n="zh">北向多执行面、双向拦截链与写盘前 <code>$VAULT</code></span></h4>
+            <p><span data-i18n="en">Per-session multi-plane routing without <code>N&times;M</code> tool bloat, unified <code>molten control-mcp</code>, <code>ShortCircuit</code> interceptor bus, and pre-spill DFA secret handles.</span><span data-i18n="zh">零异名膨胀多执行面参数锁定、南向统一 <code>control-mcp</code>、<code>ShortCircuit</code> 系统调用拦截链与写盘前定长句柄盲态脱敏。</span></p>
+          </article>
+          <article class="evo-step">
+            <div class="evo-badge"><span data-i18n="en">Stage 3 &middot; Microkernel Evolution Roadmap</span><span data-i18n="zh">第三阶段 &middot; 微内核五大演进方向</span></div>
+            <h4><span data-i18n="en">Zero-Key Edge Mesh, Parallel RL &amp; Lockstep MMU</span><span data-i18n="zh">零凭据异地边缘网格、异构并行协同与锁步 MMU</span></h4>
+            <p><span data-i18n="en">Outbound mTLS zero-credential edge planes, concurrent hetero native-RL workers on shared <code>cb-*</code>, pre-disk cross-brain <code>ShortCircuit</code> gate, <code>git</code>/<code>jj</code> lockstep <code>L1-L3</code> MMU + cross-surface <code>Attach</code>, and egress-policy <code>$VAULT</code> v2.</span><span data-i18n="zh">边缘节点出站 mTLS 零凭据反向挂载、共享 <code>cb-*</code> 异构原生 RL 并发协同、写盘前跨脑复核与死锁切脑、<code>git</code>/<code>jj</code> 快照锁步 <code>L1-L3</code> 认知 MMU + 跨端热附着，以及出站策略感知的第二代 <code>$VAULT</code>。</span></p>
           </article>
         </div>
       </div>
@@ -509,8 +535,8 @@
               <span data-i18n="zh">内存安全与离线契约门禁</span>
             </h3>
             <p>
-              <span data-i18n="en">5-crate Rust 2024 workspace compiled with <code>unsafe_code = "deny"</code>, verified by <code>C1-C10</code> + driver/harness CI guards, linear-DFA regex caps, and local <code>requests.jsonl</code> ledgers.</span>
-              <span data-i18n="zh">全 5-crate Rust 2024 工作区强制 <code>unsafe_code = "deny"</code>，通过 <code>C1-C10</code> 与驱动/客户端离线契约门禁、1 MiB 线性 DFA 正则防回溯上限与 <code>requests.jsonl</code> 审计。</span>
+              <span data-i18n="en">5-crate Rust 2024 workspace compiled with <code>unsafe_code = "deny"</code> (aside from Unix <code>setsid/kill</code> FFI in <code>proc_group</code>), verified by <code>C1-C10</code> + driver/harness CI guards, 1 MiB linear-DFA regex caps, and local <code>requests.jsonl</code> ledgers.</span>
+              <span data-i18n="zh">全 5-crate Rust 2024 工作区启用 <code>unsafe_code = "deny"</code>（仅 <code>proc_group</code> 受控封装 Unix 进程组信号），通过 <code>C1-C10</code> 契约门禁、1 MiB 线性 DFA 正则上限与 <code>requests.jsonl</code> 审计。</span>
             </p>
           </article>
         </div>
@@ -1208,6 +1234,17 @@ interceptors: {"interceptors":1,"calls":42,"shortCircuits":0,"results":42,"mutat
             <p>
               <span data-i18n="en">100% byte-identical single-plane baseline behavior: <code>molten</code> mounts a single anonymous <code>local_mcp_{hash}</code> pipe without injecting <code>_molten_plane</code>, bypasses the interceptor chain with zero regex overhead, returns HTTP <code>404</code> on <code>POST /v1/mcp/control</code>, and lets <code>molten control-mcp</code> stdio respond gracefully with an empty <code>tools/list</code> so permanently configured clients never error on startup.</span>
               <span data-i18n="zh">与单执行面基线保持 100% 字节级零行为差异：仅挂载单一匿名 <code>local_mcp_{hash}</code> 且不注入任何执行面参数，拦截器空链直通零正则开销，<code>POST /v1/mcp/control</code> 返回 HTTP <code>404</code>，且常驻挂载的 <code>molten control-mcp</code> 子命令平滑返回空 <code>tools/list</code>，确保客户端切换开关时永不报错。</span>
+            </p>
+          </details>
+
+          <details class="faq-item">
+            <summary>
+              <span data-i18n="en">What is shipped in <code>molten</code> <code>v0.1</code> today versus on the microkernel evolution roadmap?</span>
+              <span data-i18n="zh">哪些能力已在当前 <code>v0.1</code> 落地投产，哪些属于微内核下一阶段演进路线图？</span>
+            </summary>
+            <p>
+              <span data-i18n="en"><strong>Shipped today (<code>v0.1</code>):</strong> tri-protocol canonical IR, <code>BranchBook v=2</code> digests (<code>30 KB -&gt; ~200 B</code>), <code>32 KiB cb-*</code> / <code>8 KiB spill-*</code> guards, fail-closed loopback MCP inversion (<code>0 / 200</code> escapes), co-hosted <code>acp + dsh</code> slots with sequential <code>backend-switch</code>, multi-plane <code>local_mcp_{plane}</code> routing, <code>molten control-mcp</code>, bi-directional <code>SyscallInterceptor</code> (<code>ShortCircuit</code>), and pre-spill linear-DFA <code>$MOLTEN_VAULT</code> handles. <strong>Evolution roadmap (<a href="#roadmap">Stage 3</a>):</strong> outbound mTLS zero-credential edge planes, concurrent heterogeneous native-RL workers on shared <code>cb-*</code> memory, pre-disk cross-brain verification &amp; deadlock auto-switch, <code>git</code>/<code>jj</code> snapshot-lockstepped <code>L1-L3</code> Cognitive MMU with cross-surface <code>Attach / Detach</code>, and path/egress-policy-aware <code>$MOLTEN_VAULT</code> v2.</span>
+              <span data-i18n="zh"><strong>当前已落地（<code>v0.1</code>）：</strong>三协议因果 IR、<code>BranchBook v=2</code> 摘要链（<code>30 KB -&gt; ~200 B</code>）、<code>32 KiB cb-*</code> / <code>8 KiB spill-*</code> 双守卫、Fail-Closed 回环 MCP 反转（<code>0 / 200</code> 宿主逃逸）、同进程双槽共驻与串行 <code>backend-switch</code>、北向多执行面 <code>local_mcp_{plane}</code>、南向统一 <code>molten control-mcp</code>、双向 <code>SyscallInterceptor</code>（含 <code>ShortCircuit</code>）以及写盘前线性 DFA <code>$MOLTEN_VAULT</code> 盲态句柄。<strong>演进路线图（<a href="#roadmap">第三阶段五大支柱</a>）：</strong>边缘节点出站 mTLS 零凭据反向挂载、共享 <code>cb-*</code> 内存上的异构原生 RL 并发协同池、写盘前跨脑复核与死锁自动切脑、绑定 <code>git</code>/<code>jj</code> 快照锁步回滚的 <code>L1-L3</code> 认知 MMU 与跨端 <code>Attach / Detach</code>，以及路径与网络出站策略感知的第二代 <code>$MOLTEN_VAULT</code>。</span>
             </p>
           </details>
         </div>
