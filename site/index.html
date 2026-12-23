@@ -134,8 +134,8 @@
               </button>
             </div>
             <div class="showcase-caption">
-              <span data-i18n="en">Solid Lines = v0.1 Shipped Today &middot; Dashed Amber = Zero-Key mTLS Edge Horizon</span>
-              <span data-i18n="zh">实线 = v0.1 今日单机即用 &middot; 琥珀虚线 = 零密钥 mTLS 全域节点演进</span>
+              <span data-i18n="en">Solid = v0.1 Single-Client Multi-Env &middot; Dashed Amber = Multi-Client Cross-Host Session Attach</span>
+              <span data-i18n="zh">实线 = v0.1 单客户端多环境路由 &middot; 琥珀虚线 = 多客户端跨主机挂接同一会话</span>
             </div>
           </div>
 
@@ -270,21 +270,21 @@
                   <text data-i18n="zh" x="883" y="167" fill="#fecaca" font-size="12" font-weight="700">内置改盘工具物理锁死（0/200 逃逸）</text>
                 </g>
 
-                <!-- RIGHT BOTTOM NODE: Multi-Env & Zero-Key Edge Nodes -->
+                <!-- RIGHT BOTTOM NODE: Client-Owned Multi-Env Execution Planes -->
                 <rect x="832" y="218" width="268" height="126" rx="16" fill="#0b1120" stroke="#f59e0b" stroke-opacity="0.65" stroke-width="1.6" stroke-dasharray="6 4"/>
                 <g font-family="-apple-system, BlinkMacSystemFont, Inter, PingFang SC, sans-serif">
-                  <text data-i18n="en" x="852" y="245" fill="#fcd34d" font-size="13" font-weight="800">EXECUTION ENVIRONMENTS</text>
-                  <text data-i18n="zh" x="852" y="245" fill="#fcd34d" font-size="13.5" font-weight="800">多执行环境与零密钥边缘节点</text>
+                  <text data-i18n="en" x="852" y="245" fill="#fcd34d" font-size="12.5" font-weight="800">CLIENT EXECUTION PLANES</text>
+                  <text data-i18n="zh" x="852" y="245" fill="#fcd34d" font-size="13.5" font-weight="800">客户端承载的多执行面（零密钥）</text>
                 </g>
                 <rect x="850" y="258" width="232" height="32" rx="7" fill="#070b14" stroke="#3b82f6" stroke-opacity="0.45"/>
                 <g font-family="SF Mono, Menlo, monospace" font-size="11.5">
-                  <text data-i18n="en" x="862" y="278" fill="#bfdbfe">local &middot; Docker &middot; Dev Container</text>
-                  <text data-i18n="zh" x="862" y="278" fill="#bfdbfe">本机工作区 &middot; Docker &middot; 隔离容器</text>
+                  <text data-i18n="en" x="862" y="278" fill="#bfdbfe">v0.1: Local / Docker / SSH Runner</text>
+                  <text data-i18n="zh" x="862" y="278" fill="#bfdbfe">v0.1：本机 / 容器（客户端按参分发）</text>
                 </g>
                 <rect x="850" y="298" width="232" height="32" rx="7" fill="#181207" stroke="#f59e0b" stroke-opacity="0.55"/>
                 <g font-family="SF Mono, Menlo, monospace" font-size="11.5">
-                  <text data-i18n="en" x="862" y="318" fill="#fde68a">mTLS Remote GPU (0 Keys on Disk)</text>
-                  <text data-i18n="zh" x="862" y="318" fill="#fde68a">出站 mTLS 远端 GPU（磁盘零密钥）</text>
+                  <text data-i18n="en" x="862" y="318" fill="#fde68a">Next: Remote Client Attach (0 Key)</text>
+                  <text data-i18n="zh" x="862" y="318" fill="#fde68a">演进：远端客户端直挂会话（零密钥）</text>
                 </g>
 
                 <!-- ANIMATED DATA FLOW ARROWS (Solid Base Track + Animated Pulse Overlay for v0.1 Shipped Paths) -->
@@ -327,12 +327,12 @@
                   <text data-i18n="zh" x="349" y="274" text-anchor="middle" fill="#93c5fd">结果先脱敏再回传</text>
                 </g>
 
-                <!-- Flow 6 (Bottom Span): Execution Dispatch Across Local & Zero-Key Remote Nodes -->
+                <!-- Flow 6 (Bottom Span): Client-Owned Execution Planes (Single Client Today -> Multi-Client Attach Horizon) -->
                 <path d="M154 346 L154 394 L966 394 L966 350" fill="none" stroke="#f59e0b" stroke-width="2.2" class="flow-anim-slow" marker-end="url(#arr-amber)"/>
-                <rect x="276" y="378" width="568" height="30" rx="8" fill="#13100a" stroke="#f59e0b" stroke-opacity="0.6"/>
-                <g font-family="-apple-system, BlinkMacSystemFont, Inter, PingFang SC, sans-serif" font-size="11.5" font-weight="700">
-                  <text data-i18n="en" x="560" y="397" text-anchor="middle" fill="#fde68a">v0.1 Today: Client dispatches locked env params  &middot;  Next Horizon: &lt;10 MB zero-key outbound mTLS workers</text>
-                  <text data-i18n="zh" x="560" y="397" text-anchor="middle" fill="#fde68a">v0.1 今日：客户端按锁定参数分发本机/容器  &middot;  演进终局：&lt;10 MB 零密钥节点出站 mTLS 撒向全域主机</text>
+                <rect x="192" y="378" width="736" height="30" rx="8" fill="#13100a" stroke="#f59e0b" stroke-opacity="0.6"/>
+                <g font-family="-apple-system, BlinkMacSystemFont, Inter, PingFang SC, sans-serif" font-size="11" font-weight="700">
+                  <text data-i18n="en" x="560" y="397" text-anchor="middle" fill="#fde68a">Tools Stay Client-Owned &middot; v0.1: 1 Client Dispatches Locked Params -&gt; Horizon: Remote Zero-Key Clients Attach to Session</text>
+                  <text data-i18n="zh" x="560" y="397" text-anchor="middle" fill="#fde68a">工具始终归客户端（molten 不内置远程执行器）&middot; v0.1 单端按锁定参数分发 -&gt; 演进：远端零密钥客户端直挂同一会话贡献执行面</text>
                 </g>
               </svg>
             </div>
@@ -500,50 +500,56 @@
 
         <!-- Five Visual Mini-Architecture Cards (Diagram on Top + 1 Crisp Sentence + Expandable Seam Drawer) -->
         <div class="horizons-grid">
-          <!-- Card A: Spatial Disaggregation -->
+          <!-- Card A: Spatial Disaggregation via Multi-Client Session Attach -->
           <article class="horizon-card">
             <div class="horizon-art">
-              <svg viewBox="0 0 480 132" role="img" aria-label="Tri-plane spatial disaggregation">
+              <svg viewBox="0 0 480 132" role="img" aria-label="Tri-plane spatial disaggregation via multi-client session attach">
                 <rect x="8" y="34" width="118" height="64" rx="9" fill="#0c192e" stroke="#3b82f6"/>
                 <g font-family="-apple-system, BlinkMacSystemFont, Inter, PingFang SC, sans-serif" font-size="11.5" font-weight="700">
-                  <text data-i18n="en" x="67" y="61" text-anchor="middle" fill="#93c5fd">Laptop / Phone</text>
-                  <text data-i18n="zh" x="67" y="61" text-anchor="middle" fill="#93c5fd">随身笔记本 / 手机</text>
-                  <text data-i18n="en" x="67" y="81" text-anchor="middle" fill="#cbd5e1" font-size="10.5">Diff &amp; Approve</text>
-                  <text data-i18n="zh" x="67" y="81" text-anchor="middle" fill="#cbd5e1" font-size="10.5">集中审阅与点批准</text>
+                  <text data-i18n="en" x="67" y="61" text-anchor="middle" fill="#93c5fd">Control Client</text>
+                  <text data-i18n="zh" x="67" y="61" text-anchor="middle" fill="#93c5fd">随身控制客户端</text>
+                  <text data-i18n="en" x="67" y="81" text-anchor="middle" fill="#cbd5e1" font-size="10.5">Intent &amp; Approvals</text>
+                  <text data-i18n="zh" x="67" y="81" text-anchor="middle" fill="#cbd5e1" font-size="10.5">下达意图与集中审批</text>
                 </g>
 
                 <line x1="128" y1="66" x2="174" y2="66" stroke="#60a5fa" stroke-width="2" class="flow-anim"/>
 
                 <rect x="176" y="34" width="128" height="64" rx="9" fill="#1d1608" stroke="#f59e0b" stroke-width="1.5"/>
                 <g font-family="-apple-system, BlinkMacSystemFont, Inter, PingFang SC, sans-serif" font-size="11.5" font-weight="700">
-                  <text data-i18n="en" x="240" y="61" text-anchor="middle" fill="#fde68a">Compute Bastion</text>
-                  <text data-i18n="zh" x="240" y="61" text-anchor="middle" fill="#fde68a">可信算力母机</text>
-                  <text data-i18n="en" x="240" y="81" text-anchor="middle" fill="#6ee7b7" font-size="10.5">molten + CLI Logins</text>
-                  <text data-i18n="zh" x="240" y="81" text-anchor="middle" fill="#6ee7b7" font-size="10.5">内核 + 登录态推理池</text>
+                  <text data-i18n="en" x="240" y="61" text-anchor="middle" fill="#fde68a">molten Session</text>
+                  <text data-i18n="zh" x="240" y="61" text-anchor="middle" fill="#fde68a">molten 中枢会话</text>
+                  <text data-i18n="en" x="240" y="81" text-anchor="middle" fill="#6ee7b7" font-size="10.5">+ Native CLI Pool</text>
+                  <text data-i18n="zh" x="240" y="81" text-anchor="middle" fill="#6ee7b7" font-size="10.5">+ 母机登录态推理池</text>
                 </g>
 
                 <line x1="356" y1="46" x2="306" y2="58" stroke="#fbbf24" stroke-width="1.8" stroke-dasharray="4 3"/>
                 <line x1="356" y1="90" x2="306" y2="76" stroke="#fbbf24" stroke-width="1.8" stroke-dasharray="4 3"/>
-                <text x="330" y="15" text-anchor="middle" fill="#fbbf24" font-family="SF Mono, Menlo, monospace" font-size="9.5" font-weight="700">outbound mTLS</text>
+                <text x="330" y="15" text-anchor="middle" fill="#fbbf24" font-family="SF Mono, Menlo, monospace" font-size="9.5" font-weight="700">session attach</text>
 
                 <rect x="358" y="24" width="114" height="38" rx="7" fill="#081a17" stroke="#10b981"/>
-                <text x="415" y="47" text-anchor="middle" fill="#a7f3d0" font-family="SF Mono, Menlo, monospace" font-size="10.5" font-weight="700">GPU Node (0 Key)</text>
+                <g font-family="SF Mono, Menlo, monospace" font-size="10" font-weight="700">
+                  <text data-i18n="en" x="415" y="47" text-anchor="middle" fill="#a7f3d0">GPU Client (0 Key)</text>
+                  <text data-i18n="zh" x="415" y="47" text-anchor="middle" fill="#a7f3d0">GPU 端客户端(0 Key)</text>
+                </g>
                 <rect x="358" y="74" width="114" height="38" rx="7" fill="#081a17" stroke="#10b981"/>
-                <text x="415" y="97" text-anchor="middle" fill="#a7f3d0" font-family="SF Mono, Menlo, monospace" font-size="10.5" font-weight="700">Container (0 Key)</text>
+                <g font-family="SF Mono, Menlo, monospace" font-size="10" font-weight="700">
+                  <text data-i18n="en" x="415" y="97" text-anchor="middle" fill="#a7f3d0">Box Client (0 Key)</text>
+                  <text data-i18n="zh" x="415" y="97" text-anchor="middle" fill="#a7f3d0">容器客户端(0 Key)</text>
+                </g>
               </svg>
             </div>
             <h3>
-              <span data-i18n="en">Disaggregate Control, Compute &amp; Zero-Key Edge Nodes</span>
-              <span data-i18n="zh">跨空间分离控制端、推理母机与零密钥执行节点</span>
+              <span data-i18n="en">Disaggregate Control UI, Compute Host &amp; Remote Client Planes</span>
+              <span data-i18n="zh">跨空间分离随身控制端、推理母机与远端客户端执行面</span>
             </h3>
             <p>
-              <span data-i18n="en">Approve diffs from one portable console while <code>&lt; 10 MB</code> workers attach via outbound mTLS across GPU servers and containers with zero API keys on remote disks.</span>
-              <span data-i18n="zh">一端随身审阅批准，登录态留母机，同一 <code>&lt; 10 MB</code> 二进制经出站 mTLS 撒向全域 GPU 与容器（远端磁盘零密钥）。</span>
+              <span data-i18n="en">Remote GPU boxes and containers run existing coding clients (with zero LLM API keys) attached to one <code>molten</code> session to contribute tools, while your portable console directs and approves.</span>
+              <span data-i18n="zh">远端 GPU 机与容器直接运行现成编码客户端（零大模型密钥）挂接同一会话贡献工具面，随身控台集中下令与审批，<code>molten</code> 绝不自造远程执行器。</span>
             </p>
             <details class="horizon-detail">
               <summary><span data-i18n="en">v0.1 shipped seam -&gt; next mechanism</span><span data-i18n="zh">查看 v0.1 已交付底座与演进机制</span></summary>
               <div class="horizon-detail-body">
-                <div><span data-i18n="en"><strong>Shipped (v0.1):</strong> <code>ExecutionPlaneSpec</code>, clean <code>local_mcp_&lt;env&gt;</code> servers, locked routing params &amp; <code>molten control-mcp</code>. <strong>Next:</strong> NAT-friendly outbound mTLS edge worker mode.</span><span data-i18n="zh"><strong>v0.1 已交付：</strong><code>ExecutionPlaneSpec</code>、零膨胀 <code>local_mcp_&lt;env&gt;</code> 派生、参数强制锁定与 <code>molten control-mcp</code>。<strong>演进：</strong>免公网入站端口的出站 mTLS 零凭据边缘工作模式。</span></div>
+                <div><span data-i18n="en"><strong>Shipped (v0.1):</strong> <code>ExecutionPlaneSpec</code>, clean <code>local_mcp_&lt;env&gt;</code> projection, locked routing params &amp; <code>molten control-mcp</code> (1 client dispatches). <strong>Next:</strong> Multi-client session attach (1 approval console + N zero-key headless client hosts).</span><span data-i18n="zh"><strong>v0.1 已交付：</strong><code>ExecutionPlaneSpec</code>、零膨胀 <code>local_mcp_&lt;env&gt;</code> 派生、锁定参数回传与 <code>molten control-mcp</code>（单客户端分发）。<strong>演进：</strong>多客户端跨机附着同一会话（1 个审批控台 + N 个零密钥远端现成客户端宿主）。</span></div>
               </div>
             </details>
           </article>
@@ -1547,13 +1553,13 @@ OPENAI_BASE_URL="http://127.0.0.1:8318/v1" codex -m deepseek-v4-pro</code></pre>
             <div class=" telemetry-grid">
               <div class="code-card">
                 <div class="code-card-head"><span>v0.1 Current Scope</span><span>1&ndash;3</span></div>
-                <pre><code>1. Parameter locking only (no built-in SSH daemon in v0.1; client dispatches locked params).
+                <pre><code>1. Never a remote shell daemon: tools stay 100% inside attached clients (locked params in v0.1).
 2. Mid-turn environment rebinds stage automatically and reload on the next turn.
 3. $MOLTEN_VAULT scans UTF-8 regex matches in RAM (max 4,096/session; no images/binaries).</code></pre>
               </div>
               <div class="code-card">
                 <div class="code-card-head"><span>$ molten doctor &amp;&amp; molten status</span><span>4&ndash;5</span></div>
-                <pre><code>4. Localhost 127.0.0.1 daemon by default; use SSH / Tailscale / mTLS across hosts today.
+                <pre><code>4. Localhost 127.0.0.1 daemon by default; front cross-host clients with SSH / Tailscale / TLS.
 5. Requires official CLIs (agy, dsh, claude) logged in on the compute host.
    Verify anytime with: molten doctor &amp;&amp; molten status</code></pre>
               </div>
@@ -1636,8 +1642,8 @@ OPENAI_BASE_URL="http://127.0.0.1:8318/v1" codex -m deepseek-v4-pro</code></pre>
               <span data-i18n="zh"><code>v0.1</code> 已交付能力与后续里程碑划分</span>
             </summary>
             <p>
-              <span data-i18n="en"><strong>Shipped (<code>v0.1</code>):</strong> Multi-protocol ingress, <code>30 KB -&gt; ~200 B</code> continuation, 4 locked drivers, co-hosted <code>acp + dsh</code> switch, <code>local_mcp_&lt;env&gt;</code>, <code>control-mcp</code> &amp; pre-spill <code>$MOLTEN_VAULT</code>. <strong>Roadmap:</strong> Outbound mTLS zero-key workers, parallel multi-slot swarms, pre-disk cross-model verification, <code>tmux</code> live attach + Git/jj snapshots &amp; egress guard.</span>
-              <span data-i18n="zh"><strong>已交付（<code>v0.1</code>）：</strong>多协议接入、<code>30 KB -&gt; ~200 B</code> 增量续接、四大驱动与工具锁死、同端口多后端热切、<code>local_mcp_&lt;env&gt;</code>、<code>control-mcp</code> 与写前 <code>$MOLTEN_VAULT</code>。<strong>后续演进：</strong>出站 mTLS 零密钥边缘节点、异构循环并发协同、写前异构快审、<code>tmux</code> 热接管 + 代码快照回滚及公网外联阻断。</span>
+              <span data-i18n="en"><strong>Shipped (<code>v0.1</code>):</strong> Multi-protocol ingress, <code>30 KB -&gt; ~200 B</code> continuation, 4 locked drivers, co-hosted <code>acp + dsh</code> switch, <code>local_mcp_&lt;env&gt;</code>, <code>control-mcp</code> &amp; pre-spill <code>$MOLTEN_VAULT</code>. <strong>Roadmap:</strong> Multi-client cross-host session attach (remote zero-key clients contributing execution planes), parallel multi-slot collaboration, pre-disk cross-model verification, <code>tmux</code> live attach + Git/jj snapshots &amp; egress guard.</span>
+              <span data-i18n="zh"><strong>已交付（<code>v0.1</code>）：</strong>多协议接入、<code>30 KB -&gt; ~200 B</code> 增量续接、四大驱动与工具锁死、同端口多后端热切、<code>local_mcp_&lt;env&gt;</code>、<code>control-mcp</code> 与写前 <code>$MOLTEN_VAULT</code>。<strong>后续演进：</strong>多客户端跨主机附着同一会话（远端零密钥现成客户端贡献执行面）、异构原生循环并发协同、写前异构快审、<code>tmux</code> 热接管 + 代码快照回滚及公网外联阻断。</span>
             </p>
           </details>
         </div>
