@@ -21,6 +21,12 @@ molten doctor [--config <path>] [--dir <dir>] [--json]
 
 # 将客户端 stdio JSON-RPC 2.0 桥接至南向统一控制面端点 POST /v1/mcp/control
 molten control-mcp [--config <path>] [--dir <dir>] [--timeout-ms <ms>]
+
+# 内网/容器零密钥主机出站向第四端中枢注册执行面，纯桥接本地 stdio 或 HTTP 标准 MCP 服务（二者必选其一且互斥）
+molten plane-worker --hub <url> --plane <id> (--mcp-stdio <cmd...> | --mcp-url <url>) [--key <key>] [--worker-id <id>] [--config <path>] [--dir <dir>]
+
+# 算力主机出站向第四端中枢注册有状态推理槽位（承载 registered-peer 模式推理与远程 MCP 回调）
+molten reasoning-worker --hub <url> --slot <id> [--kind <acp|dsh|claude-code>] [--key <key>] [--worker-id <id>] [--config <path>] [--dir <dir>]
 ```
 
 内部自举子命令（由 `molten` 主进程按需派生，运维无需手动执行）：
@@ -39,6 +45,7 @@ molten control-mcp [--config <path>] [--dir <dir>] [--timeout-ms <ms>]
 | `MOLTEN_FEATURE_MULTI_PLANE` | - | `false` | 覆盖 `features.multi_plane`（`1/true/yes/on` 开启北向多 `local_mcp_{plane}` 与南向执行面/会话控制工具） |
 | `MOLTEN_FEATURE_SYSCALL_INTERCEPTORS` | - | `false` | 覆盖 `features.syscall_interceptors`（开启跨执行面 `InterceptorChain` 双向钩子） |
 | `MOLTEN_FEATURE_VAULT_REDACTION` | - | `false` | 覆盖 `features.vault_redaction`（开启写 `spill/` 前 `$MOLTEN_VAULT_<16-hex>` 盲化还原与南向 Vault 控制工具） |
+| `MOLTEN_FEATURE_DISTRIBUTED_FABRIC` | - | `false` | 覆盖 `features.distributed_fabric`（开启 `/v1/fabric/*` 四端执行面与推理面双向互联端点） |
 
 ## 2. 配置参考
 
@@ -51,6 +58,7 @@ molten control-mcp [--config <path>] [--dir <dir>] [--timeout-ms <ms>]
 - `host` 绑定在非回环地址（非 `localhost`、`127.x.x.x`、`::1`）且 `key` 仍为示例占位值 `"CHANGE_ME"`（仅绑定回环地址时允许 `"CHANGE_ME"` 并输出启动告警）。
 - `acp` 驱动启用 `mcp_only = true` 时，`<state-dir>/workspace/.agents/hooks.json` 写入或权限设置失败。
 - `dsh` 驱动作为主后端或启用 `[dsh] enabled = true` 且 `mcp_only = true` 时，`<state-dir>/dsh-molten.patch.yml` 或 `<state-dir>/workspace/hooks.json` 写入失败。
+- `plane_endpoints`、`execution_planes`、`reasoning_slots` 或 `fallback_slots` 违反跨表引用完整性（如 `plane_id` 非法或未在已声明的 `execution_planes` 中定义、`reasoning_slots` ID 重复、`remote-peer` 缺少合法的 `http(s)://` `peer_url`、`fallback_slots` 自引用或指向不存在的槽位、`allowed_planes`/`default_planes` 引用未知平面）。
 
 ### 顶层配置字段
 
@@ -58,7 +66,7 @@ molten control-mcp [--config <path>] [--dir <dir>] [--timeout-ms <ms>]
 |---|---|---|
 | `host` | `"127.0.0.1"` | HTTP 监听地址 |
 | `port` | `8318` | HTTP 监听端口（与本机其他桥接器并存时可改为如 `8319`） |
-| `key` | `"CHANGE_ME"` | 下游网关鉴权密钥（推荐通过 `molten set-key --generate-gateway-key` 生成 `molten_*` 密钥） |
+| `key` | `"CHANGE_ME"` | 下游网关与 `/v1/fabric/*` 互联鉴权密钥（推荐通过 `molten set-key --generate-gateway-key` 生成 `molten_*` 密钥） |
 | `min_interval_ms` | `500` | 上游请求出站最小间隔（ms） |
 | `jitter_ms` | `250` | 出站间隔随机抖动上限（ms） |
 | `queue_timeout_ms` | `30000` | 并发节流队列最大等待超时（ms） |
@@ -69,10 +77,12 @@ molten control-mcp [--config <path>] [--dir <dir>] [--timeout-ms <ms>]
 | `max_latest_images` | `4` | 单轮保留最新图片数量上限 |
 | `max_image_bytes` | `8388608`（8 MiB） | 单张图片字节上限 |
 | `max_turn_media_bytes` | `12582912`（12 MiB） | 单轮媒体总字节上限 |
-| `upstream`（alias `driver`） | `"acp"` | 主推理驱动：`acp`（`agy`）、`dsh`（`deepseek-harness` / `deepseek`）、`claude-code`（`claude`）、`gemini-api`（`apikey` / `gemini`） |
+| `upstream`（alias `driver`） | `"acp"` | 默认主推理驱动：`acp`（`agy`）、`dsh`（`deepseek-harness` / `deepseek`）、`claude-code`（`claude`）、`gemini-api`（`apikey` / `gemini`）；配置非空 `reasoning_slots` 时由槽位表优先接管 |
 | `capabilities` | `null` | 顶层能力覆写（`image_direct`、`safe_shutdown`），优先级低于各驱动段内的 `capabilities` |
-| `features` | 全 `false` | 按需特性开关段：`multi_plane`、`syscall_interceptors`、`vault_redaction`（默认全部 `false` 零行为扰动） |
-| `execution_planes` | `[]` | 静态执行面模板列表（支持 `[[execution_planes]]` 数组或 `{ <id> = { ... } }` 映射表；含 `id`、`description`、`params`、`inject_plane_key`）；`[acp]`、`[dsh]`、`[claude]` 各驱动段均支持可选 `default_planes` 与 `allowed_planes` 白名单 |
+| `features` | 全 `false` | 按需特性开关段：`multi_plane`、`syscall_interceptors`、`vault_redaction`、`distributed_fabric`（默认全部 `false` 零行为扰动） |
+| `execution_planes` | `[]` | 静态执行面模板列表（支持 `[[execution_planes]]` 数组或 `{ <id> = { ... } }` 映射表；含 `id`、`description`、`params`、`inject_plane_key`）；`[acp]`、`[dsh]`、`[claude]` 及各 `reasoning_slots` 均支持可选 `default_planes` 与 `allowed_planes` 白名单 |
+| `plane_endpoints` | `[]` | 执行面直连远程 HTTP MCP 绑定列表（`[[plane_endpoints]]`：`plane_id`、`mcp_url`、可选 `auth_env` 或 `token`），与 `ExecutionPlaneSpec.params` 物理隔离以防传输层 URL 注入工具参数 |
+| `reasoning_slots` | `[]` | 四端分布式推理槽位列表（`[[reasoning_slots]]`：`id`、`mode` 为 `local` / `remote-peer` / `registered-peer`、`kind`、`peer_url`、`peer_key` / `peer_key_env`、`models`、`fallback_slots`、`default_planes`、`allowed_planes`）；当全部槽位均为远端/注册节点时，`molten` 可作为零本地 CLI 依赖的纯第四端中枢运行 |
 
 ### `[acp]` 段（alias `[agy]`）
 
@@ -169,13 +179,15 @@ molten control-mcp [--config <path>] [--dir <dir>] [--timeout-ms <ms>]
 
 | 端点 | 访问边界 | 说明 |
 |---|---|---|
-| `POST /v1/chat/completions`（`/chat/completions`） | 网关密钥（`Bearer`） | OpenAI Chat Completions（流式与非流式） |
-| `POST /v1/responses`（`/responses`） | 网关密钥（`Bearer`） | OpenAI Responses API |
-| `POST /v1/messages`（`/messages`） | 网关密钥（`x-api-key` 或 `Bearer`） | Anthropic Messages API |
+| `POST /v1/chat/completions`（`/chat/completions`） | 网关密钥（`Bearer`） | OpenAI Chat Completions（流式与非流式；支持 `x-molten-session-id` 零前缀热接管，响应头恒带 `x-molten-session-id` 与 `x-molten-backend-slot`） |
+| `POST /v1/responses`（`/responses`） | 网关密钥（`Bearer`） | OpenAI Responses API（同上返回 `x-molten-session-id` 与 `x-molten-backend-slot`） |
+| `POST /v1/messages`（`/messages`） | 网关密钥（`x-api-key` 或 `Bearer`） | Anthropic Messages API（支持跨 OpenAI <-> Anthropic 方言零前缀热接管同一会话） |
 | `POST /v1/messages/count_tokens` | 网关密钥（`x-api-key` 或 `Bearer`） | Anthropic Token 估算接口 |
 | `GET /v1/models`（`/models`） | 网关密钥 | 聚合基础模型清单（`owned_by` 按模型/后端标记 `google`、`deepseek` 或 `anthropic`） |
 | `GET /v1/quota` | 网关密钥 | 主有状态驱动订阅额度快照（`gemini-api` 返回 `404`） |
 | `POST /v1/mcp/control` | 网关密钥（`Bearer` 或 `x-api-key`） | 南向统一控制面 MCP JSON-RPC 2.0 端点（仅在启用 `features.multi_plane` 或 `features.vault_redaction` 时激活，否则返回 `404`） |
+| `POST /v1/fabric/planes/{register,unregister,poll,result}` | 网关密钥（`Bearer` 或 `x-api-key`） | 执行面 `molten plane-worker` 出站注册、注销、长轮询领单与 MCP 结果回传（需 `features.distributed_fabric = true`，否则返回 `404`） |
+| `POST /v1/fabric/reasoning/{register,unregister,poll,respond,rpc,mcp-bridge,mcp-reply}` & `GET /v1/fabric/reasoning/mcp-poll` | 网关密钥（`Bearer` 或 `x-api-key`） | 推理面 `remote-peer` 直连 RPC、`molten reasoning-worker` 出站领单与跨节点 `local_mcp_<plane>` 回调桥接（需 `features.distributed_fabric = true`） |
 | `GET /health` | 免鉴权诊断 | 存活、排空、`backends[]` 槽位、`features`、`executionPlanes`、`interceptors`、MCP 会话池与清理统计 |
 | `POST /internal/mcp` | 仅限回环 IP + `x-molten-mcp-token` | 回环 MCP 工具调用挂起、恢复与控制通道 |
 | `POST /internal/hook` | 仅限回环 IP | `molten hook-gate` `PreToolUse` 封锁裁决通道 |
@@ -214,7 +226,8 @@ molten control-mcp [--config <path>] [--dir <dir>] [--timeout-ms <ms>]
   "features": {
     "multiPlane": false,
     "syscallInterceptors": false,
-    "vaultRedaction": false
+    "vaultRedaction": false,
+    "distributedFabric": false
   },
   "executionPlanes": {
     "enabled": false,

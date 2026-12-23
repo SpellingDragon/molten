@@ -78,7 +78,10 @@
   "features": {
     "multiPlane": false,
     "syscallInterceptors": false,
-    "vaultRedaction": false
+    "vaultRedaction": false,
+    "distributedFabric": false
   },
-  "executionPlanes": []
+  "executionPlanes": [],
+  "planeEndpoints": [],
+  "reasoningSlots": []
 }

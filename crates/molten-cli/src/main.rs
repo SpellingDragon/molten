@@ -3,22 +3,33 @@ use std::env;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{ExitCode, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{TimeZone, Utc};
 use clap::{Args, Parser, Subcommand};
-use molten_core::config::{MoltenConfig, UpstreamKind};
+use molten_core::config::{MoltenConfig, ReasoningSlotMode, UpstreamKind};
 use molten_core::hook_gate::hook_decision;
-use molten_core::planes::{ExecutionPlaneSpec, SessionPlaneBindings, planes_fingerprint};
+use molten_core::planes::{
+    ExecutionPlaneSpec, SessionPlaneBindings, is_valid_http_mcp_url, is_valid_plane_id,
+    planes_fingerprint,
+};
 use molten_core::session::{BranchBook, read_archive};
-use molten_core::store::{default_state_dir, ensure_dir_0700, write_bytes_atomic_0600};
+use molten_core::store::{
+    default_state_dir, ensure_dir_0700, is_loopback_host, write_bytes_atomic_0600,
+};
+use molten_core::translate::ModelEntry;
+use molten_drivers::peer::{
+    ReasoningRpcRequest, ReasoningRpcResult, ReasoningWorkerTask, execute_local_driver_rpc,
+};
 use molten_mcp::stdio::run_mcp_stdio;
+use molten_server::router::instantiate_configured_local_driver;
 use molten_server::start_server;
 use rand::RngCore;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -131,6 +142,76 @@ struct HookGateArgs {
     url: Option<String>,
 }
 
+#[derive(Debug, Clone, Args)]
+struct PlaneWorkerArgs {
+    #[arg(long, help = "Tier-4 Molten hub base URL (e.g. http://127.0.0.1:8318)")]
+    hub: String,
+
+    #[arg(
+        long,
+        help = "Hub gateway authentication key (falls back to config key)"
+    )]
+    key: Option<String>,
+
+    #[arg(long, help = "Target execution plane identifier to register and serve")]
+    plane: String,
+
+    #[arg(long, help = "Optional stable worker identifier")]
+    worker_id: Option<String>,
+
+    #[arg(
+        long,
+        conflicts_with = "mcp_stdio",
+        help = "Local or LAN HTTP MCP JSON-RPC endpoint URL to bridge"
+    )]
+    mcp_url: Option<String>,
+
+    #[arg(
+        long,
+        num_args = 1..,
+        allow_hyphen_values = true,
+        conflicts_with = "mcp_url",
+        help = "Local stdio MCP server command and arguments to bridge"
+    )]
+    mcp_stdio: Vec<String>,
+
+    #[arg(long, help = "Explicit config file path (.toml or .json)")]
+    config: Option<PathBuf>,
+
+    #[arg(long, help = "State directory (default: ~/.config/molten)")]
+    dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Args)]
+struct ReasoningWorkerArgs {
+    #[arg(long, help = "Tier-4 Molten hub base URL (e.g. http://127.0.0.1:8318)")]
+    hub: String,
+
+    #[arg(
+        long,
+        help = "Hub gateway authentication key (falls back to config key)"
+    )]
+    key: Option<String>,
+
+    #[arg(long, help = "Target reasoning slot identifier to register on the hub")]
+    slot: String,
+
+    #[arg(
+        long,
+        help = "Optional upstream driver kind override (acp, dsh, claude-code)"
+    )]
+    kind: Option<String>,
+
+    #[arg(long, help = "Optional stable worker identifier")]
+    worker_id: Option<String>,
+
+    #[arg(long, help = "Explicit config file path (.toml or .json)")]
+    config: Option<PathBuf>,
+
+    #[arg(long, help = "State directory (default: ~/.config/molten)")]
+    dir: Option<PathBuf>,
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
     #[command(about = "Start the HTTP/SSE gateway server (default)")]
@@ -145,6 +226,12 @@ enum Commands {
         about = "Bridge stdio JSON-RPC 2.0 to the gateway control-plane MCP endpoint (POST /v1/mcp/control)"
     )]
     ControlMcp(ControlMcpArgs),
+    #[command(
+        about = "Register an execution plane and bridge local MCP JSON-RPC 2.0 tools to a tier-4 hub"
+    )]
+    PlaneWorker(PlaneWorkerArgs),
+    #[command(about = "Register a stateful reasoning slot and serve hub-dispatched reasoning RPCs")]
+    ReasoningWorker(ReasoningWorkerArgs),
     #[command(hide = true, about = "Internal stdio JSON-RPC 2.0 loopback MCP server")]
     McpStdio(McpStdioArgs),
     #[command(hide = true, about = "Internal PreToolUse native-tool lockdown gate")]
@@ -413,7 +500,7 @@ fn features_snapshot(cfg: &MoltenConfig) -> Value {
 
 fn features_line(features: &Value) -> String {
     format!(
-        "multi_plane={} syscall_interceptors={} vault_redaction={}",
+        "multi_plane={} syscall_interceptors={} vault_redaction={} distributed_fabric={}",
         features
             .get("multiPlane")
             .and_then(Value::as_bool)
@@ -426,7 +513,32 @@ fn features_line(features: &Value) -> String {
             .get("vaultRedaction")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        features
+            .get("distributedFabric")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     )
+}
+
+fn distributed_fabric_snapshot(cfg: &MoltenConfig) -> Value {
+    let slots: Vec<Value> = cfg
+        .reasoning_slots
+        .iter()
+        .map(|slot| {
+            json!({
+                "id": slot.id,
+                "mode": slot.mode.as_str(),
+                "kind": slot.kind,
+                "fallbackSlots": slot.fallback_slots,
+            })
+        })
+        .collect();
+    json!({
+        "enabled": cfg.features.distributed_fabric,
+        "planeEndpointCount": cfg.plane_endpoints.len(),
+        "reasoningSlotCount": cfg.reasoning_slots.len(),
+        "reasoningSlots": slots,
+    })
 }
 
 async fn cmd_status(args: StatusArgs) -> Result<ExitCode, String> {
@@ -502,6 +614,7 @@ async fn cmd_status(args: StatusArgs) -> Result<ExitCode, String> {
         .and_then(|h| h.get("interceptors"))
         .cloned()
         .unwrap_or(Value::Null);
+    let distributed_fabric = distributed_fabric_snapshot(&loaded.cfg);
     let report = json!({
         "mode": mode,
         "server": server_state,
@@ -510,6 +623,7 @@ async fn cmd_status(args: StatusArgs) -> Result<ExitCode, String> {
         "configExists": loaded.exists,
         "liveSessions": live_count,
         "features": features.clone(),
+        "distributedFabric": distributed_fabric.clone(),
         "executionPlanes": {
             "templates": plane_templates.clone(),
             "sessionBindings": plane_bindings.clone(),
@@ -589,6 +703,45 @@ async fn cmd_status(args: StatusArgs) -> Result<ExitCode, String> {
         );
     }
     println!("\nfeatures: {}", features_line(&features));
+    println!(
+        "distributed fabric: enabled={} plane_endpoints={} reasoning_slots={}",
+        distributed_fabric
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        distributed_fabric
+            .get("planeEndpointCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        distributed_fabric
+            .get("reasoningSlotCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+    );
+    if let Some(slots) = distributed_fabric
+        .get("reasoningSlots")
+        .and_then(Value::as_array)
+    {
+        for slot in slots {
+            let fallbacks = slot
+                .get("fallbackSlots")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_default();
+            println!(
+                "  slot={}  mode={}  kind={}  fallbacks=[{}]",
+                slot.get("id").and_then(Value::as_str).unwrap_or(""),
+                slot.get("mode").and_then(Value::as_str).unwrap_or(""),
+                slot.get("kind").and_then(Value::as_str).unwrap_or(""),
+                fallbacks,
+            );
+        }
+    }
     println!("execution plane templates ({})", plane_templates.len());
     for template in &plane_templates {
         let keys = template
@@ -780,6 +933,7 @@ async fn cmd_doctor(args: DoctorArgs) -> Result<ExitCode, String> {
     let mut checks: Vec<DoctorCheck> = Vec::new();
     let mut features_report = Value::Null;
     let mut planes_report = Value::Null;
+    let mut fabric_report = Value::Null;
 
     match ensure_dir_0700(&state_dir) {
         Ok(()) => checks.push(DoctorCheck {
@@ -869,7 +1023,16 @@ async fn cmd_doctor(args: DoctorArgs) -> Result<ExitCode, String> {
             }),
         }
 
-        let check_dsh = |checks: &mut Vec<DoctorCheck>, check_name: &'static str| {
+        let upstream_kind = cfg.upstream_kind();
+        let local_slots_use_upstream = cfg.reasoning_slots.iter().any(|slot| {
+            matches!(slot.mode, ReasoningSlotMode::Local) && slot.upstream_kind() == upstream_kind
+        });
+        let remote_only_slots = !cfg.reasoning_slots.is_empty() && !local_slots_use_upstream;
+        let missing_upstream_status = if remote_only_slots { "warn" } else { "fail" };
+
+        let check_dsh = |checks: &mut Vec<DoctorCheck>,
+                         check_name: &'static str,
+                         missing_status: &'static str| {
             if let Some(found) = find_executable_in_path(&cfg.dsh.bin) {
                 if let Some(script) = cfg
                     .dsh
@@ -901,13 +1064,13 @@ async fn cmd_doctor(args: DoctorArgs) -> Result<ExitCode, String> {
             } else {
                 checks.push(DoctorCheck {
                     name: check_name,
-                    status: "fail",
+                    status: missing_status,
                     detail: format!("executable '{}' not found in PATH", cfg.dsh.bin),
                 });
             }
         };
 
-        match cfg.upstream_kind() {
+        match upstream_kind {
             UpstreamKind::Acp => {
                 if let Some(found) = find_executable_in_path(&cfg.acp.bin) {
                     checks.push(DoctorCheck {
@@ -918,13 +1081,13 @@ async fn cmd_doctor(args: DoctorArgs) -> Result<ExitCode, String> {
                 } else {
                     checks.push(DoctorCheck {
                         name: "upstream_acp",
-                        status: "fail",
+                        status: missing_upstream_status,
                         detail: format!("executable '{}' not found in PATH", cfg.acp.bin),
                     });
                 }
             }
             UpstreamKind::Dsh => {
-                check_dsh(&mut checks, "upstream_dsh");
+                check_dsh(&mut checks, "upstream_dsh", missing_upstream_status);
             }
             UpstreamKind::ClaudeCode => {
                 if let Some(found) = find_executable_in_path(&cfg.claude.bin) {
@@ -936,7 +1099,7 @@ async fn cmd_doctor(args: DoctorArgs) -> Result<ExitCode, String> {
                 } else {
                     checks.push(DoctorCheck {
                         name: "upstream_claude",
-                        status: "fail",
+                        status: missing_upstream_status,
                         detail: format!("executable '{}' not found in PATH", cfg.claude.bin),
                     });
                 }
@@ -973,7 +1136,7 @@ async fn cmd_doctor(args: DoctorArgs) -> Result<ExitCode, String> {
                 } else {
                     checks.push(DoctorCheck {
                         name: "upstream_gemini_api",
-                        status: "fail",
+                        status: missing_upstream_status,
                         detail: format!(
                             "missing API key in ${} or {}/api_key",
                             cfg.gemini_api.api_key_env,
@@ -985,7 +1148,7 @@ async fn cmd_doctor(args: DoctorArgs) -> Result<ExitCode, String> {
         }
 
         if cfg.has_dsh_secondary() {
-            check_dsh(&mut checks, "secondary_dsh");
+            check_dsh(&mut checks, "secondary_dsh", "fail");
         }
 
         if let Some(health) = fetch_local_health(&cfg.host, cfg.port).await {
@@ -1041,6 +1204,17 @@ async fn cmd_doctor(args: DoctorArgs) -> Result<ExitCode, String> {
             "sessionBindings": plane_bindings,
             "sessionBindingCount": plane_binding_count,
         });
+        fabric_report = distributed_fabric_snapshot(cfg);
+        checks.push(DoctorCheck {
+            name: "distributed_fabric",
+            status: "ok",
+            detail: format!(
+                "enabled={} plane_endpoints={} reasoning_slots={}",
+                cfg.features.distributed_fabric,
+                cfg.plane_endpoints.len(),
+                cfg.reasoning_slots.len()
+            ),
+        });
     }
 
     let ok = checks.iter().all(|c| c.status != "fail");
@@ -1049,6 +1223,7 @@ async fn cmd_doctor(args: DoctorArgs) -> Result<ExitCode, String> {
             "ok": ok,
             "stateDir": state_dir.display().to_string(),
             "features": features_report,
+            "distributedFabric": fabric_report,
             "executionPlanes": planes_report,
             "checks": checks,
         });
@@ -1347,6 +1522,1300 @@ async fn run_control_mcp(args: ControlMcpArgs) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn normalize_hub_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if !is_valid_http_mcp_url(trimmed) {
+        return Err(format!("invalid --hub URL: {trimmed}"));
+    }
+    Ok(trimmed.trim_end_matches('/').to_string())
+}
+
+fn url_host(url: &str) -> String {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .unwrap_or(url);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if let Some(bracketed) = host_port.strip_prefix('[') {
+        return bracketed
+            .split(']')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+    }
+    host_port
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn build_url_http_client(url: &str) -> Result<reqwest::Client, String> {
+    let host = url_host(url);
+    let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(5));
+    if is_loopback_host(Some(&host)) {
+        builder = builder.no_proxy();
+    }
+    builder
+        .build()
+        .map_err(|err| format!("cannot build HTTP client for {url}: {err}"))
+}
+
+fn resolve_hub_key(
+    explicit: Option<&str>,
+    state_dir: &Path,
+    config_path: Option<&Path>,
+) -> Result<String, String> {
+    if let Some(key) = explicit.map(str::trim).filter(|key| !key.is_empty()) {
+        return Ok(key.to_string());
+    }
+    let loaded = load_or_default_config(state_dir, config_path)?;
+    let key = loaded.cfg.key.trim();
+    if key.is_empty() {
+        return Err("missing gateway key: pass --key or configure key in config".to_string());
+    }
+    Ok(key.to_string())
+}
+
+fn default_worker_id(prefix: &str) -> String {
+    let mut entropy = [0u8; 6];
+    rand::thread_rng().fill_bytes(&mut entropy);
+    format!("{prefix}-{}-{}", std::process::id(), hex::encode(entropy))
+}
+
+fn resolve_worker_id(explicit: Option<&str>, prefix: &str) -> Result<String, String> {
+    match explicit {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("worker id must not be empty".to_string());
+            }
+            Ok(trimmed.to_string())
+        }
+        None => Ok(default_worker_id(prefix)),
+    }
+}
+
+fn response_snippet(raw: &str) -> String {
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(200).collect()
+}
+
+fn fabric_http_error(status: u16, body: &Value) -> String {
+    let detail = if let Some(message) = body.get("error").and_then(Value::as_str) {
+        message.to_string()
+    } else if let Some(message) = body.get("message").and_then(Value::as_str) {
+        message.to_string()
+    } else if let Some(raw) = body.get("raw").and_then(Value::as_str) {
+        response_snippet(raw)
+    } else {
+        response_snippet(&body.to_string())
+    };
+    format!("HTTP {status}: {detail}")
+}
+
+async fn post_fabric_json(
+    client: &reqwest::Client,
+    url: &str,
+    key: &str,
+    payload: &Value,
+    timeout: Duration,
+) -> Result<(u16, Value), String> {
+    let response = client
+        .post(url)
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {key}"))
+        .timeout(timeout)
+        .json(payload)
+        .send()
+        .await
+        .map_err(|err| format!("request to {url} failed: {err}"))?;
+    let status = response.status().as_u16();
+    let text = response.text().await.unwrap_or_default();
+    let body = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| {
+        if text.trim().is_empty() {
+            Value::Null
+        } else {
+            json!({ "raw": text })
+        }
+    });
+    Ok((status, body))
+}
+
+fn rpc_error_text(error: &Value) -> String {
+    error
+        .get("message")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| error.to_string())
+}
+
+struct McpToolOutcome {
+    content: Vec<Value>,
+    is_error: bool,
+}
+
+fn mcp_outcome_from_reply(reply: &Value) -> McpToolOutcome {
+    if let Some(error) = reply.get("error").filter(|value| !value.is_null()) {
+        return McpToolOutcome {
+            content: vec![json!({ "type": "text", "text": rpc_error_text(error) })],
+            is_error: true,
+        };
+    }
+    let result = reply.get("result").cloned().unwrap_or(Value::Null);
+    let is_error = result
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let content = if let Some(items) = result.get("content").and_then(Value::as_array) {
+        items.clone()
+    } else {
+        let text = match result.get("content") {
+            Some(Value::String(text)) => text.clone(),
+            Some(other) if !other.is_null() => other.to_string(),
+            _ => match &result {
+                Value::String(text) => text.clone(),
+                Value::Null => String::new(),
+                other => other.to_string(),
+            },
+        };
+        vec![json!({ "type": "text", "text": text })]
+    };
+    McpToolOutcome { content, is_error }
+}
+
+fn extract_tools_from_reply(reply: &Value, source: &str) -> Result<Vec<Value>, String> {
+    if let Some(error) = reply.get("error").filter(|value| !value.is_null()) {
+        return Err(format!(
+            "{source} tools/list error: {}",
+            rpc_error_text(error)
+        ));
+    }
+    reply
+        .get("result")
+        .and_then(|result| result.get("tools"))
+        .and_then(Value::as_array)
+        .cloned()
+        .ok_or_else(|| format!("{source} tools/list missing result.tools array"))
+}
+
+struct StdioMcpClient {
+    program: Vec<String>,
+    child: Option<tokio::process::Child>,
+    stdin: Option<tokio::process::ChildStdin>,
+    stdout: Option<BufReader<tokio::process::ChildStdout>>,
+    next_id: u64,
+}
+
+impl StdioMcpClient {
+    fn new(program: Vec<String>) -> Self {
+        Self {
+            program,
+            child: None,
+            stdin: None,
+            stdout: None,
+            next_id: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.stdin = None;
+        self.stdout = None;
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+        }
+    }
+
+    async fn start_process(&mut self) -> Result<(), String> {
+        self.reset();
+        if self.program.is_empty() || self.program[0].trim().is_empty() {
+            return Err("--mcp-stdio requires a program name".to_string());
+        }
+        let mut command = tokio::process::Command::new(&self.program[0]);
+        command
+            .args(&self.program[1..])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let mut child = command.spawn().map_err(|err| {
+            format!(
+                "failed to spawn stdio MCP server '{}': {err}",
+                self.program[0]
+            )
+        })?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "stdio MCP server missing stdin".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "stdio MCP server missing stdout".to_string())?;
+        self.child = Some(child);
+        self.stdin = Some(stdin);
+        self.stdout = Some(BufReader::new(stdout));
+        self.next_id = 0;
+        let _ = self
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {
+                        "name": "molten-plane-worker",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }),
+                Duration::from_secs(15),
+            )
+            .await?;
+        self.notify("notifications/initialized", json!({})).await?;
+        Ok(())
+    }
+
+    async fn ensure_ready(&mut self) -> Result<(), String> {
+        let needs_spawn = match self.child.as_mut() {
+            Some(child) => !matches!(child.try_wait(), Ok(None)),
+            None => true,
+        };
+        if needs_spawn {
+            self.start_process().await?;
+        }
+        Ok(())
+    }
+
+    async fn notify(&mut self, method: &str, params: Value) -> Result<(), String> {
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Err("stdio MCP server is not running".to_string());
+        };
+        let payload = json!({ "jsonrpc": "2.0", "method": method, "params": params });
+        let mut line = serde_json::to_vec(&payload)
+            .map_err(|err| format!("encode MCP notification: {err}"))?;
+        line.push(b'\n');
+        stdin
+            .write_all(&line)
+            .await
+            .map_err(|err| format!("stdio MCP write failed: {err}"))?;
+        stdin
+            .flush()
+            .await
+            .map_err(|err| format!("stdio MCP flush failed: {err}"))?;
+        Ok(())
+    }
+
+    async fn request(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        self.next_id += 1;
+        let id = self.next_id;
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        {
+            let Some(stdin) = self.stdin.as_mut() else {
+                return Err("stdio MCP server is not running".to_string());
+            };
+            let mut line =
+                serde_json::to_vec(&payload).map_err(|err| format!("encode MCP request: {err}"))?;
+            line.push(b'\n');
+            stdin
+                .write_all(&line)
+                .await
+                .map_err(|err| format!("stdio MCP write failed: {err}"))?;
+            stdin
+                .flush()
+                .await
+                .map_err(|err| format!("stdio MCP flush failed: {err}"))?;
+        }
+        let stdout = self
+            .stdout
+            .as_mut()
+            .ok_or_else(|| "stdio MCP server output closed".to_string())?;
+        let read_future = async {
+            loop {
+                let mut raw = String::new();
+                let read = stdout
+                    .read_line(&mut raw)
+                    .await
+                    .map_err(|err| format!("stdio MCP read failed: {err}"))?;
+                if read == 0 {
+                    return Err("stdio MCP server closed stdout".to_string());
+                }
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(message) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                if message.get("id").and_then(Value::as_u64) == Some(id) {
+                    return Ok(message);
+                }
+            }
+        };
+        tokio::time::timeout(timeout, read_future)
+            .await
+            .map_err(|_| format!("stdio MCP request '{method}' timed out"))?
+    }
+
+    async fn list_tools(&mut self) -> Result<Vec<Value>, String> {
+        self.ensure_ready().await?;
+        let reply = match self
+            .request("tools/list", json!({}), Duration::from_secs(15))
+            .await
+        {
+            Ok(reply) => reply,
+            Err(err) => {
+                self.reset();
+                self.start_process().await?;
+                match self
+                    .request("tools/list", json!({}), Duration::from_secs(15))
+                    .await
+                {
+                    Ok(reply) => reply,
+                    Err(retry_err) => return Err(format!("{err}; retry failed: {retry_err}")),
+                }
+            }
+        };
+        extract_tools_from_reply(&reply, "stdio MCP server")
+    }
+
+    async fn call_tool_request(&mut self, params: &Value) -> Result<Value, String> {
+        self.ensure_ready().await?;
+        self.request("tools/call", params.clone(), Duration::from_secs(300))
+            .await
+    }
+
+    async fn call_tool(&mut self, tool_name: &str, arguments: Value) -> McpToolOutcome {
+        let params = json!({ "name": tool_name, "arguments": arguments });
+        let reply = match self.call_tool_request(&params).await {
+            Ok(reply) => Ok(reply),
+            Err(err) => {
+                self.reset();
+                match self.start_process().await {
+                    Ok(()) => self
+                        .call_tool_request(&params)
+                        .await
+                        .map_err(|retry_err| format!("{err}; retry failed: {retry_err}")),
+                    Err(start_err) => Err(format!("{err}; reconnect failed: {start_err}")),
+                }
+            }
+        };
+        match reply {
+            Ok(reply) => mcp_outcome_from_reply(&reply),
+            Err(err) => McpToolOutcome {
+                content: vec![json!({ "type": "text", "text": err })],
+                is_error: true,
+            },
+        }
+    }
+
+    async fn shutdown(&mut self) {
+        self.stdin = None;
+        self.stdout = None;
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+    }
+}
+
+struct HttpMcpClient {
+    client: reqwest::Client,
+    url: String,
+    next_id: u64,
+}
+
+impl HttpMcpClient {
+    fn new(url: String) -> Result<Self, String> {
+        let client = build_url_http_client(&url)?;
+        Ok(Self {
+            client,
+            url,
+            next_id: 0,
+        })
+    }
+
+    async fn post_rpc(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.next_id += 1;
+        let id = self.next_id;
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        let response = self
+            .client
+            .post(&self.url)
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .timeout(Duration::from_secs(300))
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|err| format!("HTTP MCP request '{method}' failed: {err}"))?;
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .map_err(|err| format!("HTTP MCP response read failed: {err}"))?;
+        if !status.is_success() {
+            return Err(format!(
+                "HTTP MCP request '{method}' returned HTTP {}: {}",
+                status.as_u16(),
+                response_snippet(&text)
+            ));
+        }
+        serde_json::from_str::<Value>(&text)
+            .map_err(|err| format!("HTTP MCP request '{method}' returned invalid JSON: {err}"))
+    }
+
+    async fn list_tools(&mut self) -> Result<Vec<Value>, String> {
+        let _ = self
+            .post_rpc(
+                "initialize",
+                json!({
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {
+                        "name": "molten-plane-worker",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }),
+            )
+            .await;
+        let reply = self.post_rpc("tools/list", json!({})).await?;
+        extract_tools_from_reply(&reply, "HTTP MCP endpoint")
+    }
+
+    async fn call_tool(&mut self, tool_name: &str, arguments: Value) -> McpToolOutcome {
+        let params = json!({ "name": tool_name, "arguments": arguments });
+        match self.post_rpc("tools/call", params).await {
+            Ok(reply) => mcp_outcome_from_reply(&reply),
+            Err(err) => McpToolOutcome {
+                content: vec![json!({ "type": "text", "text": err })],
+                is_error: true,
+            },
+        }
+    }
+}
+
+enum PlaneMcpClient {
+    Stdio(Box<StdioMcpClient>),
+    Http(HttpMcpClient),
+}
+
+impl PlaneMcpClient {
+    async fn list_tools(&mut self) -> Result<Vec<Value>, String> {
+        match self {
+            Self::Stdio(client) => client.list_tools().await,
+            Self::Http(client) => client.list_tools().await,
+        }
+    }
+
+    async fn call_tool(&mut self, tool_name: &str, arguments: Value) -> McpToolOutcome {
+        match self {
+            Self::Stdio(client) => client.call_tool(tool_name, arguments).await,
+            Self::Http(client) => client.call_tool(tool_name, arguments).await,
+        }
+    }
+
+    async fn shutdown(&mut self) {
+        if let Self::Stdio(client) = self {
+            client.shutdown().await;
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FabricPlaneCall {
+    call_id: String,
+    tool_name: String,
+    #[serde(default)]
+    arguments: Value,
+}
+
+fn plane_register_payload(plane: &str, worker_id: &str, tools: &[Value]) -> Value {
+    json!({
+        "planeId": plane,
+        "workerId": worker_id,
+        "tools": tools,
+    })
+}
+
+async fn register_plane_worker(
+    client: &reqwest::Client,
+    register_url: &str,
+    hub_key: &str,
+    plane: &str,
+    worker_id: &str,
+    tools: &[Value],
+) -> Result<(), String> {
+    let payload = plane_register_payload(plane, worker_id, tools);
+    let (status, body) = post_fabric_json(
+        client,
+        register_url,
+        hub_key,
+        &payload,
+        Duration::from_secs(15),
+    )
+    .await?;
+    if (200..300).contains(&status) {
+        Ok(())
+    } else {
+        Err(format!(
+            "fabric plane register failed: {}",
+            fabric_http_error(status, &body)
+        ))
+    }
+}
+
+async fn run_plane_worker(args: PlaneWorkerArgs) -> Result<ExitCode, String> {
+    // `--mcp-stdio` declares num_args = 1.. with allow_hyphen_values = true, so a
+    // trailing `--mcp-url <url>` is swallowed into mcp_stdio as positional tokens
+    // instead of tripping clap's conflicts_with. Reject that shape before any
+    // subprocess spawn or hub network call.
+    if args
+        .mcp_stdio
+        .iter()
+        .any(|token| token == "--mcp-url" || token.starts_with("--mcp-url="))
+    {
+        return Err("--mcp-url and --mcp-stdio are mutually exclusive".to_string());
+    }
+    let plane = args.plane.trim().to_string();
+    if !is_valid_plane_id(&plane) {
+        return Err(format!("invalid execution plane id: {plane}"));
+    }
+    let hub_url = normalize_hub_url(&args.hub)?;
+    let state_dir = resolve_dir(args.dir.as_deref());
+    let hub_key = resolve_hub_key(args.key.as_deref(), &state_dir, args.config.as_deref())?;
+    let worker_id = resolve_worker_id(args.worker_id.as_deref(), &plane)?;
+
+    let mut mcp = if let Some(url) = args.mcp_url.as_deref() {
+        if !args.mcp_stdio.is_empty() {
+            return Err("--mcp-url and --mcp-stdio are mutually exclusive".to_string());
+        }
+        let trimmed = url.trim();
+        if !is_valid_http_mcp_url(trimmed) {
+            return Err(format!("invalid --mcp-url: {trimmed}"));
+        }
+        PlaneMcpClient::Http(HttpMcpClient::new(trimmed.to_string())?)
+    } else {
+        if args.mcp_stdio.is_empty() {
+            return Err(
+                "either --mcp-stdio <program> [args...] or --mcp-url <url> is required".to_string(),
+            );
+        }
+        if args.mcp_stdio[0].trim().is_empty() {
+            return Err("--mcp-stdio program must not be empty".to_string());
+        }
+        PlaneMcpClient::Stdio(Box::new(StdioMcpClient::new(args.mcp_stdio.clone())))
+    };
+
+    let tools = match mcp.list_tools().await {
+        Ok(tools) => tools,
+        Err(err) => {
+            mcp.shutdown().await;
+            return Err(format!("failed to list local MCP tools: {err}"));
+        }
+    };
+
+    let client = build_url_http_client(&hub_url)?;
+    let register_url = format!("{hub_url}/v1/fabric/planes/register");
+    if let Err(err) =
+        register_plane_worker(&client, &register_url, &hub_key, &plane, &worker_id, &tools).await
+    {
+        mcp.shutdown().await;
+        return Err(err);
+    }
+    eprintln!(
+        "molten plane-worker registered plane '{}' (worker={}, tools={})",
+        plane,
+        worker_id,
+        tools.len()
+    );
+
+    let poll_url = format!("{hub_url}/v1/fabric/planes/poll");
+    let result_url = format!("{hub_url}/v1/fabric/planes/result");
+    let unregister_url = format!("{hub_url}/v1/fabric/planes/unregister");
+    let mut exit_result: Result<ExitCode, String> = Ok(ExitCode::SUCCESS);
+    let shutdown = wait_for_shutdown_signal();
+    tokio::pin!(shutdown);
+    loop {
+        let poll_payload = json!({
+            "planeId": plane,
+            "workerId": worker_id,
+            "waitMs": 10000,
+        });
+        let poll_res = tokio::select! {
+            _ = &mut shutdown => break,
+            res = post_fabric_json(
+                &client,
+                &poll_url,
+                &hub_key,
+                &poll_payload,
+                Duration::from_millis(25_000),
+            ) => res,
+        };
+        match poll_res {
+            Ok((404, _)) => {
+                match register_plane_worker(
+                    &client,
+                    &register_url,
+                    &hub_key,
+                    &plane,
+                    &worker_id,
+                    &tools,
+                )
+                .await
+                {
+                    Ok(()) => eprintln!("molten plane-worker re-registered plane '{}'", plane),
+                    Err(err) => {
+                        exit_result = Err(err);
+                        break;
+                    }
+                }
+            }
+            Ok((200, body)) => {
+                let Some(call_value) = body.get("call").filter(|value| !value.is_null()) else {
+                    continue;
+                };
+                let call: FabricPlaneCall = match serde_json::from_value(call_value.clone()) {
+                    Ok(call) => call,
+                    Err(err) => {
+                        eprintln!("warning: malformed plane call ignored: {err}");
+                        continue;
+                    }
+                };
+                let outcome = mcp.call_tool(&call.tool_name, call.arguments).await;
+                let result_payload = json!({
+                    "callId": call.call_id,
+                    "workerId": worker_id,
+                    "content": outcome.content,
+                    "isError": outcome.is_error,
+                });
+                match post_fabric_json(
+                    &client,
+                    &result_url,
+                    &hub_key,
+                    &result_payload,
+                    Duration::from_secs(30),
+                )
+                .await
+                {
+                    Ok((status, _)) if (200..300).contains(&status) => {}
+                    Ok((status, body)) => eprintln!(
+                        "warning: plane result rejected ({}); continuing",
+                        fabric_http_error(status, &body)
+                    ),
+                    Err(err) => eprintln!("warning: plane result post failed: {err}; continuing"),
+                }
+            }
+            Ok((status, body)) if status == 401 || status == 403 => {
+                exit_result = Err(format!(
+                    "fabric plane poll unauthorized: {}",
+                    fabric_http_error(status, &body)
+                ));
+                break;
+            }
+            Ok((status, body)) => {
+                eprintln!(
+                    "warning: plane poll returned {}; retrying",
+                    fabric_http_error(status, &body)
+                );
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Err(err) => {
+                eprintln!("warning: plane poll failed: {err}; retrying");
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    }
+
+    if exit_result.is_ok() {
+        let payload = json!({
+            "planeId": plane,
+            "workerId": worker_id,
+        });
+        match post_fabric_json(
+            &client,
+            &unregister_url,
+            &hub_key,
+            &payload,
+            Duration::from_secs(5),
+        )
+        .await
+        {
+            Ok((status, _)) if (200..300).contains(&status) => {
+                eprintln!("molten plane-worker unregistered plane '{}'", plane);
+            }
+            Ok((status, body)) => eprintln!(
+                "warning: plane unregister failed ({}); continuing",
+                fabric_http_error(status, &body)
+            ),
+            Err(err) => eprintln!("warning: plane unregister failed: {err}; continuing"),
+        }
+    }
+    mcp.shutdown().await;
+    exit_result
+}
+
+const MAX_RELAY_REQUEST_BYTES: usize = 8 * 1024 * 1024;
+
+fn find_subslice_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn strip_callback_field(value: &mut Value) {
+    if let Some(object) = value.as_object_mut() {
+        object.remove("callback");
+    }
+}
+
+#[derive(Clone)]
+struct ReasoningRelayState {
+    hub_base: String,
+    hub_key: String,
+    client: reqwest::Client,
+}
+
+async fn read_relay_request(
+    stream: &mut tokio::net::TcpStream,
+) -> Result<(String, HashMap<String, String>, Vec<u8>), String> {
+    let mut buffer: Vec<u8> = Vec::new();
+    let header_end = loop {
+        if let Some(pos) = find_subslice_bytes(&buffer, b"\r\n\r\n") {
+            break pos;
+        }
+        if buffer.len() > 64 * 1024 {
+            return Err("relay request headers too large".to_string());
+        }
+        let mut chunk = [0u8; 4096];
+        let read = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|err| format!("relay request read failed: {err}"))?;
+        if read == 0 {
+            return Err("relay connection closed before headers".to_string());
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+    };
+    let head = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
+    let mut lines = head.split("\r\n");
+    let method = lines
+        .next()
+        .and_then(|line| line.split_whitespace().next())
+        .unwrap_or("")
+        .to_string();
+    let mut headers: HashMap<String, String> = HashMap::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+        }
+    }
+    let content_length = headers
+        .get("content-length")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    if content_length > MAX_RELAY_REQUEST_BYTES {
+        return Err("relay request body too large".to_string());
+    }
+    let mut body = buffer[header_end + 4..].to_vec();
+    while body.len() < content_length {
+        let mut chunk = [0u8; 8192];
+        let read = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|err| format!("relay request body read failed: {err}"))?;
+        if read == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+    body.truncate(content_length);
+    Ok((method, headers, body))
+}
+
+async fn write_relay_response(stream: &mut tokio::net::TcpStream, status: u16, body: &Value) {
+    let payload = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+    let reason = reqwest::StatusCode::from_u16(status)
+        .ok()
+        .and_then(|code| code.canonical_reason())
+        .unwrap_or("Status");
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    let _ = stream.write_all(head.as_bytes()).await;
+    let _ = stream.write_all(&payload).await;
+    let _ = stream.flush().await;
+    let _ = stream.shutdown().await;
+}
+
+async fn handle_relay_connection(mut stream: tokio::net::TcpStream, state: ReasoningRelayState) {
+    let (method, headers, body) = match read_relay_request(&mut stream).await {
+        Ok(parts) => parts,
+        Err(err) => {
+            write_relay_response(&mut stream, 400, &json!({ "error": err })).await;
+            return;
+        }
+    };
+    if method != "POST" {
+        write_relay_response(&mut stream, 405, &json!({ "error": "method not allowed" })).await;
+        return;
+    }
+    let token = headers
+        .get("x-bridge-mcp-token")
+        .or_else(|| headers.get("x-molten-mcp-token"))
+        .cloned()
+        .unwrap_or_default();
+    let mut parsed: Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(err) => {
+            write_relay_response(
+                &mut stream,
+                400,
+                &json!({ "error": format!("invalid JSON body: {err}") }),
+            )
+            .await;
+            return;
+        }
+    };
+    strip_callback_field(&mut parsed);
+    let bridge_url = format!(
+        "{}/v1/fabric/reasoning/mcp-bridge",
+        state.hub_base.trim_end_matches('/')
+    );
+    let mut request = state
+        .client
+        .post(&bridge_url)
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {}", state.hub_key))
+        .timeout(Duration::from_secs(300))
+        .json(&parsed);
+    if !token.is_empty() {
+        request = request.header("x-bridge-mcp-token", token);
+    }
+    match request.send().await {
+        Ok(response) => {
+            let status = response.status().as_u16();
+            let text = response.text().await.unwrap_or_default();
+            let response_body = serde_json::from_str::<Value>(&text)
+                .unwrap_or_else(|_| json!({ "error": response_snippet(&text) }));
+            write_relay_response(&mut stream, status, &response_body).await;
+        }
+        Err(err) => {
+            write_relay_response(
+                &mut stream,
+                502,
+                &json!({ "error": format!("reasoning mcp bridge failed: {err}") }),
+            )
+            .await;
+        }
+    }
+}
+
+async fn start_reasoning_mcp_relay(
+    hub_base: String,
+    hub_key: String,
+    client: reqwest::Client,
+) -> Result<(String, tokio::task::JoinHandle<()>), String> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|err| format!("failed to bind reasoning MCP relay: {err}"))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|err| format!("reasoning MCP relay address error: {err}"))?;
+    let state = ReasoningRelayState {
+        hub_base,
+        hub_key,
+        client,
+    };
+    let handle = tokio::spawn(async move {
+        loop {
+            match listener.accept().await {
+                Ok((stream, _peer)) => {
+                    let state = state.clone();
+                    tokio::spawn(async move {
+                        handle_relay_connection(stream, state).await;
+                    });
+                }
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+    });
+    Ok((
+        format!("http://127.0.0.1:{}/relay/mcp", addr.port()),
+        handle,
+    ))
+}
+
+fn configured_models_for_kind(cfg: &MoltenConfig, kind: UpstreamKind) -> Vec<ModelEntry> {
+    let raw_models: &[String] = match kind {
+        UpstreamKind::Dsh => &cfg.dsh.models,
+        UpstreamKind::ClaudeCode => &cfg.claude.models,
+        UpstreamKind::Acp | UpstreamKind::GeminiApi => &[],
+    };
+    raw_models
+        .iter()
+        .map(|raw| raw.trim())
+        .filter(|id| !id.is_empty())
+        .map(|id| ModelEntry {
+            id: id.to_string(),
+            name: id.to_string(),
+        })
+        .collect()
+}
+
+fn mcp_bridge_tokens_for_request(request: &ReasoningRpcRequest) -> Vec<String> {
+    let servers: &[Value] = match request {
+        ReasoningRpcRequest::NewSession { mcp_servers, .. }
+        | ReasoningRpcRequest::LoadSession { mcp_servers, .. } => mcp_servers,
+        _ => return Vec::new(),
+    };
+    let mut tokens: Vec<String> = Vec::new();
+    for server in servers {
+        let Some(args) = server.get("args").and_then(Value::as_array) else {
+            continue;
+        };
+        if args.first().and_then(Value::as_str) != Some("mcp-stdio") {
+            continue;
+        }
+        let Some(token) = args.get(2).and_then(Value::as_str) else {
+            continue;
+        };
+        let trimmed = token.trim();
+        if !trimmed.is_empty() && !tokens.iter().any(|seen| seen == trimmed) {
+            tokens.push(trimmed.to_string());
+        }
+    }
+    tokens
+}
+
+async fn warm_reasoning_mcp_bridge_tokens(
+    client: &reqwest::Client,
+    hub_url: &str,
+    hub_key: &str,
+    tokens: &[String],
+) {
+    if tokens.is_empty() {
+        return;
+    }
+    let url = format!("{hub_url}/v1/fabric/reasoning/mcp-bridge");
+    for token in tokens {
+        let response = client
+            .post(&url)
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {hub_key}"))
+            .header("x-bridge-mcp-token", token)
+            .timeout(Duration::from_secs(5))
+            .json(&json!({ "method": "tools/list" }))
+            .send()
+            .await;
+        match response {
+            Ok(resp) if resp.status().is_success() => {}
+            Ok(resp) => eprintln!(
+                "warning: reasoning mcp-bridge tools/list failed HTTP {}; continuing",
+                resp.status().as_u16()
+            ),
+            Err(err) => {
+                eprintln!("warning: reasoning mcp-bridge tools/list failed: {err}; continuing")
+            }
+        }
+    }
+}
+
+fn reasoning_register_payload(
+    slot: &str,
+    worker_id: &str,
+    kind: UpstreamKind,
+    models: &[ModelEntry],
+) -> Value {
+    json!({
+        "slotId": slot,
+        "workerId": worker_id,
+        "kind": kind.as_str(),
+        "models": models,
+    })
+}
+
+async fn run_reasoning_worker(args: ReasoningWorkerArgs) -> Result<ExitCode, String> {
+    let slot = args.slot.trim().to_string();
+    if !is_valid_plane_id(&slot) {
+        return Err(format!("invalid reasoning slot id: {slot}"));
+    }
+    let hub_url = normalize_hub_url(&args.hub)?;
+    let state_dir = resolve_dir(args.dir.as_deref());
+    ensure_dir_0700(&state_dir)
+        .map_err(|err| format!("cannot initialize state_dir {}: {err}", state_dir.display()))?;
+    let loaded = load_or_default_config(&state_dir, args.config.as_deref())?;
+    let kind = args
+        .kind
+        .as_deref()
+        .map(UpstreamKind::parse)
+        .unwrap_or_else(|| loaded.cfg.upstream_kind());
+    let hub_key = match args
+        .key
+        .as_deref()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+    {
+        Some(key) => key.to_string(),
+        None => {
+            let key = loaded.cfg.key.trim();
+            if key.is_empty() {
+                return Err(
+                    "missing gateway key: pass --key or configure key in config".to_string()
+                );
+            }
+            key.to_string()
+        }
+    };
+    let worker_id = resolve_worker_id(args.worker_id.as_deref(), &slot)?;
+    let exe_path =
+        env::current_exe().map_err(|err| format!("cannot resolve current_exe: {err}"))?;
+
+    let driver = instantiate_configured_local_driver(
+        &loaded.cfg,
+        kind,
+        &state_dir,
+        0,
+        &exe_path,
+        HashMap::new(),
+        &None,
+    )
+    .map_err(|err| err.to_string())?
+    .ok_or_else(|| {
+        format!(
+            "upstream kind '{}' has no local stateful reasoning driver",
+            kind.as_str()
+        )
+    })?;
+    driver
+        .ensure_ready()
+        .await
+        .map_err(|err| format!("reasoning driver '{}' not ready: {err}", kind.as_str()))?;
+    let mut models = driver.list_models().await.unwrap_or_default();
+    if models.is_empty() {
+        models = configured_models_for_kind(&loaded.cfg, kind);
+    }
+
+    let client = build_url_http_client(&hub_url)?;
+    let (relay_url, relay_handle) =
+        start_reasoning_mcp_relay(hub_url.clone(), hub_key.clone(), client.clone()).await?;
+    let register_url = format!("{hub_url}/v1/fabric/reasoning/register");
+    let register_payload = reasoning_register_payload(&slot, &worker_id, kind, &models);
+    match post_fabric_json(
+        &client,
+        &register_url,
+        &hub_key,
+        &register_payload,
+        Duration::from_secs(15),
+    )
+    .await
+    {
+        Ok((status, _)) if (200..300).contains(&status) => {}
+        Ok((status, body)) => {
+            relay_handle.abort();
+            driver.shutdown().await;
+            return Err(format!(
+                "fabric reasoning register failed: {}",
+                fabric_http_error(status, &body)
+            ));
+        }
+        Err(err) => {
+            relay_handle.abort();
+            driver.shutdown().await;
+            return Err(format!("fabric reasoning register failed: {err}"));
+        }
+    }
+    eprintln!(
+        "molten reasoning-worker registered slot '{}' (worker={}, kind={}, models={})",
+        slot,
+        worker_id,
+        kind.as_str(),
+        models.len()
+    );
+
+    let poll_url = format!("{hub_url}/v1/fabric/reasoning/poll");
+    let respond_url = format!("{hub_url}/v1/fabric/reasoning/respond");
+    let unregister_url = format!("{hub_url}/v1/fabric/reasoning/unregister");
+    let log_path = state_dir.join("worker-mcp.log");
+    let mut exit_result: Result<ExitCode, String> = Ok(ExitCode::SUCCESS);
+    let shutdown = wait_for_shutdown_signal();
+    tokio::pin!(shutdown);
+    loop {
+        let poll_payload = json!({
+            "slotId": slot,
+            "workerId": worker_id,
+            "waitMs": 10000,
+        });
+        let poll_res = tokio::select! {
+            _ = &mut shutdown => break,
+            res = post_fabric_json(
+                &client,
+                &poll_url,
+                &hub_key,
+                &poll_payload,
+                Duration::from_millis(25_000),
+            ) => res,
+        };
+        match poll_res {
+            Ok((404, _)) => {
+                let payload = reasoning_register_payload(&slot, &worker_id, kind, &models);
+                match post_fabric_json(
+                    &client,
+                    &register_url,
+                    &hub_key,
+                    &payload,
+                    Duration::from_secs(15),
+                )
+                .await
+                {
+                    Ok((status, _)) if (200..300).contains(&status) => {
+                        eprintln!("molten reasoning-worker re-registered slot '{}'", slot);
+                    }
+                    Ok((status, body)) => {
+                        exit_result = Err(format!(
+                            "fabric reasoning re-register failed: {}",
+                            fabric_http_error(status, &body)
+                        ));
+                        break;
+                    }
+                    Err(err) => {
+                        exit_result = Err(format!("fabric reasoning re-register failed: {err}"));
+                        break;
+                    }
+                }
+            }
+            Ok((200, body)) => {
+                let Some(task_value) = body.get("task").filter(|value| !value.is_null()) else {
+                    continue;
+                };
+                let task: ReasoningWorkerTask = match serde_json::from_value(task_value.clone()) {
+                    Ok(task) => task,
+                    Err(err) => {
+                        eprintln!("warning: malformed reasoning task ignored: {err}");
+                        continue;
+                    }
+                };
+                let task_driver = Arc::clone(&driver);
+                let task_client = client.clone();
+                let task_hub_base = hub_url.clone();
+                let task_respond_url = respond_url.clone();
+                let task_hub_key = hub_key.clone();
+                let task_exe_path = exe_path.clone();
+                let task_relay_url = relay_url.clone();
+                let task_log_path = log_path.clone();
+                let task_worker_id = worker_id.clone();
+                tokio::spawn(async move {
+                    let bridge_tokens = mcp_bridge_tokens_for_request(&task.request);
+                    let rpc_result = execute_local_driver_rpc(
+                        task_driver.as_ref(),
+                        task.request,
+                        Some(task_exe_path.as_path()),
+                        Some(&task_relay_url),
+                        Some(task_log_path.as_path()),
+                    )
+                    .await;
+                    if matches!(&rpc_result, ReasoningRpcResult::Opened { .. }) {
+                        warm_reasoning_mcp_bridge_tokens(
+                            &task_client,
+                            &task_hub_base,
+                            &task_hub_key,
+                            &bridge_tokens,
+                        )
+                        .await;
+                    }
+                    let payload = json!({
+                        "taskId": task.task_id,
+                        "workerId": task_worker_id,
+                        "result": rpc_result,
+                    });
+                    match post_fabric_json(
+                        &task_client,
+                        &task_respond_url,
+                        &task_hub_key,
+                        &payload,
+                        Duration::from_secs(30),
+                    )
+                    .await
+                    {
+                        Ok((status, _)) if (200..300).contains(&status) => {}
+                        Ok((status, body)) => eprintln!(
+                            "warning: reasoning respond rejected ({}); continuing",
+                            fabric_http_error(status, &body)
+                        ),
+                        Err(err) => {
+                            eprintln!("warning: reasoning respond failed: {err}; continuing")
+                        }
+                    }
+                });
+            }
+            Ok((status, body)) if status == 401 || status == 403 => {
+                exit_result = Err(format!(
+                    "fabric reasoning poll unauthorized: {}",
+                    fabric_http_error(status, &body)
+                ));
+                break;
+            }
+            Ok((status, body)) => {
+                eprintln!(
+                    "warning: reasoning poll returned {}; retrying",
+                    fabric_http_error(status, &body)
+                );
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Err(err) => {
+                eprintln!("warning: reasoning poll failed: {err}; retrying");
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    }
+
+    if exit_result.is_ok() {
+        let payload = json!({
+            "slotId": slot,
+            "workerId": worker_id,
+        });
+        match post_fabric_json(
+            &client,
+            &unregister_url,
+            &hub_key,
+            &payload,
+            Duration::from_secs(5),
+        )
+        .await
+        {
+            Ok((status, _)) if (200..300).contains(&status) => {
+                eprintln!("molten reasoning-worker unregistered slot '{}'", slot);
+            }
+            Ok((status, body)) => eprintln!(
+                "warning: reasoning unregister failed ({}); continuing",
+                fabric_http_error(status, &body)
+            ),
+            Err(err) => eprintln!("warning: reasoning unregister failed: {err}; continuing"),
+        }
+    }
+    driver.shutdown().await;
+    relay_handle.abort();
+    exit_result
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -1357,6 +2826,8 @@ async fn main() -> ExitCode {
         Some(Commands::SetKey(args)) => cmd_set_key(args),
         Some(Commands::Doctor(args)) => cmd_doctor(args).await,
         Some(Commands::ControlMcp(args)) => run_control_mcp(args).await,
+        Some(Commands::PlaneWorker(args)) => run_plane_worker(args).await,
+        Some(Commands::ReasoningWorker(args)) => run_reasoning_worker(args).await,
         Some(Commands::McpStdio(args)) => run_mcp_stdio(
             args.bridge_url,
             args.token,

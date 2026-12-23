@@ -87,17 +87,17 @@
           </div>
           <h1 data-i18n="en">
             Decouple <span class="accent-blue">Control</span>, <span class="accent-amber">Reasoning</span> &amp; <span class="accent-green">Execution</span>.<br>
-            One Runtime Kernel for Every Agent &amp; Machine.
+            Single Workstation or Four-End Free Topology.
           </h1>
           <h1 data-i18n="zh">
             解耦<span class="accent-blue">控制界面</span>、<span class="accent-amber">原生推理</span>与<span class="accent-green">工具执行</span><br>
-            从单机无缝跨栈，走向一端统御全域节点
+            单机即插即用 · 四端自由拓扑双向互联
           </h1>
           <p class="hero-sub" data-i18n="en">
-            Run every model inside its vendor's native stateful CLI loop (<code>agy</code>, <code>dsh</code>, <code>claude</code>) while keeping workspace tools, multi-environment routing, and permission prompts <strong>100% inside your own client</strong>.
+            Run every model inside its vendor's native stateful loop (<code>agy</code>, <code>dsh</code>, <code>claude</code>) — co-located on one machine or interconnected through a 4th-end session hub, zero-key MCP execution workers, and failover reasoning peers.
           </p>
           <p class="hero-sub" data-i18n="zh">
-            让每个模型跑在出厂原生的有状态推理循环内（<code>agy</code>、<code>dsh</code>、<code>claude</code>），同时把文件修改、多环境路由与审批弹窗 <strong>100% 留在你自己的客户端</strong>。
+            让每个模型跑在出厂原生的有状态推理循环内（<code>agy</code>、<code>dsh</code>、<code>claude</code>）——既可单机 60 秒共驻，也可作为独立第四端中枢双向互联异构控制端、零密钥纯 MCP 执行端与跨机容灾推理池。
           </p>
 
           <div class="hero-cta-row">
@@ -121,8 +121,8 @@
           <div class="showcase-bar">
             <div class="tab-group">
               <button type="button" class="tab-btn active" data-showcase-tab="topology">
-                <span data-i18n="en">Tri-Plane Data-Flow Map</span>
-                <span data-i18n="zh">三端闭环与空间解耦动态图</span>
+                <span data-i18n="en">4-End Free Topology Map</span>
+                <span data-i18n="zh">四端自由拓扑与双向互联图</span>
               </button>
               <button type="button" class="tab-btn" data-showcase-tab="walkthrough">
                 <span data-i18n="en">Live Terminal Recording</span>
@@ -134,8 +134,8 @@
               </button>
             </div>
             <div class="showcase-caption">
-              <span data-i18n="en">Solid = v0.1 Single-Client Multi-Env &middot; Dashed Amber = Multi-Client Cross-Host Session Attach</span>
-              <span data-i18n="zh">实线 = v0.1 单客户端多环境路由 &middot; 琥珀虚线 = 多客户端跨主机挂接同一会话</span>
+              <span data-i18n="en">Co-Located or 4th-End Hub &middot; Pure MCP Fabric (0 Built-in Shell Executor) &middot; x-molten-session-id Takeover</span>
+              <span data-i18n="zh">单机共驻或独立第四端中枢 &middot; 纯标准 MCP 双向互联（零内置远程执行器）&middot; x-molten-session-id 零前缀热接管</span>
             </div>
           </div>
 
@@ -206,34 +206,34 @@
                   <text data-i18n="zh" x="52" y="299" fill="#cbd5e1" font-size="11.5">切换环境与脱敏规则（必经人类批准）</text>
                 </g>
 
-                <!-- CENTER NODE: molten Runtime Kernel -->
+                <!-- CENTER NODE: molten Runtime Kernel / 4th-End Hub -->
                 <rect x="410" y="24" width="300" height="320" rx="18" fill="url(#g-amber)" stroke="#f59e0b" stroke-opacity="0.85" stroke-width="2"/>
                 <!-- Microkernel Chip Icon -->
                 <rect x="432" y="41" width="18" height="18" rx="4" fill="none" stroke="#fbbf24" stroke-width="1.8"/>
                 <rect x="437" y="46" width="8" height="8" rx="1.5" fill="#fbbf24"/>
                 <g font-family="-apple-system, BlinkMacSystemFont, Inter, PingFang SC, sans-serif">
-                  <text data-i18n="en" x="458" y="55" fill="#fde68a" font-size="13.5" font-weight="800">molten KERNEL (:8318 &middot; &lt;10 MB)</text>
-                  <text data-i18n="zh" x="458" y="55" fill="#fde68a" font-size="14" font-weight="800">molten 运行时内核 (:8318 &middot; &lt;10 MB)</text>
+                  <text data-i18n="en" x="458" y="55" fill="#fde68a" font-size="13.2" font-weight="800">molten HUB / KERNEL (:8318)</text>
+                  <text data-i18n="zh" x="458" y="55" fill="#fde68a" font-size="13.5" font-weight="800">molten 第四端中枢 / 内核 (:8318)</text>
                 </g>
 
-                <!-- Kernel Module 1: Session Memory -->
+                <!-- Kernel Module 1: Session Memory & Takeover -->
                 <rect x="428" y="76" width="264" height="72" rx="10" fill="#090e1a" stroke="#f59e0b" stroke-opacity="0.48"/>
-                <text x="442" y="100" fill="#fbbf24" font-family="SF Mono, Menlo, monospace" font-size="12" font-weight="700">BranchBook v=2 + ContextStore</text>
+                <text x="442" y="100" fill="#fbbf24" font-family="SF Mono, Menlo, monospace" font-size="12" font-weight="700">BranchBook v=2 + Transcripts</text>
                 <g font-family="-apple-system, BlinkMacSystemFont, Inter, PingFang SC, sans-serif">
                   <text data-i18n="en" x="442" y="121" fill="#e2e8f0" font-size="11.5">30 KB -&gt; ~200 B delta &middot; 99%+ cache hit</text>
                   <text data-i18n="zh" x="442" y="121" fill="#e2e8f0" font-size="12">30 KB -&gt; ~200 B 增量去重 &middot; 99%+ 缓存命中</text>
-                  <text data-i18n="en" x="442" y="138" fill="#94a3b8" font-size="11">32 KiB cb-* &amp; 8 KiB spill-* lossless paging</text>
-                  <text data-i18n="zh" x="442" y="138" fill="#94a3b8" font-size="11">32 KiB / 8 KiB 超长上下文与输出无损分页</text>
+                  <text data-i18n="en" x="442" y="138" fill="#94a3b8" font-size="11">x-molten-session-id 0-prefix takeover</text>
+                  <text data-i18n="zh" x="442" y="138" fill="#94a3b8" font-size="11">x-molten-session-id 零历史前缀跨协议热接管</text>
                 </g>
 
-                <!-- Kernel Module 2: Multi-Env MCP Bus -->
+                <!-- Kernel Module 2: Multi-Env & Distributed MCP Bus -->
                 <rect x="428" y="162" width="264" height="76" rx="10" fill="#090e1a" stroke="#34d399" stroke-opacity="0.5"/>
-                <text x="442" y="186" fill="#34d399" font-family="SF Mono, Menlo, monospace" font-size="12" font-weight="700">local_mcp_&lt;env&gt; Syscall Bus</text>
+                <text x="442" y="186" fill="#34d399" font-family="SF Mono, Menlo, monospace" font-size="12" font-weight="700">local_mcp_&lt;env&gt; Fabric Bus</text>
                 <g font-family="-apple-system, BlinkMacSystemFont, Inter, PingFang SC, sans-serif">
-                  <text data-i18n="en" x="442" y="207" fill="#e2e8f0" font-size="11.5">Zero N&times;M tool bloat &middot; 2&ndash;3 ms stdio return</text>
-                  <text data-i18n="zh" x="442" y="207" fill="#e2e8f0" font-size="12">零工具膨胀派生环境 &middot; 2&ndash;3 ms 本地回传</text>
-                  <text data-i18n="en" x="442" y="225" fill="#94a3b8" font-size="11">Locks target env params &middot; ShortCircuit hooks</text>
-                  <text data-i18n="zh" x="442" y="225" fill="#94a3b8" font-size="11">强制锁定环境参数 &middot; 支持当轮拦截打回自修</text>
+                  <text data-i18n="en" x="442" y="207" fill="#e2e8f0" font-size="11.5">Zero N&times;M bloat &middot; 2&ndash;3 ms local / Fabric MCP</text>
+                  <text data-i18n="zh" x="442" y="207" fill="#e2e8f0" font-size="12">零工具膨胀派生 &middot; 2&ndash;3 ms 本地与跨网纯 MCP</text>
+                  <text data-i18n="en" x="442" y="225" fill="#94a3b8" font-size="11">Locks env params &middot; Unmounted -&gt; Client UI</text>
+                  <text data-i18n="zh" x="442" y="225" fill="#94a3b8" font-size="11">强制锁定环境参数 &middot; 未挂载平滑回退客户端</text>
                 </g>
 
                 <!-- Kernel Module 3: Reversible Vault -->
@@ -242,15 +242,15 @@
                 <g font-family="-apple-system, BlinkMacSystemFont, Inter, PingFang SC, sans-serif">
                   <text data-i18n="en" x="442" y="297" fill="#e2e8f0" font-size="11.5">Pre-disk secret scrub &lt;-&gt; RAM restore</text>
                   <text data-i18n="zh" x="442" y="297" fill="#e2e8f0" font-size="12">写盘前密钥置换上云 &lt;-&gt; 出站内存无损还原</text>
-                  <text data-i18n="en" x="442" y="314" fill="#94a3b8" font-size="11">Zero plaintext leaked &middot; Zero &lt;REDACTED&gt; damage</text>
+                  <text data-i18n="en" x="442" y="314" fill="#94a3b8" font-size="10.5">Zero cloud plaintext &middot; No &lt;REDACTED&gt; damage</text>
                   <text data-i18n="zh" x="442" y="314" fill="#94a3b8" font-size="11">云端零明文暴露 &middot; 绝不把假占位符写坏源码</text>
                 </g>
 
-                <!-- RIGHT TOP NODE: Native Stateful Reasoning Pool -->
+                <!-- RIGHT TOP NODE: Native Stateful Reasoning Fabric -->
                 <rect x="832" y="24" width="268" height="176" rx="16" fill="url(#g-green)" stroke="#10b981" stroke-opacity="0.7" stroke-width="1.6"/>
                 <g font-family="-apple-system, BlinkMacSystemFont, Inter, PingFang SC, sans-serif">
-                  <text data-i18n="en" x="852" y="52" fill="#6ee7b7" font-size="13.5" font-weight="800">NATIVE STATEFUL LOOPS</text>
-                  <text data-i18n="zh" x="852" y="52" fill="#6ee7b7" font-size="14" font-weight="800">原生有状态推理池（复用登录态）</text>
+                  <text data-i18n="en" x="852" y="52" fill="#6ee7b7" font-size="13" font-weight="800">REASONING FABRIC + FAILOVER</text>
+                  <text data-i18n="zh" x="852" y="52" fill="#6ee7b7" font-size="13.5" font-weight="800">原生推理池（本机 / 跨机容灾）</text>
                 </g>
                 <rect x="850" y="66" width="110" height="28" rx="6" fill="#08161a" stroke="#10b981" stroke-opacity="0.45"/>
                 <text x="905" y="84" text-anchor="middle" fill="#a7f3d0" font-family="SF Mono, Menlo, monospace" font-size="11.5" font-weight="700">agy acp</text>
@@ -259,32 +259,32 @@
                 <rect x="850" y="102" width="110" height="28" rx="6" fill="#08161a" stroke="#10b981" stroke-opacity="0.45"/>
                 <text x="905" y="120" text-anchor="middle" fill="#a7f3d0" font-family="SF Mono, Menlo, monospace" font-size="11.5" font-weight="700">claude-code</text>
                 <rect x="970" y="102" width="112" height="28" rx="6" fill="#08161a" stroke="#10b981" stroke-opacity="0.45"/>
-                <text x="1026" y="120" text-anchor="middle" fill="#a7f3d0" font-family="SF Mono, Menlo, monospace" font-size="11.5" font-weight="700">gemini-api</text>
+                <text x="1026" y="120" text-anchor="middle" fill="#a7f3d0" font-family="SF Mono, Menlo, monospace" font-size="11" font-weight="700">peer / API</text>
 
                 <!-- Red Lock Bar inside Reasoning Pool -->
                 <rect x="850" y="142" width="232" height="42" rx="8" fill="#220c12" stroke="#ef4444" stroke-opacity="0.65"/>
                 <rect x="863" y="159" width="12" height="10" rx="2" fill="none" stroke="#fca5a5" stroke-width="1.6"/>
                 <path d="M866 159 V155 A3 3 0 0 1 872 155 V159" fill="none" stroke="#fca5a5" stroke-width="1.6"/>
                 <g font-family="-apple-system, BlinkMacSystemFont, Inter, PingFang SC, sans-serif">
-                  <text data-i18n="en" x="883" y="167" fill="#fecaca" font-size="11.5" font-weight="700">Host Tools Locked (0/200 Escapes)</text>
-                  <text data-i18n="zh" x="883" y="167" fill="#fecaca" font-size="12" font-weight="700">内置改盘工具物理锁死（0/200 逃逸）</text>
+                  <text data-i18n="en" x="883" y="167" fill="#fecaca" font-size="11.3" font-weight="700">Tools Locked &middot; fallbackSlots</text>
+                  <text data-i18n="zh" x="883" y="167" fill="#fecaca" font-size="11.8" font-weight="700">宿主工具锁死 &middot; 首包前自动容灾</text>
                 </g>
 
-                <!-- RIGHT BOTTOM NODE: Client-Owned Multi-Env Execution Planes -->
-                <rect x="832" y="218" width="268" height="126" rx="16" fill="#0b1120" stroke="#f59e0b" stroke-opacity="0.65" stroke-width="1.6" stroke-dasharray="6 4"/>
+                <!-- RIGHT BOTTOM NODE: Bidirectional Execution MCP Fabric -->
+                <rect x="832" y="218" width="268" height="126" rx="16" fill="#0b1120" stroke="#f59e0b" stroke-opacity="0.78" stroke-width="1.6"/>
                 <g font-family="-apple-system, BlinkMacSystemFont, Inter, PingFang SC, sans-serif">
-                  <text data-i18n="en" x="852" y="245" fill="#fcd34d" font-size="12.5" font-weight="800">CLIENT EXECUTION PLANES</text>
-                  <text data-i18n="zh" x="852" y="245" fill="#fcd34d" font-size="13.5" font-weight="800">客户端承载的多执行面（零密钥）</text>
+                  <text data-i18n="en" x="852" y="245" fill="#fcd34d" font-size="12.5" font-weight="800">EXECUTION MCP FABRIC (0 KEY)</text>
+                  <text data-i18n="zh" x="852" y="245" fill="#fcd34d" font-size="13" font-weight="800">执行端双向纯 MCP（零大模型密钥）</text>
                 </g>
                 <rect x="850" y="258" width="232" height="32" rx="7" fill="#070b14" stroke="#3b82f6" stroke-opacity="0.45"/>
-                <g font-family="SF Mono, Menlo, monospace" font-size="11.5">
-                  <text data-i18n="en" x="862" y="278" fill="#bfdbfe">v0.1: Local / Docker / SSH Runner</text>
-                  <text data-i18n="zh" x="862" y="278" fill="#bfdbfe">v0.1：本机 / 容器（客户端按参分发）</text>
+                <g font-family="SF Mono, Menlo, monospace" font-size="11.3">
+                  <text data-i18n="en" x="862" y="278" fill="#bfdbfe">Client UI / planeEndpoints</text>
+                  <text data-i18n="zh" x="862" y="278" fill="#bfdbfe">客户端沙箱 / HTTP MCP 直连</text>
                 </g>
-                <rect x="850" y="298" width="232" height="32" rx="7" fill="#181207" stroke="#f59e0b" stroke-opacity="0.55"/>
-                <g font-family="SF Mono, Menlo, monospace" font-size="11.5">
-                  <text data-i18n="en" x="862" y="318" fill="#fde68a">Next: Remote Client Attach (0 Key)</text>
-                  <text data-i18n="zh" x="862" y="318" fill="#fde68a">演进：远端客户端直挂会话（零密钥）</text>
+                <rect x="850" y="298" width="232" height="32" rx="7" fill="#181207" stroke="#f59e0b" stroke-opacity="0.6"/>
+                <g font-family="SF Mono, Menlo, monospace" font-size="11.3">
+                  <text data-i18n="en" x="862" y="318" fill="#fde68a">Outbound: molten plane-worker</text>
+                  <text data-i18n="zh" x="862" y="318" fill="#fde68a">内网出站：molten plane-worker</text>
                 </g>
 
                 <!-- ANIMATED DATA FLOW ARROWS (Solid Base Track + Animated Pulse Overlay for v0.1 Shipped Paths) -->
@@ -327,12 +327,12 @@
                   <text data-i18n="zh" x="349" y="274" text-anchor="middle" fill="#93c5fd">结果先脱敏再回传</text>
                 </g>
 
-                <!-- Flow 6 (Bottom Span): Client-Owned Execution Planes (Single Client Today -> Multi-Client Attach Horizon) -->
-                <path d="M154 346 L154 394 L966 394 L966 350" fill="none" stroke="#f59e0b" stroke-width="2.2" class="flow-anim-slow" marker-end="url(#arr-amber)"/>
-                <rect x="192" y="378" width="736" height="30" rx="8" fill="#13100a" stroke="#f59e0b" stroke-opacity="0.6"/>
-                <g font-family="-apple-system, BlinkMacSystemFont, Inter, PingFang SC, sans-serif" font-size="11" font-weight="700">
-                  <text data-i18n="en" x="560" y="397" text-anchor="middle" fill="#fde68a">Tools Stay Client-Owned &middot; v0.1: 1 Client Dispatches Locked Params -&gt; Horizon: Remote Zero-Key Clients Attach to Session</text>
-                  <text data-i18n="zh" x="560" y="397" text-anchor="middle" fill="#fde68a">工具始终归客户端（molten 不内置远程执行器）&middot; v0.1 单端按锁定参数分发 -&gt; 演进：远端零密钥客户端直挂同一会话贡献执行面</text>
+                <!-- Flow 6 (Bottom Span): Four-End Free Topology & Pure MCP Execution Fabric -->
+                <path d="M154 346 L154 394 L966 394 L966 350" fill="none" stroke="#f59e0b" stroke-width="2.2" class="flow-anim" marker-end="url(#arr-amber)"/>
+                <rect x="192" y="378" width="736" height="30" rx="8" fill="#13100a" stroke="#f59e0b" stroke-opacity="0.65"/>
+                <g font-family="-apple-system, BlinkMacSystemFont, Inter, PingFang SC, sans-serif" font-size="10.8" font-weight="700">
+                  <text data-i18n="en" x="560" y="397" text-anchor="middle" fill="#fde68a">4-End Free Topology &middot; Zero Built-in Shell Executor &middot; Pure MCP Bridge (planeEndpoints / plane-worker) + Client Fallback</text>
+                  <text data-i18n="zh" x="560" y="397" text-anchor="middle" fill="#fde68a">四端自由拓扑（单机共驻或独立中枢）&middot; 绝不内置远程执行器 &middot; 纯标准 MCP 双向互联 + 未挂载回退控制端</text>
                 </g>
               </svg>
             </div>
@@ -500,56 +500,56 @@
 
         <!-- Five Visual Mini-Architecture Cards (Diagram on Top + 1 Crisp Sentence + Expandable Seam Drawer) -->
         <div class="horizons-grid">
-          <!-- Card A: Spatial Disaggregation via Multi-Client Session Attach -->
+          <!-- Card A: Four-End Free Topology & Bidirectional Pure-MCP Fabric -->
           <article class="horizon-card">
             <div class="horizon-art">
-              <svg viewBox="0 0 480 132" role="img" aria-label="Tri-plane spatial disaggregation via multi-client session attach">
+              <svg viewBox="0 0 480 132" role="img" aria-label="Four-end spatial disaggregation via bidirectional MCP fabric">
                 <rect x="8" y="34" width="118" height="64" rx="9" fill="#0c192e" stroke="#3b82f6"/>
                 <g font-family="-apple-system, BlinkMacSystemFont, Inter, PingFang SC, sans-serif" font-size="11.5" font-weight="700">
                   <text data-i18n="en" x="67" y="61" text-anchor="middle" fill="#93c5fd">Control Client</text>
-                  <text data-i18n="zh" x="67" y="61" text-anchor="middle" fill="#93c5fd">随身控制客户端</text>
-                  <text data-i18n="en" x="67" y="81" text-anchor="middle" fill="#cbd5e1" font-size="10.5">Intent &amp; Approvals</text>
-                  <text data-i18n="zh" x="67" y="81" text-anchor="middle" fill="#cbd5e1" font-size="10.5">下达意图与集中审批</text>
+                  <text data-i18n="zh" x="67" y="61" text-anchor="middle" fill="#93c5fd">异构控制客户端</text>
+                  <text data-i18n="en" x="67" y="81" text-anchor="middle" fill="#cbd5e1" font-size="10.5">Takeover &amp; Approvals</text>
+                  <text data-i18n="zh" x="67" y="81" text-anchor="middle" fill="#cbd5e1" font-size="10.5">零前缀接管与审批</text>
                 </g>
 
                 <line x1="128" y1="66" x2="174" y2="66" stroke="#60a5fa" stroke-width="2" class="flow-anim"/>
 
                 <rect x="176" y="34" width="128" height="64" rx="9" fill="#1d1608" stroke="#f59e0b" stroke-width="1.5"/>
                 <g font-family="-apple-system, BlinkMacSystemFont, Inter, PingFang SC, sans-serif" font-size="11.5" font-weight="700">
-                  <text data-i18n="en" x="240" y="61" text-anchor="middle" fill="#fde68a">molten Session</text>
-                  <text data-i18n="zh" x="240" y="61" text-anchor="middle" fill="#fde68a">molten 中枢会话</text>
-                  <text data-i18n="en" x="240" y="81" text-anchor="middle" fill="#6ee7b7" font-size="10.5">+ Native CLI Pool</text>
-                  <text data-i18n="zh" x="240" y="81" text-anchor="middle" fill="#6ee7b7" font-size="10.5">+ 母机登录态推理池</text>
+                  <text data-i18n="en" x="240" y="61" text-anchor="middle" fill="#fde68a">4th-End Hub</text>
+                  <text data-i18n="zh" x="240" y="61" text-anchor="middle" fill="#fde68a">第四端会话中枢</text>
+                  <text data-i18n="en" x="240" y="81" text-anchor="middle" fill="#6ee7b7" font-size="10.5">/v1/fabric/* Bus</text>
+                  <text data-i18n="zh" x="240" y="81" text-anchor="middle" fill="#6ee7b7" font-size="10.5">双向 /v1/fabric/*</text>
                 </g>
 
-                <line x1="356" y1="46" x2="306" y2="58" stroke="#fbbf24" stroke-width="1.8" stroke-dasharray="4 3"/>
-                <line x1="356" y1="90" x2="306" y2="76" stroke="#fbbf24" stroke-width="1.8" stroke-dasharray="4 3"/>
-                <text x="330" y="15" text-anchor="middle" fill="#fbbf24" font-family="SF Mono, Menlo, monospace" font-size="9.5" font-weight="700">session attach</text>
+                <line x1="356" y1="46" x2="306" y2="58" stroke="#34d399" stroke-width="1.8" class="flow-anim"/>
+                <line x1="356" y1="90" x2="306" y2="76" stroke="#fbbf24" stroke-width="1.8" class="flow-anim"/>
+                <text x="330" y="15" text-anchor="middle" fill="#fbbf24" font-family="SF Mono, Menlo, monospace" font-size="9.5" font-weight="700">pure MCP / RPC</text>
 
                 <rect x="358" y="24" width="114" height="38" rx="7" fill="#081a17" stroke="#10b981"/>
-                <g font-family="SF Mono, Menlo, monospace" font-size="10" font-weight="700">
-                  <text data-i18n="en" x="415" y="47" text-anchor="middle" fill="#a7f3d0">GPU Client (0 Key)</text>
-                  <text data-i18n="zh" x="415" y="47" text-anchor="middle" fill="#a7f3d0">GPU 端客户端(0 Key)</text>
+                <g font-family="SF Mono, Menlo, monospace" font-size="9.5" font-weight="700">
+                  <text data-i18n="en" x="415" y="47" text-anchor="middle" fill="#a7f3d0">plane-worker(0K)</text>
+                  <text data-i18n="zh" x="415" y="47" text-anchor="middle" fill="#a7f3d0">plane-worker(0K)</text>
                 </g>
-                <rect x="358" y="74" width="114" height="38" rx="7" fill="#081a17" stroke="#10b981"/>
-                <g font-family="SF Mono, Menlo, monospace" font-size="10" font-weight="700">
-                  <text data-i18n="en" x="415" y="97" text-anchor="middle" fill="#a7f3d0">Box Client (0 Key)</text>
-                  <text data-i18n="zh" x="415" y="97" text-anchor="middle" fill="#a7f3d0">容器客户端(0 Key)</text>
+                <rect x="358" y="74" width="114" height="38" rx="7" fill="#181207" stroke="#f59e0b"/>
+                <g font-family="SF Mono, Menlo, monospace" font-size="9.5" font-weight="700">
+                  <text data-i18n="en" x="415" y="97" text-anchor="middle" fill="#fde68a">reasoning-worker</text>
+                  <text data-i18n="zh" x="415" y="97" text-anchor="middle" fill="#fde68a">reasoning-worker</text>
                 </g>
               </svg>
             </div>
             <h3>
-              <span data-i18n="en">Disaggregate Control UI, Compute Host &amp; Remote Client Planes</span>
-              <span data-i18n="zh">跨空间分离随身控制端、推理母机与远端客户端执行面</span>
+              <span data-i18n="en">Four-End Free Topology &amp; Bidirectional Pure-MCP Fabric</span>
+              <span data-i18n="zh">四端自由拓扑：控制、中枢、推理与零密钥执行面双向互联</span>
             </h3>
             <p>
-              <span data-i18n="en">Remote GPU boxes and containers run existing coding clients (with zero LLM API keys) attached to one <code>molten</code> session to contribute tools, while your portable console directs and approves.</span>
-              <span data-i18n="zh">远端 GPU 机与容器直接运行现成编码客户端（零大模型密钥）挂接同一会话贡献工具面，随身控台集中下令与审批，<code>molten</code> 绝不自造远程执行器。</span>
+              <span data-i18n="en">Co-locate on one machine or deploy a standalone 4th-end hub connecting HTTP <code>planeEndpoints</code>, outbound zero-LLM-key <code>plane-worker</code> MCP bridges, and remote reasoning peers.</span>
+              <span data-i18n="zh">既可单机共驻，也可独立部署第四端中枢，双向连接直连 HTTP MCP、内网零密钥出站 <code>plane-worker</code> 与跨机推理节点，绝不内置远程执行器。</span>
             </p>
             <details class="horizon-detail">
-              <summary><span data-i18n="en">v0.1 shipped seam -&gt; next mechanism</span><span data-i18n="zh">查看 v0.1 已交付底座与演进机制</span></summary>
+              <summary><span data-i18n="en">Shipped foundation -&gt; next horizon</span><span data-i18n="zh">查看现已交付底座与下一程演进</span></summary>
               <div class="horizon-detail-body">
-                <div><span data-i18n="en"><strong>Shipped (v0.1):</strong> <code>ExecutionPlaneSpec</code>, clean <code>local_mcp_&lt;env&gt;</code> projection, locked routing params &amp; <code>molten control-mcp</code> (1 client dispatches). <strong>Next:</strong> Multi-client session attach (1 approval console + N zero-key headless client hosts).</span><span data-i18n="zh"><strong>v0.1 已交付：</strong><code>ExecutionPlaneSpec</code>、零膨胀 <code>local_mcp_&lt;env&gt;</code> 派生、锁定参数回传与 <code>molten control-mcp</code>（单客户端分发）。<strong>演进：</strong>多客户端跨机附着同一会话（1 个审批控台 + N 个零密钥远端现成客户端宿主）。</span></div>
+                <div><span data-i18n="en"><strong>Shipped:</strong> <code>ExecutionFabricRegistry</code> (<code>planeEndpoints</code> + outbound <code>molten plane-worker</code> pure MCP bridge + unmounted client fallback) &amp; standalone 4th-end hub. <strong>Next:</strong> Multi-approver team RBAC &amp; hardware-attested mTLS node rotation.</span><span data-i18n="zh"><strong>现已交付：</strong><code>ExecutionFabricRegistry</code>（<code>planeEndpoints</code> 直连 + <code>molten plane-worker</code> 出站纯 MCP 桥接 + 未挂载回退控制端）与独立第四端中枢。<strong>下一程：</strong>多审批人团队 RBAC 与硬件证明级 mTLS 节点轮换。</span></div>
               </div>
             </details>
           </article>
@@ -600,9 +600,9 @@
               <span data-i18n="zh">告别同质 CLI 多开的盲区共振与单号限流墙，让规划、改码与挑刺模型在各自原生循环内共享记忆并发分工。</span>
             </p>
             <details class="horizon-detail">
-              <summary><span data-i18n="en">v0.1 shipped seam -&gt; next mechanism</span><span data-i18n="zh">查看 v0.1 已交付底座与演进机制</span></summary>
+              <summary><span data-i18n="en">Shipped foundation -&gt; next horizon</span><span data-i18n="zh">查看现已交付底座与下一程演进</span></summary>
               <div class="horizon-detail-body">
-                <div><span data-i18n="en"><strong>Shipped (v0.1):</strong> Multi-<code>BackendSlot</code> isolation on one port, independent cooldowns &amp; live mid-session <code>backend-switch</code>. <strong>Next:</strong> Concurrent multi-slot fan-out over shared <code>cb-*</code> memory blocks.</span><span data-i18n="zh"><strong>v0.1 已交付：</strong>单端口多 <code>BackendSlot</code> 隔离共驻、独立限流冷却与同会话 <code>backend-switch</code> 热迁移。<strong>演进：</strong>基于共享 <code>cb-*</code> 记忆块的多槽并发扇出与合流。</span></div>
+                <div><span data-i18n="en"><strong>Shipped:</strong> Co-hosted &amp; distributed <code>reasoningSlots</code> (<code>local</code>, <code>remote-peer</code>, outbound <code>molten reasoning-worker</code>), isolated cooldowns, live <code>backend-switch</code> &amp; pre-first-token <code>fallbackSlots</code>. <strong>Next:</strong> Same-turn concurrent multi-slot fan-out over shared <code>cb-*</code> memory.</span><span data-i18n="zh"><strong>现已交付：</strong>单机共驻与跨机 <code>reasoningSlots</code>（<code>local</code> / <code>remote-peer</code> / 出站 <code>molten reasoning-worker</code>）、独立冷却、<code>backend-switch</code> 热切与首包前 <code>fallbackSlots</code> 容灾。<strong>下一程：</strong>单回合内多槽并发扇出与合流。</span></div>
               </div>
             </details>
           </article>
@@ -649,9 +649,9 @@
               <span data-i18n="zh">高危修改未落盘即由总线异构快审打回当轮自修，连续命中同一测试失败指纹时自动切换备用后端破局。</span>
             </p>
             <details class="horizon-detail">
-              <summary><span data-i18n="en">v0.1 shipped seam -&gt; next mechanism</span><span data-i18n="zh">查看 v0.1 已交付底座与演进机制</span></summary>
+              <summary><span data-i18n="en">Shipped foundation -&gt; next horizon</span><span data-i18n="zh">查看现已交付底座与下一程演进</span></summary>
               <div class="horizon-detail-body">
-                <div><span data-i18n="en"><strong>Shipped (v0.1):</strong> Bidirectional <code>SyscallInterceptor</code> chain across all planes with <code>ShortCircuit</code> bounce-back. <strong>Next:</strong> Policy-driven cross-model verifier &amp; failure-fingerprint loop breaker.</span><span data-i18n="zh"><strong>v0.1 已交付：</strong>覆盖全环境的双向 <code>SyscallInterceptor</code> 拦截链与 <code>ShortCircuit</code> 当轮打回原语。<strong>演进：</strong>可插拔写前异构审查器与报错指纹死循环换脑策略。</span></div>
+                <div><span data-i18n="en"><strong>Shipped:</strong> Bidirectional <code>SyscallInterceptor</code> chain across local &amp; fabric planes (<code>ShortCircuit</code> bounce) plus pre-first-token <code>fallbackSlots</code> failover. <strong>Next:</strong> Policy-driven cross-model verifier &amp; failure-fingerprint loop breaker.</span><span data-i18n="zh"><strong>现已交付：</strong>覆盖本机与分布式执行面的双向 <code>SyscallInterceptor</code> 拦截链（<code>ShortCircuit</code> 当轮打回）与首包前 <code>fallbackSlots</code> 容灾。<strong>下一程：</strong>可插拔写前异构审查器与报错指纹死循环换脑策略。</span></div>
               </div>
             </details>
           </article>
@@ -691,9 +691,9 @@
               <span data-i18n="zh">工位桌面 IDE 审完前 40 轮，出门用终端或手机跨协议无缝接管同一热会话；对话回退同步恢复代码快照。</span>
             </p>
             <details class="horizon-detail">
-              <summary><span data-i18n="en">v0.1 shipped seam -&gt; next mechanism</span><span data-i18n="zh">查看 v0.1 已交付底座与演进机制</span></summary>
+              <summary><span data-i18n="en">Shipped foundation -&gt; next horizon</span><span data-i18n="zh">查看现已交付底座与下一程演进</span></summary>
               <div class="horizon-detail-body">
-                <div><span data-i18n="en"><strong>Shipped (v0.1):</strong> Persistent <code>BranchBook v=2</code>, <code>kept-reply</code> disconnect replay &amp; multi-dialect translation. <strong>Next:</strong> Live attach CLI &amp; <code>git</code>/Jujutsu tree-hash lockstep.</span><span data-i18n="zh"><strong>v0.1 已交付：</strong>内核持久化 <code>BranchBook v=2</code> 会话树、断流无损回放与多协议实时互转。<strong>演进：</strong>跨端 Attach 指令及分支与 <code>git</code>/Jujutsu 工作树哈希原子绑定。</span></div>
+                <div><span data-i18n="en"><strong>Shipped:</strong> <code>BranchBook v=2</code> + <code>session_transcripts.json</code>, zero-history-prefix live takeover via <code>x-molten-session-id</code> across OpenAI &lt;-&gt; Anthropic, &amp; <code>kept-reply</code> replay. <strong>Next:</strong> Branch rewinds lockstepped 1:1 with <code>git</code>/Jujutsu workspace tree hashes.</span><span data-i18n="zh"><strong>现已交付：</strong><code>BranchBook v=2</code> + <code>session_transcripts.json</code>、凭 <code>x-molten-session-id</code> 跨 OpenAI &lt;-&gt; Anthropic 零历史前缀热接管与断流回放。<strong>下一程：</strong>会话分支回退与 <code>git</code>/Jujutsu 工作树快照哈希原子绑定。</span></div>
               </div>
             </details>
           </article>
@@ -747,9 +747,9 @@
               <span data-i18n="zh">模型全程只见定长可逆句柄，既不泄露真密钥也不把 <code>&lt;REDACTED&gt;</code> 写坏代码，同时在总线上直接拦截借网络命令外带句柄的行为。</span>
             </p>
             <details class="horizon-detail">
-              <summary><span data-i18n="en">v0.1 shipped seam -&gt; next mechanism</span><span data-i18n="zh">查看 v0.1 已交付底座与演进机制</span></summary>
+              <summary><span data-i18n="en">Shipped foundation -&gt; next horizon</span><span data-i18n="zh">查看现已交付底座与下一程演进</span></summary>
               <div class="horizon-detail-body">
-                <div><span data-i18n="en"><strong>Shipped (v0.1):</strong> Pre-spill <code>$MOLTEN_VAULT_&lt;16-hex&gt;</code> tokenization (9 built-in formats + custom DFA regexes) &amp; RAM JSON restoration. <strong>Next:</strong> Path-scoped restore policies &amp; network-egress command blocking.</span><span data-i18n="zh"><strong>v0.1 已交付：</strong>写 <code>spill-*</code> 前完成 9 类凭据 + 自定义线性正则句柄置换与出站 JSON 参数内存还原。<strong>演进：</strong>按环境路径白名单受控还原与携带句柄外联公网命令自动阻断。</span></div>
+                <div><span data-i18n="en"><strong>Shipped:</strong> Pre-spill <code>$MOLTEN_VAULT_&lt;16-hex&gt;</code> tokenization (9 built-in formats + custom DFA regexes) &amp; RAM JSON restoration across client and fabric MCP calls. <strong>Next:</strong> Path-scoped restore policies &amp; network-egress command blocking.</span><span data-i18n="zh"><strong>现已交付：</strong>写 <code>spill-*</code> 前完成 9 类凭据 + 自定义线性正则句柄置换，并在本机挂起与 Fabric 跨网工具调用前执行内存无损还原。<strong>下一程：</strong>按环境路径白名单受控还原与携带句柄外联公网命令自动阻断。</span></div>
               </div>
             </details>
           </article>
@@ -783,6 +783,7 @@
               <button type="button" class="tab-btn" role="tab" aria-selected="false" data-wire-tab="dsh">DeepSeek (dsh)</button>
               <button type="button" class="tab-btn" role="tab" aria-selected="false" data-wire-tab="dual">acp + dsh</button>
               <button type="button" class="tab-btn" role="tab" aria-selected="false" data-wire-tab="multiplane">Vault &amp; Multi-Env</button>
+              <button type="button" class="tab-btn" role="tab" aria-selected="false" data-wire-tab="fabric">4-End Fabric</button>
               <button type="button" class="tab-btn" role="tab" aria-selected="false" data-wire-tab="orca">Orca + molten</button>
             </div>
           </div>
@@ -971,6 +972,35 @@ params = { target = "gpu-dev-01", workdir = "/workspace/repo" }</code></pre>
             </div>
           </div>
 
+          <!-- Panel 6b: 4-End Distributed Fabric & Live Takeover -->
+          <div class="wiring-panel" data-wire-panel="fabric" hidden>
+            <div class="wiring-meta">
+              <span class="route-badge">POST /v1/fabric/*</span>
+              <h3>4-End Free Fabric</h3>
+              <p>
+                <span data-i18n="en">Outbound zero-key <code>plane-worker</code> MCP bridges, <code>reasoning-worker</code> failover slots &amp; 0-prefix live takeover.</span>
+                <span data-i18n="zh">内网零密钥 <code>plane-worker</code> 纯 MCP 桥接、<code>reasoning-worker</code> 容灾槽与零历史前缀跨端热接管。</span>
+              </p>
+              <div class="wiring-pills">
+                <span class="flow-pill flow-pill-green">plane-worker</span>
+                <span class="flow-pill flow-pill-amber">fallback_slots</span>
+                <span class="flow-pill flow-pill-blue">x-molten-session-id</span>
+              </div>
+            </div>
+            <div class="wiring-code-wrap">
+              <div class="wiring-code-top">
+                <span class="wiring-file-label">4th-End Hub + Outbound Workers</span>
+                <button type="button" class="copy-btn" data-copy-target="code-fabric"><span class="copy-label">Copy</span></button>
+              </div>
+              <pre><code id="code-fabric"># 1. Zero-key execution host bridges existing stdio/HTTP MCP outbound
+molten plane-worker --hub https://hub.example:8318 --plane gpu_linux \
+  --mcp-stdio npx -y @modelcontextprotocol/server-filesystem /workspace
+
+# 2. Compute host registers a stateful reasoning slot outbound
+molten reasoning-worker --hub https://hub.example:8318 --slot dsh_peer --kind dsh</code></pre>
+            </div>
+          </div>
+
           <!-- Panel 7: Orca + molten -->
           <div class="wiring-panel" data-wire-panel="orca" hidden>
             <div class="wiring-meta">
@@ -1007,8 +1037,8 @@ OPENAI_BASE_URL="http://127.0.0.1:8318/v1" codex -m deepseek-v4-pro</code></pre>
       <div class="container">
         <div class="section-head">
           <div class="section-tag">
-            <span data-i18n="en">Shipped Kernel Mechanics &middot; v0.1</span>
-            <span data-i18n="zh">已交付内核机制 &middot; v0.1</span>
+            <span data-i18n="en">Shipped Kernel Mechanics</span>
+            <span data-i18n="zh">现已交付的核心内核机制</span>
           </div>
           <h2>
             <span data-i18n="en">Invert tool execution over real MCP, strip repeated history, and hot-swap runtimes</span>
@@ -1546,21 +1576,21 @@ OPENAI_BASE_URL="http://127.0.0.1:8318/v1" codex -m deepseek-v4-pro</code></pre>
 
         <details class="drawer-card">
           <summary>
-            <span data-i18n="en">Inspect 5 current v0.1 engineering boundaries (parameter dispatch, next-turn reload, RAM vault scope)</span>
-            <span data-i18n="zh">展开查看 v0.1 当前五项工程范围边界（参数分发职责、下一轮热重挂、纯内存正则脱敏范围）</span>
+            <span data-i18n="en">Inspect 5 engineering boundaries (pure-MCP non-executor, pre-first-token failover, RAM vault scope)</span>
+            <span data-i18n="zh">展开查看五项核心工程边界（零内置远程执行器、首包前容灾边界、纯内存正则脱敏范围）</span>
           </summary>
           <div class="drawer-body">
             <div class=" telemetry-grid">
               <div class="code-card">
-                <div class="code-card-head"><span>v0.1 Current Scope</span><span>1&ndash;3</span></div>
-                <pre><code>1. Never a remote shell daemon: tools stay 100% inside attached clients (locked params in v0.1).
-2. Mid-turn environment rebinds stage automatically and reload on the next turn.
+                <div class="code-card-head"><span>Kernel &amp; Fabric Boundaries</span><span>1&ndash;3</span></div>
+                <pre><code>1. Never a remote shell daemon: plane-worker bridges standard MCP only; unmounted planes fall back to client.
+2. fallback_slots triggers only before the first output chunk; mid-turn plane rebinds stage for next turn.
 3. $MOLTEN_VAULT scans UTF-8 regex matches in RAM (max 4,096/session; no images/binaries).</code></pre>
               </div>
               <div class="code-card">
                 <div class="code-card-head"><span>$ molten doctor &amp;&amp; molten status</span><span>4&ndash;5</span></div>
-                <pre><code>4. Localhost 127.0.0.1 daemon by default; front cross-host clients with SSH / Tailscale / TLS.
-5. Requires official CLIs (agy, dsh, claude) logged in on the compute host.
+                <pre><code>4. Binds 127.0.0.1 by default (refuses CHANGE_ME on non-loopback); front cross-net hubs with TLS / Tailscale.
+5. Vendor CLIs (agy, dsh, claude) stay logged in on whichever node hosts each reasoning slot.
    Verify anytime with: molten doctor &amp;&amp; molten status</code></pre>
               </div>
             </div>
@@ -1638,12 +1668,12 @@ OPENAI_BASE_URL="http://127.0.0.1:8318/v1" codex -m deepseek-v4-pro</code></pre>
 
           <details class="faq-item">
             <summary>
-              <span data-i18n="en">Shipped <code>v0.1</code> capabilities vs. roadmap milestones</span>
-              <span data-i18n="zh"><code>v0.1</code> 已交付能力与后续里程碑划分</span>
+              <span data-i18n="en">Shipped capabilities vs. next-horizon extensions</span>
+              <span data-i18n="zh">现已交付能力与下一程演进划分</span>
             </summary>
             <p>
-              <span data-i18n="en"><strong>Shipped (<code>v0.1</code>):</strong> Multi-protocol ingress, <code>30 KB -&gt; ~200 B</code> continuation, 4 locked drivers, co-hosted <code>acp + dsh</code> switch, <code>local_mcp_&lt;env&gt;</code>, <code>control-mcp</code> &amp; pre-spill <code>$MOLTEN_VAULT</code>. <strong>Roadmap:</strong> Multi-client cross-host session attach (remote zero-key clients contributing execution planes), parallel multi-slot collaboration, pre-disk cross-model verification, <code>tmux</code> live attach + Git/jj snapshots &amp; egress guard.</span>
-              <span data-i18n="zh"><strong>已交付（<code>v0.1</code>）：</strong>多协议接入、<code>30 KB -&gt; ~200 B</code> 增量续接、四大驱动与工具锁死、同端口多后端热切、<code>local_mcp_&lt;env&gt;</code>、<code>control-mcp</code> 与写前 <code>$MOLTEN_VAULT</code>。<strong>后续演进：</strong>多客户端跨主机附着同一会话（远端零密钥现成客户端贡献执行面）、异构原生循环并发协同、写前异构快审、<code>tmux</code> 热接管 + 代码快照回滚及公网外联阻断。</span>
+              <span data-i18n="en"><strong>Shipped today:</strong> Multi-protocol ingress, <code>30 KB -&gt; ~200 B</code> delta continuation, <code>x-molten-session-id</code> 0-prefix cross-protocol takeover, 4 locked drivers, 4-end free fabric (<code>planeEndpoints</code> + outbound <code>plane-worker</code> pure MCP bridge, <code>reasoningSlots</code> + outbound <code>reasoning-worker</code> + pre-first-token <code>fallbackSlots</code>), <code>control-mcp</code> &amp; pre-spill <code>$MOLTEN_VAULT</code>. <strong>Next horizons:</strong> Single-turn concurrent multi-slot fan-out, pre-disk cross-model verifier, <code>git</code>/Jujutsu tree-hash lockstep &amp; egress command blocking.</span>
+              <span data-i18n="zh"><strong>现已交付：</strong>多协议接入、<code>30 KB -&gt; ~200 B</code> 增量续接、<code>x-molten-session-id</code> 零历史前缀跨协议热接管、四大驱动与工具锁死、四端双向自由互联（<code>planeEndpoints</code> + <code>plane-worker</code> 纯 MCP 桥接、<code>reasoningSlots</code> + <code>reasoning-worker</code> + 首包前 <code>fallbackSlots</code> 容灾）、<code>control-mcp</code> 与写前 <code>$MOLTEN_VAULT</code>。<strong>下一程演进：</strong>单回合多槽并发协同、写前异构快审、代码快照哈希原子回滚及公网外联命令阻断。</span>
             </p>
           </details>
         </div>

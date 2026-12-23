@@ -48,6 +48,26 @@ pub struct ExecutionPlaneSpec {
     pub inject_plane_key: bool,
 }
 
+/// Remote HTTP MCP endpoint binding for an execution plane (kept separate from
+/// `ExecutionPlaneSpec.params` so transport URLs are never injected into tool arguments).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaneEndpointSpec {
+    #[serde(alias = "plane_id")]
+    pub plane_id: String,
+    #[serde(alias = "mcp_url")]
+    pub mcp_url: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "auth_env",
+        alias = "mcp_auth_env"
+    )]
+    pub auth_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlaneResolveError {
     InvalidHeader(String),
@@ -194,6 +214,77 @@ pub fn validate_plane_specs(
         out.push(plane);
     }
     Ok(out)
+}
+
+/// Returns true when `url` (trimmed) is an `http://` or `https://` URL with a non-empty host
+/// part and no whitespace or control characters.
+pub fn is_valid_http_mcp_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let Some(rest) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    if rest.is_empty() || rest.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !host.is_empty()
+}
+
+fn trimmed_non_empty(value: Option<&str>) -> Option<String> {
+    let trimmed = value?.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Validates remote plane endpoint bindings: trims ids, urls and credential fields, checks id
+/// and url syntax, and keeps only the first occurrence of each plane id in input order.
+pub fn validate_plane_endpoints(
+    endpoints: Vec<PlaneEndpointSpec>,
+) -> Result<Vec<PlaneEndpointSpec>, PlaneResolveError> {
+    let mut out: Vec<PlaneEndpointSpec> = Vec::new();
+    for endpoint in endpoints {
+        let plane_id = endpoint.plane_id.trim().to_string();
+        let mcp_url = endpoint.mcp_url.trim().to_string();
+        if !is_valid_plane_id(&plane_id) {
+            return Err(PlaneResolveError::InvalidPlaneId(plane_id));
+        }
+        if !is_valid_http_mcp_url(&mcp_url) {
+            return Err(PlaneResolveError::InvalidHeader(format!(
+                "invalid mcp_url for plane {plane_id}: {mcp_url}"
+            )));
+        }
+        if out.iter().any(|seen| seen.plane_id == plane_id) {
+            continue;
+        }
+        out.push(PlaneEndpointSpec {
+            plane_id,
+            mcp_url,
+            auth_env: trimmed_non_empty(endpoint.auth_env.as_deref()),
+            token: trimmed_non_empty(endpoint.token.as_deref()),
+        });
+    }
+    Ok(out)
+}
+
+/// Resolves the bearer token for a remote plane endpoint: an explicit non-empty token wins,
+/// otherwise the trimmed value of the environment variable named by `auth_env`.
+pub fn resolve_plane_endpoint_token(endpoint: &PlaneEndpointSpec) -> Option<String> {
+    if let Some(token) = trimmed_non_empty(endpoint.token.as_deref()) {
+        return Some(token);
+    }
+    let env_key = trimmed_non_empty(endpoint.auth_env.as_deref())?;
+    let value = std::env::var(env_key).ok()?;
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
 /// Resolves the request plane set: x-molten-planes-json wins over x-molten-planes; without either header

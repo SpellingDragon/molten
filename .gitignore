@@ -8,6 +8,8 @@ config.json
 api_key
 sessions.json
 session_planes.json
+session_transcripts.json
+fabric-mcp.log
 sessions.archive.gz
 tasks.json
 cooldown.json

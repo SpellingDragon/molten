@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt;
 use std::fs;
@@ -8,7 +8,10 @@ use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
-use crate::planes::{ExecutionPlaneSpec, is_valid_plane_id};
+use crate::planes::{
+    ExecutionPlaneSpec, PlaneEndpointSpec, is_valid_http_mcp_url, is_valid_plane_id,
+    validate_plane_endpoints,
+};
 use crate::store::is_loopback_host;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -446,6 +449,101 @@ pub struct FeaturesConfig {
     pub syscall_interceptors: bool,
     #[serde(alias = "vault_redaction")]
     pub vault_redaction: bool,
+    #[serde(alias = "distributed_fabric")]
+    pub distributed_fabric: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReasoningSlotMode {
+    #[default]
+    #[serde(rename = "local", alias = "LOCAL")]
+    Local,
+    #[serde(rename = "remote-peer", alias = "remote_peer", alias = "remotePeer")]
+    RemotePeer,
+    #[serde(
+        rename = "registered-peer",
+        alias = "registered_peer",
+        alias = "registeredPeer"
+    )]
+    RegisteredPeer,
+}
+
+impl ReasoningSlotMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::RemotePeer => "remote-peer",
+            Self::RegisteredPeer => "registered-peer",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ReasoningSlotSpec {
+    pub id: String,
+    pub mode: ReasoningSlotMode,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none", alias = "peer_url")]
+    pub peer_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", alias = "peer_key")]
+    pub peer_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", alias = "peer_key_env")]
+    pub peer_key_env: Option<String>,
+    pub models: Vec<String>,
+    #[serde(alias = "fallback_slots")]
+    pub fallback_slots: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none", alias = "default_planes")]
+    pub default_planes: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none", alias = "allowed_planes")]
+    pub allowed_planes: Option<Vec<String>>,
+}
+
+impl Default for ReasoningSlotSpec {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            mode: ReasoningSlotMode::Local,
+            kind: "acp".to_string(),
+            peer_url: None,
+            peer_key: None,
+            peer_key_env: None,
+            models: Vec::new(),
+            fallback_slots: Vec::new(),
+            default_planes: None,
+            allowed_planes: None,
+        }
+    }
+}
+
+impl ReasoningSlotSpec {
+    pub fn upstream_kind(&self) -> UpstreamKind {
+        UpstreamKind::parse(&self.kind)
+    }
+
+    pub fn resolve_peer_key(&self, fallback_gateway_key: &str) -> String {
+        if let Some(key) = self
+            .peer_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+        {
+            return key.to_string();
+        }
+        if let Some(env_key) = self
+            .peer_key_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            && let Ok(value) = env::var(env_key)
+        {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        fallback_gateway_key.trim().to_string()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -491,6 +589,18 @@ pub struct MoltenConfig {
         deserialize_with = "deserialize_execution_planes"
     )]
     pub execution_planes: Vec<ExecutionPlaneSpec>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        alias = "plane_endpoints"
+    )]
+    pub plane_endpoints: Vec<PlaneEndpointSpec>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        alias = "reasoning_slots"
+    )]
+    pub reasoning_slots: Vec<ReasoningSlotSpec>,
 }
 
 impl Default for MoltenConfig {
@@ -517,6 +627,8 @@ impl Default for MoltenConfig {
             capabilities: None,
             features: FeaturesConfig::default(),
             execution_planes: Vec::new(),
+            plane_endpoints: Vec::new(),
+            reasoning_slots: Vec::new(),
         }
     }
 }
@@ -581,6 +693,7 @@ impl MoltenConfig {
             }
         };
         parsed.validate_plane_ids()?;
+        parsed.validate_fabric_specs()?;
         Ok(parsed)
     }
 
@@ -603,6 +716,10 @@ impl MoltenConfig {
             "MOLTEN_FEATURE_VAULT_REDACTION",
             &mut self.features.vault_redaction,
         );
+        apply_env_flag(
+            "MOLTEN_FEATURE_DISTRIBUTED_FABRIC",
+            &mut self.features.distributed_fabric,
+        );
     }
 
     fn validate_plane_ids(&self) -> Result<(), String> {
@@ -623,6 +740,85 @@ impl MoltenConfig {
             }
             for (idx, id) in allowed_planes.iter().flatten().enumerate() {
                 check_plane_id(&format!("{backend}.allowed_planes[{idx}]"), id)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_fabric_specs(&self) -> Result<(), String> {
+        if !self.plane_endpoints.is_empty() {
+            validate_plane_endpoints(self.plane_endpoints.clone())
+                .map_err(|err| format!("invalid config: {err}"))?;
+            if !self.execution_planes.is_empty() {
+                let declared_planes: BTreeSet<&str> = self
+                    .execution_planes
+                    .iter()
+                    .map(|plane| plane.id.trim())
+                    .collect();
+                for (idx, ep) in self.plane_endpoints.iter().enumerate() {
+                    if !declared_planes.contains(ep.plane_id.trim()) {
+                        return Err(format!(
+                            "invalid config: plane_endpoints[{idx}] references undeclared execution plane \"{}\"",
+                            ep.plane_id.trim()
+                        ));
+                    }
+                }
+            }
+        }
+        let mut seen = BTreeSet::new();
+        for (idx, slot) in self.reasoning_slots.iter().enumerate() {
+            let id = slot.id.trim();
+            if !is_valid_plane_id(id) {
+                return Err(format!(
+                    "invalid config: reasoning_slots[{idx}].id \"{id}\" must match ^[a-z0-9][a-z0-9_-]{{0,31}}$"
+                ));
+            }
+            if !seen.insert(id) {
+                return Err(format!(
+                    "invalid config: duplicate reasoning slot id \"{id}\""
+                ));
+            }
+            if slot.mode == ReasoningSlotMode::RemotePeer
+                && !slot.peer_url.as_deref().is_some_and(is_valid_http_mcp_url)
+            {
+                return Err(format!(
+                    "invalid config: reasoning_slots[{idx}].peer_url must be a valid http(s) URL"
+                ));
+            }
+            for (fidx, target) in slot.fallback_slots.iter().enumerate() {
+                let target = target.trim();
+                if !is_valid_plane_id(target) {
+                    return Err(format!(
+                        "invalid config: reasoning_slots[{idx}].fallback_slots[{fidx}] plane id \"{target}\" must match ^[a-z0-9][a-z0-9_-]{{0,31}}$"
+                    ));
+                }
+                if target == id {
+                    return Err(format!(
+                        "invalid config: reasoning_slots[{idx}].fallback_slots[{fidx}] must not reference its own slot id \"{id}\""
+                    ));
+                }
+            }
+            for (pidx, plane_id) in slot.default_planes.iter().flatten().enumerate() {
+                check_plane_id(
+                    &format!("reasoning_slots[{idx}].default_planes[{pidx}]"),
+                    plane_id,
+                )?;
+            }
+            for (pidx, plane_id) in slot.allowed_planes.iter().flatten().enumerate() {
+                check_plane_id(
+                    &format!("reasoning_slots[{idx}].allowed_planes[{pidx}]"),
+                    plane_id,
+                )?;
+            }
+        }
+        for (idx, slot) in self.reasoning_slots.iter().enumerate() {
+            for (fidx, target) in slot.fallback_slots.iter().enumerate() {
+                let target = target.trim();
+                if !seen.contains(target) {
+                    return Err(format!(
+                        "invalid config: reasoning_slots[{idx}].fallback_slots[{fidx}] references unknown reasoning slot \"{target}\""
+                    ));
+                }
             }
         }
         Ok(())

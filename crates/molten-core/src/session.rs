@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -11,6 +12,37 @@ use serde_json::Value;
 
 use crate::planes::{ExecutionPlaneSpec, planes_fingerprint};
 use crate::store::{now_ms, read_json, write_bytes_atomic_0600, write_json_atomic};
+
+pub const MOLTEN_SESSION_HEADER: &str = "x-molten-session-id";
+pub const SESSION_TRANSCRIPTS_FILE: &str = "session_transcripts.json";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionAttachError {
+    InvalidSessionId(String),
+    Busy(String),
+}
+
+impl std::fmt::Display for SessionAttachError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidSessionId(id) => write!(f, "invalid session id: {id}"),
+            Self::Busy(id) => write!(f, "session busy: {id}"),
+        }
+    }
+}
+
+impl std::error::Error for SessionAttachError {}
+
+pub fn is_valid_attach_session_id(id: &str) -> bool {
+    let sid = id.trim();
+    if sid.is_empty() || sid.len() > 128 {
+        return false;
+    }
+    if sid.contains('/') || sid.contains('\\') || sid.contains("..") {
+        return false;
+    }
+    !sid.chars().any(|c| c.is_ascii_control())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -72,6 +104,12 @@ struct BranchPlanesFile {
     bindings: Vec<PlaneBindingRecord>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct SessionTranscriptsFile {
+    #[serde(default)]
+    transcripts: BTreeMap<String, Vec<Value>>,
+}
+
 pub fn read_archive(dir: &Path) -> Vec<BranchRecord> {
     let archive_path = dir.join("sessions.archive.gz");
     let Ok(compressed) = fs::read(archive_path) else {
@@ -107,6 +145,8 @@ pub struct BranchBook {
     branches: Mutex<Vec<BranchRecord>>,
     planes_path: PathBuf,
     plane_bindings: Mutex<Vec<PlaneBindingRecord>>,
+    transcripts_path: PathBuf,
+    transcripts: Mutex<BTreeMap<String, Vec<Value>>>,
 }
 
 impl BranchBook {
@@ -120,12 +160,18 @@ impl BranchBook {
         let loaded_planes = read_json::<BranchPlanesFile>(&planes_path)
             .map(|f| f.bindings)
             .unwrap_or_default();
+        let transcripts_path = dir.join(SESSION_TRANSCRIPTS_FILE);
+        let loaded_transcripts = read_json::<SessionTranscriptsFile>(&transcripts_path)
+            .map(|f| f.transcripts)
+            .unwrap_or_default();
         Self {
             dir,
             active_path,
             branches: Mutex::new(loaded),
             planes_path,
             plane_bindings: Mutex::new(loaded_planes),
+            transcripts_path,
+            transcripts: Mutex::new(loaded_transcripts),
         }
     }
 
@@ -188,6 +234,84 @@ impl BranchBook {
         best
     }
 
+    pub fn resolve_by_session_id<FBusy>(
+        &self,
+        session_id: &str,
+        is_busy: FBusy,
+    ) -> Result<Option<BranchRecord>, SessionAttachError>
+    where
+        FBusy: Fn(&str) -> bool,
+    {
+        let sid = session_id.trim();
+        if !is_valid_attach_session_id(sid) {
+            return Err(SessionAttachError::InvalidSessionId(session_id.to_string()));
+        }
+        let guard = match self.branches.lock() {
+            Ok(guard) => guard,
+            Err(_) => return Err(SessionAttachError::Busy(sid.to_string())),
+        };
+        let Some(found) = guard.iter().find(|b| b.session_id == sid) else {
+            return Ok(None);
+        };
+        if is_busy(sid) {
+            return Err(SessionAttachError::Busy(sid.to_string()));
+        }
+        Ok(Some(found.clone()))
+    }
+
+    pub fn record_transcript(&self, session_id: &str, messages: &[Value]) {
+        let sid = session_id.trim();
+        if sid.is_empty() || messages.is_empty() {
+            return;
+        }
+        let Ok(mut guard) = self.transcripts.lock() else {
+            return;
+        };
+        guard.insert(sid.to_string(), messages.to_vec());
+        self.persist_transcripts_locked(&guard);
+    }
+
+    pub fn append_transcript_messages(&self, session_id: &str, delta_messages: &[Value]) {
+        let sid = session_id.trim();
+        if sid.is_empty() || delta_messages.is_empty() {
+            return;
+        }
+        let Ok(mut guard) = self.transcripts.lock() else {
+            return;
+        };
+        guard
+            .entry(sid.to_string())
+            .or_default()
+            .extend(delta_messages.iter().cloned());
+        self.persist_transcripts_locked(&guard);
+    }
+
+    pub fn session_transcript(&self, session_id: &str) -> Vec<Value> {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return Vec::new();
+        }
+        let Ok(guard) = self.transcripts.lock() else {
+            return Vec::new();
+        };
+        guard.get(sid).cloned().unwrap_or_default()
+    }
+
+    pub fn clear_transcript(&self, session_id: &str) -> bool {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return false;
+        }
+        let Ok(mut guard) = self.transcripts.lock() else {
+            return false;
+        };
+        if guard.remove(sid).is_none() {
+            return false;
+        }
+        self.persist_transcripts_locked(&guard);
+        true
+    }
+
     pub fn put(&self, branch: BranchRecord) {
         let Ok(mut guard) = self.branches.lock() else {
             return;
@@ -211,6 +335,7 @@ impl BranchBook {
     }
 
     pub fn drop_session(&self, session_id: &str) -> Option<BranchRecord> {
+        self.clear_transcript(session_id);
         let Ok(mut guard) = self.branches.lock() else {
             return None;
         };
@@ -360,5 +485,12 @@ impl BranchBook {
             branches: list.to_vec(),
         };
         let _ = write_json_atomic(&self.active_path, &payload);
+    }
+
+    fn persist_transcripts_locked(&self, transcripts: &BTreeMap<String, Vec<Value>>) {
+        let payload = SessionTranscriptsFile {
+            transcripts: transcripts.clone(),
+        };
+        let _ = write_json_atomic(&self.transcripts_path, &payload);
     }
 }

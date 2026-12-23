@@ -14,7 +14,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::response::Response;
 use axum::routing::{get, post};
 use futures_util::StreamExt;
-use molten_core::config::{MoltenConfig, UpstreamKind};
+use molten_core::config::{MoltenConfig, ReasoningSlotMode, UpstreamKind};
 use molten_core::context_store::ContextStore;
 use molten_core::hook_gate::{hook_decision, prepare_mcp_only_workspace};
 use molten_core::planes::SessionPlaneBindings;
@@ -23,12 +23,14 @@ use molten_core::session::BranchBook;
 use molten_core::store::{RequestLogger, ensure_dir_0700, home_dir, now_ms};
 use molten_core::tasks::TaskLedger;
 use molten_core::trace::TraceRecorder;
-use molten_core::translate::{base_models, estimate_window_tokens};
+use molten_core::translate::{ModelEntry, base_models, estimate_window_tokens};
 use molten_core::vault::SessionVaultStore;
 use molten_drivers::ReasoningDriver;
 use molten_drivers::acp::{AcpHarnessDriver, write_dsh_patch_file};
 use molten_drivers::claude_code::ClaudeCodeHarnessDriver;
 use molten_drivers::gemini_api::GeminiApiClient;
+use molten_drivers::peer::{PeerMcpBridgeCallback, PeerReasoningDriver, ReasoningFabricRegistry};
+use molten_mcp::fabric::ExecutionFabricRegistry;
 use molten_mcp::interceptor::{InterceptorChain, VaultSyscallInterceptor};
 use molten_mcp::pool::{McpPoolManager, McpPoolManagerConfig};
 use rand::RngCore;
@@ -39,7 +41,8 @@ use tokio::sync::oneshot;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use crate::control_mcp::{ControlMcpState, control_mcp_router};
-use crate::engine::{ClientAbort, HttpOutcome, TurnEngine, quota_windows};
+use crate::engine::{BackendSlot, ClientAbort, HttpOutcome, TurnEngine, quota_windows};
+use crate::fabric_api::{FabricApiState, fabric_router};
 
 fn is_loopback_ip(ip: IpAddr) -> bool {
     match ip {
@@ -535,8 +538,8 @@ async fn handle_protocol_turn(
     };
 
     let hmap = headers_to_btreemap(&headers);
-    let outcome = engine
-        .handle_inference_request(
+    let (outcome, meta_headers) = engine
+        .handle_inference_request_with_headers(
             protocol,
             method.as_str(),
             uri.path(),
@@ -551,9 +554,19 @@ async fn handle_protocol_turn(
     match outcome {
         HttpOutcome::Json {
             status,
-            headers: extra_h,
+            headers: mut extra_h,
             body,
-        } => json_response(status, extra_h, body),
+        } => {
+            for (name, value) in &meta_headers {
+                if !extra_h
+                    .iter()
+                    .any(|(existing, _)| existing.eq_ignore_ascii_case(name))
+                {
+                    extra_h.push((name.clone(), value.clone()));
+                }
+            }
+            json_response(status, extra_h, body)
+        }
         HttpOutcome::Sse { rx } => {
             let raw_stream = UnboundedReceiverStream::new(rx);
             let guarded_stream = futures_util::stream::unfold(
@@ -574,13 +587,20 @@ async fn handle_protocol_turn(
                     }
                 },
             );
-            Response::builder()
+            let mut builder = Response::builder()
                 .status(StatusCode::OK)
                 .header("content-type", "text/event-stream")
                 .header("cache-control", "no-cache")
-                .header("connection", "keep-alive")
-                .body(Body::from_stream(guarded_stream))
-                .unwrap()
+                .header("connection", "keep-alive");
+            for (name, value) in &meta_headers {
+                if let (Ok(hn), Ok(hv)) = (
+                    HeaderName::from_bytes(name.as_bytes()),
+                    HeaderValue::from_str(value),
+                ) {
+                    builder = builder.header(hn, hv);
+                }
+            }
+            builder.body(Body::from_stream(guarded_stream)).unwrap()
         }
     }
 }
@@ -648,7 +668,28 @@ pub fn build_router(engine: Arc<TurnEngine>) -> Router {
         vault,
         engine.clone(),
     ));
-    build_router_with_control(engine, control)
+    let execution_fabric = engine
+        .mcp_pool
+        .as_ref()
+        .and_then(|pool| pool.execution_fabric())
+        .unwrap_or_else(|| Arc::new(ExecutionFabricRegistry::new()));
+    if !engine.cfg.plane_endpoints.is_empty() {
+        execution_fabric.set_endpoints(engine.cfg.plane_endpoints.clone());
+        if let Some(pool) = &engine.mcp_pool {
+            pool.set_execution_fabric(execution_fabric.clone());
+        }
+    }
+    let fabric_state = Arc::new(FabricApiState {
+        key: engine.cfg.key.clone(),
+        features: engine.cfg.features,
+        execution_fabric,
+        reasoning_fabric: Arc::new(ReasoningFabricRegistry::new()),
+        mcp_pool: engine.mcp_pool.clone(),
+        local_driver: engine.driver.clone(),
+        local_exe_path: None,
+        state_dir: engine.dir.clone(),
+    });
+    build_router_with_control(engine, control).merge(fabric_router(fabric_state))
 }
 
 pub struct RunningServer {
@@ -709,6 +750,73 @@ fn instantiate_dsh_driver(
     Ok(Arc::new(dsh_driver))
 }
 
+pub fn instantiate_configured_local_driver(
+    cfg: &MoltenConfig,
+    kind: UpstreamKind,
+    state_dir: &Path,
+    port: u16,
+    exe_path: &Path,
+    extra_driver_env: HashMap<String, String>,
+    mcp_pool: &Option<Arc<McpPoolManager>>,
+) -> anyhow::Result<Option<Arc<dyn ReasoningDriver>>> {
+    match kind {
+        UpstreamKind::Acp => {
+            let cwd = if cfg.acp.mcp_only {
+                let ws = prepare_mcp_only_workspace(state_dir, port, exe_path)?;
+                ws.workspace_dir
+            } else {
+                cfg.acp
+                    .cwd
+                    .as_deref()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(home_dir)
+            };
+            let pool_for_close = mcp_pool.clone();
+            let acp_driver = AcpHarnessDriver::new(
+                cfg,
+                &cfg.acp,
+                cwd,
+                extra_driver_env,
+                Some(Arc::new(move || {
+                    if let Some(p) = &pool_for_close {
+                        p.reset_backend_state("acp");
+                    }
+                })),
+            );
+            Ok(Some(Arc::new(acp_driver)))
+        }
+        UpstreamKind::Dsh => Ok(Some(instantiate_dsh_driver(
+            cfg,
+            state_dir,
+            port,
+            exe_path,
+            extra_driver_env,
+            mcp_pool,
+        )?)),
+        UpstreamKind::ClaudeCode => {
+            let cwd = cfg
+                .claude
+                .cwd
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    let ws = state_dir.join("workspace");
+                    let _ = ensure_dir_0700(&ws);
+                    ws
+                });
+            let claude_driver = ClaudeCodeHarnessDriver::new(
+                cfg,
+                &cfg.claude,
+                state_dir.to_path_buf(),
+                cwd,
+                extra_driver_env,
+            );
+            Ok(Some(Arc::new(claude_driver)))
+        }
+        UpstreamKind::GeminiApi => Ok(None),
+    }
+}
+
 pub async fn start_server(
     mut cfg: MoltenConfig,
     state_dir: PathBuf,
@@ -747,7 +855,9 @@ pub async fn start_server(
     };
 
     let upstream_kind = cfg.upstream_kind();
-    let has_stateful = upstream_kind.is_stateful_harness() || cfg.has_dsh_secondary();
+    let use_explicit_slots = !cfg.reasoning_slots.is_empty();
+    let has_stateful =
+        use_explicit_slots || upstream_kind.is_stateful_harness() || cfg.has_dsh_secondary();
     let initial_caps = cfg.default_capabilities();
 
     let mcp_pool = if has_stateful {
@@ -779,114 +889,210 @@ pub async fn start_server(
         None
     };
 
-    let mut driver: Option<Arc<dyn ReasoningDriver>> = None;
-    let mut secondary_drivers: Vec<Arc<dyn ReasoningDriver>> = Vec::new();
-    let mut gemini_api: Option<GeminiApiClient> = None;
+    let execution_fabric = Arc::new(ExecutionFabricRegistry::new());
+    let reasoning_fabric = Arc::new(ReasoningFabricRegistry::new());
+    if !cfg.plane_endpoints.is_empty() {
+        execution_fabric.set_endpoints(cfg.plane_endpoints.clone());
+    }
+    if let Some(pool) = &mcp_pool
+        && (cfg.features.distributed_fabric
+            || cfg.features.multi_plane
+            || !cfg.plane_endpoints.is_empty())
+    {
+        pool.set_execution_fabric(execution_fabric.clone());
+    }
+    if !cfg.plane_endpoints.is_empty() {
+        let ef_warm = execution_fabric.clone();
+        tokio::spawn(async move {
+            ef_warm.refresh_all_endpoints().await;
+        });
+    }
 
-    match upstream_kind {
-        UpstreamKind::Acp => {
-            let cwd = if cfg.acp.mcp_only {
-                let ws = prepare_mcp_only_workspace(&state_dir, local_addr.port(), &exe_path)?;
-                ws.workspace_dir
-            } else {
-                cfg.acp
-                    .cwd
-                    .as_deref()
-                    .map(PathBuf::from)
-                    .unwrap_or_else(home_dir)
-            };
-            let pool_for_close = mcp_pool.clone();
-            let acp_driver = AcpHarnessDriver::new(
-                &cfg,
-                &cfg.acp,
-                cwd,
-                extra_driver_env.clone(),
-                Some(Arc::new(move || {
-                    if let Some(p) = &pool_for_close {
-                        p.reset_backend_state("acp");
+    let mcp_bridge: Option<PeerMcpBridgeCallback> = mcp_pool.as_ref().map(|pool| {
+        let pool = pool.clone();
+        let callback: PeerMcpBridgeCallback = Arc::new(move |tok, body| {
+            let pool = pool.clone();
+            let fut: molten_drivers::peer::PeerMcpBridgeFuture = Box::pin(async move {
+                let (status, out) = pool.handle_mcp_request(&tok, body).await;
+                (status.as_u16(), out)
+            });
+            fut
+        });
+        callback
+    });
+
+    let mut legacy_driver: Option<Arc<dyn ReasoningDriver>> = None;
+    let mut gemini_api: Option<GeminiApiClient> = None;
+    let mut fabric_local_driver: Option<Arc<dyn ReasoningDriver>> = None;
+
+    let engine = if use_explicit_slots {
+        let mut slots: Vec<Arc<BackendSlot>> = Vec::with_capacity(cfg.reasoning_slots.len());
+        for (idx, slot_spec) in cfg.reasoning_slots.iter().enumerate() {
+            let slot_driver: Arc<dyn ReasoningDriver> = match slot_spec.mode {
+                ReasoningSlotMode::Local => {
+                    let kind = slot_spec.upstream_kind();
+                    let Some(local) = instantiate_configured_local_driver(
+                        &cfg,
+                        kind,
+                        &state_dir,
+                        local_addr.port(),
+                        &exe_path,
+                        extra_driver_env.clone(),
+                        &mcp_pool,
+                    )?
+                    else {
+                        anyhow::bail!(
+                            "reasoning slot '{}' with kind '{}' has no local stateful driver",
+                            slot_spec.id,
+                            slot_spec.kind
+                        );
+                    };
+                    local.ensure_ready().await?;
+                    if fabric_local_driver.is_none() {
+                        fabric_local_driver = Some(local.clone());
                     }
-                })),
-            );
-            driver = Some(Arc::new(acp_driver));
-        }
-        UpstreamKind::Dsh => {
-            driver = Some(instantiate_dsh_driver(
+                    local
+                }
+                ReasoningSlotMode::RemotePeer => Arc::new(PeerReasoningDriver::new_remote(
+                    slot_spec.clone(),
+                    cfg.key.clone(),
+                    mcp_bridge.clone(),
+                )),
+                ReasoningSlotMode::RegisteredPeer => Arc::new(PeerReasoningDriver::new_registered(
+                    slot_spec.clone(),
+                    reasoning_fabric.clone(),
+                    mcp_bridge.clone(),
+                )),
+            };
+            let backend_slot = BackendSlot::from_named_driver(
+                slot_spec.id.clone(),
                 &cfg,
+                &state_dir,
+                slot_driver,
+                idx == 0,
+                slot_spec.fallback_slots.clone(),
+                slot_spec.default_planes.clone(),
+                slot_spec.allowed_planes.clone(),
+            );
+            if !slot_spec.models.is_empty() {
+                let seeded: Vec<ModelEntry> = slot_spec
+                    .models
+                    .iter()
+                    .map(|id| id.trim())
+                    .filter(|id| !id.is_empty())
+                    .map(|id| ModelEntry {
+                        id: id.to_string(),
+                        name: id.to_string(),
+                    })
+                    .collect();
+                if !seeded.is_empty() {
+                    backend_slot.set_models(seeded);
+                }
+            }
+            slots.push(backend_slot);
+        }
+        let engine = TurnEngine::new_with_slots(
+            cfg.clone(),
+            state_dir,
+            slots,
+            None,
+            book,
+            task_ledger,
+            context_store,
+            mcp_pool.clone(),
+            trace_recorder,
+            logger,
+        );
+        let _ = engine.refresh_models().await;
+        engine
+    } else {
+        match upstream_kind {
+            UpstreamKind::Acp => {
+                legacy_driver = instantiate_configured_local_driver(
+                    &cfg,
+                    UpstreamKind::Acp,
+                    &state_dir,
+                    local_addr.port(),
+                    &exe_path,
+                    extra_driver_env.clone(),
+                    &mcp_pool,
+                )?;
+            }
+            UpstreamKind::Dsh => {
+                legacy_driver = instantiate_configured_local_driver(
+                    &cfg,
+                    UpstreamKind::Dsh,
+                    &state_dir,
+                    local_addr.port(),
+                    &exe_path,
+                    extra_driver_env.clone(),
+                    &mcp_pool,
+                )?;
+            }
+            UpstreamKind::ClaudeCode => {
+                legacy_driver = instantiate_configured_local_driver(
+                    &cfg,
+                    UpstreamKind::ClaudeCode,
+                    &state_dir,
+                    local_addr.port(),
+                    &exe_path,
+                    extra_driver_env.clone(),
+                    &mcp_pool,
+                )?;
+            }
+            UpstreamKind::GeminiApi => {
+                let env_key = env::var(&cfg.gemini_api.api_key_env)
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let file_key = fs::read_to_string(state_dir.join("api_key"))
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let api_key = env_key.or(file_key).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "upstream=gemini-api requires {} or {}/api_key (run: molten set-key)",
+                        cfg.gemini_api.api_key_env,
+                        state_dir.display()
+                    )
+                })?;
+                gemini_api = Some(GeminiApiClient::new(
+                    cfg.gemini_api.api_base.clone(),
+                    api_key,
+                    cfg.gemini_api.timeout_ms,
+                ));
+            }
+        }
+
+        let mut secondary_drivers: Vec<Arc<dyn ReasoningDriver>> = Vec::new();
+        if cfg.has_dsh_secondary()
+            && let Some(secondary) = instantiate_configured_local_driver(
+                &cfg,
+                UpstreamKind::Dsh,
                 &state_dir,
                 local_addr.port(),
                 &exe_path,
-                extra_driver_env.clone(),
+                extra_driver_env,
                 &mcp_pool,
-            )?);
+            )?
+        {
+            secondary_drivers.push(secondary);
         }
-        UpstreamKind::ClaudeCode => {
-            let cwd = cfg
-                .claude
-                .cwd
-                .as_deref()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    let ws = state_dir.join("workspace");
-                    let _ = ensure_dir_0700(&ws);
-                    ws
-                });
-            let claude_driver = ClaudeCodeHarnessDriver::new(
-                &cfg,
-                &cfg.claude,
-                state_dir.clone(),
-                cwd,
-                extra_driver_env.clone(),
-            );
-            driver = Some(Arc::new(claude_driver));
-        }
-        UpstreamKind::GeminiApi => {
-            let env_key = env::var(&cfg.gemini_api.api_key_env)
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            let file_key = fs::read_to_string(state_dir.join("api_key"))
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            let api_key = env_key.or(file_key).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "upstream=gemini-api requires {} or {}/api_key (run: molten set-key)",
-                    cfg.gemini_api.api_key_env,
-                    state_dir.display()
-                )
-            })?;
-            gemini_api = Some(GeminiApiClient::new(
-                cfg.gemini_api.api_base.clone(),
-                api_key,
-                cfg.gemini_api.timeout_ms,
-            ));
-        }
-    }
-
-    if cfg.has_dsh_secondary() {
-        secondary_drivers.push(instantiate_dsh_driver(
-            &cfg,
-            &state_dir,
-            local_addr.port(),
-            &exe_path,
-            extra_driver_env,
-            &mcp_pool,
-        )?);
-    }
-
-    let engine = TurnEngine::new_with_secondary(
-        cfg.clone(),
-        state_dir,
-        driver.clone(),
-        secondary_drivers,
-        gemini_api,
-        book,
-        task_ledger,
-        context_store,
-        mcp_pool.clone(),
-        trace_recorder,
-        logger,
-    );
+        fabric_local_driver = legacy_driver.clone();
+        TurnEngine::new_with_secondary(
+            cfg.clone(),
+            state_dir,
+            legacy_driver.clone(),
+            secondary_drivers,
+            gemini_api,
+            book,
+            task_ledger,
+            context_store,
+            mcp_pool.clone(),
+            trace_recorder,
+            logger,
+        )
+    };
 
     if let Some(bindings) = &plane_bindings {
         engine.set_plane_bindings(bindings.clone());
@@ -909,25 +1115,27 @@ pub async fn start_server(
         engine.clone(),
     ));
 
-    if has_stateful {
-        engine.ensure_driver_ready().await?;
-        if cfg.acp.probe_on_start
-            && let Some(d) = &driver
-        {
-            let probed = d
-                .probe_capabilities(
-                    cfg.acp.probe_timeout_ms.unwrap_or(5_000),
-                    cfg.acp.probe_image_timeout_ms,
-                )
-                .await;
-            if let Some(pool) = &mcp_pool {
-                pool.set_safe_shutdown(probed.safe_shutdown);
+    if !use_explicit_slots {
+        if has_stateful {
+            engine.ensure_driver_ready().await?;
+            if cfg.acp.probe_on_start
+                && let Some(d) = &legacy_driver
+            {
+                let probed = d
+                    .probe_capabilities(
+                        cfg.acp.probe_timeout_ms.unwrap_or(5_000),
+                        cfg.acp.probe_image_timeout_ms,
+                    )
+                    .await;
+                if let Some(pool) = &mcp_pool {
+                    pool.set_safe_shutdown(probed.safe_shutdown);
+                }
+                d.set_capabilities(probed);
             }
-            d.set_capabilities(probed);
+            let _ = engine.sweep_runtime();
+        } else {
+            let _ = engine.refresh_models().await;
         }
-        let _ = engine.sweep_runtime();
-    } else {
-        let _ = engine.refresh_models().await;
     }
 
     let sweep_join = if has_stateful {
@@ -945,7 +1153,18 @@ pub async fn start_server(
         None
     };
 
-    let router = build_router_with_control(engine.clone(), control_state);
+    let fabric_state = Arc::new(FabricApiState {
+        key: engine.cfg.key.clone(),
+        features: engine.cfg.features,
+        execution_fabric: execution_fabric.clone(),
+        reasoning_fabric: reasoning_fabric.clone(),
+        mcp_pool: mcp_pool.clone(),
+        local_driver: fabric_local_driver,
+        local_exe_path: Some(exe_path),
+        state_dir: engine.dir.clone(),
+    });
+    let router =
+        build_router_with_control(engine.clone(), control_state).merge(fabric_router(fabric_state));
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let join = tokio::spawn(async move {
         let _ = axum::serve(

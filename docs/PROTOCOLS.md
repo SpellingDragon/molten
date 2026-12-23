@@ -36,6 +36,12 @@
 
 复合作用域定义为 `conversation_scope(opening, client_session_fp)`：当 `client_session_fp` 非空时拼接为 `{opening}:{client_session_fp}`；否则退化为 `opening`（首条 `user` 完整投影摘要，包含多模态 `sortKeys` 内容短哈希以防同文案换图碰撞；无 `user` 消息时散列完整消息表）。
 
+### `x-molten-session-id` 零前缀跨协议热接管与首包前 `fallback_slots` 容灾
+
+- **统一会话与槽位响应头**：`/v1/chat/completions`、`/v1/responses` 与 `/v1/messages` 的流式及非流式响应均返回 `x-molten-session-id`（内核 `BranchRecord` 权威会话 ID）与 `x-molten-backend-slot`（实际承接本轮的推理槽位 ID）。
+- **零历史前缀跨协议热接管**：任何客户端在请求头携带合法的 `x-molten-session-id`（未知或格式非法 ID 返回 `400`/`404`，在途忙会话并发冲突返回 `429`）时，可完全省略前序历史对话，仅提交最新增量 `user`（或 `tool_result`）消息；`TurnEngine` 直接定位热会话续接，或在发生跨协议/跨后端切换时从侧车累积转录账本 `session_transcripts.json` 自动重放完整规范化历史。
+- **首包前故障自动转移**：当目标推理槽配置了 `fallback_slots` 且主槽位处于冷却期或在**首个输出块发出前**返回可转移错误（`DriverError::is_failover_eligible`）时，内核按序切换至健康备槽并以 `session_transcripts.json` 重放完整上下文；一旦已向下游发送首包流式片段则禁止中途切槽以防撕裂输出。
+
 ### 易变 `<system-reminder>` 与环境块平衡剥离
 
 `molten-core::history` 对入站消息执行平衡标签剥离（保留正文内联反引号示例代码，不破坏 Markdown 结构），从本体对话链中剥离并分类暂存：

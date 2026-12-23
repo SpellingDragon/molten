@@ -151,19 +151,45 @@ api_base = "https://generativelanguage.googleapis.com/v1beta"
 api_key_env = "GEMINI_API_KEY"
 timeout_ms = 300000
 
-# Opt-in dual-MCP multi-plane routing, syscall interceptor chain, and $MOLTEN_VAULT redaction.
+# Opt-in dual-MCP multi-plane routing, syscall interceptor chain, $MOLTEN_VAULT redaction,
+# and four-end distributed fabric (`/v1/fabric/*` + `plane-worker` / `reasoning-worker`).
 # All default to false for byte-identical single-plane baseline behavior.
-# Environment overrides: MOLTEN_FEATURE_MULTI_PLANE, MOLTEN_FEATURE_SYSCALL_INTERCEPTORS, MOLTEN_FEATURE_VAULT_REDACTION.
+# Environment overrides: MOLTEN_FEATURE_MULTI_PLANE, MOLTEN_FEATURE_SYSCALL_INTERCEPTORS,
+# MOLTEN_FEATURE_VAULT_REDACTION, MOLTEN_FEATURE_DISTRIBUTED_FABRIC.
 [features]
 multi_plane = false
 syscall_interceptors = false
 vault_redaction = false
+distributed_fabric = false
 
 # Optional static execution plane templates (used when features.multi_plane = true).
 # Per-driver `default_planes = ["local"]` and `allowed_planes = ["local", "gpu_linux"]` may also be set on [acp], [dsh], or [claude].
 # [[execution_planes]]
 # id = "gpu_linux"
-# description = "Remote CUDA build & test sandbox routed by the control client"
+# description = "Remote CUDA build & test sandbox"
 # inject_plane_key = true
 # params = { target = "gpu-dev-01", workdir = "/workspace/repo" }
+
+# Optional direct HTTP MCP bindings for execution planes (used when features.distributed_fabric = true).
+# NAT/intranet zero-key hosts can instead dial outbound via:
+#   molten plane-worker --hub http://127.0.0.1:8318 --plane gpu_linux --mcp-stdio npx -y @modelcontextprotocol/server-filesystem /workspace
+# Any execution plane without a mounted endpoint or active plane-worker falls back to the control client.
+# [[plane_endpoints]]
+# plane_id = "gpu_linux"
+# mcp_url = "http://10.0.0.12:9100/mcp"
+# auth_env = "GPU_MCP_TOKEN"
+
+# Optional distributed reasoning slot topology & pre-first-token failover (used when features.distributed_fabric = true).
+# Modes: "local" (co-located driver), "remote-peer" (direct peer_url), "registered-peer" (outbound `molten reasoning-worker`).
+# [[reasoning_slots]]
+# id = "agy_primary"
+# mode = "local"
+# kind = "acp"
+# fallback_slots = ["dsh_peer"]
+#
+# [[reasoning_slots]]
+# id = "dsh_peer"
+# mode = "registered-peer"
+# kind = "dsh"
+# models = ["deepseek-flash", "deepseek-v4-pro"]
 

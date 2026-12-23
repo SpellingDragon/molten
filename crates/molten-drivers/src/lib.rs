@@ -3,6 +3,7 @@
 pub mod acp;
 pub mod claude_code;
 pub mod gemini_api;
+pub mod peer;
 
 use std::collections::HashSet;
 
@@ -43,6 +44,29 @@ impl DriverError {
             Self::ClientGone => "client_gone",
             Self::McpNotReady(_) => "mcp_not_ready",
             Self::UpstreamHttp { .. } => "http",
+        }
+    }
+
+    /// Reports whether a turn may fail over to another slot before its first upstream packet
+    /// is sent. Connection, availability, timeout and quota failures qualify; client-side
+    /// disconnects and request validation errors do not.
+    pub fn is_failover_eligible(&self) -> bool {
+        match self {
+            Self::Spawn(_) | Self::Timeout(_) | Self::McpNotReady(_) => true,
+            Self::ClientGone => false,
+            Self::UpstreamHttp { status, .. } => *status == 408 || *status == 429 || *status >= 500,
+            Self::Rpc(msg) => {
+                let lower = msg.to_ascii_lowercase();
+                lower.contains("connect")
+                    || lower.contains("connection")
+                    || lower.contains("unreachable")
+                    || lower.contains("unavailable")
+                    || lower.contains("disconnected")
+                    || lower.contains("timed out")
+                    || lower.contains("rate limit")
+                    || lower.contains("overloaded")
+                    || lower.contains("quota")
+            }
         }
     }
 }

@@ -10,7 +10,8 @@ use molten_core::anchors::async_tool_args;
 use molten_core::context_store::ContextStore;
 use molten_core::history::text_fp;
 use molten_core::planes::{
-    ExecutionPlaneSpec, inject_plane_arguments, local_mcp_server_name, planes_fingerprint,
+    ExecutionPlaneSpec, inject_plane_arguments, is_molten_control_tool, local_mcp_server_name,
+    planes_fingerprint, strip_plane_keys_from_schema,
 };
 use molten_core::session::BranchBook;
 use molten_core::spill::{FormattedToolOutput, cap_json_string, format_tool_output};
@@ -290,6 +291,7 @@ pub struct McpPoolManager {
     hooks: Mutex<Option<Arc<dyn TurnPoolHooks>>>,
     interceptors: Mutex<Option<Arc<InterceptorChain>>>,
     vault: Mutex<Option<Arc<SessionVaultStore>>>,
+    execution_fabric: Mutex<Option<Arc<crate::fabric::ExecutionFabricRegistry>>>,
     state: Mutex<PoolState>,
 }
 
@@ -322,6 +324,7 @@ impl McpPoolManager {
             hooks: Mutex::new(None),
             interceptors: Mutex::new(None),
             vault: Mutex::new(None),
+            execution_fabric: Mutex::new(None),
             state: Mutex::new(PoolState::new()),
         })
     }
@@ -370,6 +373,62 @@ impl McpPoolManager {
 
     fn vault_store(&self) -> Option<Arc<SessionVaultStore>> {
         self.vault.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn set_execution_fabric(&self, fabric: Arc<crate::fabric::ExecutionFabricRegistry>) {
+        if let Ok(mut guard) = self.execution_fabric.lock() {
+            *guard = Some(fabric);
+        }
+    }
+
+    pub fn execution_fabric(&self) -> Option<Arc<crate::fabric::ExecutionFabricRegistry>> {
+        self.execution_fabric.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn fuse_plane_fabric_tools(
+        &self,
+        base_tools: &[Value],
+        plane: Option<&ExecutionPlaneSpec>,
+    ) -> Vec<Value> {
+        let Some(spec) = plane else {
+            return base_tools.to_vec();
+        };
+        let Some(fabric) = self.execution_fabric() else {
+            return base_tools.to_vec();
+        };
+        let fabric_tools = fabric.plane_tools(&spec.id);
+        let mut tools = base_tools.to_vec();
+        if fabric_tools.is_empty() {
+            return tools;
+        }
+        let mut existing: HashSet<String> = tools
+            .iter()
+            .filter_map(|tool| {
+                tool.get("name")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            })
+            .collect();
+        for tool in fabric_tools {
+            let Some(name) = tool.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if existing.contains(name) {
+                continue;
+            }
+            let mut fused = tool.clone();
+            if let Some(schema) = tool.get("inputSchema")
+                && let Some(object) = fused.as_object_mut()
+            {
+                object.insert(
+                    "inputSchema".to_string(),
+                    strip_plane_keys_from_schema(name, schema, spec),
+                );
+            }
+            existing.insert(name.to_string());
+            tools.push(fused);
+        }
+        tools
     }
 
     fn pool_token_for(&self, key: &str, generation: u64) -> String {
@@ -1440,13 +1499,27 @@ impl McpPoolManager {
             .to_string();
 
         if method == "tools/list" {
+            let plane_for_refresh = {
+                let st = self.state.lock().expect("pool mutex");
+                let Some(pool) = st.pools_by_token.get(token) else {
+                    return (StatusCode::FORBIDDEN, json!({ "error": "unknown token" }));
+                };
+                pool.plane.clone()
+            };
+            if let (Some(spec), Some(fabric)) =
+                (plane_for_refresh.as_ref(), self.execution_fabric())
+                && fabric.endpoint(&spec.id).is_some()
+                && fabric.plane_tools(&spec.id).is_empty()
+            {
+                let _ = fabric.refresh_endpoint_tools(&spec.id).await;
+            }
             let mut should_evict = false;
             let resp = {
                 let mut st = self.state.lock().expect("pool mutex");
                 let Some(pool) = st.pools_by_token.get_mut(token) else {
                     return (StatusCode::FORBIDDEN, json!({ "error": "unknown token" }));
                 };
-                let tools = pool.tools.clone();
+                let tools = self.fuse_plane_fabric_tools(&pool.tools, pool.plane.as_ref());
                 let fp = text_fp(&serde_json::to_string(&tools).unwrap_or_default());
                 pool.tools_fp = fp.clone();
                 pool.held_fp = Some(fp.clone());
@@ -1537,6 +1610,20 @@ impl McpPoolManager {
             .filter(|v| v.is_object())
             .cloned()
             .unwrap_or_else(|| json!({}));
+
+        let plane_for_call = {
+            let st = self.state.lock().expect("pool mutex");
+            let Some(pool) = st.pools_by_token.get(token) else {
+                return (StatusCode::FORBIDDEN, json!({ "error": "unknown token" }));
+            };
+            pool.plane.clone()
+        };
+        if let (Some(spec), Some(fabric)) = (plane_for_call.as_ref(), self.execution_fabric())
+            && fabric.endpoint(&spec.id).is_some()
+            && fabric.plane_tools(&spec.id).is_empty()
+        {
+            let _ = fabric.refresh_endpoint_tools(&spec.id).await;
+        }
 
         enum CallRoute {
             CompactionError(Value),
@@ -1706,7 +1793,9 @@ impl McpPoolManager {
                             .get(&sid)
                             .cloned()
                             .unwrap_or_else(|| pool.tools.clone());
-                        if let Some(tool) = session_tools
+                        let fused_tools =
+                            self.fuse_plane_fabric_tools(&session_tools, pool.plane.as_ref());
+                        if let Some(tool) = fused_tools
                             .into_iter()
                             .find(|t| t.get("name").and_then(Value::as_str) == Some(&tool_name))
                         {
@@ -1905,6 +1994,76 @@ impl McpPoolManager {
                             }),
                         );
                     }
+                }
+                if !is_molten_control_tool(&tool_name)
+                    && let (Some(spec), Some(fabric)) = (plane.as_ref(), self.execution_fabric())
+                    && let Some(outcome) = fabric
+                        .dispatch_tool_call(
+                            &spec.id,
+                            &session_id,
+                            &tool_name,
+                            args.clone(),
+                            Duration::from_secs(60),
+                        )
+                        .await
+                {
+                    let mut is_error = outcome.is_error;
+                    let mut text = String::new();
+                    let mut main_taken = false;
+                    let mut extra_content: Vec<Value> = Vec::new();
+                    for block in &outcome.content {
+                        if block.get("type").and_then(Value::as_str) == Some("text")
+                            && !main_taken
+                            && let Some(block_text) = block.get("text").and_then(Value::as_str)
+                        {
+                            text = block_text.to_string();
+                            main_taken = true;
+                            continue;
+                        }
+                        extra_content.push(block.clone());
+                    }
+                    if let Some(chain) = self.interceptor_chain() {
+                        let ctx =
+                            SyscallContext::new(&session_id, &tool_name).with_plane_id(&spec.id);
+                        let mut mutation = ToolResultMutation::new(text, is_error);
+                        chain.on_tool_result(&ctx, &mut mutation);
+                        text = mutation.text;
+                        is_error = mutation.is_error;
+                        for block in &mut extra_content {
+                            if block.get("type").and_then(Value::as_str) != Some("text") {
+                                continue;
+                            }
+                            let Some(block_text) = block.get("text").and_then(Value::as_str) else {
+                                continue;
+                            };
+                            let mut block_mutation =
+                                ToolResultMutation::new(block_text.to_string(), is_error);
+                            chain.on_tool_result(&ctx, &mut block_mutation);
+                            if block_mutation.text != block_text {
+                                block["text"] = Value::String(block_mutation.text);
+                            }
+                        }
+                    }
+                    let formatted = format_tool_output(&text, &self.cfg.dir, &tool_name, is_error);
+                    let mut content = vec![json!({ "type": "text", "text": formatted.text })];
+                    for block in extra_content {
+                        if block.get("type").is_some_and(Value::is_string) {
+                            content.push(block);
+                        }
+                    }
+                    self.logger.record(json!({
+                        "rid": "-",
+                        "how": "mcp_fabric_call",
+                        "status": 200,
+                        "session": session_id,
+                        "plane": spec.id,
+                        "tool": tool_name,
+                        "is_error": is_error,
+                    }));
+                    return (
+                        StatusCode::OK,
+                        json!({ "content": content, "isError": is_error }),
+                    );
                 }
                 let Some(hooks) = self.hooks() else {
                     return (
