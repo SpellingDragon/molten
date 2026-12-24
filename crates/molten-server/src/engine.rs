@@ -15,19 +15,22 @@ use molten_core::config::{CapabilitySnapshot, MoltenConfig, UpstreamKind};
 use molten_core::context_store::ContextStore;
 use molten_core::history::{
     BuiltTurn, MediaBudgets, TurnBuildOptions, body_messages, build_turn, chain_of,
-    client_session_of, conversation_scope, extract_context_blocks, fingerprints,
-    has_real_user_text, legacy_chain_of, opening_of, runtime_of, split_runtime, text_fp,
+    client_session_of, conversation_scope, extract_context_blocks, extract_workspace_dir,
+    fingerprints, has_real_user_text, legacy_chain_of, opening_of, runtime_of, split_runtime,
+    text_fp,
 };
 use molten_core::planes::{
-    ExecutionPlaneSpec, MOLTEN_PLANES_HEADER, MOLTEN_PLANES_JSON_HEADER, PlaneResolveError,
-    SessionPlaneBindings, planes_fingerprint, resolve_session_planes, validate_plane_specs,
+    ExecutionPlaneSpec, MOLTEN_PLANES_HEADER, MOLTEN_PLANES_JSON_HEADER, MOLTEN_WORKSPACE_HEADER,
+    PlaneResolveError, PlaneRouteSource, ResolvedPlaneTarget, SessionPlaneBindings,
+    normalize_workspace_path, resolve_target_plane,
 };
 use molten_core::protocol::{
     DownstreamProtocol, ProtocolStreamEncoder, format_error_body, format_non_stream_reply,
     format_non_stream_tool_calls,
 };
 use molten_core::session::{
-    BranchBook, BranchRecord, MOLTEN_SESSION_HEADER, SessionAttachError, is_valid_attach_session_id,
+    BranchBook, BranchRecord, MOLTEN_SESSION_HEADER, SessionSelectorError,
+    is_valid_attach_session_id,
 };
 use molten_core::spill::cleanup_spill_files;
 use molten_core::store::{
@@ -46,7 +49,7 @@ use molten_mcp::interceptor::InterceptorChain;
 use molten_mcp::pool::{
     McpPoolManager, ParkedMcpCall, PoolHandle, RuntimeSlot, TurnEnqueueResult, TurnPoolHooks,
 };
-use molten_mcp::tools::{context_block_tool, control_plane_for_planes, mcp_tools_for_planes};
+use molten_mcp::tools::{context_block_tool, control_plane_for, mcp_tools_for};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -60,6 +63,7 @@ const RESUMED_NOTICE_BLOCK_MAX_BYTES: usize = 2048;
 const RESUMED_NOTICE_SUMMARY_MAX_BYTES: usize = 240;
 const MODEL_MISS_REFRESH_COOLDOWN_MS: i64 = 30_000;
 const MOLTEN_BACKEND_SLOT_HEADER: &str = "x-molten-backend-slot";
+const MOLTEN_EXECUTION_PLANE_HEADER: &str = "x-molten-execution-plane";
 const FAILOVER_COOLDOWN_MS: i64 = 30_000;
 
 fn header_value<'a>(headers: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
@@ -108,7 +112,12 @@ fn finish_sink_outcome(
     (outcome, merged)
 }
 
-fn set_sink_session_headers(sink: &Arc<Mutex<TurnSink>>, session_id: &str, backend_id: &str) {
+fn set_sink_session_headers(
+    sink: &Arc<Mutex<TurnSink>>,
+    session_id: &str,
+    backend_id: &str,
+    execution_plane: Option<&str>,
+) {
     if let Ok(mut s) = sink.lock() {
         if !session_id.is_empty() {
             s.upsert_response_header(MOLTEN_SESSION_HEADER, session_id);
@@ -116,7 +125,49 @@ fn set_sink_session_headers(sink: &Arc<Mutex<TurnSink>>, session_id: &str, backe
         if !backend_id.is_empty() {
             s.upsert_response_header(MOLTEN_BACKEND_SLOT_HEADER, backend_id);
         }
+        if let Some(plane_id) = execution_plane.filter(|p| !p.is_empty()) {
+            s.upsert_response_header(MOLTEN_EXECUTION_PLANE_HEADER, plane_id);
+        }
     }
+}
+
+fn extract_workspace_from_messages(messages: &[Value]) -> Option<String> {
+    for msg in messages.iter().rev() {
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+        let raw = tool_text(msg.get("content").unwrap_or(&Value::Null));
+        if raw.is_empty() {
+            continue;
+        }
+        if matches!(role, "system" | "developer")
+            && let Some(dir) = extract_workspace_dir(&raw)
+            && let Some(norm) = normalize_workspace_path(&dir)
+        {
+            return Some(norm);
+        }
+        if role == "user"
+            && let Some(start) = raw.find("<cwd>")
+            && let Some(end_rel) = raw[start + 5..].find("</cwd>")
+            && let Some(norm) = normalize_workspace_path(&raw[start + 5..start + 5 + end_rel])
+        {
+            return Some(norm);
+        }
+    }
+    None
+}
+
+fn extract_request_workspace(
+    headers: &BTreeMap<String, String>,
+    runtime_env: &str,
+    messages: &[Value],
+    fallback_workspace: Option<String>,
+) -> Option<String> {
+    header_value(headers, MOLTEN_WORKSPACE_HEADER)
+        .and_then(normalize_workspace_path)
+        .or_else(|| {
+            extract_workspace_dir(runtime_env).and_then(|dir| normalize_workspace_path(&dir))
+        })
+        .or_else(|| extract_workspace_from_messages(messages))
+        .or_else(|| fallback_workspace.and_then(|ws| normalize_workspace_path(&ws)))
 }
 
 fn resolve_model_for_slot(
@@ -963,7 +1014,6 @@ struct FailoverSwitchedContext {
     model: ResolvedModel,
     session_id: String,
     turn: BuiltTurn,
-    planes: Vec<ExecutionPlaneSpec>,
     control_plane: molten_mcp::tools::ControlPlaneSnapshot,
 }
 
@@ -1308,7 +1358,7 @@ impl TurnEngine {
         self.plane_bindings.lock().ok().and_then(|g| g.clone())
     }
 
-    fn plane_bindings(&self) -> Arc<SessionPlaneBindings> {
+    pub fn plane_bindings(&self) -> Arc<SessionPlaneBindings> {
         if let Some(existing) = self.plane_bindings_opt() {
             return existing;
         }
@@ -1325,42 +1375,70 @@ impl TurnEngine {
         }
     }
 
+    pub fn delete_session_runtime(&self, session_id: &str) {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return;
+        }
+        if let Some(pool) = &self.mcp_pool {
+            pool.release_live_session(sid, "api_delete");
+        }
+        if let Some(turn) = self
+            .active_turns
+            .lock()
+            .ok()
+            .and_then(|mut at| at.remove(sid))
+        {
+            let (sc, gk, gt) = {
+                let mut inner = turn.inner.lock().expect("turn mutex");
+                if let Some(wt) = inner.window_timer.take() {
+                    wt.abort();
+                }
+                inner.aborted = true;
+                inner.finished = true;
+                inner.suspended = None;
+                (
+                    inner.scope.clone(),
+                    inner.gate_key.clone(),
+                    inner.gate_token,
+                )
+            };
+            turn.aborted_flag.store(true, Ordering::Release);
+            if let Ok(mut ts) = self.turns_by_scope.lock()
+                && ts.get(&sc).is_some_and(|t| Arc::ptr_eq(t, &turn))
+            {
+                ts.remove(&sc);
+            }
+            self.release_gate(&gk, gt);
+            turn.leg_done_notify.notify_waiters();
+            turn.done_notify.notify_waiters();
+        }
+        if let Ok(mut bs) = self.busy_sessions.lock() {
+            bs.remove(sid);
+        }
+        if let Ok(mut bo) = self.busy_owners.lock() {
+            bo.remove(sid);
+        }
+        if let Ok(mut os) = self.opening_summaries.lock() {
+            os.remove(sid);
+        }
+        if let Ok(mut sb) = self.session_backends.lock() {
+            sb.remove(sid);
+        }
+        if let Ok(mut tc) = self.trace_chains.lock() {
+            tc.remove(sid);
+        }
+    }
+
     fn interceptor_chain_opt(&self) -> Option<Arc<InterceptorChain>> {
         self.interceptor_chain.lock().ok().and_then(|g| g.clone())
     }
 
-    fn backend_plane_lists(
+    fn plane_templates_with_hints(
         &self,
-        kind: UpstreamKind,
-    ) -> (Option<Vec<String>>, Option<Vec<String>>) {
-        match kind {
-            UpstreamKind::Dsh => (
-                self.cfg.dsh.default_planes.clone(),
-                self.cfg.dsh.allowed_planes.clone(),
-            ),
-            UpstreamKind::ClaudeCode => (
-                self.cfg.claude.default_planes.clone(),
-                self.cfg.claude.allowed_planes.clone(),
-            ),
-            _ => (
-                self.cfg.acp.default_planes.clone(),
-                self.cfg.acp.allowed_planes.clone(),
-            ),
-        }
-    }
-
-    fn backend_plane_config(
-        &self,
-        backend: &BackendSlot,
-    ) -> (Option<Vec<String>>, Option<Vec<String>>) {
-        let (defaults, allowed) = self.backend_plane_lists(backend.driver.kind());
-        (
-            backend.custom_default_planes.clone().or(defaults),
-            backend.custom_allowed_planes.clone().or(allowed),
-        )
-    }
-
-    fn plane_templates(&self, bindings: &SessionPlaneBindings) -> Vec<ExecutionPlaneSpec> {
+        bindings: &SessionPlaneBindings,
+        header_plane_ids: Option<&str>,
+    ) -> Vec<ExecutionPlaneSpec> {
         let mut out = self.cfg.execution_planes.clone();
         for spec in bindings.templates() {
             match out.iter_mut().find(|existing| existing.id == spec.id) {
@@ -1368,15 +1446,63 @@ impl TurnEngine {
                 None => out.push(spec),
             }
         }
+        let mut ensure_base = |plane_id: &str| {
+            let id = plane_id.trim();
+            if !id.is_empty() && !out.iter().any(|existing| existing.id == id) {
+                out.push(ExecutionPlaneSpec {
+                    id: id.to_string(),
+                    description: String::new(),
+                    params: Map::new(),
+                    inject_plane_key: true,
+                });
+            }
+        };
+        for endpoint in &self.cfg.plane_endpoints {
+            ensure_base(&endpoint.plane_id);
+        }
+        if let Some(fabric) = self
+            .mcp_pool
+            .as_ref()
+            .and_then(|pool| pool.execution_fabric())
+        {
+            for worker in fabric.active_workers() {
+                ensure_base(&worker.plane_id);
+            }
+            if let Some(raw) = header_plane_ids {
+                for id in raw.split(',').map(str::trim).filter(|id| !id.is_empty()) {
+                    if fabric.has_fabric_target(id) {
+                        ensure_base(id);
+                    }
+                }
+            }
+        }
         out.sort_by(|a, b| a.id.cmp(&b.id));
         out
     }
 
-    fn resolve_header_planes(
+    fn merged_workspace_bindings(
+        &self,
+        bindings: &SessionPlaneBindings,
+    ) -> BTreeMap<String, String> {
+        let mut map = self.cfg.normalized_workspace_planes();
+        for (ws, plane_id) in bindings.workspace_bindings() {
+            if let Some(norm) = normalize_workspace_path(&ws) {
+                map.insert(norm, plane_id);
+            }
+        }
+        map
+    }
+
+    fn global_default_plane(&self, bindings: &SessionPlaneBindings) -> Option<String> {
+        bindings
+            .default_plane()
+            .or_else(|| self.cfg.normalized_default_plane())
+    }
+
+    fn resolve_header_plane(
         &self,
         headers: &BTreeMap<String, String>,
-        backend: &BackendSlot,
-    ) -> Option<Result<Vec<ExecutionPlaneSpec>, PlaneResolveError>> {
+    ) -> Option<Result<ResolvedPlaneTarget, PlaneResolveError>> {
         let json_header = header_value(headers, MOLTEN_PLANES_JSON_HEADER);
         let ids_header = header_value(headers, MOLTEN_PLANES_HEADER);
         let has_header = json_header.is_some_and(|value| !value.trim().is_empty())
@@ -1385,64 +1511,73 @@ impl TurnEngine {
             return None;
         }
         let bindings = self.plane_bindings();
-        let templates = self.plane_templates(&bindings);
-        let (defaults, allowed) = self.backend_plane_config(backend);
-        Some(resolve_session_planes(
+        let templates = self.plane_templates_with_hints(&bindings, ids_header);
+        let empty_ws = BTreeMap::new();
+        Some(resolve_target_plane(
             ids_header,
             json_header,
+            None,
+            None,
+            &empty_ws,
+            None,
             &templates,
-            allowed.as_deref(),
-            defaults.as_deref(),
         ))
     }
 
-    fn effective_turn_planes(
+    fn resolve_turn_plane(
         &self,
-        header_planes: Option<&[ExecutionPlaneSpec]>,
-        branch: Option<&BranchRecord>,
+        header_plane: Option<&ResolvedPlaneTarget>,
+        session_id: Option<&str>,
         client_session_fp: &str,
-        backend: &BackendSlot,
-    ) -> Result<Vec<ExecutionPlaneSpec>, PlaneResolveError> {
-        let (defaults, allowed) = self.backend_plane_config(backend);
-        if let Some(planes) = header_planes {
-            return validate_plane_specs(planes.to_vec(), allowed.as_deref());
+        workspace: Option<&str>,
+    ) -> Result<ResolvedPlaneTarget, PlaneResolveError> {
+        if let Some(resolved) = header_plane {
+            return Ok(resolved.clone());
         }
         let bindings = self.plane_bindings();
-        let templates = self.plane_templates(&bindings);
-        let stored: Option<Vec<ExecutionPlaneSpec>> = branch
-            .and_then(|b| self.book.plane_binding(&b.session_id))
+        let templates = self.plane_templates_with_hints(&bindings, None);
+        let session_bound: Option<Vec<ExecutionPlaneSpec>> = session_id
+            .and_then(|sid| self.book.plane_binding(sid))
             .map(|record| record.execution_planes)
+            .filter(|list| !list.is_empty())
             .or_else(|| {
-                self.book
-                    .plane_binding_for_client(client_session_fp)
-                    .map(|record| record.execution_planes)
+                session_id
+                    .and_then(|sid| bindings.session_binding(sid))
+                    .filter(|list| !list.is_empty())
             })
-            .or_else(|| branch.and_then(|b| bindings.session_binding(&b.session_id)));
-        match stored {
-            Some(planes) => validate_plane_specs(planes, allowed.as_deref()),
-            None => resolve_session_planes(
-                None,
-                None,
-                &templates,
-                allowed.as_deref(),
-                defaults.as_deref(),
-            ),
-        }
+            .or_else(|| {
+                (!client_session_fp.is_empty())
+                    .then(|| {
+                        self.book
+                            .plane_binding_for_client(client_session_fp)
+                            .map(|record| record.execution_planes)
+                            .filter(|list| !list.is_empty())
+                    })
+                    .flatten()
+            });
+        let workspace_bindings = self.merged_workspace_bindings(&bindings);
+        let default_plane_id = self.global_default_plane(&bindings);
+        resolve_target_plane(
+            None,
+            None,
+            session_bound.as_deref(),
+            workspace,
+            &workspace_bindings,
+            default_plane_id.as_deref(),
+            &templates,
+        )
     }
 
-    fn record_plane_binding(
+    fn record_explicit_session_plane(
         &self,
         session_id: &str,
         client_session_fp: &str,
-        planes: &[ExecutionPlaneSpec],
+        plane: &ExecutionPlaneSpec,
     ) {
-        if !self.cfg.features.multi_plane || session_id.is_empty() {
+        if session_id.is_empty() {
             return;
         }
-        if planes.is_empty() {
-            self.forget_plane_binding(session_id);
-            return;
-        }
+        let planes = std::slice::from_ref(plane);
         let fp = (!client_session_fp.is_empty()).then_some(client_session_fp);
         let _ = self.book.set_plane_binding(session_id, fp, planes);
         let _ = self
@@ -1493,6 +1628,7 @@ impl TurnEngine {
         }
         let templates: Vec<Value> = merged.into_values().collect();
         let session_bindings = bindings.session_bindings().len();
+        let workspace_bindings = self.merged_workspace_bindings(&bindings).len();
         let mut live_bound = 0usize;
         if let Some(pool) = &self.mcp_pool {
             for sid in pool.get_session_ids() {
@@ -1501,18 +1637,15 @@ impl TurnEngine {
                 }
             }
         }
-        let (defaults, allowed) = match self.backends.first() {
-            Some(slot) => self.backend_plane_config(slot),
-            None => self.backend_plane_lists(self.cfg.upstream_kind()),
-        };
+        let default_plane = self.global_default_plane(&bindings);
         json!({
             "templates": templates,
             "staticCount": static_planes.len(),
             "dynamicCount": dynamic.len(),
             "sessionBindings": session_bindings,
+            "workspaceBindings": workspace_bindings,
             "liveBoundSessions": live_bound,
-            "defaultPlanes": defaults,
-            "allowedPlanes": allowed,
+            "defaultPlane": default_plane,
         })
     }
 
@@ -1749,7 +1882,8 @@ impl TurnEngine {
         model: &ResolvedModel,
         session_id: &str,
         turn: &BuiltTurn,
-        planes: &[ExecutionPlaneSpec],
+        resolved_plane: &ResolvedPlaneTarget,
+        workspace: Option<&str>,
         cp: &molten_mcp::tools::ControlPlaneSnapshot,
         saved_client_fp: &str,
     ) {
@@ -1795,8 +1929,20 @@ impl TurnEngine {
                 .base_log
                 .insert("images".into(), json!(turn.stats.images));
         }
-        self.record_plane_binding(session_id, saved_client_fp, planes);
-        set_sink_session_headers(sink, session_id, &slot.id);
+        if let Some(ws) = workspace {
+            self.book.set_session_workspace(session_id, ws);
+        }
+        if resolved_plane.source == PlaneRouteSource::SessionBinding
+            && let Some(spec) = resolved_plane.plane.as_ref()
+        {
+            self.record_explicit_session_plane(session_id, saved_client_fp, spec);
+        }
+        set_sink_session_headers(
+            sink,
+            session_id,
+            &slot.id,
+            resolved_plane.plane.as_ref().map(|p| p.id.as_str()),
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1809,9 +1955,7 @@ impl TurnEngine {
         prior_transcript: &[Value],
         body: &Value,
         zero_prefix_attach: bool,
-        header_planes: Option<&[ExecutionPlaneSpec]>,
-        prior_branch: Option<&BranchRecord>,
-        saved_client_fp: &str,
+        target_plane: Option<&ExecutionPlaneSpec>,
         budgets: &MediaBudgets,
         runtime_hint: bool,
         context_block_available: bool,
@@ -1829,20 +1973,7 @@ impl TurnEngine {
         let full_body =
             synthesize_full_body_from_transcript(body, prior_transcript, zero_prefix_attach);
         for (alt_slot, alt_model) in candidates.by_ref() {
-            let alt_planes = if self.cfg.features.multi_plane {
-                match self.effective_turn_planes(
-                    header_planes,
-                    prior_branch,
-                    saved_client_fp,
-                    &alt_slot,
-                ) {
-                    Ok(planes) => planes,
-                    Err(_) => continue,
-                }
-            } else {
-                Vec::new()
-            };
-            let alt_cp = control_plane_for_planes(&full_body, alt_slot.mcp_only, &alt_planes);
+            let alt_cp = control_plane_for(&full_body, alt_slot.mcp_only);
             let alt_turn = build_turn(
                 &full_body,
                 &TurnBuildOptions {
@@ -1865,7 +1996,7 @@ impl TurnEngine {
                 .open_stateful_session(
                     &alt_slot,
                     &full_body,
-                    &alt_planes,
+                    target_plane,
                     &alt_cp,
                     &alt_model.id,
                     None,
@@ -1880,7 +2011,6 @@ impl TurnEngine {
                         model: alt_model,
                         session_id: new_session_id,
                         turn: alt_turn,
-                        planes: alt_planes,
                         control_plane: alt_cp,
                     }));
                 }
@@ -2437,7 +2567,7 @@ impl TurnEngine {
         self: &Arc<Self>,
         backend: &Arc<BackendSlot>,
         body: &Value,
-        planes: &[ExecutionPlaneSpec],
+        target_plane: Option<&ExecutionPlaneSpec>,
         cp_snap: &molten_mcp::tools::ControlPlaneSnapshot,
         model_id: &str,
         resume_sid: Option<&str>,
@@ -2459,41 +2589,27 @@ impl TurnEngine {
                 0
             }
         };
-        let tools = mcp_tools_for_planes(body, planes);
+        let raw_tools = mcp_tools_for(body);
         let per_session = driver.uses_per_session_mcp_pool();
-        let multi_plane = self.cfg.features.multi_plane;
 
         for attempt in 1..=max_attempts {
             if aborted_flag.load(Ordering::Acquire) {
                 return Err(DriverError::ClientGone);
             }
-            let handles: Vec<PoolHandle> = if planes.is_empty() {
-                vec![mcp_pool.acquire_mcp_pool_for_backend(
-                    &backend.id,
-                    per_session,
-                    "harness",
-                    &tools,
-                )]
-            } else {
-                planes
-                    .iter()
-                    .map(|plane| {
-                        mcp_pool.acquire_plane_pool(&backend.id, per_session, plane, &tools)
-                    })
-                    .collect()
-            };
+            let handle: PoolHandle = mcp_pool.acquire_mcp_pool_for_backend(
+                &backend.id,
+                per_session,
+                "harness",
+                &raw_tools,
+            );
             if aborted_flag.load(Ordering::Acquire) {
-                for handle in &handles {
-                    mcp_pool.release_pending_attach(&handle.token);
-                }
+                mcp_pool.release_pending_attach(&handle.token);
                 return Err(DriverError::ClientGone);
             }
             let mut mcp_vals: Vec<Value> = Vec::new();
-            for handle in &handles {
-                for spec in mcp_pool.mcp_servers_for(handle, resume_sid) {
-                    if let Ok(value) = serde_json::to_value(spec) {
-                        mcp_vals.push(value);
-                    }
+            for spec in mcp_pool.mcp_servers_for(&handle, resume_sid) {
+                if let Ok(value) = serde_json::to_value(spec) {
+                    mcp_vals.push(value);
                 }
             }
             let open_res = if let Some(rsid) = resume_sid {
@@ -2517,29 +2633,22 @@ impl TurnEngine {
             let opened = match open_res {
                 Ok(s) => s,
                 Err(e) => {
-                    for handle in &handles {
-                        mcp_pool.release_pending_attach(&handle.token);
-                    }
+                    mcp_pool.release_pending_attach(&handle.token);
                     return Err(e);
                 }
             };
 
             let sid = opened.session_id;
             self.record_session_backend(&sid, &backend.id);
-            if multi_plane {
-                mcp_pool.bind_session_planes(&sid, &handles, &tools, Some(cp_snap.clone()), None);
-            } else if let Some(primary) = handles.first() {
-                mcp_pool.attach_session_mcp(
-                    &sid,
-                    &primary.token,
-                    &tools,
-                    Some(cp_snap.clone()),
-                    None,
-                );
-            }
-            for handle in &handles {
-                mcp_pool.release_pending_attach(&handle.token);
-            }
+            mcp_pool.set_session_target_plane(&sid, target_plane.cloned());
+            mcp_pool.attach_session_mcp(
+                &sid,
+                &handle.token,
+                &raw_tools,
+                Some(cp_snap.clone()),
+                None,
+            );
+            mcp_pool.release_pending_attach(&handle.token);
             mcp_pool.mark_session_live(&sid);
             if let Ok(mut b) = self.busy_sessions.lock() {
                 b.insert(sid.clone());
@@ -2561,22 +2670,10 @@ impl TurnEngine {
                 return Err(DriverError::ClientGone);
             }
 
-            let tokens: Vec<String> = handles.iter().map(|handle| handle.token.clone()).collect();
-            let any_held_missing = || {
-                tokens
-                    .iter()
-                    .any(|token| mcp_pool.get_pool_held_fp(token).is_none())
-            };
-            if ready_wait_ms > 0 && any_held_missing() {
-                let (ready, aborted, waited_ms) = if tokens.len() == 1 {
-                    mcp_pool
-                        .wait_for_mcp_ready(&tokens[0], ready_wait_ms, aborted_flag)
-                        .await
-                } else {
-                    mcp_pool
-                        .wait_for_pools_ready(&tokens, ready_wait_ms, aborted_flag)
-                        .await
-                };
+            if ready_wait_ms > 0 && mcp_pool.get_pool_held_fp(&handle.token).is_none() {
+                let (ready, aborted, waited_ms) = mcp_pool
+                    .wait_for_mcp_ready(&handle.token, ready_wait_ms, aborted_flag)
+                    .await;
                 if aborted || aborted_flag.load(Ordering::Acquire) {
                     if let Ok(mut b) = self.busy_sessions.lock() {
                         b.remove(&sid);
@@ -2588,7 +2685,7 @@ impl TurnEngine {
                     }
                     return Err(DriverError::ClientGone);
                 }
-                if !ready || any_held_missing() {
+                if !ready || mcp_pool.get_pool_held_fp(&handle.token).is_none() {
                     if let Ok(mut b) = self.busy_sessions.lock() {
                         b.remove(&sid);
                     }
@@ -3379,37 +3476,28 @@ impl TurnEngine {
             }
         }
 
-        let header_planes: Option<Vec<ExecutionPlaneSpec>> = if self.cfg.features.multi_plane {
-            match self.resolve_header_planes(&headers, &backend_slot) {
-                Some(Ok(planes)) => Some(planes),
-                Some(Err(err)) => {
-                    let (status, code) = plane_error_parts(&err);
-                    self.logger.record(json!({
-                        "rid": rid,
-                        "backend": backend_slot.id,
-                        "model": m.id,
-                        "status": status.as_u16(),
-                        "ms": now_ms() - t0,
-                        "err": format!("plane_rejected:{err}"),
-                    }));
-                    return (
-                        HttpOutcome::Json {
-                            status,
-                            headers: Vec::new(),
-                            body: format_error_body(
-                                protocol,
-                                status.as_u16(),
-                                code,
-                                &err.to_string(),
-                            ),
-                        },
-                        Vec::new(),
-                    );
-                }
-                None => None,
+        let header_plane: Option<ResolvedPlaneTarget> = match self.resolve_header_plane(&headers) {
+            Some(Ok(resolved)) => Some(resolved),
+            Some(Err(err)) => {
+                let (status, code) = plane_error_parts(&err);
+                self.logger.record(json!({
+                    "rid": rid,
+                    "backend": backend_slot.id,
+                    "model": m.id,
+                    "status": status.as_u16(),
+                    "ms": now_ms() - t0,
+                    "err": format!("plane_rejected:{err}"),
+                }));
+                return (
+                    HttpOutcome::Json {
+                        status,
+                        headers: Vec::new(),
+                        body: format_error_body(protocol, status.as_u16(), code, &err.to_string()),
+                    },
+                    Vec::new(),
+                );
             }
-        } else {
-            None
+            None => None,
         };
 
         if let Some(eph_kind) = ephemeral_kind(&body, &headers) {
@@ -3440,7 +3528,14 @@ impl TurnEngine {
         };
         let opening = opening_of(&messages);
         let gate_key = match &explicit_session_id {
-            Some(sid) => format!("attach:{sid}"),
+            Some(sel) => {
+                let resolved_sid = self
+                    .book
+                    .resolve_session_selector(sel)
+                    .ok()
+                    .map(|b| b.session_id);
+                format!("attach:{}", resolved_sid.as_deref().unwrap_or(sel))
+            }
             None => conversation_scope(&opening, &client_session_fp),
         };
 
@@ -3509,7 +3604,7 @@ impl TurnEngine {
             gate_key,
             gate_token,
             client_session_fp,
-            header_planes,
+            header_plane,
             client_abort,
             explicit_session_id,
             requested,
@@ -3535,7 +3630,7 @@ impl TurnEngine {
         gate_key: String,
         gate_token: u64,
         client_session_fp: String,
-        header_planes: Option<Vec<ExecutionPlaneSpec>>,
+        header_plane: Option<ResolvedPlaneTarget>,
         client_abort: Arc<ClientAbort>,
         explicit_session_id: Option<String>,
         requested_model: String,
@@ -3567,30 +3662,38 @@ impl TurnEngine {
 
         enum AttachBranchErr {
             Invalid(String),
-            Busy(String),
+            Ambiguous {
+                prefix: String,
+                candidates: Vec<String>,
+            },
+            Busy(Box<BranchRecord>),
             NotFound(String),
         }
 
         let resolve_branch =
             |ignore_attach_busy: bool| -> Result<Option<BranchRecord>, AttachBranchErr> {
                 if let Some(sid) = explicit_sid.as_deref() {
-                    let res = self.book.resolve_by_session_id(sid, |s| {
-                        if ignore_attach_busy {
-                            false
-                        } else {
-                            self.busy_sessions
-                                .lock()
-                                .map(|b| b.contains(s))
-                                .unwrap_or(false)
+                    match self.book.resolve_session_selector(sid) {
+                        Ok(found) => {
+                            let is_busy = !ignore_attach_busy
+                                && self
+                                    .busy_sessions
+                                    .lock()
+                                    .map(|b| b.contains(&found.session_id))
+                                    .unwrap_or(false);
+                            if is_busy {
+                                Err(AttachBranchErr::Busy(Box::new(found)))
+                            } else {
+                                Ok(Some(found))
+                            }
                         }
-                    });
-                    match res {
-                        Ok(Some(found)) => Ok(Some(found)),
-                        Ok(None) => Err(AttachBranchErr::NotFound(sid.to_string())),
-                        Err(SessionAttachError::InvalidSessionId(v)) => {
+                        Err(SessionSelectorError::InvalidSelector(v)) => {
                             Err(AttachBranchErr::Invalid(v))
                         }
-                        Err(SessionAttachError::Busy(v)) => Err(AttachBranchErr::Busy(v)),
+                        Err(SessionSelectorError::AmbiguousPrefix { prefix, candidates }) => {
+                            Err(AttachBranchErr::Ambiguous { prefix, candidates })
+                        }
+                        Err(SessionSelectorError::NotFound(v)) => Err(AttachBranchErr::NotFound(v)),
                     }
                 } else {
                     Ok(self.book.resolve(
@@ -3625,129 +3728,175 @@ impl TurnEngine {
                 }
             };
 
-        let mut branch = match resolve_branch(false) {
-            Ok(found) => found,
-            Err(AttachBranchErr::Invalid(msg)) => {
-                self.release_gate(&gate_key, gate_token);
-                self.logger.record(json!({
-                    "rid": rid,
-                    "model": m.id,
-                    "status": 400,
-                    "ms": now_ms() - t0,
-                    "err": format!("invalid_session:{msg}"),
-                }));
-                return (
-                    HttpOutcome::Json {
-                        status: StatusCode::BAD_REQUEST,
-                        headers: Vec::new(),
-                        body: format_error_body(
-                            protocol,
-                            400,
-                            "invalid_request_error",
-                            &format!("invalid session id: {msg}"),
-                        ),
-                    },
-                    Vec::new(),
-                );
+        let find_active_by_selector = |sel: &str| -> Option<(String, Arc<ActiveTurn>)> {
+            let guard = self.active_turns.lock().ok()?;
+            if let Some(act) = guard.get(sel) {
+                return Some((sel.to_string(), act.clone()));
             }
-            Err(AttachBranchErr::NotFound(sid)) => {
-                let active_opt = self
-                    .active_turns
-                    .lock()
-                    .ok()
-                    .and_then(|at| at.get(&sid).cloned());
-                if let Some(act) = active_opt {
-                    if suspended_turn_can_resume(&act, &messages) {
-                        self.book
-                            .resolve_by_session_id(&sid, |_| false)
-                            .ok()
-                            .flatten()
+            if sel.eq_ignore_ascii_case("latest") {
+                return guard
+                    .iter()
+                    .filter(|(k, _)| !k.trim().is_empty())
+                    .max_by_key(|(k, act)| {
+                        let t0 = act.inner.lock().map(|i| i.t0).unwrap_or(0);
+                        (t0, (*k).clone())
+                    })
+                    .map(|(k, act)| (k.clone(), act.clone()));
+            }
+            let mut matched: Vec<(&String, &Arc<ActiveTurn>)> =
+                guard.iter().filter(|(k, _)| k.starts_with(sel)).collect();
+            if matched.len() == 1 {
+                let (k, act) = matched.pop()?;
+                return Some((k.clone(), act.clone()));
+            }
+            None
+        };
+
+        let (mut branch, explicit_active_sid): (Option<BranchRecord>, Option<String>) =
+            match resolve_branch(false) {
+                Ok(found) => (found, None),
+                Err(AttachBranchErr::Invalid(msg)) => {
+                    self.release_gate(&gate_key, gate_token);
+                    self.logger.record(json!({
+                        "rid": rid,
+                        "model": m.id,
+                        "status": 400,
+                        "ms": now_ms() - t0,
+                        "err": format!("invalid_session:{msg}"),
+                    }));
+                    return (
+                        HttpOutcome::Json {
+                            status: StatusCode::BAD_REQUEST,
+                            headers: Vec::new(),
+                            body: format_error_body(
+                                protocol,
+                                400,
+                                "invalid_request_error",
+                                &format!("invalid session selector: {msg}"),
+                            ),
+                        },
+                        Vec::new(),
+                    );
+                }
+                Err(AttachBranchErr::Ambiguous { prefix, candidates }) => {
+                    let message = SessionSelectorError::AmbiguousPrefix {
+                        prefix: prefix.clone(),
+                        candidates,
+                    }
+                    .to_string();
+                    self.release_gate(&gate_key, gate_token);
+                    self.logger.record(json!({
+                        "rid": rid,
+                        "model": m.id,
+                        "status": 400,
+                        "ms": now_ms() - t0,
+                        "err": format!("ambiguous_session:{prefix}"),
+                    }));
+                    return (
+                        HttpOutcome::Json {
+                            status: StatusCode::BAD_REQUEST,
+                            headers: Vec::new(),
+                            body: format_error_body(
+                                protocol,
+                                400,
+                                "invalid_request_error",
+                                &message,
+                            ),
+                        },
+                        Vec::new(),
+                    );
+                }
+                Err(AttachBranchErr::NotFound(sid)) => {
+                    if let Some((matched_sid, act)) = find_active_by_selector(&sid) {
+                        if suspended_turn_can_resume(&act, &messages) {
+                            (
+                                self.book.resolve_session_selector(&matched_sid).ok(),
+                                Some(matched_sid),
+                            )
+                        } else {
+                            self.release_gate(&gate_key, gate_token);
+                            self.logger.record(json!({
+                                "rid": rid,
+                                "model": m.id,
+                                "status": 409,
+                                "ms": now_ms() - t0,
+                                "err": "session_busy",
+                            }));
+                            return (
+                                HttpOutcome::Json {
+                                    status: StatusCode::CONFLICT,
+                                    headers: vec![("retry-after".into(), "2".into())],
+                                    body: format_error_body(
+                                        protocol,
+                                        409,
+                                        "session_busy",
+                                        "session is busy; retry shortly",
+                                    ),
+                                },
+                                Vec::new(),
+                            );
+                        }
                     } else {
                         self.release_gate(&gate_key, gate_token);
                         self.logger.record(json!({
                             "rid": rid,
                             "model": m.id,
-                            "status": 429,
+                            "status": 404,
+                            "ms": now_ms() - t0,
+                            "err": "unknown_session",
+                        }));
+                        return (
+                            HttpOutcome::Json {
+                                status: StatusCode::NOT_FOUND,
+                                headers: Vec::new(),
+                                body: format_error_body(
+                                    protocol,
+                                    404,
+                                    "invalid_request_error",
+                                    &format!("unknown session id: {sid}"),
+                                ),
+                            },
+                            Vec::new(),
+                        );
+                    }
+                }
+                Err(AttachBranchErr::Busy(found)) => {
+                    let active_opt = self
+                        .active_turns
+                        .lock()
+                        .ok()
+                        .and_then(|at| at.get(&found.session_id).cloned());
+                    let resumable = active_opt
+                        .as_ref()
+                        .is_some_and(|act| suspended_turn_can_resume(act, &messages));
+                    if resumable {
+                        let sid = found.session_id.clone();
+                        (Some(*found), Some(sid))
+                    } else {
+                        self.release_gate(&gate_key, gate_token);
+                        self.logger.record(json!({
+                            "rid": rid,
+                            "model": m.id,
+                            "status": 409,
                             "ms": now_ms() - t0,
                             "err": "session_busy",
                         }));
                         return (
                             HttpOutcome::Json {
-                                status: StatusCode::TOO_MANY_REQUESTS,
+                                status: StatusCode::CONFLICT,
                                 headers: vec![("retry-after".into(), "2".into())],
                                 body: format_error_body(
                                     protocol,
-                                    429,
-                                    "rate_limit_error",
+                                    409,
+                                    "session_busy",
                                     "session is busy; retry shortly",
                                 ),
                             },
                             Vec::new(),
                         );
                     }
-                } else {
-                    self.release_gate(&gate_key, gate_token);
-                    self.logger.record(json!({
-                        "rid": rid,
-                        "model": m.id,
-                        "status": 404,
-                        "ms": now_ms() - t0,
-                        "err": "unknown_session",
-                    }));
-                    return (
-                        HttpOutcome::Json {
-                            status: StatusCode::NOT_FOUND,
-                            headers: Vec::new(),
-                            body: format_error_body(
-                                protocol,
-                                404,
-                                "invalid_request_error",
-                                &format!("unknown session id: {sid}"),
-                            ),
-                        },
-                        Vec::new(),
-                    );
                 }
-            }
-            Err(AttachBranchErr::Busy(sid)) => {
-                let active_opt = self
-                    .active_turns
-                    .lock()
-                    .ok()
-                    .and_then(|at| at.get(&sid).cloned());
-                let resumable = active_opt
-                    .as_ref()
-                    .is_some_and(|act| suspended_turn_can_resume(act, &messages));
-                if resumable {
-                    self.book
-                        .resolve_by_session_id(&sid, |_| false)
-                        .ok()
-                        .flatten()
-                } else {
-                    self.release_gate(&gate_key, gate_token);
-                    self.logger.record(json!({
-                        "rid": rid,
-                        "model": m.id,
-                        "status": 429,
-                        "ms": now_ms() - t0,
-                        "err": "session_busy",
-                    }));
-                    return (
-                        HttpOutcome::Json {
-                            status: StatusCode::TOO_MANY_REQUESTS,
-                            headers: vec![("retry-after".into(), "2".into())],
-                            body: format_error_body(
-                                protocol,
-                                429,
-                                "rate_limit_error",
-                                "session is busy; retry shortly",
-                            ),
-                        },
-                        Vec::new(),
-                    );
-                }
-            }
-        };
+            };
         let runtime = runtime_of(&messages);
         let context_block_available =
             body.get("tool_choice").and_then(Value::as_str) != Some("none");
@@ -3760,7 +3909,7 @@ impl TurnEngine {
         };
 
         let find_active = |br: &Option<BranchRecord>| -> Option<Arc<ActiveTurn>> {
-            if let Some(sid) = explicit_sid.as_deref()
+            if let Some(sid) = explicit_active_sid.as_deref().or(explicit_sid.as_deref())
                 && let Some(t) = self
                     .active_turns
                     .lock()
@@ -3891,9 +4040,32 @@ impl TurnEngine {
                                     &rid,
                                 );
                             }
+                            let resume_workspace = extract_request_workspace(
+                                &headers,
+                                &runtime.environment,
+                                &messages,
+                                self.book.session_workspace(&sid),
+                            );
+                            if let Some(ws) = resume_workspace.as_deref() {
+                                self.book.set_session_workspace(&sid, ws);
+                            }
+                            let resume_client_fp = if !client_session_fp.is_empty() {
+                                client_session_fp.as_str()
+                            } else {
+                                inner.client_session_fp.as_str()
+                            };
+                            let resume_plane = self
+                                .resolve_turn_plane(
+                                    header_plane.as_ref(),
+                                    Some(&sid),
+                                    resume_client_fp,
+                                    resume_workspace.as_deref(),
+                                )
+                                .ok()
+                                .and_then(|resolved| resolved.plane)
+                                .or_else(|| mcp_pool.session_target_plane(&sid));
                             let resume_tok = mcp_pool.get_session_pool_token(&sid);
-                            let live_planes = mcp_pool.session_planes(&sid);
-                            let latest_cp = control_plane_for_planes(&body, mcp_only, &live_planes);
+                            let latest_cp = control_plane_for(&body, mcp_only);
                             let mut latest_cp_hash = None;
                             let mut notify_pool_tok = None;
                             if let Some(tok) = &resume_tok {
@@ -3906,16 +4078,9 @@ impl TurnEngine {
                                         extracted_at: now_ms(),
                                     },
                                 );
-                                let h = if live_planes.is_empty() {
-                                    mcp_pool.bind_session_mcp(&sid, tok, &body, latest_cp.clone())
-                                } else {
-                                    let tools = mcp_tools_for_planes(&body, &live_planes);
-                                    mcp_pool.refresh_session_planes(
-                                        &sid,
-                                        &tools,
-                                        Some(latest_cp.clone()),
-                                    )
-                                };
+                                mcp_pool.set_session_target_plane(&sid, resume_plane.clone());
+                                let h =
+                                    mcp_pool.bind_session_mcp(&sid, tok, &body, latest_cp.clone());
                                 if let Some(held) = mcp_pool.get_pool_held_fp(tok)
                                     && held != h
                                 {
@@ -3976,7 +4141,12 @@ impl TurnEngine {
                                 SSE_FIRST_PAYLOAD_KEEPALIVE_DELAY,
                                 Some(KeepaliveAbort::Client(client_abort.clone())),
                             );
-                            set_sink_session_headers(&sink, &sid, &inner.backend_id);
+                            set_sink_session_headers(
+                                &sink,
+                                &sid,
+                                &inner.backend_id,
+                                resume_plane.as_ref().map(|p| p.id.as_str()),
+                            );
                             inner.rounds += 1;
                             inner.sink = Some(sink.clone());
                             inner.gate_key = gate_key.clone();
@@ -4195,14 +4365,15 @@ impl TurnEngine {
                         "stream": stream,
                         "usage": usage,
                     }));
+                    let replay_plane = mcp_pool.session_target_plane(&session_id).map(|p| p.id);
                     let (sink, rx) = TurnSink::new(protocol, stream, rid, created, shown);
+                    set_sink_session_headers(
+                        &sink,
+                        &session_id,
+                        &backend_id,
+                        replay_plane.as_deref(),
+                    );
                     if let Ok(mut s) = sink.lock() {
-                        if !session_id.is_empty() {
-                            s.upsert_response_header(MOLTEN_SESSION_HEADER, &session_id);
-                        }
-                        if !backend_id.is_empty() {
-                            s.upsert_response_header(MOLTEN_BACKEND_SLOT_HEADER, &backend_id);
-                        }
                         s.finish_tool_calls(&payload, None, &usage);
                     }
                     let outcome = rx.await.unwrap();
@@ -4354,10 +4525,33 @@ impl TurnEngine {
                     "usage": replay_usage,
                 }));
                 let replay_slot_id = b.backend.clone().unwrap_or_else(|| backend_slot.id.clone());
+                let replay_ws = extract_request_workspace(
+                    &headers,
+                    &runtime.environment,
+                    &messages,
+                    self.book.session_workspace(&b.session_id),
+                );
+                let replay_plane = mcp_pool
+                    .session_target_plane(&b.session_id)
+                    .map(|p| p.id)
+                    .or_else(|| {
+                        self.resolve_turn_plane(
+                            header_plane.as_ref(),
+                            Some(&b.session_id),
+                            &client_session_fp,
+                            replay_ws.as_deref(),
+                        )
+                        .ok()
+                        .and_then(|resolved| resolved.plane.map(|p| p.id))
+                    });
                 let (sink, rx) = TurnSink::new(protocol, stream, rid, created, shown);
+                set_sink_session_headers(
+                    &sink,
+                    &b.session_id,
+                    &replay_slot_id,
+                    replay_plane.as_deref(),
+                );
                 if let Ok(mut s) = sink.lock() {
-                    s.upsert_response_header(MOLTEN_SESSION_HEADER, &b.session_id);
-                    s.upsert_response_header(MOLTEN_BACKEND_SLOT_HEADER, &replay_slot_id);
                     s.finish_reply(&reply, &reply, None, &replay_usage);
                 }
                 let outcome = rx.await.unwrap();
@@ -4419,43 +4613,49 @@ impl TurnEngine {
                 .unwrap_or_default()
         };
 
-        let target_planes: Vec<ExecutionPlaneSpec> = if self.cfg.features.multi_plane {
-            match self.effective_turn_planes(
-                header_planes.as_deref(),
-                branch.as_ref().or(prior_branch.as_ref()),
-                &saved_client_fp,
-                &backend_slot,
-            ) {
-                Ok(planes) => planes,
-                Err(err) => {
-                    let (status, code) = plane_error_parts(&err);
-                    self.release_gate(&gate_key, gate_token);
-                    self.logger.record(json!({
-                        "rid": rid,
-                        "backend": backend_slot.id,
-                        "model": m.id,
-                        "status": status.as_u16(),
-                        "ms": now_ms() - t0,
-                        "err": format!("plane_rejected:{err}"),
-                    }));
-                    return (
-                        HttpOutcome::Json {
-                            status,
-                            headers: Vec::new(),
-                            body: format_error_body(
-                                protocol,
-                                status.as_u16(),
-                                code,
-                                &err.to_string(),
-                            ),
-                        },
-                        Vec::new(),
-                    );
-                }
+        let fallback_workspace = branch
+            .as_ref()
+            .or(prior_branch.as_ref())
+            .and_then(|b| self.book.session_workspace(&b.session_id));
+        let resolved_workspace = extract_request_workspace(
+            &headers,
+            &runtime.environment,
+            &messages,
+            fallback_workspace,
+        );
+        let plane_lookup_sid = branch
+            .as_ref()
+            .or(prior_branch.as_ref())
+            .map(|b| b.session_id.as_str());
+        let resolved_target: ResolvedPlaneTarget = match self.resolve_turn_plane(
+            header_plane.as_ref(),
+            plane_lookup_sid,
+            &saved_client_fp,
+            resolved_workspace.as_deref(),
+        ) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                let (status, code) = plane_error_parts(&err);
+                self.release_gate(&gate_key, gate_token);
+                self.logger.record(json!({
+                    "rid": rid,
+                    "backend": backend_slot.id,
+                    "model": m.id,
+                    "status": status.as_u16(),
+                    "ms": now_ms() - t0,
+                    "err": format!("plane_rejected:{err}"),
+                }));
+                return (
+                    HttpOutcome::Json {
+                        status,
+                        headers: Vec::new(),
+                        body: format_error_body(protocol, status.as_u16(), code, &err.to_string()),
+                    },
+                    Vec::new(),
+                );
             }
-        } else {
-            Vec::new()
         };
+        let target_plane: Option<ExecutionPlaneSpec> = resolved_target.plane.clone();
 
         if let Some(b) = &branch {
             if let Ok(mut bs) = self.busy_sessions.lock() {
@@ -4468,7 +4668,7 @@ impl TurnEngine {
             }
         }
 
-        let cp = control_plane_for_planes(&body, mcp_only, &target_planes);
+        let cp = control_plane_for(&body, mcp_only);
         let session_reloaded = branch
             .as_ref()
             .is_some_and(|b| !mcp_pool.is_session_live(&b.session_id) && context_block_available);
@@ -4563,6 +4763,16 @@ impl TurnEngine {
         base_log.insert("cp_tools".into(), json!(cp.counts.tools));
         base_log.insert("cp_agents".into(), json!(cp.counts.agents));
         base_log.insert("cp_skills".into(), json!(cp.counts.skills));
+        if let Some(spec) = &target_plane {
+            base_log.insert("plane".into(), json!(spec.id));
+            base_log.insert(
+                "plane_source".into(),
+                json!(resolved_target.source.as_str()),
+            );
+        }
+        if let Some(ws) = &resolved_workspace {
+            base_log.insert("workspace".into(), json!(ws));
+        }
 
         let active_turn = Arc::new(ActiveTurn {
             inner: Mutex::new(ActiveTurnInner {
@@ -4697,7 +4907,6 @@ impl TurnEngine {
             let mut backend_slot = backend_slot;
             let mut m = m;
             let mut driver = backend_slot.driver.clone();
-            let mut target_planes = target_planes;
             let mut cp = cp;
             let mut turn = turn;
             let mut session_id = branch
@@ -4788,7 +4997,7 @@ impl TurnEngine {
                                 .open_stateful_session(
                                     &backend_slot,
                                     &body,
-                                    &target_planes,
+                                    target_plane.as_ref(),
                                     &cp,
                                     &m.id,
                                     None,
@@ -4796,18 +5005,23 @@ impl TurnEngine {
                                     &rid,
                                 )
                                 .await?;
-                            this.record_plane_binding(
-                                &session_id,
-                                &saved_client_fp,
-                                &target_planes,
-                            );
+                            if resolved_target.source == PlaneRouteSource::SessionBinding
+                                && let Some(spec) = target_plane.as_ref()
+                            {
+                                this.record_explicit_session_plane(
+                                    &session_id,
+                                    &saved_client_fp,
+                                    spec,
+                                );
+                            }
                             active_for_task.inner.lock().unwrap().session_id = session_id.clone();
                         } else if !mcp_pool.is_session_live(&session_id) {
+                            let prev_sid = session_id.clone();
                             match this
                                 .open_stateful_session(
                                     &backend_slot,
                                     &body,
-                                    &target_planes,
+                                    target_plane.as_ref(),
                                     &cp,
                                     &m.id,
                                     Some(&session_id),
@@ -4818,11 +5032,17 @@ impl TurnEngine {
                             {
                                 Ok(loaded_sid) => {
                                     session_id = loaded_sid;
-                                    this.record_plane_binding(
-                                        &session_id,
-                                        &saved_client_fp,
-                                        &target_planes,
-                                    );
+                                    if session_id != prev_sid
+                                        && resolved_target.source
+                                            == PlaneRouteSource::SessionBinding
+                                        && let Some(spec) = target_plane.as_ref()
+                                    {
+                                        this.record_explicit_session_plane(
+                                            &session_id,
+                                            &saved_client_fp,
+                                            spec,
+                                        );
+                                    }
                                     let mut inner = active_for_task.inner.lock().unwrap();
                                     inner.session_id = session_id.clone();
                                     inner.base_log.insert("loaded".into(), json!(1));
@@ -4857,7 +5077,7 @@ impl TurnEngine {
                                         .open_stateful_session(
                                             &backend_slot,
                                             &rebuild_body,
-                                            &target_planes,
+                                            target_plane.as_ref(),
                                             &cp,
                                             &m.id,
                                             None,
@@ -4865,11 +5085,15 @@ impl TurnEngine {
                                             &rid,
                                         )
                                         .await?;
-                                    this.record_plane_binding(
-                                        &session_id,
-                                        &saved_client_fp,
-                                        &target_planes,
-                                    );
+                                    if resolved_target.source == PlaneRouteSource::SessionBinding
+                                        && let Some(spec) = target_plane.as_ref()
+                                    {
+                                        this.record_explicit_session_plane(
+                                            &session_id,
+                                            &saved_client_fp,
+                                            spec,
+                                        );
+                                    }
                                     let mut inner = active_for_task.inner.lock().unwrap();
                                     inner.session_id = session_id.clone();
                                     inner.instructions_fp = turn.instructions_fp.clone();
@@ -4891,105 +5115,10 @@ impl TurnEngine {
                                 }
                             }
                         } else {
-                            let live_fp = mcp_pool.live_planes_fp(&session_id);
-                            let wanted_fp = (!target_planes.is_empty())
-                                .then(|| planes_fingerprint(&target_planes));
-                            if this.cfg.features.multi_plane && live_fp != wanted_fp {
-                                match this
-                                    .open_stateful_session(
-                                        &backend_slot,
-                                        &body,
-                                        &target_planes,
-                                        &cp,
-                                        &m.id,
-                                        Some(&session_id),
-                                        &active_for_task.aborted_flag,
-                                        &rid,
-                                    )
-                                    .await
-                                {
-                                    Ok(loaded_sid) => {
-                                        session_id = loaded_sid;
-                                        this.record_plane_binding(
-                                            &session_id,
-                                            &saved_client_fp,
-                                            &target_planes,
-                                        );
-                                        let mut inner = active_for_task.inner.lock().unwrap();
-                                        inner.session_id = session_id.clone();
-                                        inner.base_log.insert("remounted".into(), json!(1));
-                                    }
-                                    Err(DriverError::ClientGone) => {
-                                        mcp_pool.release_live_session(&session_id, "client_gone");
-                                        return Err(DriverError::ClientGone);
-                                    }
-                                    Err(_) => {
-                                        mcp_pool
-                                            .release_live_session(&session_id, "resume_rebuild");
-                                        let rebuild_body = synthesize_full_body_from_transcript(
-                                            &body,
-                                            &prior_transcript,
-                                            zero_prefix_attach,
-                                        );
-                                        turn = build_turn(
-                                            &rebuild_body,
-                                            &TurnBuildOptions {
-                                                first: true,
-                                                start: 0,
-                                                include_assistant: true,
-                                                control_plane: cp.text.clone(),
-                                                control_plane_fp: Some(cp.fp.clone()),
-                                                runtime_hint,
-                                                context_block_available,
-                                                ..Default::default()
-                                            },
-                                            &budgets,
-                                        )
-                                        .await;
-                                        session_id = this
-                                            .open_stateful_session(
-                                                &backend_slot,
-                                                &rebuild_body,
-                                                &target_planes,
-                                                &cp,
-                                                &m.id,
-                                                None,
-                                                &active_for_task.aborted_flag,
-                                                &rid,
-                                            )
-                                            .await?;
-                                        this.record_plane_binding(
-                                            &session_id,
-                                            &saved_client_fp,
-                                            &target_planes,
-                                        );
-                                        let mut inner = active_for_task.inner.lock().unwrap();
-                                        inner.session_id = session_id.clone();
-                                        inner.instructions_fp = turn.instructions_fp.clone();
-                                        inner.control_plane_fp = cp.fp.clone();
-                                        inner.base_log.insert("how".into(), json!("branch"));
-                                        inner.base_log.insert("why".into(), json!("session-gone"));
-                                        inner.base_log.insert("start".into(), json!(0));
-                                        inner
-                                            .base_log
-                                            .insert("sent".into(), json!(turn.stats.sent));
-                                        inner
-                                            .base_log
-                                            .insert("bytes".into(), json!(turn.stats.bytes));
-                                        inner
-                                            .base_log
-                                            .insert("prompt_bytes".into(), json!(turn.stats.bytes));
-                                        inner.base_log.insert(
-                                            "dropped_blocks".into(),
-                                            json!(turn.stats.dropped_blocks),
-                                        );
-                                    }
-                                }
-                            } else {
-                                mcp_pool.touch_session_activity(&session_id);
-                                if branch.as_ref().is_some_and(|b| b.model != m.id) {
-                                    driver.set_model(&session_id, &m.id).await?;
-                                }
+                            mcp_pool.set_session_target_plane(&session_id, target_plane.clone());
+                            mcp_pool.touch_session_activity(&session_id);
+                            if branch.as_ref().is_some_and(|b| b.model != m.id) {
+                                driver.set_model(&session_id, &m.id).await?;
                             }
                         }
                         Ok(())
@@ -5021,9 +5150,7 @@ impl TurnEngine {
                                     &prior_transcript,
                                     &body,
                                     zero_prefix_attach,
-                                    header_planes.as_deref(),
-                                    prior_branch.as_ref(),
-                                    &saved_client_fp,
+                                    target_plane.as_ref(),
                                     &budgets,
                                     runtime_hint,
                                     context_block_available,
@@ -5039,14 +5166,12 @@ impl TurnEngine {
                                         model,
                                         session_id: new_sid,
                                         turn: new_turn,
-                                        planes,
                                         control_plane,
                                     } = *ctx;
                                     backend_slot = slot;
                                     m = model;
                                     driver = backend_slot.driver.clone();
                                     session_id = new_sid;
-                                    target_planes = planes;
                                     cp = control_plane;
                                     turn = new_turn;
                                     this.adopt_failover_session(
@@ -5057,7 +5182,8 @@ impl TurnEngine {
                                         &m,
                                         &session_id,
                                         &turn,
-                                        &target_planes,
+                                        &resolved_target,
+                                        resolved_workspace.as_deref(),
                                         &cp,
                                         &saved_client_fp,
                                     );
@@ -5090,6 +5216,9 @@ impl TurnEngine {
                         return;
                     }
                     needs_setup = false;
+                    if let Some(ws) = resolved_workspace.as_deref() {
+                        this.book.set_session_workspace(&session_id, ws);
+                    }
                     {
                         let mut inner = active_for_task.inner.lock().unwrap();
                         inner.session_id = session_id.clone();
@@ -5100,7 +5229,12 @@ impl TurnEngine {
                             .insert("backend".into(), json!(backend_slot.id));
                         inner.base_log.insert("model".into(), json!(m.id));
                     }
-                    set_sink_session_headers(&sink, &session_id, &backend_slot.id);
+                    set_sink_session_headers(
+                        &sink,
+                        &session_id,
+                        &backend_slot.id,
+                        target_plane.as_ref().map(|p| p.id.as_str()),
+                    );
                 }
 
                 if let Ok(mut at) = this.active_turns.lock() {
@@ -5114,13 +5248,8 @@ impl TurnEngine {
                 }
 
                 if let Some(pool_tok) = mcp_pool.get_session_pool_token(&session_id) {
-                    let live_planes = mcp_pool.session_planes(&session_id);
-                    let hash = if live_planes.is_empty() {
-                        mcp_pool.bind_session_mcp(&session_id, &pool_tok, &body, cp.clone())
-                    } else {
-                        let tools = mcp_tools_for_planes(&body, &live_planes);
-                        mcp_pool.refresh_session_planes(&session_id, &tools, Some(cp.clone()))
-                    };
+                    mcp_pool.set_session_target_plane(&session_id, target_plane.clone());
+                    let hash = mcp_pool.bind_session_mcp(&session_id, &pool_tok, &body, cp.clone());
                     mcp_pool.set_runtime_context(
                         &session_id,
                         RuntimeSlot {
@@ -5440,9 +5569,7 @@ impl TurnEngine {
                                     &prior_transcript,
                                     &body,
                                     zero_prefix_attach,
-                                    header_planes.as_deref(),
-                                    prior_branch.as_ref(),
-                                    &saved_client_fp,
+                                    target_plane.as_ref(),
                                     &budgets,
                                     runtime_hint,
                                     context_block_available,
@@ -5458,14 +5585,12 @@ impl TurnEngine {
                                         model,
                                         session_id: new_sid,
                                         turn: new_turn,
-                                        planes,
                                         control_plane,
                                     } = *ctx;
                                     backend_slot = slot;
                                     m = model;
                                     driver = backend_slot.driver.clone();
                                     session_id = new_sid;
-                                    target_planes = planes;
                                     cp = control_plane;
                                     turn = new_turn;
                                     this.adopt_failover_session(
@@ -5476,7 +5601,8 @@ impl TurnEngine {
                                         &m,
                                         &session_id,
                                         &turn,
-                                        &target_planes,
+                                        &resolved_target,
+                                        resolved_workspace.as_deref(),
                                         &cp,
                                         &saved_client_fp,
                                     );
@@ -6895,5 +7021,861 @@ mod tests {
             );
             assert!(out.contains(expected), "protocol={protocol:?} out={out:?}");
         }
+    }
+
+    use std::future::Future;
+    use std::pin::Pin;
+
+    use molten_core::history::PromptBlock;
+    use molten_drivers::{OpenedSession, UpdateCallback};
+    use molten_mcp::fabric::ExecutionFabricRegistry;
+    use molten_mcp::pool::McpPoolManagerConfig;
+    use tempfile::TempDir;
+
+    struct MockDriver {
+        session_ids: Mutex<VecDeque<String>>,
+        next_seq: AtomicU64,
+        new_session_mcp_servers: Mutex<Vec<Vec<Value>>>,
+        load_session_calls: Mutex<Vec<(String, Vec<Value>)>>,
+        prompt_sessions: Mutex<Vec<String>>,
+        closed_sessions: Mutex<Vec<String>>,
+    }
+
+    impl MockDriver {
+        fn with_session_ids(ids: &[&str]) -> Arc<Self> {
+            Arc::new(Self {
+                session_ids: Mutex::new(ids.iter().map(|s| (*s).to_string()).collect()),
+                next_seq: AtomicU64::new(1),
+                new_session_mcp_servers: Mutex::new(Vec::new()),
+                load_session_calls: Mutex::new(Vec::new()),
+                prompt_sessions: Mutex::new(Vec::new()),
+                closed_sessions: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn new_session_count(&self) -> usize {
+            self.new_session_mcp_servers.lock().unwrap().len()
+        }
+
+        fn load_session_count(&self) -> usize {
+            self.load_session_calls.lock().unwrap().len()
+        }
+
+        fn new_session_server_names(&self) -> Vec<Vec<String>> {
+            self.new_session_mcp_servers
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|servers| {
+                    servers
+                        .iter()
+                        .filter_map(|s| s.get("name").and_then(Value::as_str).map(str::to_string))
+                        .collect()
+                })
+                .collect()
+        }
+
+        fn prompt_sessions(&self) -> Vec<String> {
+            self.prompt_sessions.lock().unwrap().clone()
+        }
+    }
+
+    impl ReasoningDriver for MockDriver {
+        fn kind(&self) -> UpstreamKind {
+            UpstreamKind::Acp
+        }
+
+        fn display_name(&self) -> &'static str {
+            "acp"
+        }
+
+        fn capabilities(&self) -> CapabilitySnapshot {
+            CapabilitySnapshot::from_overrides(&[])
+        }
+
+        fn set_capabilities(&self, _snapshot: CapabilitySnapshot) {}
+
+        fn list_models<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<ModelEntry>, DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                Ok(vec![ModelEntry {
+                    id: "mock-model".to_string(),
+                    name: "Mock Model".to_string(),
+                }])
+            })
+        }
+
+        fn new_session<'life0, 'async_trait>(
+            &'life0 self,
+            opts: SessionOpenOptions,
+        ) -> Pin<Box<dyn Future<Output = Result<OpenedSession, DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                self.new_session_mcp_servers
+                    .lock()
+                    .unwrap()
+                    .push(opts.mcp_servers);
+                let sid = self
+                    .session_ids
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| {
+                        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+                        format!("sess-auto-{seq}")
+                    });
+                Ok(OpenedSession {
+                    session_id: sid,
+                    models: vec![ModelEntry {
+                        id: "mock-model".to_string(),
+                        name: "Mock Model".to_string(),
+                    }],
+                })
+            })
+        }
+
+        fn load_session<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            session_id: &'life1 str,
+            opts: SessionOpenOptions,
+        ) -> Pin<Box<dyn Future<Output = Result<OpenedSession, DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let sid = session_id.to_string();
+            Box::pin(async move {
+                self.load_session_calls
+                    .lock()
+                    .unwrap()
+                    .push((sid.clone(), opts.mcp_servers));
+                Ok(OpenedSession {
+                    session_id: sid,
+                    models: vec![ModelEntry {
+                        id: "mock-model".to_string(),
+                        name: "Mock Model".to_string(),
+                    }],
+                })
+            })
+        }
+
+        fn set_model<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            _session_id: &'life1 str,
+            _model_id: &'life2 str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { Ok(()) })
+        }
+
+        fn prompt<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            session_id: &'life1 str,
+            _blocks: Vec<PromptBlock>,
+            _timeout_ms: u64,
+            _on_update: UpdateCallback,
+        ) -> Pin<Box<dyn Future<Output = Result<PromptOutcome, DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let sid = session_id.to_string();
+            Box::pin(async move {
+                self.prompt_sessions.lock().unwrap().push(sid.clone());
+                Ok(PromptOutcome {
+                    response: format!("ok:{sid}"),
+                    stop_reason: Some("end_turn".to_string()),
+                    usage: None,
+                    image_direct_supported: None,
+                })
+            })
+        }
+
+        fn cancel(&self, _session_id: &str) {}
+
+        fn close_session<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            session_id: &'life1 str,
+            _timeout_ms: u64,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let sid = session_id.to_string();
+            Box::pin(async move {
+                self.closed_sessions.lock().unwrap().push(sid);
+            })
+        }
+
+        fn shutdown<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {})
+        }
+    }
+
+    fn plane_spec(id: &str) -> ExecutionPlaneSpec {
+        ExecutionPlaneSpec {
+            id: id.to_string(),
+            description: format!("plane {id}"),
+            params: Map::new(),
+            inject_plane_key: true,
+        }
+    }
+
+    fn test_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    struct TestHarness {
+        _tmp: TempDir,
+        driver: Arc<MockDriver>,
+        mcp_pool: Arc<McpPoolManager>,
+        fabric: Arc<ExecutionFabricRegistry>,
+        engine: Arc<TurnEngine>,
+    }
+
+    fn make_test_harness(mut cfg: MoltenConfig, session_ids: &[&str]) -> TestHarness {
+        let tmp = TempDir::new().expect("tempdir");
+        let dir = tmp.path().to_path_buf();
+        cfg.features.multi_plane = false;
+        cfg.acp.mcp_ready_wait_ms = Some(0);
+        cfg.acp.mcp_ready_retries = 0;
+        cfg.min_interval_ms = 0;
+        cfg.jitter_ms = 0;
+
+        let logger = Arc::new(RequestLogger::new(&dir));
+        let book = Arc::new(BranchBook::new(&dir));
+        let task_ledger = Arc::new(TaskLedger::new(&dir));
+        let context_store = Arc::new(ContextStore::new(&dir, None, None, None));
+        let trace_recorder = Arc::new(TraceRecorder::from_acp_config(&cfg.acp, &dir));
+        let mcp_pool = McpPoolManager::new(
+            McpPoolManagerConfig {
+                dir: dir.clone(),
+                exe_path: PathBuf::from("molten"),
+                max_live_mcp_sessions: 16,
+                mcp_ready_wait_ms: 0,
+                mcp_ready_retries: 0,
+                mcp_shutdown_timeout_ms: 200,
+                mcp_notify_timeout_ms: 200,
+                compaction_max_block_reads: 4,
+                safe_shutdown: true,
+            },
+            logger.clone(),
+            task_ledger.clone(),
+            context_store.clone(),
+            book.clone(),
+        );
+        mcp_pool.set_port(18080);
+        let fabric = Arc::new(ExecutionFabricRegistry::new());
+        mcp_pool.set_execution_fabric(fabric.clone());
+
+        let driver = MockDriver::with_session_ids(session_ids);
+        let slot = BackendSlot::from_named_driver(
+            "acp",
+            &cfg,
+            &dir,
+            driver.clone(),
+            true,
+            Vec::new(),
+            None,
+            None,
+        );
+        slot.set_models(vec![ModelEntry {
+            id: "mock-model".to_string(),
+            name: "Mock Model".to_string(),
+        }]);
+        let engine = TurnEngine::new_with_slots(
+            cfg,
+            dir.clone(),
+            vec![slot],
+            None,
+            book,
+            task_ledger,
+            context_store,
+            Some(mcp_pool.clone()),
+            trace_recorder,
+            logger,
+        );
+        let bindings = Arc::new(SessionPlaneBindings::new(&dir));
+        engine.set_plane_bindings(bindings);
+
+        TestHarness {
+            _tmp: tmp,
+            driver,
+            mcp_pool,
+            fabric,
+            engine,
+        }
+    }
+
+    async fn send_chat(
+        engine: &Arc<TurnEngine>,
+        headers: BTreeMap<String, String>,
+        messages: Vec<Value>,
+        stream: bool,
+        rid: &str,
+    ) -> (StatusCode, Value, Vec<(String, String)>) {
+        let body = json!({
+            "model": "mock-model",
+            "stream": stream,
+            "messages": messages,
+        });
+        let (outcome, resp_headers) = engine
+            .handle_inference_request_with_headers(
+                DownstreamProtocol::OpenAiChat,
+                "POST",
+                "/v1/chat/completions",
+                headers,
+                body,
+                rid.to_string(),
+                ClientAbort::new(),
+            )
+            .await;
+        match outcome {
+            HttpOutcome::Json {
+                status,
+                headers: _,
+                body,
+            } => (status, body, resp_headers),
+            HttpOutcome::Sse { mut rx } => {
+                let mut chunks = String::new();
+                while let Some(c) = rx.recv().await {
+                    chunks.push_str(&c);
+                }
+                (StatusCode::OK, json!({ "sse": chunks }), resp_headers)
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn wo_03_4_workspace_extraction_persistence_and_longest_prefix_routing() {
+        let mut cfg = MoltenConfig {
+            execution_planes: vec![
+                plane_spec("ws_root"),
+                plane_spec("ws_alpha"),
+                plane_spec("ws_beta"),
+                plane_spec("ws_header"),
+            ],
+            ..Default::default()
+        };
+        cfg.workspace_planes
+            .insert("/srv/proj".to_string(), "ws_root".to_string());
+        cfg.workspace_planes
+            .insert("/srv/proj/alpha".to_string(), "ws_alpha".to_string());
+        cfg.workspace_planes
+            .insert("/srv/proj/beta".to_string(), "ws_beta".to_string());
+        cfg.workspace_planes
+            .insert("/srv/proj/alpha/deep".to_string(), "ws_header".to_string());
+
+        let h = make_test_harness(cfg, &["sess-env", "sess-cwd", "sess-hdr"]);
+
+        // 1. Primary working directory inside <system-reminder> # Environment
+        let (status, _, headers) = send_chat(
+            &h.engine,
+            BTreeMap::new(),
+            vec![json!({
+                "role": "user",
+                "content": "<system-reminder>\n# Environment\n- Primary working directory: /srv/proj/alpha/sub/\n</system-reminder>\nhello env"
+            })],
+            false,
+            "rid-ws-1",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            test_header(&headers, MOLTEN_EXECUTION_PLANE_HEADER),
+            Some("ws_alpha")
+        );
+        assert_eq!(
+            h.engine.book.session_workspace("sess-env").as_deref(),
+            Some("/srv/proj/alpha/sub")
+        );
+        assert_eq!(
+            h.mcp_pool.session_target_plane("sess-env").map(|p| p.id),
+            Some("ws_alpha".to_string())
+        );
+
+        // 2. <cwd>...</cwd> extraction
+        let (status, _, headers) = send_chat(
+            &h.engine,
+            BTreeMap::new(),
+            vec![json!({
+                "role": "user",
+                "content": "<environment_context>\n<cwd>/srv/proj/beta//work/</cwd>\n</environment_context>\nhello cwd"
+            })],
+            false,
+            "rid-ws-2",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            test_header(&headers, MOLTEN_EXECUTION_PLANE_HEADER),
+            Some("ws_beta")
+        );
+        assert_eq!(
+            h.engine.book.session_workspace("sess-cwd").as_deref(),
+            Some("/srv/proj/beta/work")
+        );
+
+        // 3. x-molten-workspace header overrides message workspace and matches longest prefix
+        let mut req_headers = BTreeMap::new();
+        req_headers.insert(
+            MOLTEN_WORKSPACE_HEADER.to_string(),
+            "/srv/proj/alpha/deep/".to_string(),
+        );
+        let (status, _, headers) = send_chat(
+            &h.engine,
+            req_headers,
+            vec![json!({
+                "role": "user",
+                "content": "<system-reminder>\n# Environment\n- Primary working directory: /srv/proj/beta\n</system-reminder>\nhello header"
+            })],
+            false,
+            "rid-ws-3",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            test_header(&headers, MOLTEN_EXECUTION_PLANE_HEADER),
+            Some("ws_header")
+        );
+        assert_eq!(
+            h.engine.book.session_workspace("sess-hdr").as_deref(),
+            Some("/srv/proj/alpha/deep")
+        );
+    }
+
+    #[tokio::test]
+    async fn wo_03_4_hot_session_plane_switch_zero_load_session_and_single_local_mcp() {
+        let mut cfg = MoltenConfig {
+            execution_planes: vec![plane_spec("ws_alpha"), plane_spec("gpu_beta")],
+            ..Default::default()
+        };
+        cfg.workspace_planes
+            .insert("/srv/proj/alpha".to_string(), "ws_alpha".to_string());
+
+        let h = make_test_harness(cfg, &["sess-hot-1"]);
+        let msg1 = json!({
+            "role": "user",
+            "content": "<system-reminder>\n# Environment\n- Primary working directory: /srv/proj/alpha\n</system-reminder>\nturn one"
+        });
+
+        let (status1, _, headers1) = send_chat(
+            &h.engine,
+            BTreeMap::new(),
+            vec![msg1.clone()],
+            false,
+            "rid-hot-1",
+        )
+        .await;
+        assert_eq!(status1, StatusCode::OK);
+        assert_eq!(
+            test_header(&headers1, MOLTEN_SESSION_HEADER),
+            Some("sess-hot-1")
+        );
+        assert_eq!(
+            test_header(&headers1, MOLTEN_EXECUTION_PLANE_HEADER),
+            Some("ws_alpha")
+        );
+        assert_eq!(h.driver.new_session_count(), 1);
+        assert_eq!(h.driver.load_session_count(), 0);
+        assert_eq!(
+            h.driver.new_session_server_names(),
+            vec![vec!["local_mcp".to_string()]]
+        );
+
+        // Rebind live session explicitly from ws_alpha to gpu_beta mid-flight
+        let gpu_spec = plane_spec("gpu_beta");
+        h.engine
+            .plane_bindings()
+            .set_session_binding("sess-hot-1", std::slice::from_ref(&gpu_spec))
+            .expect("set session binding");
+        let _ =
+            h.engine
+                .book
+                .set_plane_binding("sess-hot-1", None, std::slice::from_ref(&gpu_spec));
+
+        // Second turn (streaming SSE) continues the same hot session with 0 load_session calls
+        let (status2, _, headers2) = send_chat(
+            &h.engine,
+            BTreeMap::new(),
+            vec![
+                msg1,
+                json!({ "role": "assistant", "content": "ok:sess-hot-1" }),
+                json!({ "role": "user", "content": "turn two on gpu" }),
+            ],
+            true,
+            "rid-hot-2",
+        )
+        .await;
+        assert_eq!(status2, StatusCode::OK);
+        assert_eq!(
+            test_header(&headers2, MOLTEN_SESSION_HEADER),
+            Some("sess-hot-1")
+        );
+        assert_eq!(
+            test_header(&headers2, MOLTEN_EXECUTION_PLANE_HEADER),
+            Some("gpu_beta")
+        );
+        assert_eq!(h.driver.new_session_count(), 1);
+        assert_eq!(h.driver.load_session_count(), 0);
+        assert_eq!(
+            h.mcp_pool.session_target_plane("sess-hot-1").map(|p| p.id),
+            Some("gpu_beta".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn wo_03_4_workspace_binding_not_frozen_as_session_override() {
+        let mut cfg = MoltenConfig {
+            execution_planes: vec![
+                plane_spec("ws_alpha"),
+                plane_spec("gpu_beta"),
+                plane_spec("local"),
+            ],
+            ..Default::default()
+        };
+        cfg.workspace_planes
+            .insert("/srv/proj/alpha".to_string(), "ws_alpha".to_string());
+
+        let h = make_test_harness(cfg, &["sess-ws-follow"]);
+        let msg1 = json!({
+            "role": "user",
+            "content": "<system-reminder>\n# Environment\n- Primary working directory: /srv/proj/alpha\n</system-reminder>\nfirst"
+        });
+        let (status1, _, headers1) = send_chat(
+            &h.engine,
+            BTreeMap::new(),
+            vec![msg1.clone()],
+            false,
+            "rid-f-1",
+        )
+        .await;
+        assert_eq!(status1, StatusCode::OK);
+        assert_eq!(
+            test_header(&headers1, MOLTEN_EXECUTION_PLANE_HEADER),
+            Some("ws_alpha")
+        );
+        // Workspace hit must NOT freeze a session-level binding
+        assert!(h.engine.book.plane_binding("sess-ws-follow").is_none());
+        assert!(
+            h.engine
+                .plane_bindings()
+                .session_binding("sess-ws-follow")
+                .is_none()
+        );
+
+        // Update workspace binding dynamically -> next turn follows gpu_beta automatically
+        h.engine
+            .plane_bindings()
+            .set_workspace_binding("/srv/proj/alpha", "gpu_beta")
+            .expect("update workspace binding");
+        let (status2, _, headers2) = send_chat(
+            &h.engine,
+            BTreeMap::new(),
+            vec![
+                msg1.clone(),
+                json!({ "role": "assistant", "content": "ok:sess-ws-follow" }),
+                json!({ "role": "user", "content": "second" }),
+            ],
+            false,
+            "rid-f-2",
+        )
+        .await;
+        assert_eq!(status2, StatusCode::OK);
+        assert_eq!(
+            test_header(&headers2, MOLTEN_EXECUTION_PLANE_HEADER),
+            Some("gpu_beta")
+        );
+        assert_eq!(h.driver.load_session_count(), 0);
+        assert!(h.engine.book.plane_binding("sess-ws-follow").is_none());
+        assert!(
+            h.engine
+                .plane_bindings()
+                .session_binding("sess-ws-follow")
+                .is_none()
+        );
+
+        // Clear workspace binding in bindings + re-test with global default on a fresh workspace
+        let _ = h.engine.plane_bindings().set_default_plane(Some("local"));
+        let mut req_headers = BTreeMap::new();
+        req_headers.insert(
+            MOLTEN_WORKSPACE_HEADER.to_string(),
+            "/srv/other".to_string(),
+        );
+        let (status3, _, headers3) = send_chat(
+            &h.engine,
+            req_headers,
+            vec![
+                msg1,
+                json!({ "role": "assistant", "content": "ok:sess-ws-follow" }),
+                json!({ "role": "user", "content": "second" }),
+                json!({ "role": "assistant", "content": "ok:sess-ws-follow" }),
+                json!({ "role": "user", "content": "third" }),
+            ],
+            false,
+            "rid-f-3",
+        )
+        .await;
+        assert_eq!(status3, StatusCode::OK);
+        assert_eq!(
+            test_header(&headers3, MOLTEN_EXECUTION_PLANE_HEADER),
+            Some("local")
+        );
+        assert_eq!(h.driver.load_session_count(), 0);
+        assert!(h.engine.book.plane_binding("sess-ws-follow").is_none());
+    }
+
+    #[tokio::test]
+    async fn wo_03_4_session_selector_latest_prefix_ambiguous_not_found_and_busy() {
+        let h = make_test_harness(
+            MoltenConfig::default(),
+            &["sess-shared-alpha", "sess-shared-beta"],
+        );
+
+        // Seed two sessions
+        let (s1, _, _) = send_chat(
+            &h.engine,
+            BTreeMap::new(),
+            vec![json!({ "role": "user", "content": "alpha start" })],
+            false,
+            "rid-sel-1",
+        )
+        .await;
+        assert_eq!(s1, StatusCode::OK);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let (s2, _, _) = send_chat(
+            &h.engine,
+            BTreeMap::new(),
+            vec![json!({ "role": "user", "content": "beta start" })],
+            false,
+            "rid-sel-2",
+        )
+        .await;
+        assert_eq!(s2, StatusCode::OK);
+
+        // 1. "latest" resolves to sess-shared-beta
+        let mut latest_hdr = BTreeMap::new();
+        latest_hdr.insert(MOLTEN_SESSION_HEADER.to_string(), "latest".to_string());
+        let (st, _, resp_hdr) = send_chat(
+            &h.engine,
+            latest_hdr,
+            vec![json!({ "role": "user", "content": "continue latest" })],
+            false,
+            "rid-sel-latest",
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            test_header(&resp_hdr, MOLTEN_SESSION_HEADER),
+            Some("sess-shared-beta")
+        );
+
+        // 2. Unique short prefix resolves to sess-shared-alpha
+        let mut uniq_hdr = BTreeMap::new();
+        uniq_hdr.insert(
+            MOLTEN_SESSION_HEADER.to_string(),
+            "sess-shared-a".to_string(),
+        );
+        let (st, _, resp_hdr) = send_chat(
+            &h.engine,
+            uniq_hdr,
+            vec![json!({ "role": "user", "content": "continue alpha" })],
+            false,
+            "rid-sel-uniq",
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            test_header(&resp_hdr, MOLTEN_SESSION_HEADER),
+            Some("sess-shared-alpha")
+        );
+
+        // 3. Ambiguous prefix returns 400 listing prefix and candidates
+        let mut amb_hdr = BTreeMap::new();
+        amb_hdr.insert(
+            MOLTEN_SESSION_HEADER.to_string(),
+            "sess-shared-".to_string(),
+        );
+        let (st, body, _) = send_chat(
+            &h.engine,
+            amb_hdr,
+            vec![json!({ "role": "user", "content": "ambiguous" })],
+            false,
+            "rid-sel-amb",
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let err_msg = body["error"]["message"].as_str().unwrap_or("");
+        assert!(err_msg.contains("sess-shared-"), "body={body}");
+        assert!(err_msg.contains("sess-shared-alpha"), "body={body}");
+        assert!(err_msg.contains("sess-shared-beta"), "body={body}");
+
+        // 4. Unknown selector returns 404
+        let mut miss_hdr = BTreeMap::new();
+        miss_hdr.insert(
+            MOLTEN_SESSION_HEADER.to_string(),
+            "sess-unknown".to_string(),
+        );
+        let (st, _, _) = send_chat(
+            &h.engine,
+            miss_hdr,
+            vec![json!({ "role": "user", "content": "missing" })],
+            false,
+            "rid-sel-miss",
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        // 5. Busy session returns 409 session_busy
+        h.engine
+            .busy_sessions
+            .lock()
+            .unwrap()
+            .insert("sess-shared-alpha".to_string());
+        let mut busy_hdr = BTreeMap::new();
+        busy_hdr.insert(
+            MOLTEN_SESSION_HEADER.to_string(),
+            "sess-shared-a".to_string(),
+        );
+        let (st, body, _) = send_chat(
+            &h.engine,
+            busy_hdr,
+            vec![json!({ "role": "user", "content": "busy" })],
+            false,
+            "rid-sel-busy",
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["code"].as_str(), Some("session_busy"));
+        assert_eq!(h.driver.prompt_sessions().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn wo_03_4_dynamic_fabric_worker_header_and_delete_session_runtime() {
+        let h = make_test_harness(MoltenConfig::default(), &["sess-dyn-1"]);
+        h.fabric
+            .register_worker("remote_gpu", "worker-1", Vec::new())
+            .expect("register worker");
+
+        // Dynamic fabric worker plane is accepted by x-molten-planes even without static template
+        let mut hdr = BTreeMap::new();
+        hdr.insert(MOLTEN_PLANES_HEADER.to_string(), "remote_gpu".to_string());
+        let (st, _, resp_hdr) = send_chat(
+            &h.engine,
+            hdr,
+            vec![json!({ "role": "user", "content": "run remote" })],
+            false,
+            "rid-dyn-1",
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            test_header(&resp_hdr, MOLTEN_EXECUTION_PLANE_HEADER),
+            Some("remote_gpu")
+        );
+        // Header override must not freeze a permanent session binding
+        assert!(h.engine.book.plane_binding("sess-dyn-1").is_none());
+
+        // Unknown header plane still returns 400 when multi_plane is false
+        let mut bad_hdr = BTreeMap::new();
+        bad_hdr.insert(MOLTEN_PLANES_HEADER.to_string(), "ghost_plane".to_string());
+        let (st, _, _) = send_chat(
+            &h.engine,
+            bad_hdr,
+            vec![json!({ "role": "user", "content": "bad plane" })],
+            false,
+            "rid-dyn-bad",
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // delete_session_runtime releases live session and clears all runtime maps
+        assert!(h.mcp_pool.is_session_live("sess-dyn-1"));
+        h.engine
+            .busy_sessions
+            .lock()
+            .unwrap()
+            .insert("sess-dyn-1".to_string());
+        h.engine
+            .busy_owners
+            .lock()
+            .unwrap()
+            .insert("sess-dyn-1".to_string(), "cfp-1".to_string());
+        h.engine
+            .trace_chains
+            .lock()
+            .unwrap()
+            .insert("sess-dyn-1".to_string(), vec!["h1".to_string()]);
+
+        h.engine.delete_session_runtime("sess-dyn-1");
+        assert!(!h.mcp_pool.is_session_live("sess-dyn-1"));
+        assert!(
+            !h.engine
+                .busy_sessions
+                .lock()
+                .unwrap()
+                .contains("sess-dyn-1")
+        );
+        assert!(
+            !h.engine
+                .busy_owners
+                .lock()
+                .unwrap()
+                .contains_key("sess-dyn-1")
+        );
+        assert!(
+            !h.engine
+                .opening_summaries
+                .lock()
+                .unwrap()
+                .contains_key("sess-dyn-1")
+        );
+        assert!(
+            !h.engine
+                .session_backends
+                .lock()
+                .unwrap()
+                .contains_key("sess-dyn-1")
+        );
+        assert!(
+            !h.engine
+                .trace_chains
+                .lock()
+                .unwrap()
+                .contains_key("sess-dyn-1")
+        );
+        assert!(
+            !h.engine
+                .active_turns
+                .lock()
+                .unwrap()
+                .contains_key("sess-dyn-1")
+        );
     }
 }

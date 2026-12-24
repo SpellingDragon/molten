@@ -206,9 +206,17 @@ pub struct AcpDriverConfig {
     pub trace: Option<TraceConfigSpec>,
     #[serde(alias = "trace_dir")]
     pub trace_dir: Option<String>,
-    #[serde(alias = "default_planes")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "default_planes"
+    )]
     pub default_planes: Option<Vec<String>>,
-    #[serde(alias = "allowed_planes")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "allowed_planes"
+    )]
     pub allowed_planes: Option<Vec<String>>,
 }
 
@@ -333,9 +341,17 @@ pub struct DshDriverConfig {
     #[serde(alias = "probe_on_start")]
     pub probe_on_start: bool,
     pub capabilities: Option<CapabilityOverrides>,
-    #[serde(alias = "default_planes")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "default_planes"
+    )]
     pub default_planes: Option<Vec<String>>,
-    #[serde(alias = "allowed_planes")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "allowed_planes"
+    )]
     pub allowed_planes: Option<Vec<String>>,
 }
 
@@ -391,9 +407,17 @@ pub struct ClaudeDriverConfig {
     #[serde(alias = "permission_mode")]
     pub permission_mode: String,
     pub models: Vec<String>,
-    #[serde(alias = "default_planes")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "default_planes"
+    )]
     pub default_planes: Option<Vec<String>>,
-    #[serde(alias = "allowed_planes")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "allowed_planes"
+    )]
     pub allowed_planes: Option<Vec<String>>,
 }
 
@@ -493,9 +517,17 @@ pub struct ReasoningSlotSpec {
     pub models: Vec<String>,
     #[serde(alias = "fallback_slots")]
     pub fallback_slots: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none", alias = "default_planes")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "default_planes"
+    )]
     pub default_planes: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none", alias = "allowed_planes")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "allowed_planes"
+    )]
     pub allowed_planes: Option<Vec<String>>,
 }
 
@@ -585,6 +617,18 @@ pub struct MoltenConfig {
     pub capabilities: Option<CapabilityOverrides>,
     pub features: FeaturesConfig,
     #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "default_plane"
+    )]
+    pub default_plane: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        alias = "workspace_planes"
+    )]
+    pub workspace_planes: BTreeMap<String, String>,
+    #[serde(
         alias = "execution_planes",
         deserialize_with = "deserialize_execution_planes"
     )]
@@ -626,6 +670,8 @@ impl Default for MoltenConfig {
             gemini_api: GeminiApiConfig::default(),
             capabilities: None,
             features: FeaturesConfig::default(),
+            default_plane: None,
+            workspace_planes: BTreeMap::new(),
             execution_planes: Vec::new(),
             plane_endpoints: Vec::new(),
             reasoning_slots: Vec::new(),
@@ -647,6 +693,26 @@ impl MoltenConfig {
             self.acp.capabilities.as_ref(),
             self.capabilities.as_ref(),
         ])
+    }
+
+    pub fn normalized_default_plane(&self) -> Option<String> {
+        self.default_plane
+            .as_deref()
+            .map(str::trim)
+            .filter(|plane| !plane.is_empty())
+            .map(str::to_string)
+    }
+
+    pub fn normalized_workspace_planes(&self) -> BTreeMap<String, String> {
+        self.workspace_planes
+            .iter()
+            .map(|(path, plane)| {
+                (
+                    normalize_workspace_plane_key(path),
+                    plane.trim().to_string(),
+                )
+            })
+            .collect()
     }
 
     pub fn dsh_capabilities(&self) -> CapabilitySnapshot {
@@ -693,6 +759,7 @@ impl MoltenConfig {
             }
         };
         parsed.validate_plane_ids()?;
+        parsed.validate_plane_routing()?;
         parsed.validate_fabric_specs()?;
         Ok(parsed)
     }
@@ -740,6 +807,43 @@ impl MoltenConfig {
             }
             for (idx, id) in allowed_planes.iter().flatten().enumerate() {
                 check_plane_id(&format!("{backend}.allowed_planes[{idx}]"), id)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_plane_routing(&self) -> Result<(), String> {
+        let declared_planes: BTreeSet<&str> = self
+            .execution_planes
+            .iter()
+            .map(|plane| plane.id.trim())
+            .collect();
+        let check_declared = !declared_planes.is_empty();
+        if let Some(raw) = self.default_plane.as_deref() {
+            let plane = raw.trim();
+            if plane.is_empty() {
+                return Err("invalid config: default_plane must not be empty".to_string());
+            }
+            check_plane_id("default_plane", plane)?;
+            if check_declared && plane != "local" && !declared_planes.contains(plane) {
+                return Err(format!(
+                    "invalid config: default_plane references undeclared execution plane \"{plane}\""
+                ));
+            }
+        }
+        for (raw_path, raw_plane) in &self.workspace_planes {
+            let path = raw_path.trim();
+            if path.is_empty() || raw_path.chars().any(char::is_control) {
+                return Err(
+                    "invalid config: workspace_planes key must be a non-empty path".to_string(),
+                );
+            }
+            let plane = raw_plane.trim();
+            check_plane_id(&format!("workspace_planes[\"{path}\"]"), plane)?;
+            if check_declared && plane != "local" && !declared_planes.contains(plane) {
+                return Err(format!(
+                    "invalid config: workspace_planes[\"{path}\"] references undeclared execution plane \"{plane}\""
+                ));
             }
         }
         Ok(())
@@ -937,4 +1041,308 @@ fn check_plane_id(field: &str, id: &str) -> Result<(), String> {
     Err(format!(
         "invalid config: {field} plane id \"{id}\" must match ^[a-z0-9][a-z0-9_-]{{0,31}}$"
     ))
+}
+
+fn normalize_workspace_plane_key(raw: &str) -> String {
+    let unified = raw.trim().replace('\\', "/");
+    let mut normalized = String::with_capacity(unified.len());
+    for ch in unified.chars() {
+        if ch == '/' && normalized.ends_with('/') {
+            continue;
+        }
+        normalized.push(ch);
+    }
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        normalized.pop();
+    }
+    normalized
+}
+
+#[cfg(test)]
+mod wo_01_2_tests {
+    use super::*;
+
+    #[test]
+    fn parses_toml_default_plane_and_workspace_planes() {
+        let raw = r#"
+key = "test-key"
+default_plane = "gpu"
+
+[workspace_planes]
+"/srv/app" = "gpu"
+"/srv/app//sub/" = "local"
+
+[[execution_planes]]
+id = "gpu"
+"#;
+        let cfg = MoltenConfig::parse_str(raw, Some("toml")).expect("parse TOML routing config");
+        assert_eq!(cfg.default_plane.as_deref(), Some("gpu"));
+        assert_eq!(cfg.normalized_default_plane().as_deref(), Some("gpu"));
+        assert_eq!(
+            cfg.workspace_planes.get("/srv/app").map(String::as_str),
+            Some("gpu")
+        );
+        assert_eq!(
+            cfg.workspace_planes
+                .get("/srv/app//sub/")
+                .map(String::as_str),
+            Some("local")
+        );
+        assert_eq!(cfg.execution_planes.len(), 1);
+        assert_eq!(cfg.execution_planes[0].id, "gpu");
+    }
+
+    #[test]
+    fn parses_json_camel_case_plane_routing_aliases() {
+        let raw = r#"{
+            "key": "test-key",
+            "defaultPlane": " local ",
+            "workspacePlanes": {
+                "C:\\repo\\app\\": " gpu ",
+                "/": "local"
+            },
+            "executionPlanes": [{"id": "gpu"}]
+        }"#;
+        let cfg = MoltenConfig::parse_str(raw, Some("json")).expect("parse JSON routing config");
+        assert_eq!(cfg.default_plane.as_deref(), Some(" local "));
+        assert_eq!(cfg.normalized_default_plane().as_deref(), Some("local"));
+        let normalized = cfg.normalized_workspace_planes();
+        assert_eq!(
+            normalized.get("C:/repo/app").map(String::as_str),
+            Some("gpu")
+        );
+        assert_eq!(normalized.get("/").map(String::as_str), Some("local"));
+    }
+
+    #[test]
+    fn parses_json_snake_case_plane_routing_aliases() {
+        let raw = r#"{
+            "key": "test-key",
+            "default_plane": "gpu",
+            "workspace_planes": {"/srv/work": "gpu"},
+            "execution_planes": [{"id": "gpu"}]
+        }"#;
+        let cfg =
+            MoltenConfig::parse_str(raw, Some("json")).expect("parse JSON snake_case aliases");
+        assert_eq!(cfg.normalized_default_plane().as_deref(), Some("gpu"));
+        assert_eq!(
+            cfg.workspace_planes.get("/srv/work").map(String::as_str),
+            Some("gpu")
+        );
+    }
+
+    #[test]
+    fn rejects_empty_and_invalid_default_plane() {
+        let empty = MoltenConfig::parse_str("key = \"k\"\ndefault_plane = \"   \"\n", Some("toml"))
+            .expect_err("empty default_plane must be rejected");
+        assert_eq!(empty, "invalid config: default_plane must not be empty");
+
+        let invalid =
+            MoltenConfig::parse_str("key = \"k\"\ndefault_plane = \"Bad Plane\"\n", Some("toml"))
+                .expect_err("invalid default_plane id must be rejected");
+        assert!(
+            invalid.contains("default_plane") && invalid.contains("must match"),
+            "unexpected error: {invalid}"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_workspace_plane_id_and_bad_keys() {
+        let bad_plane = r#"
+key = "k"
+[workspace_planes]
+"/srv/app" = "Bad Plane"
+"#;
+        let err = MoltenConfig::parse_str(bad_plane, Some("toml"))
+            .expect_err("invalid workspace plane id must be rejected");
+        assert!(err.contains("workspace_planes"), "unexpected error: {err}");
+
+        let empty_key = r#"
+key = "k"
+[workspace_planes]
+"   " = "local"
+"#;
+        let err = MoltenConfig::parse_str(empty_key, Some("toml"))
+            .expect_err("empty workspace key must be rejected");
+        assert_eq!(
+            err,
+            "invalid config: workspace_planes key must be a non-empty path"
+        );
+
+        let control_key = r#"{
+            "key": "k",
+            "workspacePlanes": {"/srv/a\nb": "local"}
+        }"#;
+        let err = MoltenConfig::parse_str(control_key, Some("json"))
+            .expect_err("control-char workspace key must be rejected");
+        assert_eq!(
+            err,
+            "invalid config: workspace_planes key must be a non-empty path"
+        );
+    }
+
+    #[test]
+    fn rejects_undeclared_plane_references() {
+        let undeclared_default = r#"
+key = "k"
+default_plane = "gpu"
+[[execution_planes]]
+id = "cpu"
+"#;
+        let err = MoltenConfig::parse_str(undeclared_default, Some("toml"))
+            .expect_err("undeclared default_plane must be rejected");
+        assert_eq!(
+            err,
+            "invalid config: default_plane references undeclared execution plane \"gpu\""
+        );
+
+        let undeclared_workspace = r#"
+key = "k"
+[workspace_planes]
+"/srv/app" = "gpu"
+[[execution_planes]]
+id = "cpu"
+"#;
+        let err = MoltenConfig::parse_str(undeclared_workspace, Some("toml"))
+            .expect_err("undeclared workspace plane must be rejected");
+        assert_eq!(
+            err,
+            "invalid config: workspace_planes[\"/srv/app\"] references undeclared execution plane \"gpu\""
+        );
+    }
+
+    #[test]
+    fn local_plane_is_exempt_and_cross_check_requires_declared_planes() {
+        let local_exempt = r#"
+key = "k"
+default_plane = "local"
+[workspace_planes]
+"/srv/app" = "local"
+[[execution_planes]]
+id = "gpu"
+"#;
+        let cfg = MoltenConfig::parse_str(local_exempt, Some("toml"))
+            .expect("local plane must be exempt from declaration check");
+        assert_eq!(cfg.normalized_default_plane().as_deref(), Some("local"));
+        assert_eq!(
+            cfg.normalized_workspace_planes()
+                .get("/srv/app")
+                .map(String::as_str),
+            Some("local")
+        );
+
+        let no_declared = r#"
+key = "k"
+default_plane = "gpu"
+[workspace_planes]
+"/srv/app" = "gpu"
+"#;
+        let cfg = MoltenConfig::parse_str(no_declared, Some("toml"))
+            .expect("declaration check is skipped without execution_planes");
+        assert_eq!(cfg.normalized_default_plane().as_deref(), Some("gpu"));
+    }
+
+    #[test]
+    fn legacy_driver_and_slot_plane_fields_still_parse() {
+        let raw = r#"
+key = "k"
+
+[acp]
+default_planes = ["local", "gpu"]
+allowed_planes = ["local", "gpu"]
+
+[dsh]
+allowed_planes = ["local"]
+
+[claude]
+default_planes = ["local"]
+
+[[reasoning_slots]]
+id = "slot_a"
+default_planes = ["local"]
+allowed_planes = ["local", "gpu"]
+"#;
+        let cfg = MoltenConfig::parse_str(raw, Some("toml"))
+            .expect("legacy driver and slot plane fields must keep parsing");
+        assert_eq!(
+            cfg.acp.default_planes,
+            Some(vec!["local".to_string(), "gpu".to_string()])
+        );
+        assert_eq!(
+            cfg.acp.allowed_planes,
+            Some(vec!["local".to_string(), "gpu".to_string()])
+        );
+        assert_eq!(cfg.dsh.allowed_planes, Some(vec!["local".to_string()]));
+        assert_eq!(cfg.claude.default_planes, Some(vec!["local".to_string()]));
+        assert_eq!(cfg.reasoning_slots.len(), 1);
+        assert_eq!(
+            cfg.reasoning_slots[0].default_planes,
+            Some(vec!["local".to_string()])
+        );
+        assert_eq!(
+            cfg.reasoning_slots[0].allowed_planes,
+            Some(vec!["local".to_string(), "gpu".to_string()])
+        );
+    }
+
+    #[test]
+    fn normalized_default_plane_does_not_fall_back_to_driver_fields() {
+        let raw = r#"
+key = "k"
+[acp]
+default_planes = ["local", "gpu"]
+"#;
+        let cfg = MoltenConfig::parse_str(raw, Some("toml")).expect("parse legacy driver defaults");
+        assert_eq!(
+            cfg.acp.default_planes,
+            Some(vec!["local".to_string(), "gpu".to_string()])
+        );
+        assert_eq!(cfg.normalized_default_plane(), None);
+    }
+
+    #[test]
+    fn normalized_workspace_planes_normalizes_keys_and_trims_values() {
+        let mut cfg = MoltenConfig::default();
+        cfg.workspace_planes
+            .insert("/srv/app//sub/".into(), " gpu ".into());
+        cfg.workspace_planes
+            .insert("C:\\Repo\\App\\".into(), " local ".into());
+        cfg.workspace_planes.insert("///".into(), "local".into());
+        let normalized = cfg.normalized_workspace_planes();
+        assert_eq!(
+            normalized.get("/srv/app/sub").map(String::as_str),
+            Some("gpu")
+        );
+        assert_eq!(
+            normalized.get("C:/Repo/App").map(String::as_str),
+            Some("local")
+        );
+        assert_eq!(normalized.get("/").map(String::as_str), Some("local"));
+    }
+
+    #[test]
+    fn default_config_omits_unset_plane_fields_when_serialized() {
+        let value =
+            serde_json::to_value(MoltenConfig::default()).expect("serialize default config");
+        assert!(value.get("defaultPlane").is_none());
+        assert!(value.get("workspacePlanes").is_none());
+        let acp = value
+            .get("acp")
+            .and_then(Value::as_object)
+            .expect("acp object");
+        assert!(acp.get("defaultPlanes").is_none());
+        assert!(acp.get("allowedPlanes").is_none());
+        let dsh = value
+            .get("dsh")
+            .and_then(Value::as_object)
+            .expect("dsh object");
+        assert!(dsh.get("defaultPlanes").is_none());
+        assert!(dsh.get("allowedPlanes").is_none());
+        let claude = value
+            .get("claude")
+            .and_then(Value::as_object)
+            .expect("claude object");
+        assert!(claude.get("defaultPlanes").is_none());
+        assert!(claude.get("allowedPlanes").is_none());
+    }
 }

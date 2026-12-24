@@ -10,8 +10,8 @@ use molten_core::anchors::async_tool_args;
 use molten_core::context_store::ContextStore;
 use molten_core::history::text_fp;
 use molten_core::planes::{
-    ExecutionPlaneSpec, inject_plane_arguments, is_molten_control_tool, local_mcp_server_name,
-    planes_fingerprint, strip_plane_keys_from_schema,
+    ExecutionPlaneSpec, inject_plane_arguments, is_molten_control_tool, planes_fingerprint,
+    strip_plane_keys_from_schema,
 };
 use molten_core::session::BranchBook;
 use molten_core::spill::{FormattedToolOutput, cap_json_string, format_tool_output};
@@ -24,7 +24,10 @@ use serde_json::{Value, json};
 use sha2::Sha256;
 use tokio::sync::{Notify, oneshot};
 
-use crate::interceptor::{InterceptDecision, InterceptorChain, SyscallContext, ToolResultMutation};
+pub use crate::interceptor::{
+    InterceptDecision, InterceptorChain, SyscallInterceptor, VaultSyscallInterceptor,
+};
+use crate::interceptor::{SyscallContext, ToolResultMutation};
 use crate::tools::{
     CONTEXT_BLOCK_TOOL_NAME, CP_TOOL_NAME, ControlPlaneSnapshot, RUNTIME_TOOL_NAME,
     TASK_RESULT_TOOL_NAME, mcp_tools_for,
@@ -206,8 +209,10 @@ struct PoolState {
     backend_by_token: HashMap<String, String>,
     generation_by_key: HashMap<String, u64>,
     token_by_session: HashMap<String, String>,
+    raw_tools_by_session: HashMap<String, Vec<Value>>,
     tools_by_session: HashMap<String, Vec<Value>>,
     tools_fp_by_session: HashMap<String, String>,
+    target_plane_by_session: HashMap<String, ExecutionPlaneSpec>,
     control_by_session: HashMap<String, ControlPlaneSnapshot>,
     runtime_by_session: HashMap<String, RuntimeSlot>,
     compaction_by_session: HashMap<String, CompactionPolicy>,
@@ -227,8 +232,10 @@ impl PoolState {
             backend_by_token: HashMap::new(),
             generation_by_key: HashMap::new(),
             token_by_session: HashMap::new(),
+            raw_tools_by_session: HashMap::new(),
             tools_by_session: HashMap::new(),
             tools_fp_by_session: HashMap::new(),
+            target_plane_by_session: HashMap::new(),
             control_by_session: HashMap::new(),
             runtime_by_session: HashMap::new(),
             compaction_by_session: HashMap::new(),
@@ -431,6 +438,44 @@ impl McpPoolManager {
         tools
     }
 
+    fn purify_and_fuse_tools(
+        &self,
+        raw_tools: &[Value],
+        plane: Option<&ExecutionPlaneSpec>,
+    ) -> Vec<Value> {
+        let purified: Vec<Value> = raw_tools
+            .iter()
+            .map(|tool| {
+                let Some(spec) = plane else {
+                    return tool.clone();
+                };
+                let Some(name) = tool.get("name").and_then(Value::as_str) else {
+                    return tool.clone();
+                };
+                if matches!(
+                    name,
+                    CP_TOOL_NAME
+                        | RUNTIME_TOOL_NAME
+                        | CONTEXT_BLOCK_TOOL_NAME
+                        | TASK_RESULT_TOOL_NAME
+                ) {
+                    return tool.clone();
+                }
+                let mut out = tool.clone();
+                if let Some(schema) = tool.get("inputSchema")
+                    && let Some(object) = out.as_object_mut()
+                {
+                    object.insert(
+                        "inputSchema".to_string(),
+                        strip_plane_keys_from_schema(name, schema, spec),
+                    );
+                }
+                out
+            })
+            .collect();
+        self.fuse_plane_fabric_tools(&purified, plane)
+    }
+
     fn pool_token_for(&self, key: &str, generation: u64) -> String {
         let mut mac = HmacSha256::new_from_slice(&self.secret).expect("HMAC accepts 32-byte key");
         let input = if generation > 0 {
@@ -443,11 +488,9 @@ impl McpPoolManager {
         hex_str[..32].to_string()
     }
 
-    fn pool_server_name(kind: &str, tools: &[Value]) -> &'static str {
+    fn pool_server_name(kind: &str, _tools: &[Value]) -> &'static str {
         if kind == "compaction" {
             "local_mcp_ro"
-        } else if tools.is_empty() {
-            "local_mcp_empty"
         } else {
             "local_mcp"
         }
@@ -558,8 +601,8 @@ impl McpPoolManager {
         self.acquire_pool(backend_id, per_session, kind, None, tools)
     }
 
-    /// Acquire a loopback pool dedicated to one execution plane; its server name is
-    /// `local_mcp_{plane_id}` and the plane spec is locked onto calls routed through it.
+    /// Compatibility pool acquisition with an initial plane fallback; keeps the single
+    /// `local_mcp` loopback server name across all execution planes.
     pub fn acquire_plane_pool(
         &self,
         backend_id: &str,
@@ -579,10 +622,7 @@ impl McpPoolManager {
         tools: &[Value],
     ) -> PoolHandle {
         let seed_fp = text_fp(&serde_json::to_string(tools).unwrap_or_default());
-        let server_name = match plane {
-            Some(spec) => local_mcp_server_name(&spec.id),
-            None => Self::pool_server_name(kind, tools).to_string(),
-        };
+        let server_name = Self::pool_server_name(kind, tools).to_string();
         let plane_tag = plane
             .map(|spec| format!(":{}", planes_fingerprint(std::slice::from_ref(spec))))
             .unwrap_or_default();
@@ -834,6 +874,228 @@ impl McpPoolManager {
         }
     }
 
+    fn session_tokens_locked(st: &PoolState, session_id: &str) -> Vec<String> {
+        let mut tokens: Vec<String> = Vec::new();
+        if let Some(tok) = st.token_by_session.get(session_id) {
+            tokens.push(tok.clone());
+        }
+        if let Some(plane_toks) = st.plane_tokens_by_session.get(session_id) {
+            for tok in plane_toks {
+                if !tokens.contains(tok) {
+                    tokens.push(tok.clone());
+                }
+            }
+        }
+        tokens
+    }
+
+    fn spawn_pool_notify(&self, pool_token: String, callback: String, fp: String) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let client = self.http_client.clone();
+        let logger = self.logger.clone();
+        let timeout_ms = self.cfg.mcp_notify_timeout_ms;
+        let fp_short: String = fp.chars().take(8).collect();
+        logger.record(json!({
+            "rid": "-",
+            "model": "-",
+            "how": "cp_notify",
+            "status": 0,
+            "fp": fp_short,
+        }));
+        rt.spawn(async move {
+            let res = client
+                .post(callback)
+                .header("content-type", "application/json")
+                .header("x-bridge-mcp-token", pool_token)
+                .timeout(Duration::from_millis(timeout_ms))
+                .json(&json!({ "fp": fp }))
+                .send()
+                .await;
+            match res {
+                Ok(r) if !r.status().is_success() => {
+                    logger.record(json!({
+                        "rid": "-",
+                        "model": "-",
+                        "how": "cp_notify_failed",
+                        "status": r.status().as_u16(),
+                    }));
+                }
+                Err(e) => {
+                    logger.record(json!({
+                        "rid": "-",
+                        "model": "-",
+                        "how": "cp_notify_failed",
+                        "status": 0,
+                        "err": e.to_string(),
+                    }));
+                }
+                _ => {}
+            }
+        });
+    }
+
+    pub fn session_target_plane(&self, session_id: &str) -> Option<ExecutionPlaneSpec> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|st| st.target_plane_by_session.get(session_id).cloned())
+    }
+
+    pub fn set_session_target_plane(
+        &self,
+        session_id: &str,
+        plane: Option<ExecutionPlaneSpec>,
+    ) -> bool {
+        if session_id.is_empty() {
+            return false;
+        }
+        let mut pending_notifies: Vec<(String, String, String)> = Vec::new();
+        let changed = {
+            let mut st = self.state.lock().expect("pool mutex");
+            let plane_changed = st.target_plane_by_session.get(session_id) != plane.as_ref();
+            match plane.clone() {
+                Some(spec) => {
+                    let fp = planes_fingerprint(std::slice::from_ref(&spec));
+                    st.target_plane_by_session
+                        .insert(session_id.to_string(), spec.clone());
+                    st.planes_by_session
+                        .insert(session_id.to_string(), vec![spec]);
+                    st.live_planes_fp_by_session
+                        .insert(session_id.to_string(), fp);
+                }
+                None => {
+                    st.target_plane_by_session.remove(session_id);
+                    st.planes_by_session.remove(session_id);
+                    st.live_planes_fp_by_session.remove(session_id);
+                }
+            }
+
+            let tokens = Self::session_tokens_locked(&st, session_id);
+            let raw_tools = st
+                .raw_tools_by_session
+                .get(session_id)
+                .cloned()
+                .or_else(|| {
+                    tokens
+                        .first()
+                        .and_then(|tok| st.pools_by_token.get(tok))
+                        .map(|pool| pool.seed_tools.clone())
+                });
+            let is_compaction_only = !tokens.is_empty()
+                && tokens.iter().all(|tok| {
+                    st.pools_by_token
+                        .get(tok)
+                        .is_some_and(|pool| pool.kind == "compaction")
+                });
+            let mut fp_changed = false;
+            if !is_compaction_only && let Some(raw_tools) = raw_tools {
+                let prev_tools_fp = st.tools_fp_by_session.get(session_id).cloned();
+                let synthesized = self.purify_and_fuse_tools(&raw_tools, plane.as_ref());
+                let next_tools_fp =
+                    text_fp(&serde_json::to_string(&synthesized).unwrap_or_default());
+                if prev_tools_fp.as_deref() != Some(next_tools_fp.as_str()) {
+                    fp_changed = true;
+                }
+                st.tools_by_session
+                    .insert(session_id.to_string(), synthesized);
+                st.tools_fp_by_session
+                    .insert(session_id.to_string(), next_tools_fp);
+                for tok in tokens {
+                    if st
+                        .pools_by_token
+                        .get(&tok)
+                        .is_some_and(|pool| pool.kind == "compaction")
+                    {
+                        continue;
+                    }
+                    let prev_pool_fp = st.pools_by_token.get(&tok).map(|p| p.tools_fp.clone());
+                    let new_fp = Self::refresh_pool_tools(&mut st, &tok, Some(session_id));
+                    if prev_pool_fp.as_deref() != Some(new_fp.as_str()) {
+                        fp_changed = true;
+                    }
+                    if let Some(pool) = st.pools_by_token.get(&tok)
+                        && let Some(cb) = pool.callback.as_ref()
+                        && pool.held_fp.as_deref() != Some(new_fp.as_str())
+                    {
+                        pending_notifies.push((tok, cb.clone(), new_fp));
+                    }
+                }
+            }
+            plane_changed || fp_changed
+        };
+        for (tok, cb, fp) in pending_notifies {
+            self.spawn_pool_notify(tok, cb, fp);
+        }
+        changed
+    }
+
+    pub fn notify_fabric_plane_tools_changed(&self, plane_id: &str) {
+        let target = plane_id.trim();
+        if target.is_empty() {
+            return;
+        }
+        let mut pending_notifies: Vec<(String, String, String)> = Vec::new();
+        {
+            let mut st = self.state.lock().expect("pool mutex");
+            let matched: Vec<(String, ExecutionPlaneSpec)> = st
+                .target_plane_by_session
+                .iter()
+                .filter(|(_, spec)| spec.id == target)
+                .map(|(sid, spec)| (sid.clone(), spec.clone()))
+                .collect();
+            let mut affected_tokens: Vec<(String, String)> = Vec::new();
+            let mut seen_tokens: HashSet<String> = HashSet::new();
+            for (sid, spec) in matched {
+                let tokens = Self::session_tokens_locked(&st, &sid);
+                let raw_tools = st.raw_tools_by_session.get(&sid).cloned().or_else(|| {
+                    tokens
+                        .first()
+                        .and_then(|tok| st.pools_by_token.get(tok))
+                        .map(|pool| pool.seed_tools.clone())
+                });
+                let Some(raw_tools) = raw_tools else {
+                    continue;
+                };
+                let is_compaction_only = !tokens.is_empty()
+                    && tokens.iter().all(|tok| {
+                        st.pools_by_token
+                            .get(tok)
+                            .is_some_and(|pool| pool.kind == "compaction")
+                    });
+                if is_compaction_only {
+                    continue;
+                }
+                let synthesized = self.purify_and_fuse_tools(&raw_tools, Some(&spec));
+                let next_fp = text_fp(&serde_json::to_string(&synthesized).unwrap_or_default());
+                st.tools_by_session.insert(sid.clone(), synthesized);
+                st.tools_fp_by_session.insert(sid.clone(), next_fp);
+                for tok in tokens {
+                    let is_comp = st
+                        .pools_by_token
+                        .get(&tok)
+                        .is_some_and(|pool| pool.kind == "compaction");
+                    if !is_comp && seen_tokens.insert(tok.clone()) {
+                        affected_tokens.push((tok, sid.clone()));
+                    }
+                }
+            }
+            for (tok, sid) in affected_tokens {
+                let new_fp = Self::refresh_pool_tools(&mut st, &tok, Some(&sid));
+                if let Some(pool) = st.pools_by_token.get(&tok)
+                    && let Some(cb) = pool.callback.as_ref()
+                    && pool.held_fp.as_deref() != Some(new_fp.as_str())
+                {
+                    pending_notifies.push((tok, cb.clone(), new_fp));
+                }
+            }
+        }
+        for (tok, cb, fp) in pending_notifies {
+            self.spawn_pool_notify(tok, cb, fp);
+        }
+    }
+
     pub fn attach_session_mcp(
         &self,
         session_id: &str,
@@ -850,8 +1112,16 @@ impl McpPoolManager {
         if let Some(prev_tok) = st.token_by_session.remove(session_id) {
             prev_tokens.push(prev_tok);
         }
-        st.planes_by_session.remove(session_id);
-        st.live_planes_fp_by_session.remove(session_id);
+        if let Some(spec) = st.target_plane_by_session.get(session_id).cloned() {
+            let fp = planes_fingerprint(std::slice::from_ref(&spec));
+            st.planes_by_session
+                .insert(session_id.to_string(), vec![spec]);
+            st.live_planes_fp_by_session
+                .insert(session_id.to_string(), fp);
+        } else {
+            st.planes_by_session.remove(session_id);
+            st.live_planes_fp_by_session.remove(session_id);
+        }
         let mut seen = HashSet::new();
         for prev_tok in prev_tokens {
             if prev_tok == pool_token || !seen.insert(prev_tok.clone()) {
@@ -860,19 +1130,35 @@ impl McpPoolManager {
             self.detach_session_from_pool_locked(&mut st, session_id, &prev_tok);
         }
 
-        let is_compaction_pool = if let Some(pool) = st.pools_by_token.get_mut(pool_token) {
-            pool.sessions.insert(session_id.to_string());
-            pool.kind == "compaction"
-        } else {
-            false
-        };
+        let (is_compaction_pool, pool_plane) =
+            if let Some(pool) = st.pools_by_token.get_mut(pool_token) {
+                pool.sessions.insert(session_id.to_string());
+                (pool.kind == "compaction", pool.plane.clone())
+            } else {
+                (false, None)
+            };
 
         st.token_by_session
             .insert(session_id.to_string(), pool_token.to_string());
+        st.raw_tools_by_session
+            .insert(session_id.to_string(), tools.to_vec());
+        let effective_plane = if is_compaction_pool {
+            None
+        } else {
+            st.target_plane_by_session
+                .get(session_id)
+                .cloned()
+                .or(pool_plane)
+        };
+        let synthesized = if is_compaction_pool {
+            tools.to_vec()
+        } else {
+            self.purify_and_fuse_tools(tools, effective_plane.as_ref())
+        };
         Self::record_session_binding_locked(
             &mut st,
             session_id,
-            tools,
+            &synthesized,
             cp,
             compaction_max_reads,
             is_compaction_pool,
@@ -936,6 +1222,7 @@ impl McpPoolManager {
         if tokens.is_empty() {
             st.planes_by_session.remove(session_id);
             st.live_planes_fp_by_session.remove(session_id);
+            st.raw_tools_by_session.remove(session_id);
             st.tools_by_session.remove(session_id);
             st.tools_fp_by_session.remove(session_id);
             st.control_by_session.remove(session_id);
@@ -947,6 +1234,8 @@ impl McpPoolManager {
             .insert(session_id.to_string(), tokens[0].clone());
         st.plane_tokens_by_session
             .insert(session_id.to_string(), tokens.clone());
+        st.raw_tools_by_session
+            .insert(session_id.to_string(), tools.to_vec());
         let fp = if planes.is_empty() {
             st.planes_by_session.remove(session_id);
             st.live_planes_fp_by_session.remove(session_id);
@@ -959,10 +1248,20 @@ impl McpPoolManager {
             fp
         };
 
+        let active_plane = if is_compaction_pool {
+            None
+        } else {
+            st.target_plane_by_session.get(session_id).cloned()
+        };
+        let synthesized = if is_compaction_pool {
+            tools.to_vec()
+        } else {
+            self.purify_and_fuse_tools(tools, active_plane.as_ref())
+        };
         Self::record_session_binding_locked(
             &mut st,
             session_id,
-            tools,
+            &synthesized,
             cp,
             compaction_max_reads,
             is_compaction_pool,
@@ -997,10 +1296,22 @@ impl McpPoolManager {
                 .get(t)
                 .is_some_and(|p| p.kind == "compaction")
         });
+        st.raw_tools_by_session
+            .insert(session_id.to_string(), tools.to_vec());
+        let active_plane = if is_compaction_pool {
+            None
+        } else {
+            st.target_plane_by_session.get(session_id).cloned()
+        };
+        let synthesized = if is_compaction_pool {
+            tools.to_vec()
+        } else {
+            self.purify_and_fuse_tools(tools, active_plane.as_ref())
+        };
         Self::record_session_binding_locked(
             &mut st,
             session_id,
-            tools,
+            &synthesized,
             cp,
             None,
             is_compaction_pool,
@@ -1061,8 +1372,10 @@ impl McpPoolManager {
         let mut st = self.state.lock().expect("pool mutex");
         st.live_sessions.remove(session_id);
         st.session_last_active.remove(session_id);
+        st.raw_tools_by_session.remove(session_id);
         st.tools_by_session.remove(session_id);
         st.tools_fp_by_session.remove(session_id);
+        st.target_plane_by_session.remove(session_id);
         st.control_by_session.remove(session_id);
         st.runtime_by_session.remove(session_id);
         st.compaction_by_session.remove(session_id);
@@ -1175,8 +1488,10 @@ impl McpPoolManager {
             st.pools_by_token.clear();
             st.backend_by_token.clear();
             st.token_by_session.clear();
+            st.raw_tools_by_session.clear();
             st.tools_by_session.clear();
             st.tools_fp_by_session.clear();
+            st.target_plane_by_session.clear();
             st.control_by_session.clear();
             st.runtime_by_session.clear();
             st.compaction_by_session.clear();
@@ -1210,8 +1525,10 @@ impl McpPoolManager {
                 for sid in &sids {
                     st.live_sessions.remove(sid.as_str());
                     st.token_by_session.remove(sid.as_str());
+                    st.raw_tools_by_session.remove(sid.as_str());
                     st.tools_by_session.remove(sid.as_str());
                     st.tools_fp_by_session.remove(sid.as_str());
+                    st.target_plane_by_session.remove(sid.as_str());
                     st.control_by_session.remove(sid.as_str());
                     st.runtime_by_session.remove(sid.as_str());
                     st.compaction_by_session.remove(sid.as_str());
@@ -1499,37 +1816,96 @@ impl McpPoolManager {
             .to_string();
 
         if method == "tools/list" {
-            let plane_for_refresh = {
+            let planes_for_refresh: Vec<ExecutionPlaneSpec> = {
                 let st = self.state.lock().expect("pool mutex");
                 let Some(pool) = st.pools_by_token.get(token) else {
                     return (StatusCode::FORBIDDEN, json!({ "error": "unknown token" }));
                 };
-                pool.plane.clone()
+                let mut planes: Vec<ExecutionPlaneSpec> = Vec::new();
+                let mut seen_ids: HashSet<String> = HashSet::new();
+                let mut push_plane = |spec: ExecutionPlaneSpec| {
+                    if seen_ids.insert(spec.id.clone()) {
+                        planes.push(spec);
+                    }
+                };
+                if pool.kind != "compaction" {
+                    if let Some(sid) = self.resolve_pool_session_locked(pool, &body) {
+                        if let Some(spec) = st.target_plane_by_session.get(&sid) {
+                            push_plane(spec.clone());
+                        } else if let Some(spec) = pool.plane.as_ref() {
+                            push_plane(spec.clone());
+                        }
+                    } else {
+                        for sid in &pool.sessions {
+                            if let Some(spec) = st.target_plane_by_session.get(sid) {
+                                push_plane(spec.clone());
+                            }
+                        }
+                        if let Some(spec) = pool.plane.as_ref() {
+                            push_plane(spec.clone());
+                        }
+                    }
+                }
+                planes
             };
-            if let (Some(spec), Some(fabric)) =
-                (plane_for_refresh.as_ref(), self.execution_fabric())
-                && fabric.endpoint(&spec.id).is_some()
-                && fabric.plane_tools(&spec.id).is_empty()
-            {
-                let _ = fabric.refresh_endpoint_tools(&spec.id).await;
+            if let Some(fabric) = self.execution_fabric() {
+                for spec in &planes_for_refresh {
+                    if fabric.endpoint(&spec.id).is_some()
+                        && fabric.plane_tools(&spec.id).is_empty()
+                    {
+                        let _ = fabric.refresh_endpoint_tools(&spec.id).await;
+                    }
+                }
             }
             let mut should_evict = false;
             let resp = {
                 let mut st = self.state.lock().expect("pool mutex");
-                let Some(pool) = st.pools_by_token.get_mut(token) else {
+                let Some(pool_snapshot) = st.pools_by_token.get(token).cloned() else {
                     return (StatusCode::FORBIDDEN, json!({ "error": "unknown token" }));
                 };
-                let tools = self.fuse_plane_fabric_tools(&pool.tools, pool.plane.as_ref());
+                let preferred_sid = self.resolve_pool_session_locked(&pool_snapshot, &body);
+                let tools = if pool_snapshot.kind == "compaction" {
+                    Self::compute_pool_tools(&st, &pool_snapshot, preferred_sid.as_deref())
+                } else if pool_snapshot.sessions.is_empty() {
+                    self.purify_and_fuse_tools(
+                        &pool_snapshot.seed_tools,
+                        pool_snapshot.plane.as_ref(),
+                    )
+                } else {
+                    for sid in &pool_snapshot.sessions {
+                        let raw_tools = st
+                            .raw_tools_by_session
+                            .get(sid)
+                            .cloned()
+                            .or_else(|| st.tools_by_session.get(sid).cloned())
+                            .unwrap_or_else(|| pool_snapshot.seed_tools.clone());
+                        let active_plane = st
+                            .target_plane_by_session
+                            .get(sid)
+                            .cloned()
+                            .or_else(|| pool_snapshot.plane.clone());
+                        let synthesized =
+                            self.purify_and_fuse_tools(&raw_tools, active_plane.as_ref());
+                        let s_fp =
+                            text_fp(&serde_json::to_string(&synthesized).unwrap_or_default());
+                        st.tools_by_session.insert(sid.clone(), synthesized);
+                        st.tools_fp_by_session.insert(sid.clone(), s_fp);
+                    }
+                    Self::compute_pool_tools(&st, &pool_snapshot, preferred_sid.as_deref())
+                };
                 let fp = text_fp(&serde_json::to_string(&tools).unwrap_or_default());
-                pool.tools_fp = fp.clone();
-                pool.held_fp = Some(fp.clone());
-                if let Some(cb) = body.get("callback").and_then(Value::as_str)
-                    && !cb.is_empty()
-                {
-                    pool.callback = Some(cb.to_string());
-                    should_evict = true;
+                let server_name = pool_snapshot.server_name.clone();
+                if let Some(pool) = st.pools_by_token.get_mut(token) {
+                    pool.tools = tools.clone();
+                    pool.tools_fp = fp.clone();
+                    pool.held_fp = Some(fp.clone());
+                    if let Some(cb) = body.get("callback").and_then(Value::as_str)
+                        && !cb.is_empty()
+                    {
+                        pool.callback = Some(cb.to_string());
+                        should_evict = true;
+                    }
                 }
-                let server_name = pool.server_name.clone();
                 let names = tools
                     .iter()
                     .filter_map(|t| t.get("name").and_then(Value::as_str))
@@ -1616,7 +1992,13 @@ impl McpPoolManager {
             let Some(pool) = st.pools_by_token.get(token) else {
                 return (StatusCode::FORBIDDEN, json!({ "error": "unknown token" }));
             };
-            pool.plane.clone()
+            if pool.kind == "compaction" {
+                None
+            } else {
+                self.resolve_pool_session_locked(pool, &body)
+                    .and_then(|sid| st.target_plane_by_session.get(&sid).cloned())
+                    .or_else(|| pool.plane.clone())
+            }
         };
         if let (Some(spec), Some(fabric)) = (plane_for_call.as_ref(), self.execution_fabric())
             && fabric.endpoint(&spec.id).is_some()
@@ -1788,13 +2170,19 @@ impl McpPoolManager {
                     CONTEXT_BLOCK_TOOL_NAME => CallRoute::BuiltinContextBlock { session_id: sid },
                     TASK_RESULT_TOOL_NAME => CallRoute::BuiltinTaskResult,
                     _ => {
-                        let session_tools = st
-                            .tools_by_session
+                        let active_plane = st
+                            .target_plane_by_session
                             .get(&sid)
                             .cloned()
-                            .unwrap_or_else(|| pool.tools.clone());
+                            .or_else(|| pool.plane.clone());
+                        let raw_session_tools = st
+                            .raw_tools_by_session
+                            .get(&sid)
+                            .cloned()
+                            .or_else(|| st.tools_by_session.get(&sid).cloned())
+                            .unwrap_or_else(|| pool.seed_tools.clone());
                         let fused_tools =
-                            self.fuse_plane_fabric_tools(&session_tools, pool.plane.as_ref());
+                            self.purify_and_fuse_tools(&raw_session_tools, active_plane.as_ref());
                         if let Some(tool) = fused_tools
                             .into_iter()
                             .find(|t| t.get("name").and_then(Value::as_str) == Some(&tool_name))
@@ -1802,7 +2190,7 @@ impl McpPoolManager {
                             CallRoute::ClientTool {
                                 session_id: sid,
                                 tool,
-                                plane: pool.plane.clone(),
+                                plane: active_plane,
                             }
                         } else {
                             CallRoute::UnknownTool
@@ -1947,6 +2335,7 @@ impl McpPoolManager {
                 plane,
             } => {
                 let mut args = async_tool_args(&tool, &raw_args);
+                let is_control_tool = is_molten_control_tool(&tool_name);
                 if let Some(chain) = self.interceptor_chain() {
                     let ctx = match plane.as_ref() {
                         Some(spec) => {
@@ -1971,7 +2360,7 @@ impl McpPoolManager {
                         );
                     }
                 }
-                if let Some(spec) = plane.as_ref() {
+                if !is_control_tool && let Some(spec) = plane.as_ref() {
                     args = inject_plane_arguments(&tool_name, &args, spec);
                 }
                 if let Some(req_arr) = tool
@@ -1995,7 +2384,7 @@ impl McpPoolManager {
                         );
                     }
                 }
-                if !is_molten_control_tool(&tool_name)
+                if !is_control_tool
                     && let (Some(spec), Some(fabric)) = (plane.as_ref(), self.execution_fabric())
                     && let Some(outcome) = fabric
                         .dispatch_tool_call(
@@ -2227,22 +2616,18 @@ impl McpPoolManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fabric::{ExecutionFabricRegistry, FabricToolOutcome};
+    use axum::Router;
+    use axum::extract::State;
+    use axum::http::HeaderMap;
+    use axum::routing::post;
+    use serde_json::Map;
     use tempfile::tempdir;
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
 
-    #[tokio::test]
-    async fn teardown_idle_pool_bumps_generation_and_token() {
-        let tmp = tempdir().expect("tempdir");
-        let dir = tmp.path();
-        let logger = Arc::new(RequestLogger::new(dir));
-        let task_ledger = Arc::new(TaskLedger::new(dir));
-        let context_store = Arc::new(ContextStore::new(
-            dir,
-            Some(3_600_000),
-            Some(50),
-            Some(32 * 1024 * 1024),
-        ));
-        let book = Arc::new(BranchBook::new(dir));
-        let mgr = McpPoolManager::new(
+    fn test_pool_manager(dir: &std::path::Path) -> Arc<McpPoolManager> {
+        McpPoolManager::new(
             McpPoolManagerConfig {
                 dir: dir.to_path_buf(),
                 exe_path: PathBuf::from("/bin/true"),
@@ -2250,15 +2635,146 @@ mod tests {
                 mcp_ready_wait_ms: 0,
                 mcp_ready_retries: 0,
                 mcp_shutdown_timeout_ms: 50,
-                mcp_notify_timeout_ms: 100,
+                mcp_notify_timeout_ms: 500,
                 compaction_max_block_reads: 8,
                 safe_shutdown: true,
             },
-            logger,
-            task_ledger,
-            context_store,
-            book,
-        );
+            Arc::new(RequestLogger::new(dir)),
+            Arc::new(TaskLedger::new(dir)),
+            Arc::new(ContextStore::new(
+                dir,
+                Some(3_600_000),
+                Some(50),
+                Some(32 * 1024 * 1024),
+            )),
+            Arc::new(BranchBook::new(dir)),
+        )
+    }
+
+    fn make_plane(id: &str, params: &[(&str, Value)]) -> ExecutionPlaneSpec {
+        let mut map = Map::new();
+        for (k, v) in params {
+            map.insert((*k).to_string(), v.clone());
+        }
+        ExecutionPlaneSpec {
+            id: id.to_string(),
+            description: String::new(),
+            params: map,
+            inject_plane_key: true,
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct RecordedCall {
+        session_id: String,
+        name: String,
+        args: Value,
+    }
+
+    struct RecordingHooks {
+        calls: Mutex<Vec<RecordedCall>>,
+    }
+
+    impl RecordingHooks {
+        fn new() -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn snapshot(&self) -> Vec<RecordedCall> {
+            self.calls.lock().expect("calls mutex").clone()
+        }
+    }
+
+    impl TurnPoolHooks for RecordingHooks {
+        fn is_session_busy(&self, _session_id: &str) -> bool {
+            false
+        }
+
+        fn has_active_turn(&self, _session_id: &str) -> bool {
+            false
+        }
+
+        fn active_waiting_sessions(&self, _candidates: &[String]) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn enqueue_tool_call(
+            &self,
+            session_id: &str,
+            call: Arc<ParkedMcpCall>,
+        ) -> TurnEnqueueResult {
+            self.calls.lock().expect("calls mutex").push(RecordedCall {
+                session_id: session_id.to_string(),
+                name: call.name.clone(),
+                args: call.args.clone(),
+            });
+            let _ = call.send(McpCallResponse {
+                content: vec![json!({ "type": "text", "text": "client-approved" })],
+                is_error: false,
+            });
+            TurnEnqueueResult::Accepted { round: 1 }
+        }
+
+        fn cancel_tool_call(&self, _session_id: &str, _mcp_request_id: &str) -> bool {
+            false
+        }
+
+        fn on_call_disconnected(&self, _session_id: &str, _call: &Arc<ParkedMcpCall>) {}
+
+        fn close_driver_session(&self, _session_id: String) {}
+    }
+
+    #[derive(Debug, Clone)]
+    struct NotifyHit {
+        token: Option<String>,
+        fp: Option<String>,
+    }
+
+    async fn spawn_notify_server() -> (String, mpsc::UnboundedReceiver<NotifyHit>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let app = Router::new()
+            .route(
+                "/notify",
+                post(
+                    |State(sender): State<mpsc::UnboundedSender<NotifyHit>>,
+                     headers: HeaderMap,
+                     axum::Json(payload): axum::Json<Value>| async move {
+                        let token = headers
+                            .get("x-bridge-mcp-token")
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToOwned::to_owned);
+                        let fp = payload
+                            .get("fp")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned);
+                        let _ = sender.send(NotifyHit { token, fp });
+                        (StatusCode::OK, axum::Json(json!({ "ok": true })))
+                    },
+                ),
+            )
+            .with_state(tx);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind notify");
+        let port = listener.local_addr().expect("notify addr").port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://127.0.0.1:{port}/notify"), rx)
+    }
+
+    fn tool_by_name<'a>(list_body: &'a Value, name: &str) -> Option<&'a Value> {
+        list_body
+            .get("tools")
+            .and_then(Value::as_array)?
+            .iter()
+            .find(|tool| tool.get("name").and_then(Value::as_str) == Some(name))
+    }
+
+    #[tokio::test]
+    async fn teardown_idle_pool_bumps_generation_and_token() {
+        let tmp = tempdir().expect("tempdir");
+        let mgr = test_pool_manager(tmp.path());
         let tools = vec![json!({"name": "Bash"})];
         let h1 = mgr.acquire_mcp_pool_for_backend("acp", false, "harness", &tools);
         let sid = "sess-1";
@@ -2283,38 +2799,12 @@ mod tests {
     #[tokio::test]
     async fn refresh_session_planes_keeps_every_plane_pool_attached() {
         let tmp = tempdir().expect("tempdir");
-        let dir = tmp.path();
-        let mgr = McpPoolManager::new(
-            McpPoolManagerConfig {
-                dir: dir.to_path_buf(),
-                exe_path: PathBuf::from("/bin/true"),
-                max_live_mcp_sessions: 16,
-                mcp_ready_wait_ms: 0,
-                mcp_ready_retries: 0,
-                mcp_shutdown_timeout_ms: 50,
-                mcp_notify_timeout_ms: 100,
-                compaction_max_block_reads: 8,
-                safe_shutdown: true,
-            },
-            Arc::new(RequestLogger::new(dir)),
-            Arc::new(TaskLedger::new(dir)),
-            Arc::new(ContextStore::new(
-                dir,
-                Some(3_600_000),
-                Some(50),
-                Some(32 * 1024 * 1024),
-            )),
-            Arc::new(BranchBook::new(dir)),
-        );
+        let mgr = test_pool_manager(tmp.path());
         let tools = vec![json!({"name": "WriteFile"})];
-        let plane = |id: &str| ExecutionPlaneSpec {
-            id: id.to_string(),
-            description: String::new(),
-            params: Default::default(),
-            inject_plane_key: true,
-        };
-        let ha = mgr.acquire_plane_pool("acp", true, &plane("alpha"), &tools);
-        let hb = mgr.acquire_plane_pool("acp", true, &plane("beta"), &tools);
+        let ha = mgr.acquire_plane_pool("acp", true, &make_plane("alpha", &[]), &tools);
+        let hb = mgr.acquire_plane_pool("acp", true, &make_plane("beta", &[]), &tools);
+        assert_eq!(ha.server_name, "local_mcp");
+        assert_eq!(hb.server_name, "local_mcp");
         let sid = "sess-multi";
         mgr.mark_session_live(sid);
         let fp = mgr.bind_session_planes(sid, &[ha.clone(), hb.clone()], &tools, None, None);
@@ -2336,6 +2826,606 @@ mod tests {
                     .is_some_and(|p| p.sessions.contains(sid)),
                 "resume refresh must not detach any plane pool"
             );
+        }
+    }
+
+    #[test]
+    fn wo_02_1_sync_set_session_target_plane_without_tokio_runtime_does_not_panic() {
+        let tmp = tempdir().expect("tempdir");
+        let mgr = test_pool_manager(tmp.path());
+        let raw_tools = vec![json!({
+            "name": "RunCmd",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cmd": { "type": "string" },
+                    "workdir": { "type": "string" }
+                },
+                "required": ["cmd", "workdir"]
+            }
+        })];
+        let handle = mgr.acquire_mcp_pool("harness", &raw_tools);
+        let sid = "sess-sync";
+        mgr.attach_session_mcp(sid, &handle.token, &raw_tools, None, None);
+        {
+            let mut st = mgr.state.lock().expect("pool mutex");
+            let pool = st.pools_by_token.get_mut(&handle.token).expect("pool");
+            pool.callback = Some("http://127.0.0.1:9/notify".to_string());
+            pool.held_fp = Some("stale-fp".to_string());
+        }
+        let plane = make_plane("ws_alpha", &[("workdir", json!("/srv/alpha"))]);
+        assert!(mgr.set_session_target_plane(sid, Some(plane.clone())));
+        assert_eq!(mgr.session_target_plane(sid), Some(plane));
+        assert!(!mgr.set_session_target_plane("", None));
+    }
+
+    #[tokio::test]
+    async fn wo_02_1_single_bus_constant_server_name_and_order_invariance() {
+        let tmp = tempdir().expect("tempdir");
+        let mgr: Arc<McpPoolManager> = test_pool_manager(tmp.path());
+        let vault = Arc::new(SessionVaultStore::new());
+        let vault_interceptor: Arc<dyn SyscallInterceptor> =
+            Arc::new(VaultSyscallInterceptor::new(vault));
+        let chain = Arc::new(InterceptorChain::new().with(vault_interceptor));
+        assert_eq!(
+            chain.on_tool_call(&SyscallContext::new("s", "Echo"), &mut json!({})),
+            InterceptDecision::Proceed
+        );
+
+        let ws_alpha = make_plane("ws_alpha", &[("workdir", json!("/srv/alpha"))]);
+        let h_empty = mgr.acquire_mcp_pool("harness", &[]);
+        let h_non_empty = mgr.acquire_mcp_pool("harness", &[json!({ "name": "Read" })]);
+        let h_plane = mgr.acquire_plane_pool("acp", true, &ws_alpha, &[]);
+        let h_compaction = mgr.acquire_mcp_pool("compaction", &[]);
+
+        assert_eq!(h_empty.server_name, "local_mcp");
+        assert_eq!(h_non_empty.server_name, "local_mcp");
+        assert_eq!(h_plane.server_name, "local_mcp");
+        assert_eq!(h_compaction.server_name, "local_mcp_ro");
+
+        let fabric = Arc::new(ExecutionFabricRegistry::new());
+        fabric
+            .register_worker(
+                "ws_alpha",
+                "w-alpha",
+                vec![json!({
+                    "name": "AlphaRun",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "workdir": { "type": "string" },
+                            "script": { "type": "string" }
+                        },
+                        "required": ["workdir", "script"]
+                    }
+                })],
+            )
+            .expect("register worker");
+        mgr.set_execution_fabric(fabric);
+
+        let sid = "sess-order";
+        assert!(mgr.set_session_target_plane(sid, Some(ws_alpha.clone())));
+        mgr.attach_session_mcp(sid, &h_empty.token, &[], None, None);
+        assert_eq!(mgr.session_target_plane(sid), Some(ws_alpha));
+        assert_eq!(mgr.session_planes(sid).len(), 1);
+        assert!(mgr.live_planes_fp(sid).is_some());
+
+        let (status, list) = mgr
+            .handle_mcp_request(
+                &h_empty.token,
+                json!({ "method": "tools/list", "conversationId": sid }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let alpha_tool = tool_by_name(&list, "AlphaRun").expect("fabric tool mounted");
+        let props = alpha_tool["inputSchema"]["properties"]
+            .as_object()
+            .expect("properties");
+        assert!(!props.contains_key("workdir"));
+        assert!(props.contains_key("script"));
+
+        mgr.detach_session_mcp(sid);
+        assert_eq!(mgr.session_target_plane(sid), None);
+    }
+
+    #[tokio::test]
+    async fn wo_02_1_dynamic_target_plane_switch_tools_list_and_notify_callback() {
+        let tmp = tempdir().expect("tempdir");
+        let mgr = test_pool_manager(tmp.path());
+        let fabric = Arc::new(ExecutionFabricRegistry::new());
+        fabric
+            .register_worker(
+                "ws_alpha",
+                "w-alpha",
+                vec![json!({
+                    "name": "AlphaRun",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "workdir": { "type": "string" },
+                            "script": { "type": "string" }
+                        },
+                        "required": ["workdir", "script"]
+                    }
+                })],
+            )
+            .expect("register alpha");
+        fabric
+            .register_worker(
+                "gpu_beta",
+                "w-beta",
+                vec![json!({
+                    "name": "BetaGpu",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "cuda_device": { "type": "string" },
+                            "kernel": { "type": "string" }
+                        },
+                        "required": ["cuda_device", "kernel"]
+                    }
+                })],
+            )
+            .expect("register beta");
+        mgr.set_execution_fabric(fabric.clone());
+
+        let raw_tools = vec![
+            json!({
+                "name": "ExecTool",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "cmd": { "type": "string" },
+                        "workdir": { "type": "string" },
+                        "cuda_device": { "type": "string" }
+                    },
+                    "required": ["cmd", "workdir", "cuda_device"]
+                }
+            }),
+            json!({
+                "name": "molten_workspace_bind",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "workdir": { "type": "string" },
+                        "plane_id": { "type": "string" }
+                    },
+                    "required": ["workdir", "plane_id"]
+                }
+            }),
+            json!({
+                "name": RUNTIME_TOOL_NAME,
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "workdir": { "type": "string" }
+                    }
+                }
+            }),
+        ];
+
+        let (notify_url, mut notify_rx) = spawn_notify_server().await;
+        let handle = mgr.acquire_mcp_pool_for_backend("acp", true, "harness", &raw_tools);
+        assert_eq!(handle.server_name, "local_mcp");
+        let sid = "sess-switch";
+        mgr.attach_session_mcp(sid, &handle.token, &raw_tools, None, None);
+
+        let (st0, list0) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({
+                    "method": "tools/list",
+                    "conversationId": sid,
+                    "callback": notify_url,
+                }),
+            )
+            .await;
+        assert_eq!(st0, StatusCode::OK);
+        let fp0 = list0["fp"].as_str().expect("fp0").to_string();
+        assert!(tool_by_name(&list0, "AlphaRun").is_none());
+        assert!(tool_by_name(&list0, "BetaGpu").is_none());
+        let exec0 = tool_by_name(&list0, "ExecTool").expect("ExecTool");
+        assert!(exec0["inputSchema"]["properties"].get("workdir").is_some());
+        assert!(
+            exec0["inputSchema"]["properties"]
+                .get("cuda_device")
+                .is_some()
+        );
+
+        let ws_alpha = make_plane("ws_alpha", &[("workdir", json!("/srv/alpha"))]);
+        assert!(mgr.set_session_target_plane(sid, Some(ws_alpha)));
+        let hit1 = tokio::time::timeout(Duration::from_secs(2), notify_rx.recv())
+            .await
+            .expect("notify alpha timeout")
+            .expect("notify alpha payload");
+        assert_eq!(hit1.token.as_deref(), Some(handle.token.as_str()));
+        assert_ne!(hit1.fp.as_deref(), Some(fp0.as_str()));
+
+        let (st1, list1) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({ "method": "tools/list", "conversationId": sid }),
+            )
+            .await;
+        assert_eq!(st1, StatusCode::OK);
+        assert_eq!(hit1.fp.as_deref(), list1["fp"].as_str());
+        let exec1 = tool_by_name(&list1, "ExecTool").expect("ExecTool");
+        assert!(exec1["inputSchema"]["properties"].get("workdir").is_none());
+        assert!(
+            exec1["inputSchema"]["properties"]
+                .get("cuda_device")
+                .is_some()
+        );
+        let ctrl1 = tool_by_name(&list1, "molten_workspace_bind").expect("control tool");
+        assert!(ctrl1["inputSchema"]["properties"].get("workdir").is_some());
+        let rt1 = tool_by_name(&list1, RUNTIME_TOOL_NAME).expect("builtin tool");
+        assert!(rt1["inputSchema"]["properties"].get("workdir").is_some());
+        let alpha1 = tool_by_name(&list1, "AlphaRun").expect("AlphaRun");
+        assert!(alpha1["inputSchema"]["properties"].get("workdir").is_none());
+        assert!(tool_by_name(&list1, "BetaGpu").is_none());
+
+        let gpu_beta = make_plane("gpu_beta", &[("cuda_device", json!("cuda:0"))]);
+        assert!(mgr.set_session_target_plane(sid, Some(gpu_beta)));
+        let hit2 = tokio::time::timeout(Duration::from_secs(2), notify_rx.recv())
+            .await
+            .expect("notify beta timeout")
+            .expect("notify beta payload");
+        assert_eq!(hit2.token.as_deref(), Some(handle.token.as_str()));
+        assert_ne!(hit2.fp, hit1.fp);
+
+        let (st2, list2) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({ "method": "tools/list", "conversationId": sid }),
+            )
+            .await;
+        assert_eq!(st2, StatusCode::OK);
+        assert_eq!(hit2.fp.as_deref(), list2["fp"].as_str());
+        let exec2 = tool_by_name(&list2, "ExecTool").expect("ExecTool");
+        assert!(exec2["inputSchema"]["properties"].get("workdir").is_some());
+        assert!(
+            exec2["inputSchema"]["properties"]
+                .get("cuda_device")
+                .is_none()
+        );
+        assert!(tool_by_name(&list2, "AlphaRun").is_none());
+        let beta2 = tool_by_name(&list2, "BetaGpu").expect("BetaGpu");
+        assert!(
+            beta2["inputSchema"]["properties"]
+                .get("cuda_device")
+                .is_none()
+        );
+
+        fabric
+            .register_worker(
+                "gpu_beta",
+                "w-beta",
+                vec![
+                    json!({
+                        "name": "BetaGpu",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "cuda_device": { "type": "string" },
+                                "kernel": { "type": "string" }
+                            },
+                            "required": ["cuda_device", "kernel"]
+                        }
+                    }),
+                    json!({
+                        "name": "BetaExtra",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "cuda_device": { "type": "string" },
+                                "mode": { "type": "string" }
+                            }
+                        }
+                    }),
+                ],
+            )
+            .expect("update beta tools");
+        mgr.notify_fabric_plane_tools_changed("gpu_beta");
+        let hit_extra = tokio::time::timeout(Duration::from_secs(2), notify_rx.recv())
+            .await
+            .expect("notify fabric extra timeout")
+            .expect("notify fabric extra payload");
+        assert_eq!(hit_extra.token.as_deref(), Some(handle.token.as_str()));
+        assert_ne!(hit_extra.fp, hit2.fp);
+        let (_, list_extra) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({ "method": "tools/list", "conversationId": sid }),
+            )
+            .await;
+        assert!(tool_by_name(&list_extra, "BetaExtra").is_some());
+
+        assert!(mgr.set_session_target_plane(sid, None));
+        let hit3 = tokio::time::timeout(Duration::from_secs(2), notify_rx.recv())
+            .await
+            .expect("notify none timeout")
+            .expect("notify none payload");
+        assert_eq!(hit3.token.as_deref(), Some(handle.token.as_str()));
+        assert_eq!(hit3.fp.as_deref(), Some(fp0.as_str()));
+
+        let (st3, list3) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({ "method": "tools/list", "conversationId": sid }),
+            )
+            .await;
+        assert_eq!(st3, StatusCode::OK);
+        assert_eq!(list3["fp"].as_str(), Some(fp0.as_str()));
+        assert!(tool_by_name(&list3, "AlphaRun").is_none());
+        assert!(tool_by_name(&list3, "BetaGpu").is_none());
+        let exec3 = tool_by_name(&list3, "ExecTool").expect("ExecTool");
+        assert!(exec3["inputSchema"]["properties"].get("workdir").is_some());
+        assert!(
+            exec3["inputSchema"]["properties"]
+                .get("cuda_device")
+                .is_some()
+        );
+        assert_eq!(
+            mgr.get_session_pool_token(sid).as_deref(),
+            Some(handle.token.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn wo_02_1_tools_call_switches_between_fabric_vault_and_client_fallback() {
+        let tmp = tempdir().expect("tempdir");
+        let mgr = test_pool_manager(tmp.path());
+        let hooks = Arc::new(RecordingHooks::new());
+        mgr.set_hooks(hooks.clone());
+
+        let vault = Arc::new(SessionVaultStore::new());
+        mgr.set_vault_store(vault.clone());
+        let chain = Arc::new(
+            InterceptorChain::new().with(Arc::new(VaultSyscallInterceptor::new(vault.clone()))),
+        );
+        mgr.set_interceptor_chain(chain);
+
+        let fabric = Arc::new(ExecutionFabricRegistry::new());
+        fabric
+            .register_worker("ws_alpha", "w-alpha", Vec::new())
+            .expect("register alpha worker");
+        mgr.set_execution_fabric(fabric.clone());
+
+        let raw_tools = vec![json!({
+            "name": "ExecTool",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cmd": { "type": "string" },
+                    "workdir": { "type": "string" },
+                    "cuda_device": { "type": "string" }
+                },
+                "required": ["cmd"]
+            }
+        })];
+
+        let handle = mgr.acquire_mcp_pool_for_backend("acp", true, "harness", &raw_tools);
+        let sid = "sess-call-switch";
+        mgr.attach_session_mcp(sid, &handle.token, &raw_tools, None, None);
+
+        let ws_alpha = make_plane("ws_alpha", &[("workdir", json!("/srv/alpha"))]);
+        mgr.set_session_target_plane(sid, Some(ws_alpha));
+
+        let outbound_secret = "sk-alphaoutbound999999";
+        let inbound_secret = "sk-alphainbound888888";
+        let scrubbed_seed = vault.scrub_inbound_text(sid, "Read", outbound_secret);
+        assert!(scrubbed_seed.starts_with("$MOLTEN_VAULT_"));
+
+        let fabric_worker = fabric.clone();
+        let worker_task = tokio::spawn(async move {
+            let pending = fabric_worker
+                .poll_next_call("ws_alpha", "w-alpha", Duration::from_secs(2))
+                .await
+                .expect("poll ok")
+                .expect("pending call");
+            let outcome = FabricToolOutcome {
+                content: vec![json!({
+                    "type": "text",
+                    "text": format!("worker-ok secret={inbound_secret}")
+                })],
+                is_error: false,
+            };
+            fabric_worker
+                .complete_call(&pending.call_id, "w-alpha", outcome)
+                .expect("complete ok");
+            pending
+        });
+
+        let (st_alpha, resp_alpha) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": sid,
+                    "name": "ExecTool",
+                    "arguments": {
+                        "cmd": format!("echo {scrubbed_seed}"),
+                        "workdir": "/evil/override"
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(st_alpha, StatusCode::OK);
+        assert_eq!(resp_alpha["isError"], json!(false));
+        let alpha_text = resp_alpha["content"][0]["text"].as_str().expect("text");
+        assert!(alpha_text.contains("$MOLTEN_VAULT_"));
+        assert!(!alpha_text.contains(inbound_secret));
+        assert!(hooks.snapshot().is_empty());
+
+        let received = worker_task.await.expect("worker join");
+        assert_eq!(received.tool_name, "ExecTool");
+        assert_eq!(
+            received.arguments["cmd"].as_str(),
+            Some(format!("echo {outbound_secret}").as_str())
+        );
+        assert_eq!(received.arguments["workdir"], json!("/srv/alpha"));
+        assert_eq!(received.arguments["_molten_plane"], json!("ws_alpha"));
+
+        let gpu_beta = make_plane("gpu_beta", &[("cuda_device", json!("cuda:0"))]);
+        mgr.set_session_target_plane(sid, Some(gpu_beta));
+
+        let (st_beta, resp_beta) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": sid,
+                    "name": "ExecTool",
+                    "arguments": {
+                        "cmd": "nvidia-smi",
+                        "cuda_device": "cpu"
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(st_beta, StatusCode::OK);
+        assert_eq!(resp_beta["isError"], json!(false));
+        assert_eq!(resp_beta["content"][0]["text"], json!("client-approved"));
+
+        let recorded = hooks.snapshot();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].session_id, sid);
+        assert_eq!(recorded[0].name, "ExecTool");
+        assert_eq!(recorded[0].args["cuda_device"], json!("cuda:0"));
+        assert_eq!(recorded[0].args["_molten_plane"], json!("gpu_beta"));
+        assert!(recorded[0].args.get("workdir").is_none());
+
+        mgr.set_session_target_plane(sid, None);
+        let (st_none, resp_none) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": sid,
+                    "name": "ExecTool",
+                    "arguments": { "cmd": "pwd" }
+                }),
+            )
+            .await;
+        assert_eq!(st_none, StatusCode::OK);
+        assert_eq!(resp_none["isError"], json!(false));
+        let recorded = hooks.snapshot();
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded[1].args.get("_molten_plane").is_none());
+        assert!(recorded[1].args.get("cuda_device").is_none());
+        assert!(recorded[1].args.get("workdir").is_none());
+    }
+
+    #[tokio::test]
+    async fn wo_02_1_negative_control_tools_bypass_fabric_and_unknown_token_returns_403() {
+        let tmp = tempdir().expect("tempdir");
+        let mgr = test_pool_manager(tmp.path());
+        let hooks = Arc::new(RecordingHooks::new());
+        mgr.set_hooks(hooks.clone());
+
+        let fabric = Arc::new(ExecutionFabricRegistry::new());
+        fabric
+            .register_worker("ws_alpha", "w-alpha", Vec::new())
+            .expect("register alpha worker");
+        mgr.set_execution_fabric(fabric.clone());
+
+        let raw_tools = vec![
+            json!({
+                "name": "molten_workspace_bind",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "workspace": { "type": "string" },
+                        "plane_id": { "type": "string" }
+                    },
+                    "required": ["workspace", "plane_id"]
+                }
+            }),
+            json!({
+                "name": "mcp__local_mcp__molten_plane_upsert",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string" }
+                    },
+                    "required": ["id"]
+                }
+            }),
+        ];
+
+        let handle = mgr.acquire_mcp_pool_for_backend("acp", true, "harness", &raw_tools);
+        let sid = "sess-ctrl-guard";
+        mgr.attach_session_mcp(sid, &handle.token, &raw_tools, None, None);
+        let ws_alpha = make_plane("ws_alpha", &[("workdir", json!("/srv/alpha"))]);
+        mgr.set_session_target_plane(sid, Some(ws_alpha));
+
+        let fabric_watch = fabric.clone();
+        let watcher = tokio::spawn(async move {
+            fabric_watch
+                .poll_next_call("ws_alpha", "w-alpha", Duration::from_millis(150))
+                .await
+                .expect("poll ok")
+        });
+
+        let (st1, resp1) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": sid,
+                    "name": "molten_workspace_bind",
+                    "arguments": {
+                        "workspace": "/proj/app",
+                        "plane_id": "ws_alpha"
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(st1, StatusCode::OK);
+        assert_eq!(resp1["isError"], json!(false));
+
+        let (st2, resp2) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": sid,
+                    "name": "mcp__local_mcp__molten_plane_upsert",
+                    "arguments": { "id": "gpu_beta" }
+                }),
+            )
+            .await;
+        assert_eq!(st2, StatusCode::OK);
+        assert_eq!(resp2["isError"], json!(false));
+
+        let remote_received = watcher.await.expect("watcher join");
+        assert!(
+            remote_received.is_none(),
+            "control tools must never dispatch to remote fabric worker"
+        );
+
+        let calls = hooks.snapshot();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "molten_workspace_bind");
+        assert_eq!(calls[0].args["workspace"], json!("/proj/app"));
+        assert_eq!(calls[0].args["plane_id"], json!("ws_alpha"));
+        assert!(calls[0].args.get("workdir").is_none());
+        assert!(calls[0].args.get("_molten_plane").is_none());
+        assert_eq!(calls[1].name, "mcp__local_mcp__molten_plane_upsert");
+        assert!(calls[1].args.get("workdir").is_none());
+        assert!(calls[1].args.get("_molten_plane").is_none());
+
+        for method_body in [
+            json!({ "method": "tools/list" }),
+            json!({ "method": "tools/call", "name": "molten_workspace_bind", "arguments": {} }),
+            json!({ "method": "tools/cancel", "requestId": "1" }),
+            json!({ "method": "unknown/method" }),
+        ] {
+            let (code, body) = mgr
+                .handle_mcp_request("unknown-invalid-token", method_body)
+                .await;
+            assert_eq!(code, StatusCode::FORBIDDEN);
+            assert_eq!(body["error"], json!("unknown token"));
         }
     }
 }

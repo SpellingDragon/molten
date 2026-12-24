@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::{self, Read};
@@ -10,12 +10,13 @@ use std::time::Duration;
 use chrono::{TimeZone, Utc};
 use clap::{Args, Parser, Subcommand};
 use molten_core::config::{MoltenConfig, ReasoningSlotMode, UpstreamKind};
+use molten_core::context_store::{ContextStore, context_dir_for, utf8_safe_end};
 use molten_core::hook_gate::hook_decision;
 use molten_core::planes::{
-    ExecutionPlaneSpec, SessionPlaneBindings, is_valid_http_mcp_url, is_valid_plane_id,
-    planes_fingerprint,
+    ExecutionPlaneSpec, PlaneRouteSource, SessionPlaneBindings, is_valid_http_mcp_url,
+    is_valid_plane_id, normalize_workspace_path, planes_fingerprint, resolve_target_plane,
 };
-use molten_core::session::{BranchBook, read_archive};
+use molten_core::session::{BranchBook, BranchRecord, SessionSelectorError, read_archive};
 use molten_core::store::{
     default_state_dir, ensure_dir_0700, is_loopback_host, write_bytes_atomic_0600,
 };
@@ -28,7 +29,7 @@ use molten_server::router::instantiate_configured_local_driver;
 use molten_server::start_server;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 
 #[derive(Debug, Parser)]
@@ -37,7 +38,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, BufWrit
     version,
     about = "Split-plane agent middleware projecting multi-protocol coding harnesses onto stateful reasoning runtimes"
 )]
-struct Cli {
+pub struct Cli {
     #[command(flatten)]
     serve_opts: ServeArgs,
 
@@ -212,10 +213,175 @@ struct ReasoningWorkerArgs {
     dir: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone, Args, Default)]
+struct ControlConnArgs {
+    #[arg(
+        long,
+        global = true,
+        help = "Explicit config file path (.toml or .json)"
+    )]
+    config: Option<PathBuf>,
+
+    #[arg(
+        long,
+        global = true,
+        help = "State directory (default: ~/.config/molten)"
+    )]
+    dir: Option<PathBuf>,
+
+    #[arg(
+        long,
+        global = true,
+        help = "Explicit hub base URL (defaults to local config host/port)"
+    )]
+    hub: Option<String>,
+
+    #[arg(
+        long,
+        global = true,
+        help = "Explicit gateway authentication key (defaults to config key)"
+    )]
+    key: Option<String>,
+
+    #[arg(long, global = true, help = "Emit machine-readable JSON output")]
+    json: bool,
+}
+
+impl ControlConnArgs {
+    fn with_root_fallback(mut self, root: &ServeArgs) -> Self {
+        if self.config.is_none() {
+            self.config.clone_from(&root.config);
+        }
+        if self.dir.is_none() {
+            self.dir.clone_from(&root.dir);
+        }
+        self
+    }
+}
+
+#[derive(Debug, Clone, Args)]
+struct StateArgs {
+    #[command(flatten)]
+    conn: ControlConnArgs,
+}
+
+#[derive(Debug, Clone, Args)]
+struct SessionArgs {
+    #[command(flatten)]
+    conn: ControlConnArgs,
+
+    #[command(subcommand)]
+    command: SessionCommands,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+enum SessionCommands {
+    #[command(about = "List tracked sessions with workspace and execution-plane routing")]
+    List,
+    #[command(about = "Inspect a session by full ID, unique prefix, or 'latest'")]
+    Show {
+        #[arg(help = "Session ID, unique prefix, or 'latest'")]
+        selector: String,
+
+        #[arg(long, help = "Include persisted conversation transcript messages")]
+        transcript: bool,
+    },
+    #[command(about = "List externalized context/spill blocks or read a block slice")]
+    Context {
+        #[arg(help = "Session ID, unique prefix, or 'latest'")]
+        selector: String,
+
+        #[arg(help = "Optional context or spill block identifier to read")]
+        block_id: Option<String>,
+
+        #[arg(long, help = "Byte offset into the context block")]
+        offset: Option<usize>,
+
+        #[arg(long, help = "Maximum byte length to return (32..=65536)")]
+        limit: Option<usize>,
+    },
+    #[command(about = "Bind a session to a target execution plane or clear its binding")]
+    Bind {
+        #[arg(help = "Session ID, unique prefix, or 'latest'")]
+        selector: String,
+
+        #[arg(
+            required_unless_present = "clear",
+            conflicts_with = "clear",
+            help = "Target execution plane ID (pass empty string or --clear to unbind)"
+        )]
+        plane: Option<String>,
+
+        #[arg(long, help = "Clear the explicit session execution plane binding")]
+        clear: bool,
+    },
+    #[command(about = "Clear the explicit execution plane binding of a session")]
+    Unbind {
+        #[arg(help = "Session ID, unique prefix, or 'latest'")]
+        selector: String,
+    },
+    #[command(about = "Delete a session, its transcript, bindings, and externalized context")]
+    Delete {
+        #[arg(help = "Session ID, unique prefix, or 'latest'")]
+        selector: String,
+    },
+}
+
+#[derive(Debug, Clone, Args)]
+struct WorkspaceArgs {
+    #[command(flatten)]
+    conn: ControlConnArgs,
+
+    #[command(subcommand)]
+    command: WorkspaceCommands,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+enum WorkspaceCommands {
+    #[command(about = "List static and dynamic workspace-to-plane bindings")]
+    List,
+    #[command(about = "Bind a workspace path prefix to an execution plane")]
+    Bind {
+        #[arg(help = "Workspace directory path")]
+        workspace: String,
+
+        #[arg(help = "Target execution plane ID")]
+        plane: String,
+    },
+    #[command(about = "Remove a dynamic workspace-to-plane binding")]
+    Unbind {
+        #[arg(help = "Workspace directory path")]
+        workspace: String,
+    },
+}
+
+#[derive(Debug, Clone, Args)]
+struct PlaneArgs {
+    #[command(flatten)]
+    conn: ControlConnArgs,
+
+    #[command(subcommand)]
+    command: PlaneCommands,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+enum PlaneCommands {
+    #[command(about = "List configured and active execution planes")]
+    List,
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
     #[command(about = "Start the HTTP/SSE gateway server (default)")]
     Serve(ServeArgs),
+    #[command(about = "Inspect unified sessions, workspaces, execution planes, and models")]
+    State(StateArgs),
+    #[command(about = "Inspect, rebind, or delete sessions and externalized context blocks")]
+    Session(SessionArgs),
+    #[command(about = "Inspect or manage workspace-to-execution-plane bindings")]
+    Workspace(WorkspaceArgs),
+    #[command(about = "Inspect configured and connected execution planes")]
+    Plane(PlaneArgs),
     #[command(about = "Inspect running server state and persisted session branches")]
     Status(StatusArgs),
     #[command(about = "Store upstream Gemini API key or generate a gateway auth key")]
@@ -2816,12 +2982,1603 @@ async fn run_reasoning_worker(args: ReasoningWorkerArgs) -> Result<ExitCode, Str
     exit_result
 }
 
+const CONTROL_OPENING_SUMMARY_MAX_CHARS: usize = 120;
+const CONTROL_DEFAULT_CONTEXT_LIMIT_BYTES: usize = 8192;
+const CONTROL_MIN_CONTEXT_LIMIT_BYTES: usize = 32;
+const CONTROL_MAX_CONTEXT_LIMIT_BYTES: usize = 65_536;
+const CONTROL_MAX_BLOCK_ID_LEN: usize = 256;
+
+struct ControlTarget {
+    state_dir: PathBuf,
+    cfg: MoltenConfig,
+    base_url: String,
+    key: String,
+    explicit_hub: bool,
+}
+
+enum HubCallOutcome {
+    Online(Value),
+    OfflineFallback,
+}
+
+impl ControlTarget {
+    fn from_conn(conn: &ControlConnArgs) -> Result<Self, String> {
+        let state_dir = resolve_dir(conn.dir.as_deref());
+        let loaded = load_or_default_config(&state_dir, conn.config.as_deref())?;
+        let (base_url, explicit_hub) = match conn
+            .hub
+            .as_deref()
+            .map(str::trim)
+            .filter(|raw| !raw.is_empty())
+        {
+            Some(raw) => (normalize_hub_url(raw)?, true),
+            None => (
+                format!(
+                    "http://{}:{}",
+                    probe_connect_host(&loaded.cfg.host),
+                    loaded.cfg.port
+                ),
+                false,
+            ),
+        };
+        let key = conn
+            .key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .unwrap_or_else(|| loaded.cfg.key.trim())
+            .to_string();
+        if explicit_hub && key.is_empty() {
+            return Err("missing gateway key: pass --key or configure key in config".to_string());
+        }
+        Ok(Self {
+            state_dir,
+            cfg: loaded.cfg,
+            base_url,
+            key,
+            explicit_hub,
+        })
+    }
+
+    async fn request_json(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<HubCallOutcome, String> {
+        if self.key.is_empty() {
+            return Ok(HubCallOutcome::OfflineFallback);
+        }
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|err| format!("cannot build HTTP client: {err}"))?;
+        let url = format!("{}{}", self.base_url, path);
+        let method_label = method.as_str().to_string();
+        let mut req = client
+            .request(method, &url)
+            .header("authorization", format!("Bearer {}", self.key));
+        if let Some(payload) = body {
+            req = req.header("content-type", "application/json").json(payload);
+        }
+        match req.send().await {
+            Err(err) => {
+                if !self.explicit_hub && err.is_connect() {
+                    return Ok(HubCallOutcome::OfflineFallback);
+                }
+                Err(format!("hub {method_label} {path} failed: {err}"))
+            }
+            Ok(resp) => {
+                let status = resp.status();
+                let raw = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    let parsed = serde_json::from_str::<Value>(&raw)
+                        .unwrap_or_else(|_| json!({ "raw": raw }));
+                    return Err(format!(
+                        "hub {method_label} {path} failed ({})",
+                        control_http_error(status.as_u16(), &parsed)
+                    ));
+                }
+                let value: Value = serde_json::from_str(&raw).map_err(|err| {
+                    format!(
+                        "hub {method_label} {path} returned invalid JSON: {err} ({})",
+                        response_snippet(&raw)
+                    )
+                })?;
+                Ok(HubCallOutcome::Online(value))
+            }
+        }
+    }
+}
+
+fn control_http_error(status: u16, body: &Value) -> String {
+    let err_code = body
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let message = body
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let detail = match (err_code, message) {
+        (Some(code), Some(msg)) if code != msg => format!("{code}: {msg}"),
+        (_, Some(msg)) => msg.to_string(),
+        (Some(code), None) => code.to_string(),
+        (None, None) => {
+            if let Some(raw) = body.get("raw").and_then(Value::as_str) {
+                response_snippet(raw)
+            } else {
+                response_snippet(&body.to_string())
+            }
+        }
+    };
+    format!("HTTP {status}: {detail}")
+}
+
+fn encode_path_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~');
+        if unreserved {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn is_block_id_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
+}
+
+fn is_valid_block_id(block_id: &str) -> bool {
+    !block_id.is_empty()
+        && block_id.len() <= CONTROL_MAX_BLOCK_ID_LEN
+        && block_id.bytes().all(is_block_id_byte)
+}
+
+fn collect_spill_refs_in_str(text: &str, seen: &mut HashSet<String>, out: &mut Vec<String>) {
+    let bytes = text.as_bytes();
+    let needle = b"spill-";
+    let mut pos = 0usize;
+    while pos + needle.len() < bytes.len() {
+        let Some(rel) = text[pos..].find("spill-") else {
+            break;
+        };
+        let start = pos + rel;
+        let mut end = start + needle.len();
+        while end < bytes.len() && is_block_id_byte(bytes[end]) {
+            end += 1;
+        }
+        if end > start + needle.len() {
+            let id = &text[start..end];
+            if is_valid_block_id(id) && seen.insert(id.to_string()) {
+                out.push(id.to_string());
+            }
+        }
+        pos = end.max(start + needle.len());
+    }
+}
+
+fn collect_spill_refs(value: &Value, seen: &mut HashSet<String>, out: &mut Vec<String>) {
+    match value {
+        Value::String(text) => collect_spill_refs_in_str(text, seen, out),
+        Value::Array(items) => {
+            for item in items {
+                collect_spill_refs(item, seen, out);
+            }
+        }
+        Value::Object(map) => {
+            for val in map.values() {
+                collect_spill_refs(val, seen, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct OfflineContextIndexEntry {
+    block_id: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    bytes: usize,
+    #[serde(default)]
+    rid: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct OfflineContextIndexFile {
+    #[serde(default)]
+    blocks: Vec<OfflineContextIndexEntry>,
+}
+
+fn read_offline_context_index(ctx_dir: &Path) -> Vec<OfflineContextIndexEntry> {
+    fs::read(ctx_dir.join("index.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<OfflineContextIndexFile>(&bytes).ok())
+        .map(|file| file.blocks)
+        .unwrap_or_default()
+}
+
+fn offline_merged_templates(
+    cfg: &MoltenConfig,
+    bindings: &SessionPlaneBindings,
+) -> (Vec<ExecutionPlaneSpec>, BTreeSet<String>) {
+    let mut by_id: BTreeMap<String, ExecutionPlaneSpec> = BTreeMap::new();
+    for spec in &cfg.execution_planes {
+        let id = spec.id.trim();
+        if !id.is_empty() {
+            let mut cloned = spec.clone();
+            cloned.id = id.to_string();
+            by_id.insert(id.to_string(), cloned);
+        }
+    }
+    let mut dynamic_ids: BTreeSet<String> = BTreeSet::new();
+    for spec in bindings.templates() {
+        let id = spec.id.trim();
+        if !id.is_empty() {
+            let mut cloned = spec.clone();
+            cloned.id = id.to_string();
+            dynamic_ids.insert(id.to_string());
+            by_id.insert(id.to_string(), cloned);
+        }
+    }
+    (by_id.into_values().collect(), dynamic_ids)
+}
+
+fn offline_merged_workspaces(
+    cfg: &MoltenConfig,
+    bindings: &SessionPlaneBindings,
+) -> (BTreeMap<String, String>, Vec<Value>) {
+    let mut combined: BTreeMap<String, (String, &'static str)> = BTreeMap::new();
+    for (raw_ws, raw_plane) in cfg.normalized_workspace_planes() {
+        let plane = raw_plane.trim();
+        if plane.is_empty() {
+            continue;
+        }
+        if let Some(norm) = normalize_workspace_path(&raw_ws) {
+            combined.insert(norm, (plane.to_string(), "static"));
+        }
+    }
+    for (raw_ws, raw_plane) in bindings.workspace_bindings() {
+        let plane = raw_plane.trim();
+        if plane.is_empty() {
+            continue;
+        }
+        if let Some(norm) = normalize_workspace_path(&raw_ws) {
+            combined.insert(norm, (plane.to_string(), "dynamic"));
+        }
+    }
+    let mut route_map: BTreeMap<String, String> = BTreeMap::new();
+    let mut rows: Vec<Value> = Vec::with_capacity(combined.len());
+    for (workspace, (plane, source)) in combined {
+        route_map.insert(workspace.clone(), plane.clone());
+        rows.push(json!({
+            "workspace": workspace,
+            "plane": plane,
+            "source": source,
+        }));
+    }
+    (route_map, rows)
+}
+
+fn offline_effective_default_plane(
+    cfg: &MoltenConfig,
+    bindings: &SessionPlaneBindings,
+) -> Option<String> {
+    bindings
+        .default_plane()
+        .or_else(|| cfg.normalized_default_plane())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn offline_is_known_plane(
+    cfg: &MoltenConfig,
+    templates: &[ExecutionPlaneSpec],
+    plane_id: &str,
+) -> bool {
+    plane_id == "local"
+        || templates.iter().any(|spec| spec.id == plane_id)
+        || cfg
+            .plane_endpoints
+            .iter()
+            .any(|ep| ep.plane_id.trim() == plane_id)
+}
+
+#[derive(Default)]
+struct OfflineSessionAggregate {
+    session_id: String,
+    model: String,
+    backend: Option<String>,
+    items: usize,
+    last_active_at: Option<i64>,
+    opening_summary: String,
+    client_session_fp: Option<String>,
+}
+
+fn apply_offline_branch(agg: &mut OfflineSessionAggregate, branch: &BranchRecord) {
+    let replace = match agg.last_active_at {
+        None => true,
+        Some(prev_at) => branch.at > prev_at || (branch.at == prev_at && branch.items >= agg.items),
+    };
+    if !replace {
+        return;
+    }
+    agg.model = branch.model.clone();
+    agg.backend = branch.backend.clone();
+    agg.items = branch.items;
+    agg.last_active_at = Some(branch.at);
+    if let Some(opening) = branch.opening.as_deref() {
+        let line = opening
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("");
+        let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        let summary = if collapsed.chars().count() <= CONTROL_OPENING_SUMMARY_MAX_CHARS {
+            collapsed
+        } else {
+            let clipped: String = collapsed
+                .chars()
+                .take(CONTROL_OPENING_SUMMARY_MAX_CHARS)
+                .collect();
+            format!("{}...", clipped.trim_end())
+        };
+        if !summary.is_empty() {
+            agg.opening_summary = summary;
+        }
+    }
+    if let Some(fp) = branch
+        .client_session_fp
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        agg.client_session_fp = Some(fp.to_string());
+    }
+}
+
+fn offline_session_explicit_binding(
+    book: &BranchBook,
+    bindings: &SessionPlaneBindings,
+    sid: &str,
+) -> Option<Vec<ExecutionPlaneSpec>> {
+    book.plane_binding(sid)
+        .map(|binding| binding.execution_planes)
+        .filter(|list| !list.is_empty())
+        .or_else(|| {
+            bindings
+                .session_binding(sid)
+                .filter(|list| !list.is_empty())
+        })
+}
+
+fn offline_build_session_value(
+    book: &BranchBook,
+    bindings: &SessionPlaneBindings,
+    agg: &OfflineSessionAggregate,
+    ws_map: &BTreeMap<String, String>,
+    default_plane: Option<&str>,
+    templates: &[ExecutionPlaneSpec],
+) -> Value {
+    let workspace = book.session_workspace(&agg.session_id);
+    let session_bound = offline_session_explicit_binding(book, bindings, &agg.session_id);
+    let bound_plane = session_bound
+        .as_ref()
+        .and_then(|list| list.first())
+        .map(|spec| spec.id.clone());
+    let (resolved_plane, route_source, matched_workspace) = match resolve_target_plane(
+        None,
+        None,
+        session_bound.as_deref(),
+        workspace.as_deref(),
+        ws_map,
+        default_plane,
+        templates,
+    ) {
+        Ok(resolved) => (
+            resolved.plane,
+            resolved.source.as_str(),
+            resolved.matched_workspace,
+        ),
+        Err(_) => (None, PlaneRouteSource::ClientFallback.as_str(), None),
+    };
+    let effective_plane = resolved_plane.map(|spec| spec.id);
+    json!({
+        "sessionId": agg.session_id,
+        "workspace": workspace,
+        "boundPlane": bound_plane,
+        "effectivePlane": effective_plane,
+        "routeSource": route_source,
+        "matchedWorkspace": matched_workspace,
+        "model": agg.model,
+        "backend": agg.backend,
+        "items": agg.items,
+        "inFlight": false,
+        "lastActiveAt": agg.last_active_at,
+        "openingSummary": agg.opening_summary,
+        "clientSessionFp": agg.client_session_fp,
+    })
+}
+
+fn offline_build_sessions_list(
+    cfg: &MoltenConfig,
+    book: &BranchBook,
+    bindings: &SessionPlaneBindings,
+) -> Vec<Value> {
+    let (templates, _) = offline_merged_templates(cfg, bindings);
+    let (ws_map, _) = offline_merged_workspaces(cfg, bindings);
+    let default_plane = offline_effective_default_plane(cfg, bindings);
+
+    let mut by_id: BTreeMap<String, OfflineSessionAggregate> = BTreeMap::new();
+    for branch in book.all() {
+        if branch.session_id.trim().is_empty() {
+            continue;
+        }
+        let agg =
+            by_id
+                .entry(branch.session_id.clone())
+                .or_insert_with(|| OfflineSessionAggregate {
+                    session_id: branch.session_id.clone(),
+                    ..OfflineSessionAggregate::default()
+                });
+        apply_offline_branch(agg, &branch);
+    }
+    let mut ordered: Vec<OfflineSessionAggregate> = by_id.into_values().collect();
+    ordered.sort_by(|a, b| {
+        b.last_active_at
+            .unwrap_or(0)
+            .cmp(&a.last_active_at.unwrap_or(0))
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+    ordered
+        .iter()
+        .map(|agg| {
+            offline_build_session_value(
+                book,
+                bindings,
+                agg,
+                &ws_map,
+                default_plane.as_deref(),
+                &templates,
+            )
+        })
+        .collect()
+}
+
+fn offline_session_aggregate_by_id(book: &BranchBook, sid: &str) -> OfflineSessionAggregate {
+    let mut agg = OfflineSessionAggregate {
+        session_id: sid.to_string(),
+        ..OfflineSessionAggregate::default()
+    };
+    for branch in book.all() {
+        if branch.session_id == sid {
+            apply_offline_branch(&mut agg, &branch);
+        }
+    }
+    if agg.client_session_fp.is_none() {
+        agg.client_session_fp = book
+            .plane_binding(sid)
+            .and_then(|binding| binding.client_session_fp)
+            .filter(|s| !s.trim().is_empty());
+    }
+    agg
+}
+
+fn offline_build_planes_list(cfg: &MoltenConfig, bindings: &SessionPlaneBindings) -> Vec<Value> {
+    struct PlaneRow {
+        id: String,
+        description: String,
+        source: &'static str,
+        param_keys: Vec<String>,
+    }
+
+    let (templates, dynamic_ids) = offline_merged_templates(cfg, bindings);
+    let endpoint_ids: HashSet<String> = cfg
+        .plane_endpoints
+        .iter()
+        .map(|ep| ep.plane_id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
+
+    let mut rows: BTreeMap<String, PlaneRow> = BTreeMap::new();
+    for spec in templates {
+        let source = if dynamic_ids.contains(&spec.id) {
+            "dynamic"
+        } else {
+            "static"
+        };
+        let mut param_keys: Vec<String> = spec.params.keys().cloned().collect();
+        param_keys.sort();
+        param_keys.dedup();
+        rows.insert(
+            spec.id.clone(),
+            PlaneRow {
+                id: spec.id,
+                description: spec.description,
+                source,
+                param_keys,
+            },
+        );
+    }
+    for ep_id in &endpoint_ids {
+        rows.entry(ep_id.clone()).or_insert_with(|| PlaneRow {
+            id: ep_id.clone(),
+            description: String::new(),
+            source: "fabric",
+            param_keys: Vec::new(),
+        });
+    }
+
+    rows.into_values()
+        .map(|row| {
+            let has_endpoint = endpoint_ids.contains(&row.id);
+            json!({
+                "id": row.id,
+                "description": row.description,
+                "source": row.source,
+                "connected": has_endpoint,
+                "workers": 0,
+                "hasEndpoint": has_endpoint,
+                "paramKeys": row.param_keys,
+                "tools": [],
+            })
+        })
+        .collect()
+}
+
+fn offline_resolve_selector(book: &BranchBook, selector: &str) -> Result<BranchRecord, String> {
+    book.resolve_session_selector(selector)
+        .map_err(|err| match err {
+            SessionSelectorError::InvalidSelector(sel) => {
+                format!("invalid session selector: {sel}")
+            }
+            SessionSelectorError::NotFound(sel) => format!("session not found: {sel}"),
+            SessionSelectorError::AmbiguousPrefix { prefix, candidates } => format!(
+                "ambiguous session prefix '{prefix}': matches {}",
+                candidates.join(", ")
+            ),
+        })
+}
+
+fn offline_state(target: &ControlTarget) -> Value {
+    let book = BranchBook::new(&target.state_dir);
+    let bindings = SessionPlaneBindings::new(&target.state_dir);
+    let sessions = offline_build_sessions_list(&target.cfg, &book, &bindings);
+    let planes = offline_build_planes_list(&target.cfg, &bindings);
+    let (_, workspaces) = offline_merged_workspaces(&target.cfg, &bindings);
+    let default_plane = offline_effective_default_plane(&target.cfg, &bindings);
+    json!({
+        "sessions": sessions,
+        "planes": planes,
+        "workspaces": workspaces,
+        "defaultPlane": default_plane,
+        "models": [],
+        "offline": true,
+    })
+}
+
+fn offline_session_list(target: &ControlTarget) -> Value {
+    let book = BranchBook::new(&target.state_dir);
+    let bindings = SessionPlaneBindings::new(&target.state_dir);
+    json!({
+        "sessions": offline_build_sessions_list(&target.cfg, &book, &bindings),
+        "offline": true,
+    })
+}
+
+fn offline_session_show(
+    target: &ControlTarget,
+    selector: &str,
+    include_transcript: bool,
+) -> Result<Value, String> {
+    let book = BranchBook::new(&target.state_dir);
+    let bindings = SessionPlaneBindings::new(&target.state_dir);
+    let branch = offline_resolve_selector(&book, selector)?;
+    let sid = branch.session_id;
+    let (templates, _) = offline_merged_templates(&target.cfg, &bindings);
+    let (ws_map, _) = offline_merged_workspaces(&target.cfg, &bindings);
+    let default_plane = offline_effective_default_plane(&target.cfg, &bindings);
+    let agg = offline_session_aggregate_by_id(&book, &sid);
+    let mut detail = offline_build_session_value(
+        &book,
+        &bindings,
+        &agg,
+        &ws_map,
+        default_plane.as_deref(),
+        &templates,
+    );
+    if let Some(obj) = detail.as_object_mut() {
+        if include_transcript {
+            obj.insert(
+                "transcript".to_string(),
+                Value::Array(book.session_transcript(&sid)),
+            );
+        }
+        obj.insert("offline".to_string(), Value::Bool(true));
+    }
+    Ok(detail)
+}
+
+fn offline_session_context_list(target: &ControlTarget, selector: &str) -> Result<Value, String> {
+    let book = BranchBook::new(&target.state_dir);
+    let branch = offline_resolve_selector(&book, selector)?;
+    let sid = branch.session_id;
+    let mut blocks: Vec<Value> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    if let Some(ctx_dir) = context_dir_for(&target.state_dir, &sid) {
+        for entry in read_offline_context_index(&ctx_dir) {
+            if !is_valid_block_id(&entry.block_id) || !seen.insert(entry.block_id.clone()) {
+                continue;
+            }
+            let bytes = if entry.bytes > 0 {
+                entry.bytes
+            } else {
+                fs::metadata(ctx_dir.join(format!("{}.txt", entry.block_id)))
+                    .map(|m| m.len() as usize)
+                    .unwrap_or(0)
+            };
+            let kind = if entry.kind.trim().is_empty() {
+                "system-reminder".to_string()
+            } else {
+                entry.kind
+            };
+            let rid = if entry.rid.trim().is_empty() {
+                "-".to_string()
+            } else {
+                entry.rid
+            };
+            blocks.push(json!({
+                "id": entry.block_id,
+                "blockId": entry.block_id,
+                "kind": kind,
+                "scope": entry.scope,
+                "label": entry.label,
+                "bytes": bytes,
+                "rid": rid,
+                "source": "context",
+            }));
+        }
+
+        if let Ok(entries) = fs::read_dir(&ctx_dir) {
+            let mut unindexed: Vec<(String, usize)> = Vec::new();
+            for ent in entries.flatten() {
+                let Ok(ft) = ent.file_type() else {
+                    continue;
+                };
+                if !ft.is_file() {
+                    continue;
+                }
+                let file_name = ent.file_name();
+                let Some(name) = file_name.to_str() else {
+                    continue;
+                };
+                if !name.starts_with("cb-") {
+                    continue;
+                }
+                let Some(block_id) = name.strip_suffix(".txt") else {
+                    continue;
+                };
+                if !is_valid_block_id(block_id) || seen.contains(block_id) {
+                    continue;
+                }
+                let bytes = ent.metadata().map(|m| m.len() as usize).unwrap_or(0);
+                unindexed.push((block_id.to_string(), bytes));
+            }
+            unindexed.sort_by(|a, b| a.0.cmp(&b.0));
+            for (block_id, bytes) in unindexed {
+                if seen.insert(block_id.clone()) {
+                    blocks.push(json!({
+                        "id": block_id,
+                        "blockId": block_id,
+                        "kind": "context-block",
+                        "scope": Value::Null,
+                        "label": Value::Null,
+                        "bytes": bytes,
+                        "rid": "-",
+                        "source": "context",
+                    }));
+                }
+            }
+        }
+    }
+
+    let transcript = book.session_transcript(&sid);
+    let mut spill_seen: HashSet<String> = HashSet::new();
+    let mut spill_ids: Vec<String> = Vec::new();
+    for msg in &transcript {
+        collect_spill_refs(msg, &mut spill_seen, &mut spill_ids);
+    }
+    let spill_dir = target.state_dir.join("spill");
+    for spill_id in spill_ids {
+        if seen.contains(&spill_id) {
+            continue;
+        }
+        let path = spill_dir.join(format!("{spill_id}.txt"));
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        seen.insert(spill_id.clone());
+        blocks.push(json!({
+            "id": spill_id,
+            "blockId": spill_id,
+            "kind": "tool-spill",
+            "scope": "spill",
+            "label": spill_id,
+            "bytes": meta.len() as usize,
+            "rid": "-",
+            "source": "spill",
+        }));
+    }
+
+    Ok(json!({
+        "sessionId": sid,
+        "blocks": blocks,
+        "offline": true,
+    }))
+}
+
+fn offline_session_context_read(
+    target: &ControlTarget,
+    selector: &str,
+    block_id: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<Value, String> {
+    if !is_valid_block_id(block_id) {
+        return Err(format!(
+            "invalid block_id '{block_id}': must match ^[A-Za-z0-9_-]+$"
+        ));
+    }
+    let book = BranchBook::new(&target.state_dir);
+    let branch = offline_resolve_selector(&book, selector)?;
+    let sid = branch.session_id;
+
+    let eff_offset = offset.unwrap_or(0);
+    let eff_limit = match limit {
+        None => CONTROL_DEFAULT_CONTEXT_LIMIT_BYTES,
+        Some(val) if val >= CONTROL_MIN_CONTEXT_LIMIT_BYTES => {
+            val.min(CONTROL_MAX_CONTEXT_LIMIT_BYTES)
+        }
+        Some(val) => {
+            return Err(format!(
+                "invalid limit {val}: must be an integer >= {CONTROL_MIN_CONTEXT_LIMIT_BYTES}"
+            ));
+        }
+    };
+
+    let mut target_path: Option<PathBuf> = None;
+    let mut kind = String::new();
+    if let Some(ctx_dir) = context_dir_for(&target.state_dir, &sid) {
+        let candidate = ctx_dir.join(format!("{block_id}.txt"));
+        if candidate.is_file() {
+            target_path = Some(candidate);
+            kind = read_offline_context_index(&ctx_dir)
+                .into_iter()
+                .find(|entry| entry.block_id == block_id)
+                .map(|entry| entry.kind)
+                .filter(|k| !k.trim().is_empty())
+                .unwrap_or_else(|| {
+                    if block_id.starts_with("cb-") {
+                        "context-block".to_string()
+                    } else {
+                        "system-reminder".to_string()
+                    }
+                });
+        }
+    }
+    if target_path.is_none() && block_id.starts_with("spill-") {
+        let candidate = target
+            .state_dir
+            .join("spill")
+            .join(format!("{block_id}.txt"));
+        if candidate.is_file() {
+            target_path = Some(candidate);
+            kind = "tool-spill".to_string();
+        }
+    }
+
+    let Some(path) = target_path else {
+        return Err(format!(
+            "context block '{block_id}' not found for session '{sid}'"
+        ));
+    };
+    let buf = fs::read(&path)
+        .map_err(|err| format!("failed reading context block '{block_id}': {err}"))?;
+
+    let total = buf.len();
+    let mut start = eff_offset.min(total);
+    let mut align_fwd = 0usize;
+    while start < total && align_fwd < 3 && (buf[start] & 0xc0) == 0x80 {
+        start += 1;
+        align_fwd += 1;
+    }
+    let raw_end = start.saturating_add(eff_limit).min(total);
+    let end = utf8_safe_end(&buf, start, raw_end);
+    let next_offset = (end < total).then_some(end);
+    let truncated = end < total;
+    let content = String::from_utf8_lossy(&buf[start..end]).into_owned();
+
+    Ok(json!({
+        "sessionId": sid,
+        "id": block_id,
+        "blockId": block_id,
+        "kind": kind,
+        "offset": start,
+        "nextOffset": next_offset,
+        "totalBytes": total,
+        "truncated": truncated,
+        "content": content,
+        "offline": true,
+    }))
+}
+
+fn offline_session_bind(
+    target: &ControlTarget,
+    selector: &str,
+    plane: Option<&str>,
+) -> Result<Value, String> {
+    let book = BranchBook::new(&target.state_dir);
+    let bindings = SessionPlaneBindings::new(&target.state_dir);
+    let branch = offline_resolve_selector(&book, selector)?;
+    let sid = branch.session_id;
+    let (templates, _) = offline_merged_templates(&target.cfg, &bindings);
+
+    match plane {
+        None => {
+            book.clear_plane_binding(&sid)
+                .map_err(|err| format!("failed clearing session plane binding: {err}"))?;
+            bindings
+                .clear_session_binding(&sid)
+                .map_err(|err| format!("failed clearing session plane ledger: {err}"))?;
+        }
+        Some(plane_id) => {
+            if !is_valid_plane_id(plane_id) {
+                return Err(format!("invalid execution plane id: {plane_id}"));
+            }
+            if !offline_is_known_plane(&target.cfg, &templates, plane_id) {
+                return Err(format!("unknown execution plane: {plane_id}"));
+            }
+            let spec = templates
+                .iter()
+                .find(|s| s.id == plane_id)
+                .cloned()
+                .unwrap_or_else(|| ExecutionPlaneSpec {
+                    id: plane_id.to_string(),
+                    description: String::new(),
+                    params: Map::new(),
+                    inject_plane_key: true,
+                });
+            let agg = offline_session_aggregate_by_id(&book, &sid);
+            book.set_plane_binding(
+                &sid,
+                agg.client_session_fp.as_deref(),
+                std::slice::from_ref(&spec),
+            )
+            .map_err(|err| format!("failed persisting session plane binding: {err}"))?;
+            bindings
+                .set_session_binding(&sid, std::slice::from_ref(&spec))
+                .map_err(|err| format!("failed persisting session plane ledger: {err}"))?;
+        }
+    }
+
+    let (ws_map, _) = offline_merged_workspaces(&target.cfg, &bindings);
+    let default_plane = offline_effective_default_plane(&target.cfg, &bindings);
+    let agg = offline_session_aggregate_by_id(&book, &sid);
+    let mut detail = offline_build_session_value(
+        &book,
+        &bindings,
+        &agg,
+        &ws_map,
+        default_plane.as_deref(),
+        &templates,
+    );
+    if let Some(obj) = detail.as_object_mut() {
+        obj.insert("rebound".to_string(), Value::Bool(true));
+        obj.insert("immediate".to_string(), Value::Bool(false));
+        obj.insert("offline".to_string(), Value::Bool(true));
+    }
+    Ok(detail)
+}
+
+fn offline_session_delete(target: &ControlTarget, selector: &str) -> Result<Value, String> {
+    let book = BranchBook::new(&target.state_dir);
+    let bindings = SessionPlaneBindings::new(&target.state_dir);
+    let branch = offline_resolve_selector(&book, selector)?;
+    let sid = branch.session_id;
+    let context_store = ContextStore::new(&target.state_dir, None, None, None);
+
+    book.drop_session(&sid);
+    let _ = book.clear_plane_binding(&sid);
+    book.clear_transcript(&sid);
+    let _ = bindings.clear_session_binding(&sid);
+    context_store.remove_context_dir(&sid);
+
+    Ok(json!({
+        "sessionId": sid,
+        "deleted": true,
+        "offline": true,
+    }))
+}
+
+fn offline_workspace_list(target: &ControlTarget) -> Value {
+    let bindings = SessionPlaneBindings::new(&target.state_dir);
+    let (_, workspaces) = offline_merged_workspaces(&target.cfg, &bindings);
+    let default_plane = offline_effective_default_plane(&target.cfg, &bindings);
+    json!({
+        "workspaces": workspaces,
+        "defaultPlane": default_plane,
+        "offline": true,
+    })
+}
+
+fn offline_workspace_bind(
+    target: &ControlTarget,
+    workspace: &str,
+    plane: &str,
+) -> Result<Value, String> {
+    let norm_ws = normalize_workspace_path(workspace).ok_or_else(|| {
+        "workspace must be a non-empty path without control characters".to_string()
+    })?;
+    let plane_trimmed = plane.trim();
+    if plane_trimmed.is_empty() || !is_valid_plane_id(plane_trimmed) {
+        return Err(format!("invalid execution plane id: {plane_trimmed}"));
+    }
+    let bindings = SessionPlaneBindings::new(&target.state_dir);
+    let (templates, _) = offline_merged_templates(&target.cfg, &bindings);
+    if !offline_is_known_plane(&target.cfg, &templates, plane_trimmed) {
+        return Err(format!("unknown execution plane: {plane_trimmed}"));
+    }
+    let bound = bindings
+        .set_workspace_binding(&norm_ws, plane_trimmed)
+        .map_err(|err| format!("failed persisting workspace binding: {err}"))?;
+    Ok(json!({
+        "workspace": bound.workspace,
+        "plane": bound.plane_id,
+        "bound": true,
+        "refreshedSessions": [],
+        "offline": true,
+    }))
+}
+
+fn offline_workspace_unbind(target: &ControlTarget, workspace: &str) -> Result<Value, String> {
+    let norm_ws = normalize_workspace_path(workspace).ok_or_else(|| {
+        "workspace must be a non-empty path without control characters".to_string()
+    })?;
+    let bindings = SessionPlaneBindings::new(&target.state_dir);
+    let deleted = bindings
+        .clear_workspace_binding(&norm_ws)
+        .map_err(|err| format!("failed clearing workspace binding: {err}"))?;
+    Ok(json!({
+        "workspace": norm_ws,
+        "deleted": deleted,
+        "refreshedSessions": [],
+        "offline": true,
+    }))
+}
+
+fn offline_plane_list(target: &ControlTarget) -> Value {
+    let bindings = SessionPlaneBindings::new(&target.state_dir);
+    let planes = offline_build_planes_list(&target.cfg, &bindings);
+    let default_plane = offline_effective_default_plane(&target.cfg, &bindings);
+    json!({
+        "planes": planes,
+        "defaultPlane": default_plane,
+        "offline": true,
+    })
+}
+
+async fn execute_state(conn: &ControlConnArgs) -> Result<Value, String> {
+    let target = ControlTarget::from_conn(conn)?;
+    match target
+        .request_json(reqwest::Method::GET, "/v1/state", None)
+        .await?
+    {
+        HubCallOutcome::Online(val) => Ok(val),
+        HubCallOutcome::OfflineFallback => Ok(offline_state(&target)),
+    }
+}
+
+async fn execute_session(
+    conn: &ControlConnArgs,
+    command: &SessionCommands,
+) -> Result<Value, String> {
+    let target = ControlTarget::from_conn(conn)?;
+    match command {
+        SessionCommands::List => match target
+            .request_json(reqwest::Method::GET, "/v1/sessions", None)
+            .await?
+        {
+            HubCallOutcome::Online(val) => Ok(val),
+            HubCallOutcome::OfflineFallback => Ok(offline_session_list(&target)),
+        },
+        SessionCommands::Show {
+            selector,
+            transcript,
+        } => {
+            let path = format!("/v1/sessions/{}", encode_path_segment(selector));
+            match target
+                .request_json(reqwest::Method::GET, &path, None)
+                .await?
+            {
+                HubCallOutcome::Online(mut detail) => {
+                    if *transcript {
+                        let resolved_sid = detail
+                            .get("sessionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or(selector);
+                        let tr_path = format!(
+                            "/v1/sessions/{}/transcript",
+                            encode_path_segment(resolved_sid)
+                        );
+                        match target
+                            .request_json(reqwest::Method::GET, &tr_path, None)
+                            .await?
+                        {
+                            HubCallOutcome::Online(tr_doc) => {
+                                let messages = tr_doc
+                                    .get("messages")
+                                    .cloned()
+                                    .unwrap_or_else(|| Value::Array(Vec::new()));
+                                if let Some(obj) = detail.as_object_mut() {
+                                    obj.insert("transcript".to_string(), messages);
+                                }
+                            }
+                            HubCallOutcome::OfflineFallback => {
+                                return Err(
+                                    "hub became unreachable while fetching session transcript"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    }
+                    Ok(detail)
+                }
+                HubCallOutcome::OfflineFallback => {
+                    offline_session_show(&target, selector, *transcript)
+                }
+            }
+        }
+        SessionCommands::Context {
+            selector,
+            block_id,
+            offset,
+            limit,
+        } => {
+            let enc_sel = encode_path_segment(selector);
+            match block_id.as_deref() {
+                None => {
+                    let path = format!("/v1/sessions/{enc_sel}/context");
+                    match target
+                        .request_json(reqwest::Method::GET, &path, None)
+                        .await?
+                    {
+                        HubCallOutcome::Online(val) => Ok(val),
+                        HubCallOutcome::OfflineFallback => {
+                            offline_session_context_list(&target, selector)
+                        }
+                    }
+                }
+                Some(bid) => {
+                    let mut path = format!(
+                        "/v1/sessions/{enc_sel}/context/{}",
+                        encode_path_segment(bid)
+                    );
+                    let mut params: Vec<String> = Vec::new();
+                    if let Some(off) = offset {
+                        params.push(format!("offset={off}"));
+                    }
+                    if let Some(lim) = limit {
+                        params.push(format!("limit={lim}"));
+                    }
+                    if !params.is_empty() {
+                        path.push('?');
+                        path.push_str(&params.join("&"));
+                    }
+                    match target
+                        .request_json(reqwest::Method::GET, &path, None)
+                        .await?
+                    {
+                        HubCallOutcome::Online(val) => Ok(val),
+                        HubCallOutcome::OfflineFallback => {
+                            offline_session_context_read(&target, selector, bid, *offset, *limit)
+                        }
+                    }
+                }
+            }
+        }
+        SessionCommands::Bind {
+            selector,
+            plane,
+            clear,
+        } => {
+            let target_plane = if *clear {
+                None
+            } else {
+                plane
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|raw| !raw.is_empty())
+            };
+            let body = match target_plane {
+                Some(id) => json!({ "plane": id }),
+                None => json!({ "plane": Value::Null }),
+            };
+            let path = format!("/v1/sessions/{}", encode_path_segment(selector));
+            match target
+                .request_json(reqwest::Method::PATCH, &path, Some(&body))
+                .await?
+            {
+                HubCallOutcome::Online(val) => Ok(val),
+                HubCallOutcome::OfflineFallback => {
+                    offline_session_bind(&target, selector, target_plane)
+                }
+            }
+        }
+        SessionCommands::Unbind { selector } => {
+            let body = json!({ "plane": Value::Null });
+            let path = format!("/v1/sessions/{}", encode_path_segment(selector));
+            match target
+                .request_json(reqwest::Method::PATCH, &path, Some(&body))
+                .await?
+            {
+                HubCallOutcome::Online(val) => Ok(val),
+                HubCallOutcome::OfflineFallback => offline_session_bind(&target, selector, None),
+            }
+        }
+        SessionCommands::Delete { selector } => {
+            let path = format!("/v1/sessions/{}", encode_path_segment(selector));
+            match target
+                .request_json(reqwest::Method::DELETE, &path, None)
+                .await?
+            {
+                HubCallOutcome::Online(val) => Ok(val),
+                HubCallOutcome::OfflineFallback => offline_session_delete(&target, selector),
+            }
+        }
+    }
+}
+
+async fn execute_workspace(
+    conn: &ControlConnArgs,
+    command: &WorkspaceCommands,
+) -> Result<Value, String> {
+    let target = ControlTarget::from_conn(conn)?;
+    match command {
+        WorkspaceCommands::List => match target
+            .request_json(reqwest::Method::GET, "/v1/workspaces", None)
+            .await?
+        {
+            HubCallOutcome::Online(val) => Ok(val),
+            HubCallOutcome::OfflineFallback => Ok(offline_workspace_list(&target)),
+        },
+        WorkspaceCommands::Bind { workspace, plane } => {
+            let body = json!({ "workspace": workspace, "plane": plane });
+            match target
+                .request_json(reqwest::Method::PUT, "/v1/workspaces", Some(&body))
+                .await?
+            {
+                HubCallOutcome::Online(val) => Ok(val),
+                HubCallOutcome::OfflineFallback => {
+                    offline_workspace_bind(&target, workspace, plane)
+                }
+            }
+        }
+        WorkspaceCommands::Unbind { workspace } => {
+            let body = json!({ "workspace": workspace });
+            match target
+                .request_json(reqwest::Method::DELETE, "/v1/workspaces", Some(&body))
+                .await?
+            {
+                HubCallOutcome::Online(val) => Ok(val),
+                HubCallOutcome::OfflineFallback => offline_workspace_unbind(&target, workspace),
+            }
+        }
+    }
+}
+
+async fn execute_plane(conn: &ControlConnArgs, command: &PlaneCommands) -> Result<Value, String> {
+    let target = ControlTarget::from_conn(conn)?;
+    match command {
+        PlaneCommands::List => match target
+            .request_json(reqwest::Method::GET, "/v1/planes", None)
+            .await?
+        {
+            HubCallOutcome::Online(val) => Ok(val),
+            HubCallOutcome::OfflineFallback => Ok(offline_plane_list(&target)),
+        },
+    }
+}
+
+fn format_last_active(val: Option<&Value>) -> String {
+    match val.and_then(Value::as_i64) {
+        Some(ms) => format_iso_ms(ms),
+        None => "-".to_string(),
+    }
+}
+
+fn format_session_summary_line(s: &Value) -> String {
+    let sid = s.get("sessionId").and_then(Value::as_str).unwrap_or("");
+    let short: String = sid.chars().take(12).collect();
+    let plane = s
+        .get("effectivePlane")
+        .and_then(Value::as_str)
+        .unwrap_or("client-fallback");
+    let route = s
+        .get("routeSource")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let ws = s.get("workspace").and_then(Value::as_str).unwrap_or("-");
+    let model = s
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|m| !m.is_empty())
+        .unwrap_or("-");
+    let items = s.get("items").and_then(Value::as_u64).unwrap_or(0);
+    let last = format_last_active(s.get("lastActiveAt"));
+    format!(
+        "  {short}  plane={plane} ({route})  workspace={ws}  model={model}  items={items}  last={last}"
+    )
+}
+
+fn format_plane_line(p: &Value) -> String {
+    let id = p.get("id").and_then(Value::as_str).unwrap_or("");
+    let source = p.get("source").and_then(Value::as_str).unwrap_or("unknown");
+    let connected = p.get("connected").and_then(Value::as_bool).unwrap_or(false);
+    let workers = p.get("workers").and_then(Value::as_u64).unwrap_or(0);
+    let param_keys: Vec<&str> = p
+        .get("paramKeys")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let keys_display = if param_keys.is_empty() {
+        "-".to_string()
+    } else {
+        param_keys.join(",")
+    };
+    let desc = p
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if desc.is_empty() {
+        format!(
+            "  {id}  source={source}  connected={connected}  workers={workers}  paramKeys={keys_display}"
+        )
+    } else {
+        format!(
+            "  {id}  source={source}  connected={connected}  workers={workers}  paramKeys={keys_display}  {desc}"
+        )
+    }
+}
+
+fn format_state_human(doc: &Value) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let offline = doc.get("offline").and_then(Value::as_bool).unwrap_or(false);
+    let default_plane = doc
+        .get("defaultPlane")
+        .and_then(Value::as_str)
+        .unwrap_or("(none)");
+    lines.push(format!(
+        "Default Plane: {default_plane}{}",
+        if offline { " (offline)" } else { "" }
+    ));
+
+    let sessions = doc
+        .get("sessions")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    lines.push(format!("\nSessions ({}):", sessions.len()));
+    for s in sessions {
+        lines.push(format_session_summary_line(s));
+    }
+
+    let workspaces = doc
+        .get("workspaces")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    lines.push(format!("\nWorkspaces ({}):", workspaces.len()));
+    for w in workspaces {
+        let ws = w.get("workspace").and_then(Value::as_str).unwrap_or("");
+        let plane = w.get("plane").and_then(Value::as_str).unwrap_or("");
+        let src = w.get("source").and_then(Value::as_str).unwrap_or("unknown");
+        lines.push(format!("  {ws} -> {plane} ({src})"));
+    }
+
+    let planes = doc
+        .get("planes")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    lines.push(format!("\nPlanes ({}):", planes.len()));
+    for p in planes {
+        lines.push(format_plane_line(p));
+    }
+
+    lines.join("\n")
+}
+
+fn format_session_human(command: &SessionCommands, doc: &Value) -> String {
+    match command {
+        SessionCommands::List => {
+            let sessions = doc
+                .get("sessions")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let mut lines = vec![format!("Sessions ({}):", sessions.len())];
+            for s in sessions {
+                lines.push(format_session_summary_line(s));
+            }
+            lines.join("\n")
+        }
+        SessionCommands::Show { .. } => {
+            let mut lines = vec![
+                format!(
+                    "sessionId: {}",
+                    doc.get("sessionId").and_then(Value::as_str).unwrap_or("")
+                ),
+                format!(
+                    "workspace: {}",
+                    doc.get("workspace").and_then(Value::as_str).unwrap_or("-")
+                ),
+                format!(
+                    "boundPlane: {}",
+                    doc.get("boundPlane").and_then(Value::as_str).unwrap_or("-")
+                ),
+                format!(
+                    "effectivePlane: {}",
+                    doc.get("effectivePlane")
+                        .and_then(Value::as_str)
+                        .unwrap_or("client-fallback")
+                ),
+                format!(
+                    "routeSource: {}",
+                    doc.get("routeSource")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown")
+                ),
+                format!(
+                    "model: {}",
+                    doc.get("model")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("-")
+                ),
+                format!(
+                    "backend: {}",
+                    doc.get("backend").and_then(Value::as_str).unwrap_or("-")
+                ),
+                format!(
+                    "items: {}",
+                    doc.get("items").and_then(Value::as_u64).unwrap_or(0)
+                ),
+                format!(
+                    "lastActiveAt: {}",
+                    format_last_active(doc.get("lastActiveAt"))
+                ),
+            ];
+            if let Some(messages) = doc.get("transcript").and_then(Value::as_array) {
+                lines.push(format!("\nTranscript ({}):", messages.len()));
+                for (idx, msg) in messages.iter().enumerate() {
+                    let role = msg.get("role").and_then(Value::as_str).unwrap_or("message");
+                    let snippet = match msg.get("content") {
+                        Some(Value::String(text)) => response_snippet(text),
+                        Some(other) => response_snippet(&other.to_string()),
+                        None => String::new(),
+                    };
+                    lines.push(format!("  [{idx}] {role}: {snippet}"));
+                }
+            }
+            lines.join("\n")
+        }
+        SessionCommands::Context { block_id: None, .. } => {
+            let sid = doc.get("sessionId").and_then(Value::as_str).unwrap_or("");
+            let blocks = doc
+                .get("blocks")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let mut lines = vec![format!("Context blocks for {sid} ({}):", blocks.len())];
+            for b in blocks {
+                let id = b.get("id").and_then(Value::as_str).unwrap_or("");
+                let kind = b.get("kind").and_then(Value::as_str).unwrap_or("");
+                let source = b.get("source").and_then(Value::as_str).unwrap_or("");
+                let bytes = b.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+                lines.push(format!(
+                    "  {id}  kind={kind}  source={source}  bytes={bytes}"
+                ));
+            }
+            lines.join("\n")
+        }
+        SessionCommands::Context {
+            block_id: Some(_), ..
+        } => {
+            let sid = doc.get("sessionId").and_then(Value::as_str).unwrap_or("");
+            let bid = doc.get("blockId").and_then(Value::as_str).unwrap_or("");
+            let off = doc.get("offset").and_then(Value::as_u64).unwrap_or(0);
+            let total = doc.get("totalBytes").and_then(Value::as_u64).unwrap_or(0);
+            let truncated = doc
+                .get("truncated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let next_off = doc
+                .get("nextOffset")
+                .and_then(Value::as_u64)
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            let content = doc.get("content").and_then(Value::as_str).unwrap_or("");
+            format!(
+                "session={sid} block={bid} offset={off} totalBytes={total} truncated={truncated} nextOffset={next_off}\n{content}"
+            )
+        }
+        SessionCommands::Bind { .. } | SessionCommands::Unbind { .. } => {
+            let sid = doc.get("sessionId").and_then(Value::as_str).unwrap_or("");
+            let bound = doc.get("boundPlane").and_then(Value::as_str);
+            let effective = doc
+                .get("effectivePlane")
+                .and_then(Value::as_str)
+                .unwrap_or("client-fallback");
+            let route = doc
+                .get("routeSource")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            match bound {
+                Some(plane) => {
+                    format!(
+                        "session {sid} bound to plane {plane} (effective={effective}, source={route})"
+                    )
+                }
+                None => {
+                    format!(
+                        "session {sid} plane binding cleared (effective={effective}, source={route})"
+                    )
+                }
+            }
+        }
+        SessionCommands::Delete { .. } => {
+            let sid = doc.get("sessionId").and_then(Value::as_str).unwrap_or("");
+            format!("deleted session {sid}")
+        }
+    }
+}
+
+fn format_workspace_human(command: &WorkspaceCommands, doc: &Value) -> String {
+    match command {
+        WorkspaceCommands::List => {
+            let default_plane = doc
+                .get("defaultPlane")
+                .and_then(Value::as_str)
+                .unwrap_or("(none)");
+            let workspaces = doc
+                .get("workspaces")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let mut lines = vec![
+                format!("Default Plane: {default_plane}"),
+                format!("Workspaces ({}):", workspaces.len()),
+            ];
+            for w in workspaces {
+                let ws = w.get("workspace").and_then(Value::as_str).unwrap_or("");
+                let plane = w.get("plane").and_then(Value::as_str).unwrap_or("");
+                let src = w.get("source").and_then(Value::as_str).unwrap_or("unknown");
+                lines.push(format!("  {ws} -> {plane} ({src})"));
+            }
+            lines.join("\n")
+        }
+        WorkspaceCommands::Bind { .. } => {
+            let ws = doc.get("workspace").and_then(Value::as_str).unwrap_or("");
+            let plane = doc.get("plane").and_then(Value::as_str).unwrap_or("");
+            format!("bound workspace {ws} -> {plane}")
+        }
+        WorkspaceCommands::Unbind { .. } => {
+            let ws = doc.get("workspace").and_then(Value::as_str).unwrap_or("");
+            let deleted = doc.get("deleted").and_then(Value::as_bool).unwrap_or(false);
+            format!("unbound workspace {ws} (deleted={deleted})")
+        }
+    }
+}
+
+fn format_plane_human(doc: &Value) -> String {
+    let default_plane = doc
+        .get("defaultPlane")
+        .and_then(Value::as_str)
+        .unwrap_or("(none)");
+    let planes = doc
+        .get("planes")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut lines = vec![
+        format!("Default Plane: {default_plane}"),
+        format!("Planes ({}):", planes.len()),
+    ];
+    for p in planes {
+        lines.push(format_plane_line(p));
+    }
+    lines.join("\n")
+}
+
+fn print_control_output(json_mode: bool, value: &Value, human: impl FnOnce(&Value) -> String) {
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string())
+        );
+    } else {
+        println!("{}", human(value));
+    }
+}
+
+async fn cmd_state(args: StateArgs) -> Result<ExitCode, String> {
+    let doc = execute_state(&args.conn).await?;
+    print_control_output(args.conn.json, &doc, format_state_human);
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn cmd_session(args: SessionArgs) -> Result<ExitCode, String> {
+    let doc = execute_session(&args.conn, &args.command).await?;
+    print_control_output(args.conn.json, &doc, |v| {
+        format_session_human(&args.command, v)
+    });
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn cmd_workspace(args: WorkspaceArgs) -> Result<ExitCode, String> {
+    let doc = execute_workspace(&args.conn, &args.command).await?;
+    print_control_output(args.conn.json, &doc, |v| {
+        format_workspace_human(&args.command, v)
+    });
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn cmd_plane(args: PlaneArgs) -> Result<ExitCode, String> {
+    let doc = execute_plane(&args.conn, &args.command).await?;
+    print_control_output(args.conn.json, &doc, format_plane_human);
+    Ok(ExitCode::SUCCESS)
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
+    let root_opts = cli.serve_opts;
     let result = match cli.command {
-        None => cmd_serve(cli.serve_opts).await,
+        None => cmd_serve(root_opts).await,
         Some(Commands::Serve(args)) => cmd_serve(args).await,
+        Some(Commands::State(mut args)) => {
+            args.conn = args.conn.with_root_fallback(&root_opts);
+            cmd_state(args).await
+        }
+        Some(Commands::Session(mut args)) => {
+            args.conn = args.conn.with_root_fallback(&root_opts);
+            cmd_session(args).await
+        }
+        Some(Commands::Workspace(mut args)) => {
+            args.conn = args.conn.with_root_fallback(&root_opts);
+            cmd_workspace(args).await
+        }
+        Some(Commands::Plane(mut args)) => {
+            args.conn = args.conn.with_root_fallback(&root_opts);
+            cmd_plane(args).await
+        }
         Some(Commands::Status(args)) => cmd_status(args).await,
         Some(Commands::SetKey(args)) => cmd_set_key(args),
         Some(Commands::Doctor(args)) => cmd_doctor(args).await,
@@ -2847,5 +4604,860 @@ async fn main() -> ExitCode {
             eprintln!("error: {err}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod wo_04_1_tests {
+    use std::net::SocketAddr;
+
+    use clap::CommandFactory;
+    use molten_core::history::ExtractedBlock;
+    use molten_core::store::RequestLogger;
+    use molten_core::tasks::TaskLedger;
+    use molten_core::trace::TraceRecorder;
+    use molten_mcp::pool::{McpPoolManager, McpPoolManagerConfig};
+    use molten_server::{TurnEngine, build_router};
+    use tempfile::TempDir;
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+
+    use super::*;
+
+    fn sample_plane(id: &str, secret_param_val: &str) -> ExecutionPlaneSpec {
+        let mut params = Map::new();
+        params.insert("envTag".to_string(), json!(secret_param_val));
+        params.insert("token".to_string(), json!("super-secret-plane-token"));
+        ExecutionPlaneSpec {
+            id: id.to_string(),
+            description: format!("Execution plane {id}"),
+            params,
+            inject_plane_key: true,
+        }
+    }
+
+    fn sample_branch(sid: &str, model: &str, items: usize, at: i64, opening: &str) -> BranchRecord {
+        BranchRecord {
+            session_id: sid.to_string(),
+            items,
+            turn_items: Some(items),
+            v: Some(1),
+            chain: format!("chain-{sid}"),
+            reply: "ok".to_string(),
+            usage: None,
+            model: model.to_string(),
+            backend: Some("acp".to_string()),
+            at,
+            instructions_fp: None,
+            control_plane_fp: None,
+            opening: Some(opening.to_string()),
+            client_session_fp: Some(format!("fp-{sid}")),
+            kept: None,
+            deferred_notices: None,
+            archived_at: None,
+        }
+    }
+
+    fn unused_local_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().expect("local_addr").port();
+        drop(listener);
+        port
+    }
+
+    fn write_test_config(dir: &Path, port: u16, key: &str) -> PathBuf {
+        let cfg_path = dir.join("config.json");
+        let cfg_doc = json!({
+            "host": "127.0.0.1",
+            "port": port,
+            "key": key,
+            "defaultPlane": "local",
+            "workspacePlanes": {
+                "/proj/static": "ws_alpha"
+            },
+            "executionPlanes": [
+                {
+                    "id": "ws_alpha",
+                    "description": "Alpha execution plane",
+                    "params": {
+                        "envTag": "locked_alpha",
+                        "apiSecret": "DO_NOT_LEAK_ALPHA_SECRET"
+                    }
+                },
+                {
+                    "id": "gpu_beta",
+                    "description": "Beta GPU plane",
+                    "params": {
+                        "envTag": "locked_beta",
+                        "apiSecret": "DO_NOT_LEAK_BETA_SECRET"
+                    }
+                }
+            ]
+        });
+        fs::write(
+            &cfg_path,
+            serde_json::to_string_pretty(&cfg_doc).expect("serialize config"),
+        )
+        .expect("write config.json");
+        cfg_path
+    }
+
+    #[test]
+    fn wo_04_1_clap_parsing_and_global_flags() {
+        Cli::command().debug_assert();
+
+        let state_cli = Cli::try_parse_from([
+            "molten",
+            "state",
+            "--json",
+            "--config",
+            "/tmp/molten.toml",
+            "--dir",
+            "/tmp/molten-state",
+            "--hub",
+            "http://127.0.0.1:8318",
+            "--key",
+            "k1",
+        ])
+        .expect("parse state");
+        match state_cli.command {
+            Some(Commands::State(args)) => {
+                assert!(args.conn.json);
+                assert_eq!(args.conn.config, Some(PathBuf::from("/tmp/molten.toml")));
+                assert_eq!(args.conn.dir, Some(PathBuf::from("/tmp/molten-state")));
+                assert_eq!(args.conn.hub.as_deref(), Some("http://127.0.0.1:8318"));
+                assert_eq!(args.conn.key.as_deref(), Some("k1"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let ws_bind_cli = Cli::try_parse_from([
+            "molten",
+            "workspace",
+            "bind",
+            "/proj/alpha",
+            "ws_alpha",
+            "--config",
+            "/tmp/cfg.toml",
+            "--dir",
+            "/tmp/state",
+        ])
+        .expect("parse workspace bind with trailing flags");
+        match ws_bind_cli.command {
+            Some(Commands::Workspace(args)) => {
+                assert_eq!(args.conn.config, Some(PathBuf::from("/tmp/cfg.toml")));
+                assert_eq!(args.conn.dir, Some(PathBuf::from("/tmp/state")));
+                match args.command {
+                    WorkspaceCommands::Bind { workspace, plane } => {
+                        assert_eq!(workspace, "/proj/alpha");
+                        assert_eq!(plane, "ws_alpha");
+                    }
+                    other => panic!("unexpected workspace subcommand: {other:?}"),
+                }
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let ws_unbind_cli = Cli::try_parse_from([
+            "molten",
+            "workspace",
+            "--json",
+            "unbind",
+            "/proj/alpha",
+            "--dir",
+            "/tmp/state",
+        ])
+        .expect("parse workspace unbind");
+        match ws_unbind_cli.command {
+            Some(Commands::Workspace(args)) => {
+                assert!(args.conn.json);
+                assert_eq!(args.conn.dir, Some(PathBuf::from("/tmp/state")));
+                assert!(matches!(
+                    args.command,
+                    WorkspaceCommands::Unbind { workspace } if workspace == "/proj/alpha"
+                ));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let sess_list =
+            Cli::try_parse_from(["molten", "session", "list", "--json"]).expect("session list");
+        assert!(matches!(
+            sess_list.command,
+            Some(Commands::Session(SessionArgs {
+                conn: ControlConnArgs { json: true, .. },
+                command: SessionCommands::List
+            }))
+        ));
+
+        let sess_show = Cli::try_parse_from([
+            "molten",
+            "session",
+            "show",
+            "latest",
+            "--transcript",
+            "--json",
+        ])
+        .expect("session show");
+        assert!(matches!(
+            sess_show.command,
+            Some(Commands::Session(SessionArgs {
+                conn: ControlConnArgs { json: true, .. },
+                command: SessionCommands::Show {
+                    ref selector,
+                    transcript: true
+                }
+            })) if selector == "latest"
+        ));
+
+        let sess_ctx = Cli::try_parse_from([
+            "molten", "session", "context", "abc12345", "cb-0001", "--offset", "16", "--limit",
+            "128", "--json",
+        ])
+        .expect("session context");
+        assert!(matches!(
+            sess_ctx.command,
+            Some(Commands::Session(SessionArgs {
+                conn: ControlConnArgs { json: true, .. },
+                command: SessionCommands::Context {
+                    ref selector,
+                    block_id: Some(ref bid),
+                    offset: Some(16),
+                    limit: Some(128),
+                }
+            })) if selector == "abc12345" && bid == "cb-0001"
+        ));
+
+        let sess_bind = Cli::try_parse_from(["molten", "session", "bind", "abc12345", "gpu_beta"])
+            .expect("session bind");
+        assert!(matches!(
+            sess_bind.command,
+            Some(Commands::Session(SessionArgs {
+                command: SessionCommands::Bind {
+                    ref selector,
+                    plane: Some(ref plane),
+                    clear: false,
+                },
+                ..
+            })) if selector == "abc12345" && plane == "gpu_beta"
+        ));
+
+        let sess_bind_clear =
+            Cli::try_parse_from(["molten", "session", "bind", "abc12345", "--clear"])
+                .expect("session bind --clear");
+        assert!(matches!(
+            sess_bind_clear.command,
+            Some(Commands::Session(SessionArgs {
+                command: SessionCommands::Bind {
+                    ref selector,
+                    plane: None,
+                    clear: true,
+                },
+                ..
+            })) if selector == "abc12345"
+        ));
+
+        let sess_unbind = Cli::try_parse_from(["molten", "session", "unbind", "abc12345"])
+            .expect("session unbind");
+        assert!(matches!(
+            sess_unbind.command,
+            Some(Commands::Session(SessionArgs {
+                command: SessionCommands::Unbind { ref selector },
+                ..
+            })) if selector == "abc12345"
+        ));
+
+        let sess_del = Cli::try_parse_from(["molten", "session", "delete", "abc12345"])
+            .expect("session delete");
+        assert!(matches!(
+            sess_del.command,
+            Some(Commands::Session(SessionArgs {
+                command: SessionCommands::Delete { ref selector },
+                ..
+            })) if selector == "abc12345"
+        ));
+
+        let root_flag_cli = Cli::try_parse_from([
+            "molten",
+            "--config",
+            "/tmp/root.toml",
+            "--dir",
+            "/tmp/root-state",
+            "workspace",
+            "bind",
+            "/proj/alpha",
+            "ws_alpha",
+        ])
+        .expect("parse root flags before subcommand");
+        match root_flag_cli.command {
+            Some(Commands::Workspace(args)) => {
+                let merged = args.conn.with_root_fallback(&root_flag_cli.serve_opts);
+                assert_eq!(merged.config, Some(PathBuf::from("/tmp/root.toml")));
+                assert_eq!(merged.dir, Some(PathBuf::from("/tmp/root-state")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let plane_list =
+            Cli::try_parse_from(["molten", "plane", "list", "--json"]).expect("plane list");
+        assert!(matches!(
+            plane_list.command,
+            Some(Commands::Plane(PlaneArgs {
+                conn: ControlConnArgs { json: true, .. },
+                command: PlaneCommands::List
+            }))
+        ));
+    }
+
+    #[tokio::test]
+    async fn wo_04_1_offline_control_lifecycle_and_security() {
+        let tmp = TempDir::new().expect("tempdir");
+        let dir = tmp.path().to_path_buf();
+        let closed_port = unused_local_port();
+        let cfg_path = write_test_config(&dir, closed_port, "offline-test-key");
+
+        let conn = ControlConnArgs {
+            config: Some(cfg_path),
+            dir: Some(dir.clone()),
+            hub: None,
+            key: None,
+            json: true,
+        };
+
+        let book = BranchBook::new(&dir);
+        let sid_a = "aaaa1111-1111-1111-1111-111111111111";
+        let sid_b = "aaaa2222-2222-2222-2222-222222222222";
+        book.put(sample_branch(
+            sid_a,
+            "gemini-2.5-pro",
+            3,
+            1_700_000_100_000,
+            "First alpha session",
+        ));
+        book.put(sample_branch(
+            sid_b,
+            "gemini-2.5-flash",
+            5,
+            1_700_000_200_000,
+            "Latest beta session",
+        ));
+        book.set_session_workspace(sid_a, "/proj/alpha/crates/sub");
+        book.record_transcript(
+            sid_a,
+            &[
+                json!({ "role": "user", "content": "Inspect output spill-deadbeef1234" }),
+                json!({ "role": "assistant", "content": "Checked spill-deadbeef1234" }),
+            ],
+        );
+
+        let context_store = ContextStore::new(&dir, None, None, None);
+        let utf8_payload = format!("HEADER_中文_{}", "X".repeat(120));
+        let _ = context_store.persist_context_blocks(
+            sid_a,
+            &[ExtractedBlock {
+                block_id: "cb-0001".to_string(),
+                kind: "context-block".to_string(),
+                scope: Some("user".to_string()),
+                label: Some("large-background".to_string()),
+                bytes: utf8_payload.len(),
+                raw: utf8_payload.clone(),
+            }],
+            "req-1",
+        );
+        let spill_dir = dir.join("spill");
+        fs::create_dir_all(&spill_dir).expect("create spill dir");
+        fs::write(
+            spill_dir.join("spill-deadbeef1234.txt"),
+            "SPILL_BODY_DATA_0123456789",
+        )
+        .expect("write spill file");
+
+        let bound_ws = execute_workspace(
+            &conn,
+            &WorkspaceCommands::Bind {
+                workspace: "/proj/alpha/".to_string(),
+                plane: "ws_alpha".to_string(),
+            },
+        )
+        .await
+        .expect("offline workspace bind");
+        assert_eq!(
+            bound_ws.get("workspace").and_then(Value::as_str),
+            Some("/proj/alpha")
+        );
+        assert_eq!(
+            bound_ws.get("plane").and_then(Value::as_str),
+            Some("ws_alpha")
+        );
+        assert_eq!(bound_ws.get("offline").and_then(Value::as_bool), Some(true));
+
+        let unknown_ws_err = execute_workspace(
+            &conn,
+            &WorkspaceCommands::Bind {
+                workspace: "/proj/nope".to_string(),
+                plane: "nonexistent_plane".to_string(),
+            },
+        )
+        .await
+        .expect_err("unknown plane must fail");
+        assert!(unknown_ws_err.contains("unknown execution plane"));
+
+        let state_doc = execute_state(&conn).await.expect("offline state");
+        assert_eq!(
+            state_doc.get("offline").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            state_doc.get("defaultPlane").and_then(Value::as_str),
+            Some("local")
+        );
+        let state_text = serde_json::to_string(&state_doc).expect("serialize state");
+        assert!(!state_text.contains("DO_NOT_LEAK_ALPHA_SECRET"));
+        assert!(!state_text.contains("DO_NOT_LEAK_BETA_SECRET"));
+        assert!(format_state_human(&state_doc).contains("Sessions (2):"));
+
+        let list_doc = execute_session(&conn, &SessionCommands::List)
+            .await
+            .expect("offline session list");
+        let listed = list_doc["sessions"].as_array().expect("sessions array");
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0]["sessionId"].as_str(), Some(sid_b));
+        let alpha_row = listed
+            .iter()
+            .find(|s| s["sessionId"].as_str() == Some(sid_a))
+            .expect("sid_a present");
+        assert_eq!(alpha_row["effectivePlane"].as_str(), Some("ws_alpha"));
+        assert_eq!(alpha_row["routeSource"].as_str(), Some("workspace-binding"));
+
+        let show_prefix = execute_session(
+            &conn,
+            &SessionCommands::Show {
+                selector: "aaaa1111".to_string(),
+                transcript: true,
+            },
+        )
+        .await
+        .expect("offline session show by unique prefix");
+        assert_eq!(show_prefix["sessionId"].as_str(), Some(sid_a));
+        assert_eq!(show_prefix["transcript"].as_array().map(Vec::len), Some(2));
+
+        let show_latest = execute_session(
+            &conn,
+            &SessionCommands::Show {
+                selector: "latest".to_string(),
+                transcript: false,
+            },
+        )
+        .await
+        .expect("offline session show latest");
+        assert_eq!(show_latest["sessionId"].as_str(), Some(sid_b));
+
+        let ambig_err = execute_session(
+            &conn,
+            &SessionCommands::Show {
+                selector: "aaaa".to_string(),
+                transcript: false,
+            },
+        )
+        .await
+        .expect_err("ambiguous prefix must error");
+        assert!(ambig_err.contains("ambiguous session prefix"));
+
+        let ctx_list = execute_session(
+            &conn,
+            &SessionCommands::Context {
+                selector: "aaaa1111".to_string(),
+                block_id: None,
+                offset: None,
+                limit: None,
+            },
+        )
+        .await
+        .expect("offline context list");
+        let blocks = ctx_list["blocks"].as_array().expect("blocks array");
+        assert!(blocks.iter().any(|b| b["id"].as_str() == Some("cb-0001")));
+        assert!(
+            blocks
+                .iter()
+                .any(|b| b["id"].as_str() == Some("spill-deadbeef1234"))
+        );
+
+        let ctx_slice = execute_session(
+            &conn,
+            &SessionCommands::Context {
+                selector: "aaaa1111".to_string(),
+                block_id: Some("cb-0001".to_string()),
+                offset: Some(0),
+                limit: Some(32),
+            },
+        )
+        .await
+        .expect("offline context read");
+        assert_eq!(ctx_slice["truncated"].as_bool(), Some(true));
+        assert!(
+            ctx_slice["content"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("HEADER_中文_")
+        );
+        assert!(ctx_slice["nextOffset"].as_u64().is_some());
+
+        let traversal_err = execute_session(
+            &conn,
+            &SessionCommands::Context {
+                selector: "aaaa1111".to_string(),
+                block_id: Some("../config.json".to_string()),
+                offset: None,
+                limit: None,
+            },
+        )
+        .await
+        .expect_err("path traversal must be rejected");
+        assert!(traversal_err.contains("invalid block_id"));
+
+        let rebound = execute_session(
+            &conn,
+            &SessionCommands::Bind {
+                selector: "aaaa1111".to_string(),
+                plane: Some("gpu_beta".to_string()),
+                clear: false,
+            },
+        )
+        .await
+        .expect("offline session bind");
+        assert_eq!(rebound["boundPlane"].as_str(), Some("gpu_beta"));
+        assert_eq!(rebound["effectivePlane"].as_str(), Some("gpu_beta"));
+        assert_eq!(rebound["routeSource"].as_str(), Some("session-binding"));
+
+        let cleared = execute_session(
+            &conn,
+            &SessionCommands::Unbind {
+                selector: "aaaa1111".to_string(),
+            },
+        )
+        .await
+        .expect("offline session unbind");
+        assert!(cleared["boundPlane"].is_null());
+        assert_eq!(cleared["effectivePlane"].as_str(), Some("ws_alpha"));
+        assert_eq!(cleared["routeSource"].as_str(), Some("workspace-binding"));
+
+        let planes_doc = execute_plane(&conn, &PlaneCommands::List)
+            .await
+            .expect("offline plane list");
+        let planes_json = serde_json::to_string(&planes_doc).expect("serialize planes");
+        assert!(!planes_json.contains("DO_NOT_LEAK_ALPHA_SECRET"));
+        assert!(!planes_json.contains("DO_NOT_LEAK_BETA_SECRET"));
+        let planes = planes_doc["planes"].as_array().expect("planes array");
+        let alpha_plane = planes
+            .iter()
+            .find(|p| p["id"].as_str() == Some("ws_alpha"))
+            .expect("ws_alpha plane");
+        assert_eq!(alpha_plane["paramKeys"], json!(["apiSecret", "envTag"]));
+
+        let deleted = execute_session(
+            &conn,
+            &SessionCommands::Delete {
+                selector: "aaaa1111".to_string(),
+            },
+        )
+        .await
+        .expect("offline session delete");
+        assert_eq!(deleted["deleted"].as_bool(), Some(true));
+        assert!(
+            execute_session(
+                &conn,
+                &SessionCommands::Show {
+                    selector: "aaaa1111".to_string(),
+                    transcript: false,
+                },
+            )
+            .await
+            .is_err()
+        );
+        assert!(!context_dir_for(&dir, sid_a).expect("ctx dir path").exists());
+
+        let unbound_ws = execute_workspace(
+            &conn,
+            &WorkspaceCommands::Unbind {
+                workspace: "/proj/alpha".to_string(),
+            },
+        )
+        .await
+        .expect("offline workspace unbind");
+        assert_eq!(unbound_ws["deleted"].as_bool(), Some(true));
+    }
+
+    #[tokio::test]
+    async fn wo_04_1_online_hub_roundtrip_and_strict_http_errors() {
+        let tmp = TempDir::new().expect("tempdir");
+        let dir = tmp.path().to_path_buf();
+
+        let cfg = MoltenConfig {
+            host: "127.0.0.1".to_string(),
+            key: "online-hub-secret".to_string(),
+            default_plane: Some("local".to_string()),
+            execution_planes: vec![
+                sample_plane("ws_alpha", "locked_alpha"),
+                sample_plane("gpu_beta", "locked_beta"),
+            ],
+            ..MoltenConfig::default()
+        };
+
+        let logger = Arc::new(RequestLogger::new(&dir));
+        let book = Arc::new(BranchBook::new(&dir));
+        let sid = "bbbb9999-1111-2222-3333-444444444444";
+        book.put(sample_branch(
+            sid,
+            "gemini-2.5-pro",
+            2,
+            1_700_000_500_000,
+            "Online hub session",
+        ));
+        book.set_session_workspace(sid, "/proj/alpha/sub");
+        book.record_transcript(sid, &[json!({ "role": "user", "content": "Hello hub" })]);
+
+        let task_ledger = Arc::new(TaskLedger::new(&dir));
+        let context_store = Arc::new(ContextStore::new(&dir, None, None, None));
+        let online_payload = "ONLINE_HUB_BLOCK_PAYLOAD_0123456789ABCDEF";
+        let _ = context_store.persist_context_blocks(
+            sid,
+            &[ExtractedBlock {
+                block_id: "cb-online-1".to_string(),
+                kind: "context-block".to_string(),
+                scope: Some("user".to_string()),
+                label: Some("online-ctx".to_string()),
+                bytes: online_payload.len(),
+                raw: online_payload.to_string(),
+            }],
+            "req-online",
+        );
+
+        let trace_recorder = Arc::new(TraceRecorder::from_acp_config(&cfg.acp, &dir));
+        let mcp_pool = McpPoolManager::new(
+            McpPoolManagerConfig {
+                dir: dir.clone(),
+                exe_path: PathBuf::from("molten"),
+                max_live_mcp_sessions: 8,
+                mcp_ready_wait_ms: 0,
+                mcp_ready_retries: 0,
+                mcp_shutdown_timeout_ms: 200,
+                mcp_notify_timeout_ms: 200,
+                compaction_max_block_reads: 4,
+                safe_shutdown: true,
+            },
+            logger.clone(),
+            task_ledger.clone(),
+            context_store.clone(),
+            book.clone(),
+        );
+
+        let engine = TurnEngine::new_with_slots(
+            cfg.clone(),
+            dir.clone(),
+            Vec::new(),
+            None,
+            book,
+            task_ledger,
+            context_store,
+            Some(mcp_pool),
+            trace_recorder,
+            logger,
+        );
+        let router = build_router(engine);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+        });
+
+        let cfg_path = write_test_config(&dir, addr.port(), "online-hub-secret");
+        let conn = ControlConnArgs {
+            config: Some(cfg_path.clone()),
+            dir: Some(dir.clone()),
+            hub: None,
+            key: None,
+            json: true,
+        };
+
+        let ws_bound = execute_workspace(
+            &conn,
+            &WorkspaceCommands::Bind {
+                workspace: "/proj/alpha".to_string(),
+                plane: "ws_alpha".to_string(),
+            },
+        )
+        .await
+        .expect("online workspace bind");
+        assert!(ws_bound.get("offline").is_none());
+        assert_eq!(ws_bound["bound"].as_bool(), Some(true));
+        assert_eq!(ws_bound["plane"].as_str(), Some("ws_alpha"));
+
+        let state_doc = execute_state(&conn).await.expect("online state");
+        assert!(state_doc.get("offline").is_none());
+        assert!(
+            state_doc["sessions"]
+                .as_array()
+                .expect("sessions")
+                .iter()
+                .any(|s| s["sessionId"].as_str() == Some(sid)
+                    && s["effectivePlane"].as_str() == Some("ws_alpha"))
+        );
+
+        let shown = execute_session(
+            &conn,
+            &SessionCommands::Show {
+                selector: "bbbb9999".to_string(),
+                transcript: true,
+            },
+        )
+        .await
+        .expect("online session show with transcript");
+        assert!(shown.get("offline").is_none());
+        assert_eq!(shown["sessionId"].as_str(), Some(sid));
+        assert_eq!(shown["transcript"].as_array().map(Vec::len), Some(1));
+
+        let ctx_read = execute_session(
+            &conn,
+            &SessionCommands::Context {
+                selector: "bbbb9999".to_string(),
+                block_id: Some("cb-online-1".to_string()),
+                offset: Some(0),
+                limit: Some(64),
+            },
+        )
+        .await
+        .expect("online context read");
+        assert!(
+            ctx_read["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("ONLINE_HUB_BLOCK_PAYLOAD")
+        );
+
+        let rebound = execute_session(
+            &conn,
+            &SessionCommands::Bind {
+                selector: "bbbb9999".to_string(),
+                plane: Some("gpu_beta".to_string()),
+                clear: false,
+            },
+        )
+        .await
+        .expect("online session bind");
+        assert!(rebound.get("offline").is_none());
+        assert_eq!(rebound["immediate"].as_bool(), Some(true));
+        assert_eq!(rebound["effectivePlane"].as_str(), Some("gpu_beta"));
+
+        let unbound_sess = execute_session(
+            &conn,
+            &SessionCommands::Unbind {
+                selector: "bbbb9999".to_string(),
+            },
+        )
+        .await
+        .expect("online session unbind");
+        assert!(unbound_sess.get("offline").is_none());
+        assert!(unbound_sess["boundPlane"].is_null());
+        assert_eq!(unbound_sess["effectivePlane"].as_str(), Some("ws_alpha"));
+
+        let planes_online = execute_plane(&conn, &PlaneCommands::List)
+            .await
+            .expect("online plane list");
+        assert!(planes_online.get("offline").is_none());
+        assert!(
+            planes_online["planes"]
+                .as_array()
+                .expect("planes")
+                .iter()
+                .any(|p| p["id"].as_str() == Some("ws_alpha"))
+        );
+
+        let bad_auth_conn = ControlConnArgs {
+            config: Some(cfg_path.clone()),
+            dir: Some(dir.clone()),
+            hub: None,
+            key: Some("wrong-key".to_string()),
+            json: true,
+        };
+        let auth_err = execute_state(&bad_auth_conn)
+            .await
+            .expect_err("401 unauthorized must NEVER fall back to offline mode");
+        assert!(
+            auth_err.contains("401"),
+            "expected HTTP 401 error, got: {auth_err}"
+        );
+
+        let bad_plane_err = execute_session(
+            &conn,
+            &SessionCommands::Bind {
+                selector: "bbbb9999".to_string(),
+                plane: Some("no_such_plane".to_string()),
+                clear: false,
+            },
+        )
+        .await
+        .expect_err("400 unknown plane must fail without offline fallback");
+        assert!(
+            bad_plane_err.contains("400"),
+            "expected HTTP 400 error, got: {bad_plane_err}"
+        );
+
+        let missing_sess_err = execute_session(
+            &conn,
+            &SessionCommands::Show {
+                selector: "nonexistent-session-id".to_string(),
+                transcript: false,
+            },
+        )
+        .await
+        .expect_err("404 missing session must fail without offline fallback");
+        assert!(
+            missing_sess_err.contains("404"),
+            "expected HTTP 404 error, got: {missing_sess_err}"
+        );
+
+        let ws_unbound = execute_workspace(
+            &conn,
+            &WorkspaceCommands::Unbind {
+                workspace: "/proj/alpha".to_string(),
+            },
+        )
+        .await
+        .expect("online workspace unbind");
+        assert!(ws_unbound.get("offline").is_none());
+        assert_eq!(ws_unbound["deleted"].as_bool(), Some(true));
+
+        let deleted_sess = execute_session(
+            &conn,
+            &SessionCommands::Delete {
+                selector: "bbbb9999".to_string(),
+            },
+        )
+        .await
+        .expect("online session delete");
+        assert!(deleted_sess.get("offline").is_none());
+        assert_eq!(deleted_sess["deleted"].as_bool(), Some(true));
+
+        let explicit_dead_hub = ControlConnArgs {
+            config: Some(cfg_path),
+            dir: Some(dir),
+            hub: Some(format!("http://127.0.0.1:{}", unused_local_port())),
+            key: Some("online-hub-secret".to_string()),
+            json: true,
+        };
+        let dead_err = execute_state(&explicit_dead_hub)
+            .await
+            .expect_err("explicit --hub connect error must NOT fall back to offline");
+        assert!(dead_err.contains("hub GET /v1/state failed"));
+
+        let _ = shutdown_tx.send(());
     }
 }

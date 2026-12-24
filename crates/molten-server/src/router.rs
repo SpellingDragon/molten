@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, Bytes, to_bytes};
-use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::response::Response;
 use axum::routing::{get, post};
@@ -19,7 +19,7 @@ use molten_core::context_store::ContextStore;
 use molten_core::hook_gate::{hook_decision, prepare_mcp_only_workspace};
 use molten_core::planes::SessionPlaneBindings;
 use molten_core::protocol::{DownstreamProtocol, format_error_body, normalize_inbound_request};
-use molten_core::session::BranchBook;
+use molten_core::session::{BranchBook, MOLTEN_SESSION_HEADER};
 use molten_core::store::{RequestLogger, ensure_dir_0700, home_dir, now_ms};
 use molten_core::tasks::TaskLedger;
 use molten_core::trace::TraceRecorder;
@@ -43,6 +43,7 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use crate::control_mcp::{ControlMcpState, control_mcp_router};
 use crate::engine::{BackendSlot, ClientAbort, HttpOutcome, TurnEngine, quota_windows};
 use crate::fabric_api::{FabricApiState, fabric_router};
+use crate::state_api::{StateApiContext, state_api_router};
 
 fn is_loopback_ip(ip: IpAddr) -> bool {
     match ip {
@@ -231,31 +232,8 @@ async fn handle_internal_mcp(
     json_response(status, Vec::new(), out)
 }
 
-async fn handle_models(State(engine): State<Arc<TurnEngine>>, headers: HeaderMap) -> Response {
-    if engine.is_shutting_down() {
-        return error_response(
-            DownstreamProtocol::OpenAiChat,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "api_error",
-            "molten is restarting; retry the request",
-            vec![
-                ("retry-after".into(), "3".into()),
-                ("connection".into(), "close".into()),
-            ],
-        );
-    }
-    if !is_authorized(&headers, &engine.cfg.key) {
-        return error_response(
-            DownstreamProtocol::OpenAiChat,
-            StatusCode::UNAUTHORIZED,
-            "invalid_request_error",
-            "bad key",
-            Vec::new(),
-        );
-    }
-    let t0 = now_ms();
-    let refreshed = engine.refresh_models().await;
-    let data: Vec<Value> = if !engine.backends.is_empty() {
+fn collect_model_items(engine: &TurnEngine) -> Vec<Value> {
+    if !engine.backends.is_empty() {
         let mut seen = HashSet::new();
         let mut items = Vec::new();
         for (backend_id, list) in engine.get_models_by_backend() {
@@ -292,7 +270,34 @@ async fn handle_models(State(engine): State<Arc<TurnEngine>>, headers: HeaderMap
                 })
             })
             .collect()
-    };
+    }
+}
+
+async fn handle_models(State(engine): State<Arc<TurnEngine>>, headers: HeaderMap) -> Response {
+    if engine.is_shutting_down() {
+        return error_response(
+            DownstreamProtocol::OpenAiChat,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "api_error",
+            "molten is restarting; retry the request",
+            vec![
+                ("retry-after".into(), "3".into()),
+                ("connection".into(), "close".into()),
+            ],
+        );
+    }
+    if !is_authorized(&headers, &engine.cfg.key) {
+        return error_response(
+            DownstreamProtocol::OpenAiChat,
+            StatusCode::UNAUTHORIZED,
+            "invalid_request_error",
+            "bad key",
+            Vec::new(),
+        );
+    }
+    let t0 = now_ms();
+    let refreshed = engine.refresh_models().await;
+    let data = collect_model_items(&engine);
 
     if let Err(err) = &refreshed
         && data.is_empty()
@@ -605,7 +610,112 @@ async fn handle_protocol_turn(
     }
 }
 
-fn build_router_with_control(engine: Arc<TurnEngine>, control: Arc<ControlMcpState>) -> Router {
+async fn handle_session_protocol_turn(
+    engine: Arc<TurnEngine>,
+    protocol: DownstreamProtocol,
+    session_selector: String,
+    method: Method,
+    uri: Uri,
+    mut headers: HeaderMap,
+    body: Body,
+) -> Response {
+    if engine.is_shutting_down() {
+        return error_response(
+            protocol,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "api_error",
+            "molten is restarting; retry the request",
+            vec![
+                ("retry-after".into(), "3".into()),
+                ("connection".into(), "close".into()),
+            ],
+        );
+    }
+    if !is_authorized(&headers, &engine.cfg.key) {
+        return error_response(
+            protocol,
+            StatusCode::UNAUTHORIZED,
+            "invalid_request_error",
+            "bad key",
+            Vec::new(),
+        );
+    }
+    let has_explicit_header = headers
+        .get(MOLTEN_SESSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| !v.trim().is_empty());
+    if !has_explicit_header {
+        let trimmed = session_selector.trim();
+        if trimmed.is_empty() {
+            return error_response(
+                protocol,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "empty session selector",
+                Vec::new(),
+            );
+        }
+        let Ok(header_val) = HeaderValue::from_str(trimmed) else {
+            return error_response(
+                protocol,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid session selector",
+                Vec::new(),
+            );
+        };
+        headers.insert(HeaderName::from_static(MOLTEN_SESSION_HEADER), header_val);
+    }
+    handle_protocol_turn(engine, protocol, method, uri, headers, body).await
+}
+
+fn assemble_router(
+    engine: Arc<TurnEngine>,
+    execution_fabric: Arc<ExecutionFabricRegistry>,
+) -> Router {
+    let bindings = engine.plane_bindings();
+    let vault = engine
+        .vault_store()
+        .unwrap_or_else(|| Arc::new(SessionVaultStore::new()));
+    let engine_for_models = engine.clone();
+    let models_provider: Arc<dyn Fn() -> Vec<Value> + Send + Sync> =
+        Arc::new(move || collect_model_items(&engine_for_models));
+
+    let mut control_builder = ControlMcpState::from_config(
+        &engine.cfg,
+        bindings.clone(),
+        engine.book.clone(),
+        vault,
+        engine.clone(),
+    )
+    .with_state_dir(engine.dir.clone())
+    .with_execution_fabric(execution_fabric.clone())
+    .with_context_store(engine.context_store.clone())
+    .with_models_provider(models_provider.clone());
+    if let Some(pool) = &engine.mcp_pool {
+        control_builder = control_builder.with_mcp_pool(pool.clone());
+    }
+    let control = Arc::new(control_builder);
+
+    let engine_for_del = engine.clone();
+    let state_ctx = Arc::new(StateApiContext {
+        key: engine.cfg.key.clone(),
+        static_planes: engine.cfg.execution_planes.clone(),
+        static_workspaces: engine.cfg.normalized_workspace_planes(),
+        static_default_plane: engine.cfg.normalized_default_plane(),
+        state_dir: engine.dir.clone(),
+        book: engine.book.clone(),
+        bindings,
+        context_store: engine.context_store.clone(),
+        execution_fabric,
+        mcp_pool: engine.mcp_pool.clone(),
+        inspector: engine.clone(),
+        models_provider,
+        on_session_delete: Some(Arc::new(move |sid| {
+            engine_for_del.delete_session_runtime(sid);
+        })),
+    });
+
     let limit = engine.cfg.max_inbound_bytes + 1024;
     let base = Router::new()
         .route("/health", get(handle_health))
@@ -651,23 +761,100 @@ fn build_router_with_control(engine: Arc<TurnEngine>, control: Arc<ControlMcpSta
                 handle_protocol_turn(e, DownstreamProtocol::AnthropicMessages, m, u, h, b)
             }),
         )
+        .route(
+            "/s/:session_id/v1/chat/completions",
+            post(
+                |State(e): State<Arc<TurnEngine>>, AxumPath(sid): AxumPath<String>, m, u, h, b| {
+                    handle_session_protocol_turn(e, DownstreamProtocol::OpenAiChat, sid, m, u, h, b)
+                },
+            ),
+        )
+        .route(
+            "/s/:session_id/chat/completions",
+            post(
+                |State(e): State<Arc<TurnEngine>>, AxumPath(sid): AxumPath<String>, m, u, h, b| {
+                    handle_session_protocol_turn(e, DownstreamProtocol::OpenAiChat, sid, m, u, h, b)
+                },
+            ),
+        )
+        .route(
+            "/s/:session_id/v1/responses",
+            post(
+                |State(e): State<Arc<TurnEngine>>, AxumPath(sid): AxumPath<String>, m, u, h, b| {
+                    handle_session_protocol_turn(
+                        e,
+                        DownstreamProtocol::OpenAiResponses,
+                        sid,
+                        m,
+                        u,
+                        h,
+                        b,
+                    )
+                },
+            ),
+        )
+        .route(
+            "/s/:session_id/responses",
+            post(
+                |State(e): State<Arc<TurnEngine>>, AxumPath(sid): AxumPath<String>, m, u, h, b| {
+                    handle_session_protocol_turn(
+                        e,
+                        DownstreamProtocol::OpenAiResponses,
+                        sid,
+                        m,
+                        u,
+                        h,
+                        b,
+                    )
+                },
+            ),
+        )
+        .route(
+            "/s/:session_id/v1/messages",
+            post(
+                |State(e): State<Arc<TurnEngine>>, AxumPath(sid): AxumPath<String>, m, u, h, b| {
+                    handle_session_protocol_turn(
+                        e,
+                        DownstreamProtocol::AnthropicMessages,
+                        sid,
+                        m,
+                        u,
+                        h,
+                        b,
+                    )
+                },
+            ),
+        )
+        .route(
+            "/s/:session_id/messages",
+            post(
+                |State(e): State<Arc<TurnEngine>>, AxumPath(sid): AxumPath<String>, m, u, h, b| {
+                    handle_session_protocol_turn(
+                        e,
+                        DownstreamProtocol::AnthropicMessages,
+                        sid,
+                        m,
+                        u,
+                        h,
+                        b,
+                    )
+                },
+            ),
+        )
+        .route(
+            "/s/:session_id/v1/messages/count_tokens",
+            post(handle_count_tokens),
+        )
+        .route("/s/:session_id/v1/models", get(handle_models))
+        .route("/s/:session_id/models", get(handle_models))
         .layer(DefaultBodyLimit::max(limit))
         .with_state(engine);
+
     base.merge(control_mcp_router(control))
+        .merge(state_api_router(state_ctx))
 }
 
 pub fn build_router(engine: Arc<TurnEngine>) -> Router {
-    let bindings = Arc::new(SessionPlaneBindings::new(&engine.dir));
-    let vault = engine
-        .vault_store()
-        .unwrap_or_else(|| Arc::new(SessionVaultStore::new()));
-    let control = Arc::new(ControlMcpState::from_config(
-        &engine.cfg,
-        bindings,
-        engine.book.clone(),
-        vault,
-        engine.clone(),
-    ));
     let execution_fabric = engine
         .mcp_pool
         .as_ref()
@@ -675,21 +862,21 @@ pub fn build_router(engine: Arc<TurnEngine>) -> Router {
         .unwrap_or_else(|| Arc::new(ExecutionFabricRegistry::new()));
     if !engine.cfg.plane_endpoints.is_empty() {
         execution_fabric.set_endpoints(engine.cfg.plane_endpoints.clone());
-        if let Some(pool) = &engine.mcp_pool {
-            pool.set_execution_fabric(execution_fabric.clone());
-        }
+    }
+    if let Some(pool) = &engine.mcp_pool {
+        pool.set_execution_fabric(execution_fabric.clone());
     }
     let fabric_state = Arc::new(FabricApiState {
         key: engine.cfg.key.clone(),
         features: engine.cfg.features,
-        execution_fabric,
+        execution_fabric: execution_fabric.clone(),
         reasoning_fabric: Arc::new(ReasoningFabricRegistry::new()),
         mcp_pool: engine.mcp_pool.clone(),
         local_driver: engine.driver.clone(),
         local_exe_path: None,
         state_dir: engine.dir.clone(),
     });
-    build_router_with_control(engine, control).merge(fabric_router(fabric_state))
+    assemble_router(engine, execution_fabric).merge(fabric_router(fabric_state))
 }
 
 pub struct RunningServer {
@@ -841,9 +1028,7 @@ pub async fn start_server(
     ));
     let trace_recorder = Arc::new(TraceRecorder::from_acp_config(&cfg.acp, &state_dir));
     let features = cfg.features;
-    let plane_bindings = features
-        .multi_plane
-        .then(|| Arc::new(SessionPlaneBindings::new(&state_dir)));
+    let plane_bindings = Arc::new(SessionPlaneBindings::new(&state_dir));
     let vault_store = features
         .vault_redaction
         .then(|| Arc::new(SessionVaultStore::new()));
@@ -894,11 +1079,7 @@ pub async fn start_server(
     if !cfg.plane_endpoints.is_empty() {
         execution_fabric.set_endpoints(cfg.plane_endpoints.clone());
     }
-    if let Some(pool) = &mcp_pool
-        && (cfg.features.distributed_fabric
-            || cfg.features.multi_plane
-            || !cfg.plane_endpoints.is_empty())
-    {
+    if let Some(pool) = &mcp_pool {
         pool.set_execution_fabric(execution_fabric.clone());
     }
     if !cfg.plane_endpoints.is_empty() {
@@ -1094,26 +1275,13 @@ pub async fn start_server(
         )
     };
 
-    if let Some(bindings) = &plane_bindings {
-        engine.set_plane_bindings(bindings.clone());
-    }
+    engine.set_plane_bindings(plane_bindings);
     if let Some(vault) = &vault_store {
         engine.set_vault_store(vault.clone());
     }
     if let Some(chain) = &interceptor_chain {
         engine.set_interceptor_chain(chain.clone());
     }
-    let control_state = Arc::new(ControlMcpState::from_config(
-        &engine.cfg,
-        plane_bindings
-            .clone()
-            .unwrap_or_else(|| Arc::new(SessionPlaneBindings::new(&engine.dir))),
-        engine.book.clone(),
-        vault_store
-            .clone()
-            .unwrap_or_else(|| Arc::new(SessionVaultStore::new())),
-        engine.clone(),
-    ));
 
     if !use_explicit_slots {
         if has_stateful {
@@ -1157,14 +1325,14 @@ pub async fn start_server(
         key: engine.cfg.key.clone(),
         features: engine.cfg.features,
         execution_fabric: execution_fabric.clone(),
-        reasoning_fabric: reasoning_fabric.clone(),
-        mcp_pool: mcp_pool.clone(),
+        reasoning_fabric,
+        mcp_pool: engine.mcp_pool.clone(),
         local_driver: fabric_local_driver,
         local_exe_path: Some(exe_path),
         state_dir: engine.dir.clone(),
     });
     let router =
-        build_router_with_control(engine.clone(), control_state).merge(fabric_router(fabric_state));
+        assemble_router(engine.clone(), execution_fabric).merge(fabric_router(fabric_state));
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let join = tokio::spawn(async move {
         let _ = axum::serve(
@@ -1187,4 +1355,880 @@ pub async fn start_server(
         },
         warnings,
     ))
+}
+
+#[cfg(test)]
+mod wo_03_5_tests {
+    use std::collections::VecDeque;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use molten_core::config::CapabilitySnapshot;
+    use molten_core::history::PromptBlock;
+    use molten_core::planes::ExecutionPlaneSpec;
+    use molten_drivers::{
+        DriverError, OpenedSession, PromptOutcome, SessionOpenOptions, UpdateCallback,
+    };
+    use serde_json::Map;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    struct MockDriver {
+        session_ids: Mutex<VecDeque<String>>,
+        next_seq: AtomicU64,
+        new_session_count: AtomicU64,
+        load_session_count: AtomicU64,
+        prompt_sessions: Mutex<Vec<String>>,
+    }
+
+    impl MockDriver {
+        fn with_session_ids(ids: &[&str]) -> Arc<Self> {
+            Arc::new(Self {
+                session_ids: Mutex::new(ids.iter().map(|s| (*s).to_string()).collect()),
+                next_seq: AtomicU64::new(1),
+                new_session_count: AtomicU64::new(0),
+                load_session_count: AtomicU64::new(0),
+                prompt_sessions: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn new_session_count(&self) -> u64 {
+            self.new_session_count.load(Ordering::Relaxed)
+        }
+
+        fn load_session_count(&self) -> u64 {
+            self.load_session_count.load(Ordering::Relaxed)
+        }
+
+        fn prompt_sessions(&self) -> Vec<String> {
+            self.prompt_sessions.lock().unwrap().clone()
+        }
+    }
+
+    impl ReasoningDriver for MockDriver {
+        fn kind(&self) -> UpstreamKind {
+            UpstreamKind::Acp
+        }
+
+        fn display_name(&self) -> &'static str {
+            "acp"
+        }
+
+        fn capabilities(&self) -> CapabilitySnapshot {
+            CapabilitySnapshot::from_overrides(&[])
+        }
+
+        fn set_capabilities(&self, _snapshot: CapabilitySnapshot) {}
+
+        fn list_models<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<ModelEntry>, DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                Ok(vec![ModelEntry {
+                    id: "mock-model".to_string(),
+                    name: "Mock Model".to_string(),
+                }])
+            })
+        }
+
+        fn new_session<'life0, 'async_trait>(
+            &'life0 self,
+            _opts: SessionOpenOptions,
+        ) -> Pin<Box<dyn Future<Output = Result<OpenedSession, DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                self.new_session_count.fetch_add(1, Ordering::Relaxed);
+                let sid = self
+                    .session_ids
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| {
+                        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+                        format!("sess-auto-{seq}")
+                    });
+                Ok(OpenedSession {
+                    session_id: sid,
+                    models: vec![ModelEntry {
+                        id: "mock-model".to_string(),
+                        name: "Mock Model".to_string(),
+                    }],
+                })
+            })
+        }
+
+        fn load_session<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            session_id: &'life1 str,
+            _opts: SessionOpenOptions,
+        ) -> Pin<Box<dyn Future<Output = Result<OpenedSession, DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let sid = session_id.to_string();
+            Box::pin(async move {
+                self.load_session_count.fetch_add(1, Ordering::Relaxed);
+                Ok(OpenedSession {
+                    session_id: sid,
+                    models: vec![ModelEntry {
+                        id: "mock-model".to_string(),
+                        name: "Mock Model".to_string(),
+                    }],
+                })
+            })
+        }
+
+        fn set_model<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            _session_id: &'life1 str,
+            _model_id: &'life2 str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { Ok(()) })
+        }
+
+        fn prompt<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            session_id: &'life1 str,
+            _blocks: Vec<PromptBlock>,
+            _timeout_ms: u64,
+            _on_update: UpdateCallback,
+        ) -> Pin<Box<dyn Future<Output = Result<PromptOutcome, DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let sid = session_id.to_string();
+            Box::pin(async move {
+                self.prompt_sessions.lock().unwrap().push(sid.clone());
+                Ok(PromptOutcome {
+                    response: format!("ok:{sid}"),
+                    stop_reason: Some("end_turn".to_string()),
+                    usage: None,
+                    image_direct_supported: None,
+                })
+            })
+        }
+
+        fn cancel(&self, _session_id: &str) {}
+
+        fn close_session<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _session_id: &'life1 str,
+            _timeout_ms: u64,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {})
+        }
+
+        fn shutdown<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {})
+        }
+    }
+
+    struct RouterTestHarness {
+        _tmp: TempDir,
+        base_url: String,
+        key: String,
+        client: reqwest::Client,
+        driver: Arc<MockDriver>,
+        engine: Arc<TurnEngine>,
+        shutdown_tx: Option<oneshot::Sender<()>>,
+    }
+
+    impl Drop for RouterTestHarness {
+        fn drop(&mut self) {
+            if let Some(tx) = self.shutdown_tx.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    fn plane_spec(id: &str) -> ExecutionPlaneSpec {
+        ExecutionPlaneSpec {
+            id: id.to_string(),
+            description: format!("plane {id}"),
+            params: Map::new(),
+            inject_plane_key: true,
+        }
+    }
+
+    async fn spawn_router_harness(
+        mut cfg: MoltenConfig,
+        session_ids: &[&str],
+    ) -> RouterTestHarness {
+        let tmp = TempDir::new().expect("tempdir");
+        let dir = tmp.path().to_path_buf();
+        cfg.key = "router-test-secret".to_string();
+        cfg.acp.mcp_ready_wait_ms = Some(0);
+        cfg.acp.mcp_ready_retries = 0;
+        cfg.min_interval_ms = 0;
+        cfg.jitter_ms = 0;
+
+        let logger = Arc::new(RequestLogger::new(&dir));
+        let book = Arc::new(BranchBook::new(&dir));
+        let task_ledger = Arc::new(TaskLedger::new(&dir));
+        let context_store = Arc::new(ContextStore::new(&dir, None, None, None));
+        let trace_recorder = Arc::new(TraceRecorder::from_acp_config(&cfg.acp, &dir));
+        let mcp_pool = McpPoolManager::new(
+            McpPoolManagerConfig {
+                dir: dir.clone(),
+                exe_path: PathBuf::from("molten"),
+                max_live_mcp_sessions: 16,
+                mcp_ready_wait_ms: 0,
+                mcp_ready_retries: 0,
+                mcp_shutdown_timeout_ms: 200,
+                mcp_notify_timeout_ms: 200,
+                compaction_max_block_reads: 4,
+                safe_shutdown: true,
+            },
+            logger.clone(),
+            task_ledger.clone(),
+            context_store.clone(),
+            book.clone(),
+        );
+        mcp_pool.set_port(18080);
+
+        let driver = MockDriver::with_session_ids(session_ids);
+        let slot = BackendSlot::from_named_driver(
+            "acp",
+            &cfg,
+            &dir,
+            driver.clone(),
+            true,
+            Vec::new(),
+            None,
+            None,
+        );
+        slot.set_models(vec![ModelEntry {
+            id: "mock-model".to_string(),
+            name: "Mock Model".to_string(),
+        }]);
+        let key = cfg.key.clone();
+        let engine = TurnEngine::new_with_slots(
+            cfg,
+            dir,
+            vec![slot],
+            None,
+            book,
+            task_ledger,
+            context_store,
+            Some(mcp_pool),
+            trace_recorder,
+            logger,
+        );
+
+        let router = build_router(engine.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("reqwest client");
+
+        RouterTestHarness {
+            _tmp: tmp,
+            base_url: format!("http://{addr}"),
+            key,
+            client,
+            driver,
+            engine,
+            shutdown_tx: Some(shutdown_tx),
+        }
+    }
+
+    fn parse_control_tool_payload(rpc_body: &Value) -> Value {
+        let text = rpc_body["result"]["content"][0]["text"]
+            .as_str()
+            .expect("control MCP tool content text");
+        serde_json::from_str(text).expect("valid JSON tool payload")
+    }
+
+    #[tokio::test]
+    async fn wo_03_5_default_on_state_api_control_mcp_and_shared_bindings_no_split_brain() {
+        let mut cfg = MoltenConfig {
+            execution_planes: vec![plane_spec("ws_plane")],
+            ..MoltenConfig::default()
+        };
+        cfg.features.multi_plane = false;
+        cfg.features.distributed_fabric = false;
+
+        let h = spawn_router_harness(cfg, &["sess-shared-1"]).await;
+
+        let state_res = h
+            .client
+            .get(format!("{}/v1/state", h.base_url))
+            .bearer_auth(&h.key)
+            .send()
+            .await
+            .expect("GET /v1/state");
+        assert_eq!(state_res.status(), StatusCode::OK);
+        let state_json: Value = state_res.json().await.expect("state json");
+        assert!(
+            state_json["models"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|m| m["id"] == "mock-model")),
+            "models missing in /v1/state: {state_json}"
+        );
+
+        let put_ws = h
+            .client
+            .put(format!("{}/v1/workspaces", h.base_url))
+            .bearer_auth(&h.key)
+            .json(&json!({ "workspace": "/repo/app", "plane": "ws_plane" }))
+            .send()
+            .await
+            .expect("PUT /v1/workspaces");
+        assert_eq!(put_ws.status(), StatusCode::OK);
+
+        let engine_bindings = h.engine.plane_bindings().workspace_bindings();
+        assert_eq!(
+            engine_bindings.get("/repo/app").map(String::as_str),
+            Some("ws_plane"),
+            "TurnEngine must share the exact same SessionPlaneBindings Arc"
+        );
+
+        h.engine
+            .plane_bindings()
+            .set_workspace_binding("/repo/direct", "ws_plane")
+            .expect("engine direct workspace binding");
+        let ws_list_res = h
+            .client
+            .get(format!("{}/v1/workspaces", h.base_url))
+            .bearer_auth(&h.key)
+            .send()
+            .await
+            .expect("GET /v1/workspaces");
+        assert_eq!(ws_list_res.status(), StatusCode::OK);
+        let ws_list_json: Value = ws_list_res.json().await.expect("workspaces json");
+        assert!(
+            ws_list_json["workspaces"].as_array().is_some_and(|arr| arr
+                .iter()
+                .any(|row| { row["workspace"] == "/repo/direct" && row["plane"] == "ws_plane" })),
+            "StateApiContext must immediately observe TurnEngine binding writes: {ws_list_json}"
+        );
+
+        let ctrl_res = h
+            .client
+            .post(format!("{}/v1/mcp/control", h.base_url))
+            .bearer_auth(&h.key)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "molten_state_get", "arguments": {} }
+            }))
+            .send()
+            .await
+            .expect("POST /v1/mcp/control");
+        assert_eq!(ctrl_res.status(), StatusCode::OK);
+        let ctrl_rpc: Value = ctrl_res.json().await.expect("control rpc json");
+        let ctrl_state = parse_control_tool_payload(&ctrl_rpc);
+        assert!(
+            ctrl_state["workspaces"].as_array().is_some_and(|arr| arr
+                .iter()
+                .any(|row| { row["workspace"] == "/repo/app" && row["plane"] == "ws_plane" })),
+            "control MCP molten_state_get must observe workspace binding: {ctrl_state}"
+        );
+        assert!(
+            ctrl_state["models"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|m| m["id"] == "mock-model")),
+            "control MCP molten_state_get must expose models_provider: {ctrl_state}"
+        );
+
+        let pool_fabric = h
+            .engine
+            .mcp_pool
+            .as_ref()
+            .and_then(|pool| pool.execution_fabric())
+            .expect("build_router must unconditionally attach ExecutionFabricRegistry to McpPoolManager");
+        pool_fabric
+            .register_worker("dyn_plane", "w-1", Vec::new())
+            .expect("register dynamic worker");
+
+        let planes_res = h
+            .client
+            .get(format!("{}/v1/planes", h.base_url))
+            .bearer_auth(&h.key)
+            .send()
+            .await
+            .expect("GET /v1/planes");
+        assert_eq!(planes_res.status(), StatusCode::OK);
+        let planes_json: Value = planes_res.json().await.expect("planes json");
+        assert!(
+            planes_json["planes"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|p| p["id"] == "dyn_plane")),
+            "GET /v1/planes must share ExecutionFabricRegistry: {planes_json}"
+        );
+
+        let ctrl_planes_res = h
+            .client
+            .post(format!("{}/v1/mcp/control", h.base_url))
+            .bearer_auth(&h.key)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "molten_plane_list", "arguments": {} }
+            }))
+            .send()
+            .await
+            .expect("molten_plane_list");
+        assert_eq!(ctrl_planes_res.status(), StatusCode::OK);
+        let ctrl_planes =
+            parse_control_tool_payload(&ctrl_planes_res.json::<Value>().await.expect("rpc"));
+        assert!(
+            ctrl_planes["planes"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|p| p["id"] == "dyn_plane")),
+            "ControlMcpState must share ExecutionFabricRegistry: {ctrl_planes}"
+        );
+
+        let mut cfg_fabric = MoltenConfig::default();
+        cfg_fabric.features.multi_plane = false;
+        cfg_fabric.features.distributed_fabric = true;
+        let hf = spawn_router_harness(cfg_fabric, &["sess-del-1"]).await;
+
+        let reg_res = hf
+            .client
+            .post(format!("{}/v1/fabric/planes/register", hf.base_url))
+            .bearer_auth(&hf.key)
+            .json(&json!({
+                "planeId": "worker_plane",
+                "workerId": "worker-1",
+                "tools": []
+            }))
+            .send()
+            .await
+            .expect("register plane worker");
+        assert_eq!(reg_res.status(), StatusCode::OK);
+        assert!(
+            hf.engine
+                .mcp_pool
+                .as_ref()
+                .and_then(|p| p.execution_fabric())
+                .is_some_and(|ef| ef.has_fabric_target("worker_plane")),
+            "FabricApiState and McpPoolManager must share ExecutionFabricRegistry"
+        );
+
+        let create_res = hf
+            .client
+            .post(format!("{}/v1/chat/completions", hf.base_url))
+            .bearer_auth(&hf.key)
+            .json(&json!({
+                "model": "mock-model",
+                "stream": false,
+                "messages": [{ "role": "user", "content": "hello delete" }]
+            }))
+            .send()
+            .await
+            .expect("create session");
+        assert_eq!(create_res.status(), StatusCode::OK);
+
+        let del_res = hf
+            .client
+            .delete(format!("{}/v1/sessions/sess-del-1", hf.base_url))
+            .bearer_auth(&hf.key)
+            .send()
+            .await
+            .expect("DELETE /v1/sessions/sess-del-1");
+        assert_eq!(del_res.status(), StatusCode::OK);
+
+        let get_after_del = hf
+            .client
+            .get(format!("{}/v1/sessions/sess-del-1", hf.base_url))
+            .bearer_auth(&hf.key)
+            .send()
+            .await
+            .expect("GET deleted session");
+        assert_eq!(get_after_del.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn wo_03_5_session_path_cross_protocol_zero_prefix_takeover_and_models() {
+        let mut cfg = MoltenConfig::default();
+        cfg.features.multi_plane = false;
+        let h = spawn_router_harness(cfg, &["sess-alpha-9001"]).await;
+
+        let first = h
+            .client
+            .post(format!("{}/v1/chat/completions", h.base_url))
+            .bearer_auth(&h.key)
+            .json(&json!({
+                "model": "mock-model",
+                "stream": false,
+                "messages": [{ "role": "user", "content": "initial openai turn" }]
+            }))
+            .send()
+            .await
+            .expect("first turn");
+        assert_eq!(first.status(), StatusCode::OK);
+        assert_eq!(
+            first
+                .headers()
+                .get(MOLTEN_SESSION_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("sess-alpha-9001")
+        );
+        assert_eq!(h.driver.new_session_count(), 1);
+
+        let models_v1 = h
+            .client
+            .get(format!("{}/s/sess-alpha/v1/models", h.base_url))
+            .header("x-api-key", &h.key)
+            .send()
+            .await
+            .expect("GET /s/sess-alpha/v1/models");
+        assert_eq!(models_v1.status(), StatusCode::OK);
+        let models_body: Value = models_v1.json().await.expect("models json");
+        assert!(
+            models_body["data"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|m| m["id"] == "mock-model")),
+            "models body={models_body}"
+        );
+
+        let models_bare = h
+            .client
+            .get(format!("{}/s/sess-alpha/models", h.base_url))
+            .bearer_auth(&h.key)
+            .send()
+            .await
+            .expect("GET /s/sess-alpha/models");
+        assert_eq!(models_bare.status(), StatusCode::OK);
+
+        let count_res = h
+            .client
+            .post(format!(
+                "{}/s/sess-alpha/v1/messages/count_tokens",
+                h.base_url
+            ))
+            .header("x-api-key", &h.key)
+            .json(&json!({
+                "model": "mock-model",
+                "messages": [{ "role": "user", "content": "count me" }]
+            }))
+            .send()
+            .await
+            .expect("POST /s/sess-alpha/v1/messages/count_tokens");
+        assert_eq!(count_res.status(), StatusCode::OK);
+        let count_body: Value = count_res.json().await.expect("count json");
+        assert!(count_body["input_tokens"].as_u64().unwrap_or(0) >= 1);
+
+        let anthropic_takeover = h
+            .client
+            .post(format!("{}/s/sess-alpha/v1/messages", h.base_url))
+            .header("x-api-key", &h.key)
+            .json(&json!({
+                "model": "mock-model",
+                "max_tokens": 128,
+                "stream": false,
+                "messages": [{ "role": "user", "content": "anthropic zero-prefix takeover" }]
+            }))
+            .send()
+            .await
+            .expect("POST /s/sess-alpha/v1/messages");
+        assert_eq!(anthropic_takeover.status(), StatusCode::OK);
+        assert_eq!(
+            anthropic_takeover
+                .headers()
+                .get(MOLTEN_SESSION_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("sess-alpha-9001")
+        );
+        let anth_body: Value = anthropic_takeover.json().await.expect("anthropic json");
+        assert_eq!(anth_body["type"], "message");
+        assert_eq!(anth_body["content"][0]["text"], "ok:sess-alpha-9001");
+
+        let latest_chat = h
+            .client
+            .post(format!("{}/s/latest/v1/chat/completions", h.base_url))
+            .bearer_auth(&h.key)
+            .json(&json!({
+                "model": "mock-model",
+                "stream": false,
+                "messages": [{ "role": "user", "content": "latest zero-prefix takeover" }]
+            }))
+            .send()
+            .await
+            .expect("POST /s/latest/v1/chat/completions");
+        assert_eq!(latest_chat.status(), StatusCode::OK);
+        assert_eq!(
+            latest_chat
+                .headers()
+                .get(MOLTEN_SESSION_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("sess-alpha-9001")
+        );
+
+        let latest_resp = h
+            .client
+            .post(format!("{}/s/latest/v1/responses", h.base_url))
+            .bearer_auth(&h.key)
+            .json(&json!({
+                "model": "mock-model",
+                "stream": false,
+                "input": "responses zero-prefix takeover"
+            }))
+            .send()
+            .await
+            .expect("POST /s/latest/v1/responses");
+        assert_eq!(latest_resp.status(), StatusCode::OK);
+        assert_eq!(
+            latest_resp
+                .headers()
+                .get(MOLTEN_SESSION_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("sess-alpha-9001")
+        );
+
+        let bare_messages = h
+            .client
+            .post(format!("{}/s/sess-alpha/messages", h.base_url))
+            .header("x-api-key", &h.key)
+            .json(&json!({
+                "model": "mock-model",
+                "max_tokens": 64,
+                "stream": false,
+                "messages": [{ "role": "user", "content": "bare messages path" }]
+            }))
+            .send()
+            .await
+            .expect("POST /s/sess-alpha/messages");
+        assert_eq!(bare_messages.status(), StatusCode::OK);
+        assert_eq!(
+            bare_messages
+                .headers()
+                .get(MOLTEN_SESSION_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("sess-alpha-9001")
+        );
+
+        let header_wins = h
+            .client
+            .post(format!("{}/s/ignored-path/chat/completions", h.base_url))
+            .bearer_auth(&h.key)
+            .header(MOLTEN_SESSION_HEADER, "sess-alpha-9001")
+            .json(&json!({
+                "model": "mock-model",
+                "stream": false,
+                "messages": [{ "role": "user", "content": "explicit header takes precedence" }]
+            }))
+            .send()
+            .await
+            .expect("explicit header precedence");
+        assert_eq!(header_wins.status(), StatusCode::OK);
+        assert_eq!(
+            header_wins
+                .headers()
+                .get(MOLTEN_SESSION_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("sess-alpha-9001")
+        );
+
+        assert_eq!(h.driver.new_session_count(), 1);
+        assert_eq!(h.driver.load_session_count(), 0);
+        assert_eq!(
+            h.driver.prompt_sessions(),
+            vec![
+                "sess-alpha-9001".to_string(),
+                "sess-alpha-9001".to_string(),
+                "sess-alpha-9001".to_string(),
+                "sess-alpha-9001".to_string(),
+                "sess-alpha-9001".to_string(),
+                "sess-alpha-9001".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn wo_03_5_session_path_negative_anchors_404_400_401() {
+        let mut cfg = MoltenConfig::default();
+        cfg.features.multi_plane = false;
+        let h = spawn_router_harness(cfg, &["sess-dup-one", "sess-dup-two"]).await;
+
+        let r1 = h
+            .client
+            .post(format!("{}/v1/chat/completions", h.base_url))
+            .bearer_auth(&h.key)
+            .json(&json!({
+                "model": "mock-model",
+                "stream": false,
+                "messages": [{ "role": "user", "content": "first branch" }]
+            }))
+            .send()
+            .await
+            .expect("first branch");
+        assert_eq!(r1.status(), StatusCode::OK);
+
+        let r2 = h
+            .client
+            .post(format!("{}/v1/chat/completions", h.base_url))
+            .bearer_auth(&h.key)
+            .json(&json!({
+                "model": "mock-model",
+                "stream": false,
+                "messages": [{ "role": "user", "content": "second branch" }]
+            }))
+            .send()
+            .await
+            .expect("second branch");
+        assert_eq!(r2.status(), StatusCode::OK);
+
+        let not_found = h
+            .client
+            .post(format!("{}/s/nonexistent/v1/messages", h.base_url))
+            .header("x-api-key", &h.key)
+            .json(&json!({
+                "model": "mock-model",
+                "max_tokens": 64,
+                "stream": false,
+                "messages": [{ "role": "user", "content": "missing" }]
+            }))
+            .send()
+            .await
+            .expect("nonexistent session");
+        assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+
+        let ambiguous = h
+            .client
+            .post(format!("{}/s/sess-dup-/v1/chat/completions", h.base_url))
+            .bearer_auth(&h.key)
+            .json(&json!({
+                "model": "mock-model",
+                "stream": false,
+                "messages": [{ "role": "user", "content": "ambiguous" }]
+            }))
+            .send()
+            .await
+            .expect("ambiguous prefix");
+        assert_eq!(ambiguous.status(), StatusCode::BAD_REQUEST);
+        let amb_body: Value = ambiguous.json().await.expect("ambiguous json");
+        let amb_msg = amb_body["error"]["message"].as_str().unwrap_or("");
+        assert!(amb_msg.contains("sess-dup-"), "body={amb_body}");
+        assert!(amb_msg.contains("sess-dup-one"), "body={amb_body}");
+        assert!(amb_msg.contains("sess-dup-two"), "body={amb_body}");
+
+        let empty_sel = h
+            .client
+            .post(format!("{}/s/%20%20/v1/messages", h.base_url))
+            .header("x-api-key", &h.key)
+            .json(&json!({
+                "model": "mock-model",
+                "max_tokens": 64,
+                "messages": [{ "role": "user", "content": "empty selector" }]
+            }))
+            .send()
+            .await
+            .expect("empty selector");
+        assert_eq!(empty_sel.status(), StatusCode::BAD_REQUEST);
+
+        let bad_char_sel = h
+            .client
+            .post(format!("{}/s/bad%0aid/v1/messages", h.base_url))
+            .header("x-api-key", &h.key)
+            .json(&json!({
+                "model": "mock-model",
+                "max_tokens": 64,
+                "messages": [{ "role": "user", "content": "bad selector" }]
+            }))
+            .send()
+            .await
+            .expect("bad char selector");
+        assert_eq!(bad_char_sel.status(), StatusCode::BAD_REQUEST);
+
+        let unauth_messages = h
+            .client
+            .post(format!("{}/s/sess-dup-one/v1/messages", h.base_url))
+            .json(&json!({
+                "model": "mock-model",
+                "max_tokens": 64,
+                "messages": [{ "role": "user", "content": "no auth" }]
+            }))
+            .send()
+            .await
+            .expect("unauth messages");
+        assert_eq!(unauth_messages.status(), StatusCode::UNAUTHORIZED);
+
+        let unauth_empty_sel = h
+            .client
+            .post(format!("{}/s/%20%20/v1/messages", h.base_url))
+            .json(&json!({
+                "model": "mock-model",
+                "max_tokens": 64,
+                "messages": [{ "role": "user", "content": "no auth empty sel" }]
+            }))
+            .send()
+            .await
+            .expect("unauth empty sel");
+        assert_eq!(unauth_empty_sel.status(), StatusCode::UNAUTHORIZED);
+
+        let unauth_models = h
+            .client
+            .get(format!("{}/s/sess-dup-one/v1/models", h.base_url))
+            .header("authorization", "Bearer wrong-key")
+            .send()
+            .await
+            .expect("unauth models");
+        assert_eq!(unauth_models.status(), StatusCode::UNAUTHORIZED);
+
+        let unauth_state = h
+            .client
+            .get(format!("{}/v1/state", h.base_url))
+            .send()
+            .await
+            .expect("unauth state");
+        assert_eq!(unauth_state.status(), StatusCode::UNAUTHORIZED);
+
+        let unauth_control = h
+            .client
+            .post(format!("{}/v1/mcp/control", h.base_url))
+            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }))
+            .send()
+            .await
+            .expect("unauth control");
+        assert_eq!(unauth_control.status(), StatusCode::UNAUTHORIZED);
+    }
 }
