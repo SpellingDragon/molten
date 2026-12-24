@@ -102,9 +102,9 @@ PR 描述应包含：
 
 | 守护测试 | 覆盖范围 | 强制保障 |
 |---|---|---|
-| `crates/molten-cli/tests/ci_guards.rs` | 全部 `UpstreamKind` 推理驱动与 5-crate 架构 | 对新 `UpstreamKind` 枚举值编译期穷举报错；逐一验证规范名/别名解析、`docs/DRIVERS.md` / `docs/OPERATIONS.md` / `README*.md` / `AGENTS.md` 文档、`config.example.{toml,json}` 默认原生工具封锁、`doctor` 自检项、`router.rs` 注册、`dsh-molten.patch.yml` 15 插件禁用、单向依赖拓扑、禁止 `harnesses` 客户端路由层，以及 CI workflow 必须保留全部守护命令 |
+| `crates/molten-cli/tests/ci_guards.rs` | 全部 `UpstreamKind` 推理驱动、分布式工具路由与 5-crate 架构 | 对新 `UpstreamKind` 枚举值编译期穷举报错；逐一验证规范名/别名解析、`docs/DRIVERS.md` / `docs/OPERATIONS.md` / `README*.md` / `AGENTS.md` 文档、`config.example.{toml,json}` 默认原生工具封锁、`doctor` 自检项、`router.rs` 注册、`dsh-molten.patch.yml` 15 插件禁用、单向依赖拓扑、禁止 `harnesses` 客户端路由层、远端执行面 `FabricToolTarget::ClientFallback` 精确目录匹配与参数零污染锚点，以及 CI workflow 必须保留全部守护命令 |
 | `crates/molten-cli/tests/driver_contracts.rs` | `claude-code` 与 `gemini-api` 离线伪上游契约 | `claude-code` 验证 `--tools ""` / `--strict-mcp-config` / `--mcp-config` 封锁、首轮 `--session-id` 与续轮 `--resume`、流式思考/文本增量与 usage 解析、会话 MCP 配置清理；`gemini-api` 验证 `generateContent` / `streamGenerateContent?alt=sse`、模型过滤、`429 retryDelay` 映射、schema 清洗与 `thinkingBudget` |
-| `crates/molten-cli/tests/harness_contracts.rs` | 全部下游客户端接入（当前 `qoder` / `dsh`） | `HARNESS_CONTRACTS` 与 `docs/harnesses/*.md`、`docs/harnesses/README.md` 严格 1:1；逐 harness 校验 6 节 + Mermaid 文档、显式会话头、旁路样本与引用反例、纯 `<system-reminder>` 剥离、长耗时工具钳制/后台化、`read_image` 合成追问与纯文本反例 |
+| `crates/molten-cli/tests/harness_contracts.rs` | 全部下游客户端接入（当前 `qoder` / `dsh`）及分布式 `A -> B -> C` 共存契约 | `HARNESS_CONTRACTS` 与 `docs/harnesses/*.md`、`docs/harnesses/README.md` 严格 1:1；逐 harness 校验 6 节 + Mermaid 文档、显式会话头、旁路样本与引用反例、纯 `<system-reminder>` 剥离、长耗时工具钳制/后台化、`read_image` 合成追问与纯文本反例，以及 `plane-worker` / `mcp-serve` 双模式下同构工作区工具直派 `C` 与客户端本地交互工具（如 `AskUserQuestion`、`ExitPlanMode`、`TodoWrite`）零参数污染自动回落 `A` |
 
 新增或调整推理端实现或客户端接入时，必须同步更新 `ci_guards.rs`（`DRIVER_SPECS` 与 `exhaustive_driver_probe`）及 `harness_contracts.rs`（`HARNESS_CONTRACTS` 夹具），否则 CI 直接红灯。
 

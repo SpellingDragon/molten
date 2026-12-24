@@ -364,3 +364,53 @@ fn ci_workflow_runs_dedicated_guard_gate_and_full_contract_suite() {
         );
     }
 }
+
+#[test]
+fn ci_distributed_plane_client_ui_fallback_and_harness_guards_are_wired() {
+    let root = workspace_root();
+    let fabric_rs = read_file(&root, "crates/molten-mcp/src/fabric.rs");
+    let pool_rs = read_file(&root, "crates/molten-mcp/src/pool.rs");
+    let harness_contracts_rs = read_file(&root, "crates/molten-cli/tests/harness_contracts.rs");
+    let contracts_rs = read_file(&root, "crates/molten-cli/tests/contracts.rs");
+
+    for needle in [
+        "pub enum FabricToolTarget",
+        "ClientFallback",
+        "pub fn classify_tool_target(",
+        "pub fn has_endpoint_catalog(",
+    ] {
+        assert!(
+            fabric_rs.contains(needle),
+            "crates/molten-mcp/src/fabric.rs missing distributed catalog routing guard `{needle}`"
+        );
+    }
+
+    for needle in [
+        "FabricToolTarget::ClientFallback",
+        "remote_mcp_schema_accepts_plane_key",
+        "inject_remote_plane_arguments",
+        "distributed_plane_routes_catalog_tools_to_c_and_suspends_client_only_ui_tools_without_param_pollution",
+    ] {
+        assert!(
+            pool_rs.contains(needle),
+            "crates/molten-mcp/src/pool.rs missing distributed client-tool fallback guard `{needle}`"
+        );
+    }
+
+    for needle in [
+        "distributed_workspace_tools",
+        "client_only_interactive_tools",
+        "harness_distributed_plane_coexistence_and_client_ui_fallback_contracts",
+    ] {
+        assert!(
+            harness_contracts_rs.contains(needle),
+            "crates/molten-cli/tests/harness_contracts.rs missing distributed harness guard `{needle}`"
+        );
+    }
+
+    assert!(
+        contracts_rs
+            .contains("distributed_plane_executes_c_tools_and_suspends_client_ui_tools_to_a"),
+        "crates/molten-cli/tests/contracts.rs missing distributed A->B->C E2E guard test"
+    );
+}

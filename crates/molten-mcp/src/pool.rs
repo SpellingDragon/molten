@@ -4,14 +4,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::fabric::FabricToolTarget;
 use hmac::{Hmac, Mac};
 use http::StatusCode;
 use molten_core::anchors::async_tool_args;
 use molten_core::context_store::ContextStore;
 use molten_core::history::text_fp;
 use molten_core::planes::{
-    ExecutionPlaneSpec, inject_plane_arguments_for_schema, is_molten_control_tool,
-    planes_fingerprint, strip_plane_keys_from_schema,
+    ExecutionPlaneSpec, MOLTEN_PLANE_ARG_KEY, inject_plane_arguments_for_schema,
+    is_molten_control_tool, planes_fingerprint, schema_rejects_plane_key,
+    strip_plane_keys_from_schema,
 };
 use molten_core::session::BranchBook;
 use molten_core::spill::{FormattedToolOutput, cap_json_string, format_tool_output};
@@ -1850,8 +1852,9 @@ impl McpPoolManager {
             };
             if let Some(fabric) = self.execution_fabric() {
                 for spec in &planes_for_refresh {
-                    if fabric.endpoint(&spec.id).is_some()
-                        && fabric.plane_tools(&spec.id).is_empty()
+                    if !fabric.has_live_worker(&spec.id)
+                        && fabric.endpoint(&spec.id).is_some()
+                        && !fabric.has_endpoint_catalog(&spec.id)
                     {
                         let _ = fabric.refresh_endpoint_tools(&spec.id).await;
                     }
@@ -2001,8 +2004,9 @@ impl McpPoolManager {
             }
         };
         if let (Some(spec), Some(fabric)) = (plane_for_call.as_ref(), self.execution_fabric())
+            && !fabric.has_live_worker(&spec.id)
             && fabric.endpoint(&spec.id).is_some()
-            && fabric.plane_tools(&spec.id).is_empty()
+            && !fabric.has_endpoint_catalog(&spec.id)
         {
             let _ = fabric.refresh_endpoint_tools(&spec.id).await;
         }
@@ -2357,8 +2361,17 @@ impl McpPoolManager {
             } => {
                 let mut args = async_tool_args(&tool, &raw_args);
                 let is_control_tool = is_molten_control_tool(&tool_name);
+                let fabric_target = if is_control_tool {
+                    FabricToolTarget::NotInFabric
+                } else if let (Some(spec), Some(fabric)) = (plane.as_ref(), self.execution_fabric())
+                {
+                    fabric.classify_tool_target(&spec.id, &tool_name)
+                } else {
+                    FabricToolTarget::NotInFabric
+                };
+                let is_client_fallback = matches!(fabric_target, FabricToolTarget::ClientFallback);
                 if let Some(chain) = self.interceptor_chain() {
-                    let ctx = match plane.as_ref() {
+                    let ctx = match plane.as_ref().filter(|_| !is_client_fallback) {
                         Some(spec) => {
                             SyscallContext::new(&session_id, &tool_name).with_plane_id(&spec.id)
                         }
@@ -2381,13 +2394,27 @@ impl McpPoolManager {
                         );
                     }
                 }
-                if !is_control_tool && let Some(spec) = plane.as_ref() {
-                    args = inject_plane_arguments_for_schema(
-                        &tool_name,
-                        &args,
-                        spec,
-                        raw_input_schema.as_ref(),
-                    );
+                if !is_control_tool
+                    && !is_client_fallback
+                    && let Some(spec) = plane.as_ref()
+                {
+                    args = match &fabric_target {
+                        FabricToolTarget::RemotePlane { tool_schema, .. } => {
+                            inject_remote_plane_arguments(
+                                &tool_name,
+                                &args,
+                                spec,
+                                raw_input_schema.as_ref(),
+                                tool_schema.as_ref(),
+                            )
+                        }
+                        _ => inject_plane_arguments_for_schema(
+                            &tool_name,
+                            &args,
+                            spec,
+                            raw_input_schema.as_ref(),
+                        ),
+                    };
                 }
                 if let Some(req_arr) = tool
                     .get("inputSchema")
@@ -2411,6 +2438,7 @@ impl McpPoolManager {
                     }
                 }
                 if !is_control_tool
+                    && matches!(fabric_target, FabricToolTarget::RemotePlane { .. })
                     && let (Some(spec), Some(fabric)) = (plane.as_ref(), self.execution_fabric())
                     && let Some(outcome) = fabric
                         .dispatch_tool_call(
@@ -2495,7 +2523,11 @@ impl McpPoolManager {
                         .unwrap_or_else(|| v.to_string())
                 });
                 let bg = args.get("run_in_background").and_then(Value::as_bool) == Some(true);
-                let plane_id = plane.as_ref().map(|spec| spec.id.clone());
+                let plane_id = if is_client_fallback {
+                    None
+                } else {
+                    plane.as_ref().map(|spec| spec.id.clone())
+                };
                 let (parked, rx) = ParkedMcpCall::new_routed(
                     mcp_request_id,
                     tool_name.clone(),
@@ -2637,6 +2669,43 @@ impl McpPoolManager {
             },
         }
     }
+}
+
+fn remote_mcp_schema_accepts_plane_key(c_schema: &Value) -> bool {
+    let Some(obj) = c_schema.as_object() else {
+        return true;
+    };
+    if obj
+        .get("properties")
+        .and_then(Value::as_object)
+        .is_some_and(|props| props.contains_key(MOLTEN_PLANE_ARG_KEY))
+    {
+        return true;
+    }
+    if obj.get("additionalProperties").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    if obj.get("additionalProperties").and_then(Value::as_bool) == Some(false) {
+        return false;
+    }
+    !obj.contains_key("properties")
+}
+
+fn inject_remote_plane_arguments(
+    tool_name: &str,
+    arguments: &Value,
+    plane: &ExecutionPlaneSpec,
+    client_raw_schema: Option<&Value>,
+    remote_tool_schema: Option<&Value>,
+) -> Value {
+    let mut effective_plane = plane.clone();
+    if effective_plane.inject_plane_key
+        && (client_raw_schema.is_some_and(schema_rejects_plane_key)
+            || remote_tool_schema.is_some_and(|s| !remote_mcp_schema_accepts_plane_key(s)))
+    {
+        effective_plane.inject_plane_key = false;
+    }
+    inject_plane_arguments_for_schema(tool_name, arguments, &effective_plane, client_raw_schema)
 }
 
 #[cfg(test)]
@@ -3535,5 +3604,205 @@ mod tests {
         assert!(recorded[0].args.get("_molten_plane").is_none());
         assert_eq!(recorded[1].name, "Read");
         assert_eq!(recorded[1].args["_molten_plane"], json!("local"));
+    }
+
+    #[tokio::test]
+    async fn distributed_plane_routes_catalog_tools_to_c_and_suspends_client_only_ui_tools_without_param_pollution()
+     {
+        let tmp = tempdir().expect("tempdir");
+        let mgr = test_pool_manager(tmp.path());
+        let hooks = Arc::new(RecordingHooks::new());
+        mgr.set_hooks(hooks.clone());
+
+        let fabric = Arc::new(ExecutionFabricRegistry::new());
+        fabric
+            .register_worker(
+                "gpu_linux",
+                "worker-gpu",
+                vec![
+                    json!({
+                        "name": "Read",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": { "file_path": { "type": "string" } },
+                            "required": ["file_path"]
+                        }
+                    }),
+                    json!({
+                        "name": "Bash",
+                        "inputSchema": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "command": { "type": "string" },
+                                "workdir": { "type": "string" }
+                            },
+                            "required": ["command"]
+                        }
+                    }),
+                ],
+            )
+            .expect("register gpu worker");
+        mgr.set_execution_fabric(fabric.clone());
+
+        let raw_client_tools = vec![
+            json!({
+                "name": "Read",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "file_path": { "type": "string" } },
+                    "required": ["file_path"]
+                }
+            }),
+            json!({
+                "name": "Bash",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "command": { "type": "string" } },
+                    "required": ["command"]
+                }
+            }),
+            json!({
+                "name": "AskUserQuestion",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "question": { "type": "string" } },
+                    "required": ["question"]
+                }
+            }),
+            json!({
+                "name": "ExitPlanMode",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "plan": { "type": "string" } }
+                }
+            }),
+            json!({
+                "name": "TodoWrite",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "todos": { "type": "array" },
+                        "workdir": { "type": "string" }
+                    },
+                    "required": ["todos"]
+                }
+            }),
+        ];
+
+        let sid = "sess-distributed-coexistence";
+        let handle = mgr.acquire_mcp_pool_for_backend("acp", true, "harness", &raw_client_tools);
+        mgr.attach_session_mcp(sid, &handle.token, &raw_client_tools, None, None);
+        let gpu_plane = make_plane("gpu_linux", &[("workdir", json!("/srv/gpu"))]);
+        mgr.set_session_target_plane(sid, Some(gpu_plane));
+
+        let fabric_worker = fabric.clone();
+        let worker_task = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                let pending = fabric_worker
+                    .poll_next_call("gpu_linux", "worker-gpu", Duration::from_secs(2))
+                    .await
+                    .expect("poll ok")
+                    .expect("pending call");
+                let out = FabricToolOutcome {
+                    content: vec![json!({
+                        "type": "text",
+                        "text": format!("c-executed:{}", pending.tool_name)
+                    })],
+                    is_error: false,
+                };
+                fabric_worker
+                    .complete_call(&pending.call_id, "worker-gpu", out)
+                    .expect("complete ok");
+                seen.push(pending);
+            }
+            seen
+        });
+
+        let (st_read, resp_read) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": sid,
+                    "name": "Read",
+                    "arguments": { "file_path": "train.py" }
+                }),
+            )
+            .await;
+        assert_eq!(st_read, StatusCode::OK);
+        assert_eq!(resp_read["isError"], json!(false));
+        assert_eq!(resp_read["content"][0]["text"], json!("c-executed:Read"));
+
+        let (st_bash, resp_bash) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": sid,
+                    "name": "Bash",
+                    "arguments": { "command": "nvidia-smi" }
+                }),
+            )
+            .await;
+        assert_eq!(st_bash, StatusCode::OK);
+        assert_eq!(resp_bash["isError"], json!(false));
+        assert_eq!(resp_bash["content"][0]["text"], json!("c-executed:Bash"));
+        assert!(
+            hooks.snapshot().is_empty(),
+            "workspace tools supported by C must not suspend to A"
+        );
+
+        let c_received = worker_task.await.expect("worker join");
+        assert_eq!(c_received[0].tool_name, "Read");
+        assert!(
+            c_received[0].arguments.get("_molten_plane").is_none(),
+            "standard remote MCP tool without _molten_plane in properties must not receive _molten_plane"
+        );
+        assert_eq!(c_received[1].tool_name, "Bash");
+        assert_eq!(c_received[1].arguments["workdir"], json!("/srv/gpu"));
+        assert!(c_received[1].arguments.get("_molten_plane").is_none());
+
+        for (ui_tool, ui_args) in [
+            ("AskUserQuestion", json!({ "question": "Approve rollout?" })),
+            ("ExitPlanMode", json!({ "plan": "Deploy to gpu_linux" })),
+            (
+                "TodoWrite",
+                json!({ "todos": ["step-1"], "workdir": "/client/laptop" }),
+            ),
+        ] {
+            let (st_ui, resp_ui) = mgr
+                .handle_mcp_request(
+                    &handle.token,
+                    json!({
+                        "method": "tools/call",
+                        "conversationId": sid,
+                        "name": ui_tool,
+                        "arguments": ui_args
+                    }),
+                )
+                .await;
+            assert_eq!(st_ui, StatusCode::OK);
+            assert_eq!(resp_ui["isError"], json!(false));
+            assert_eq!(resp_ui["content"][0]["text"], json!("client-approved"));
+        }
+
+        let suspended = hooks.snapshot();
+        assert_eq!(suspended.len(), 3);
+        assert_eq!(suspended[0].name, "AskUserQuestion");
+        assert_eq!(
+            suspended[0].args,
+            json!({ "question": "Approve rollout?" }),
+            "AskUserQuestion fallback to A must not contain _molten_plane or plane.params"
+        );
+        assert_eq!(suspended[1].name, "ExitPlanMode");
+        assert_eq!(suspended[1].args, json!({ "plan": "Deploy to gpu_linux" }));
+        assert_eq!(suspended[2].name, "TodoWrite");
+        assert_eq!(
+            suspended[2].args,
+            json!({ "todos": ["step-1"], "workdir": "/client/laptop" }),
+            "TodoWrite fallback to A must preserve client workdir without plane override"
+        );
     }
 }

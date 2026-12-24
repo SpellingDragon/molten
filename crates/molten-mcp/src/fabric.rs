@@ -47,6 +47,16 @@ pub struct FabricToolOutcome {
     pub is_error: bool,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum FabricToolTarget {
+    NotInFabric,
+    ClientFallback,
+    RemotePlane {
+        remote_tool_name: String,
+        tool_schema: Option<Value>,
+    },
+}
+
 #[derive(Default)]
 struct FabricState {
     workers: HashMap<String, PlaneWorkerRegistration>,
@@ -83,6 +93,7 @@ enum DispatchPlan {
     Endpoint {
         call_id: String,
         endpoint: PlaneEndpointSpec,
+        remote_tool_name: String,
     },
     None,
 }
@@ -432,6 +443,29 @@ impl ExecutionFabricRegistry {
         state.endpoint_tools.get(plane).cloned().unwrap_or_default()
     }
 
+    pub fn has_live_worker(&self, plane_id: &str) -> bool {
+        let plane = plane_id.trim();
+        let now = now_ms();
+        let state = self.lock_state();
+        state
+            .workers
+            .get(plane)
+            .is_some_and(|worker| worker_is_live(worker, self.lease_ms, now))
+    }
+
+    pub fn has_endpoint_catalog(&self, plane_id: &str) -> bool {
+        let plane = plane_id.trim();
+        let state = self.lock_state();
+        state.endpoint_tools.contains_key(plane)
+    }
+
+    pub fn classify_tool_target(&self, plane_id: &str, tool_name: &str) -> FabricToolTarget {
+        let plane = plane_id.trim();
+        let now = now_ms();
+        let state = self.lock_state();
+        classify_tool_target_locked(&state, self.lease_ms, now, plane, tool_name)
+    }
+
     pub async fn refresh_endpoint_tools(&self, plane_id: &str) -> Result<Vec<Value>, String> {
         let plane = plane_id.trim();
         let Some(endpoint) = self.endpoint(plane) else {
@@ -512,53 +546,72 @@ impl ExecutionFabricRegistry {
         timeout: Duration,
     ) -> Option<FabricToolOutcome> {
         let plane = plane_id.trim();
+        if !self.has_live_worker(plane)
+            && self.endpoint(plane).is_some()
+            && !self.has_endpoint_catalog(plane)
+        {
+            let _ = self.refresh_endpoint_tools(plane).await;
+        }
         let mut arguments = Some(arguments);
         let plan = {
             let mut state = self.lock_state();
             let now = now_ms();
-            let live_worker = state
-                .workers
-                .get(plane)
-                .is_some_and(|worker| worker_is_live(worker, self.lease_ms, now));
-            if live_worker {
-                state.next_call_seq += 1;
-                let call_id = format!("fcall-{}", state.next_call_seq);
-                let (sender, receiver) = oneshot::channel();
-                let notify = state
-                    .notifies
-                    .entry(plane.to_string())
-                    .or_insert_with(|| Arc::new(Notify::new()))
-                    .clone();
-                let call = PendingCall {
-                    call_id: call_id.clone(),
-                    session_id: session_id.to_string(),
-                    tool_name: tool_name.to_string(),
-                    arguments: arguments.take().unwrap_or(Value::Null),
-                };
-                state
-                    .pending
-                    .entry(plane.to_string())
-                    .or_default()
-                    .push_back(call);
-                state.inflight.insert(
-                    call_id.clone(),
-                    InflightCall {
-                        plane_id: plane.to_string(),
-                        claimed_by: None,
-                        sender: Some(sender),
-                    },
-                );
-                DispatchPlan::Worker {
-                    call_id,
-                    receiver,
-                    notify,
+            match classify_tool_target_locked(&state, self.lease_ms, now, plane, tool_name) {
+                FabricToolTarget::NotInFabric | FabricToolTarget::ClientFallback => {
+                    DispatchPlan::None
                 }
-            } else if let Some(endpoint) = state.endpoints.get(plane).cloned() {
-                state.next_call_seq += 1;
-                let call_id = format!("fcall-{}", state.next_call_seq);
-                DispatchPlan::Endpoint { call_id, endpoint }
-            } else {
-                DispatchPlan::None
+                FabricToolTarget::RemotePlane {
+                    remote_tool_name, ..
+                } => {
+                    let live_worker = state
+                        .workers
+                        .get(plane)
+                        .is_some_and(|worker| worker_is_live(worker, self.lease_ms, now));
+                    if live_worker {
+                        state.next_call_seq += 1;
+                        let call_id = format!("fcall-{}", state.next_call_seq);
+                        let (sender, receiver) = oneshot::channel();
+                        let notify = state
+                            .notifies
+                            .entry(plane.to_string())
+                            .or_insert_with(|| Arc::new(Notify::new()))
+                            .clone();
+                        let call = PendingCall {
+                            call_id: call_id.clone(),
+                            session_id: session_id.to_string(),
+                            tool_name: remote_tool_name,
+                            arguments: arguments.take().unwrap_or(Value::Null),
+                        };
+                        state
+                            .pending
+                            .entry(plane.to_string())
+                            .or_default()
+                            .push_back(call);
+                        state.inflight.insert(
+                            call_id.clone(),
+                            InflightCall {
+                                plane_id: plane.to_string(),
+                                claimed_by: None,
+                                sender: Some(sender),
+                            },
+                        );
+                        DispatchPlan::Worker {
+                            call_id,
+                            receiver,
+                            notify,
+                        }
+                    } else if let Some(endpoint) = state.endpoints.get(plane).cloned() {
+                        state.next_call_seq += 1;
+                        let call_id = format!("fcall-{}", state.next_call_seq);
+                        DispatchPlan::Endpoint {
+                            call_id,
+                            endpoint,
+                            remote_tool_name,
+                        }
+                    } else {
+                        DispatchPlan::None
+                    }
+                }
             }
         };
         match plan {
@@ -576,7 +629,11 @@ impl ExecutionFabricRegistry {
                     }
                 }
             }
-            DispatchPlan::Endpoint { call_id, endpoint } => {
+            DispatchPlan::Endpoint {
+                call_id,
+                endpoint,
+                remote_tool_name,
+            } => {
                 let arguments = arguments.unwrap_or(Value::Null);
                 let auth_mgr = match self.endpoint_auth_manager(&endpoint) {
                     Ok(mgr) => mgr,
@@ -592,7 +649,7 @@ impl ExecutionFabricRegistry {
                         plane,
                         &endpoint,
                         auth_mgr.as_deref(),
-                        tool_name,
+                        &remote_tool_name,
                         arguments,
                         timeout,
                     )
@@ -614,6 +671,69 @@ impl ExecutionFabricRegistry {
 
 fn worker_is_live(worker: &PlaneWorkerRegistration, lease_ms: i64, now: i64) -> bool {
     now - worker.last_seen_ms <= lease_ms
+}
+
+fn canonical_fabric_tool_name(name: &str) -> &str {
+    name.strip_prefix("mcp__local_mcp__").unwrap_or(name)
+}
+
+fn find_catalog_tool<'a>(catalog: &'a [Value], tool_name: &str) -> Option<(&'a str, &'a Value)> {
+    let canonical = canonical_fabric_tool_name(tool_name);
+    catalog.iter().find_map(|entry| {
+        let entry_name = entry.get("name").and_then(Value::as_str)?;
+        if entry_name == tool_name || canonical_fabric_tool_name(entry_name) == canonical {
+            Some((entry_name, entry))
+        } else {
+            None
+        }
+    })
+}
+
+fn classify_tool_target_locked(
+    state: &FabricState,
+    lease_ms: i64,
+    now: i64,
+    plane: &str,
+    tool_name: &str,
+) -> FabricToolTarget {
+    if let Some(worker) = state
+        .workers
+        .get(plane)
+        .filter(|worker| worker_is_live(worker, lease_ms, now))
+    {
+        if worker.tools.is_empty() {
+            return FabricToolTarget::RemotePlane {
+                remote_tool_name: tool_name.to_string(),
+                tool_schema: None,
+            };
+        }
+        if let Some((matched_name, entry)) = find_catalog_tool(&worker.tools, tool_name) {
+            return FabricToolTarget::RemotePlane {
+                remote_tool_name: matched_name.to_string(),
+                tool_schema: entry.get("inputSchema").cloned(),
+            };
+        }
+        return FabricToolTarget::ClientFallback;
+    }
+    if state.endpoints.contains_key(plane) {
+        return match state.endpoint_tools.get(plane) {
+            Some(ep_tools) => {
+                if let Some((matched_name, entry)) = find_catalog_tool(ep_tools, tool_name) {
+                    FabricToolTarget::RemotePlane {
+                        remote_tool_name: matched_name.to_string(),
+                        tool_schema: entry.get("inputSchema").cloned(),
+                    }
+                } else {
+                    FabricToolTarget::ClientFallback
+                }
+            }
+            None => FabricToolTarget::RemotePlane {
+                remote_tool_name: tool_name.to_string(),
+                tool_schema: None,
+            },
+        };
+    }
+    FabricToolTarget::NotInFabric
 }
 
 fn worker_call_failed_text(plane_id: &str) -> String {
@@ -804,4 +924,141 @@ async fn call_endpoint_tool(
         _ => vec![json!({"type": "text", "text": result.to_string()})],
     };
     FabricToolOutcome { content, is_error }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::Router;
+    use axum::routing::post;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn dispatch_falls_back_to_none_for_client_only_ui_tools_not_in_plane_catalog() {
+        let fabric = ExecutionFabricRegistry::new();
+        fabric
+            .register_worker(
+                "exec_c",
+                "worker-c",
+                vec![
+                    json!({ "name": "Read" }),
+                    json!({ "name": "Edit" }),
+                    json!({ "name": "Bash" }),
+                ],
+            )
+            .expect("register worker");
+
+        for ui_tool in [
+            "AskUserQuestion",
+            "ExitPlanMode",
+            "TodoWrite",
+            "mcp__local_mcp__AskUserQuestion",
+        ] {
+            assert_eq!(
+                fabric.classify_tool_target("exec_c", ui_tool),
+                FabricToolTarget::ClientFallback
+            );
+            let fallback = fabric
+                .dispatch_tool_call(
+                    "exec_c",
+                    "sess-1",
+                    ui_tool,
+                    json!({ "question": "tag?" }),
+                    Duration::from_millis(50),
+                )
+                .await;
+            assert!(
+                fallback.is_none(),
+                "client-only UI tool {ui_tool} not advertised by C must fall back to A"
+            );
+        }
+        assert!(matches!(
+            fabric.classify_tool_target("exec_c", "mcp__local_mcp__Read"),
+            FabricToolTarget::RemotePlane { ref remote_tool_name, .. } if remote_tool_name == "Read"
+        ));
+    }
+
+    #[tokio::test]
+    async fn cold_endpoint_refreshes_catalog_and_rejects_unlisted_client_ui_tools() {
+        let app = Router::new().route(
+            "/mcp",
+            post(|body: axum::Json<Value>| async move {
+                let id = body.get("id").cloned().unwrap_or(json!(1));
+                let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                match method {
+                    "tools/list" => axum::Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "tools": [
+                                { "name": "Read", "inputSchema": { "type": "object", "properties": { "file_path": { "type": "string" } } } }
+                            ]
+                        }
+                    })),
+                    "tools/call" => {
+                        let name = body["params"]["name"].as_str().unwrap_or("");
+                        axum::Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{ "type": "text", "text": format!("ep:{name}") }],
+                                "isError": false
+                            }
+                        }))
+                    }
+                    _ => axum::Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32601, "message": "not found" }
+                    })),
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let fabric = ExecutionFabricRegistry::new();
+        fabric.set_endpoints(vec![PlaneEndpointSpec {
+            plane_id: "gpu_ep".to_string(),
+            mcp_url: format!("http://{addr}/mcp"),
+            auth_env: None,
+            token: None,
+            ssh_key: None,
+            ssh_auth: None,
+        }]);
+
+        assert!(!fabric.has_endpoint_catalog("gpu_ep"));
+        let ui_fallback = fabric
+            .dispatch_tool_call(
+                "gpu_ep",
+                "sess-cold",
+                "AskUserQuestion",
+                json!({ "question": "confirm?" }),
+                Duration::from_secs(2),
+            )
+            .await;
+        assert!(
+            ui_fallback.is_none(),
+            "cold endpoint must refresh tools/list first and return None for unlisted client UI tool"
+        );
+        assert!(fabric.has_endpoint_catalog("gpu_ep"));
+
+        let read_out = fabric
+            .dispatch_tool_call(
+                "gpu_ep",
+                "sess-cold",
+                "Read",
+                json!({ "file_path": "a.rs" }),
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("Read dispatched to endpoint");
+        assert!(!read_out.is_error);
+        assert_eq!(read_out.content[0]["text"], json!("ep:Read"));
+
+        server.abort();
+    }
 }

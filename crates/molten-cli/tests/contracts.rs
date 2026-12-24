@@ -2545,3 +2545,406 @@ for raw in sys.stdin:
 
     running.stop().await;
 }
+
+#[tokio::test]
+async fn distributed_plane_executes_c_tools_and_suspends_client_ui_tools_to_a() {
+    use molten_core::planes::{ExecutionPlaneSpec, PlaneEndpointSpec};
+    use molten_core::ssh_auth::SshAuthVerifier;
+    use molten_server::mcp_serve::{
+        McpServeBackend, McpServeState, McpServeToolResult, mcp_serve_router,
+    };
+    use std::future::Future;
+    use std::pin::Pin;
+
+    struct RemoteGpuMcpBackend {
+        calls: Arc<Mutex<Vec<(String, Value)>>>,
+    }
+
+    impl McpServeBackend for RemoteGpuMcpBackend {
+        fn list_tools(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<Value>, String>> + Send + '_>> {
+            Box::pin(async {
+                Ok(vec![
+                    json!({
+                        "name": "Read",
+                        "description": "Read file on remote GPU plane",
+                        "inputSchema": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": { "file_path": { "type": "string" } },
+                            "required": ["file_path"]
+                        }
+                    }),
+                    json!({
+                        "name": "Edit",
+                        "description": "Edit file on remote GPU plane",
+                        "inputSchema": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "file_path": { "type": "string" },
+                                "old_string": { "type": "string" },
+                                "new_string": { "type": "string" }
+                            },
+                            "required": ["file_path", "old_string", "new_string"]
+                        }
+                    }),
+                ])
+            })
+        }
+
+        fn call_tool(
+            &self,
+            name: String,
+            arguments: Value,
+        ) -> Pin<Box<dyn Future<Output = McpServeToolResult> + Send + '_>> {
+            let calls = Arc::clone(&self.calls);
+            Box::pin(async move {
+                calls
+                    .lock()
+                    .unwrap()
+                    .push((name.clone(), arguments.clone()));
+                if arguments.get("_molten_plane").is_some() || arguments.get("workdir").is_some() {
+                    return McpServeToolResult {
+                        content: vec![json!({ "type": "text", "text": "polluted args on C" })],
+                        is_error: true,
+                    };
+                }
+                match name.as_str() {
+                    "Read" => McpServeToolResult {
+                        content: vec![json!({ "type": "text", "text": "version = \"0.9.0\"" })],
+                        is_error: false,
+                    },
+                    "Edit" => McpServeToolResult {
+                        content: vec![
+                            json!({ "type": "text", "text": "Edited Cargo.toml on gpu_linux" }),
+                        ],
+                        is_error: false,
+                    },
+                    other => McpServeToolResult {
+                        content: vec![
+                            json!({ "type": "text", "text": format!("unknown tool on C: {other}") }),
+                        ],
+                        is_error: true,
+                    },
+                }
+            })
+        }
+    }
+
+    let tmp_c = tempdir().expect("tempdir c");
+    let c_calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let c_state = Arc::new(McpServeState {
+        path: "/mcp".to_string(),
+        static_key: String::new(),
+        allow_open_loopback: true,
+        ssh_auth: Arc::new(SshAuthVerifier::new(
+            tmp_c.path().to_path_buf(),
+            None,
+            Vec::new(),
+            3600,
+            false,
+            String::new(),
+        )),
+        backend: Arc::new(RemoteGpuMcpBackend {
+            calls: Arc::clone(&c_calls),
+        }),
+    });
+    let c_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind c");
+    let c_addr = c_listener.local_addr().expect("c addr");
+    let c_server = tokio::spawn(async move {
+        let _ = axum::serve(
+            c_listener,
+            mcp_serve_router(c_state).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let script: PromptScript = Arc::new(move |sess, _blocks, on_update| {
+        Box::pin(async move {
+            let url = sess.mcp_url.expect("mcp_url");
+            let tok = sess.mcp_token.expect("mcp_token");
+
+            let (st_r, read_val) = call_internal_mcp(
+                &url,
+                &tok,
+                json!({
+                    "method": "tools/call",
+                    "requestId": "req-c-read",
+                    "conversationId": sess.session_id,
+                    "name": "Read",
+                    "arguments": { "file_path": "Cargo.toml" }
+                }),
+            )
+            .await;
+            assert_eq!(st_r, 200);
+            assert_eq!(read_val["isError"], json!(false));
+            assert_eq!(read_val["content"][0]["text"], json!("version = \"0.9.0\""));
+
+            let (st_ask, ask_val) = call_internal_mcp(
+                &url,
+                &tok,
+                json!({
+                    "method": "tools/call",
+                    "requestId": "req-a-ask",
+                    "conversationId": sess.session_id,
+                    "name": "AskUserQuestion",
+                    "arguments": { "question": "Which version should we bump to?" }
+                }),
+            )
+            .await;
+            assert_eq!(st_ask, 200);
+            assert_eq!(ask_val["isError"], json!(false));
+            let chosen_tag = ask_val["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+
+            let (st_e, edit_val) = call_internal_mcp(
+                &url,
+                &tok,
+                json!({
+                    "method": "tools/call",
+                    "requestId": "req-c-edit",
+                    "conversationId": sess.session_id,
+                    "name": "Edit",
+                    "arguments": {
+                        "file_path": "Cargo.toml",
+                        "old_string": "0.9.0",
+                        "new_string": chosen_tag
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(st_e, 200);
+            assert_eq!(edit_val["isError"], json!(false));
+
+            let reply = format!("Updated Cargo.toml on gpu_linux to {chosen_tag}");
+            on_update(json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": reply }
+            }));
+            Ok(PromptOutcome {
+                response: reply,
+                stop_reason: Some("end_turn".into()),
+                usage: None,
+                image_direct_supported: None,
+            })
+        })
+    });
+
+    let tmp_b = tempdir().expect("tempdir b");
+    let state_dir = tmp_b.path().to_path_buf();
+    let key = "molten_test_distributed_abc_key".to_string();
+    let mut cfg = MoltenConfig {
+        host: "127.0.0.1".into(),
+        port: 0,
+        key: key.clone(),
+        min_interval_ms: 0,
+        jitter_ms: 0,
+        upstream: "claude-code".into(),
+        default_plane: Some("gpu_linux".into()),
+        execution_planes: vec![ExecutionPlaneSpec {
+            id: "gpu_linux".into(),
+            description: "Remote GPU host".into(),
+            params: serde_json::Map::new(),
+            inject_plane_key: true,
+        }],
+        plane_endpoints: vec![PlaneEndpointSpec {
+            plane_id: "gpu_linux".into(),
+            mcp_url: format!("http://{c_addr}/mcp"),
+            auth_env: None,
+            token: None,
+            ssh_key: None,
+            ssh_auth: None,
+        }],
+        ..Default::default()
+    };
+    cfg.features.multi_plane = true;
+    cfg.features.distributed_fabric = true;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind b");
+    let b_addr = listener.local_addr().expect("b addr");
+    cfg.port = b_addr.port();
+
+    let logger = Arc::new(RequestLogger::new(&state_dir));
+    let task_ledger = Arc::new(TaskLedger::new(&state_dir));
+    let book = Arc::new(BranchBook::new(&state_dir));
+    let context_store = Arc::new(ContextStore::new(
+        &state_dir,
+        Some(3_600_000),
+        Some(50),
+        Some(32 * 1024 * 1024),
+    ));
+    let trace_recorder = Arc::new(TraceRecorder::from_acp_config(&cfg.acp, &state_dir));
+    let mcp_pool = McpPoolManager::new(
+        McpPoolManagerConfig {
+            dir: state_dir.clone(),
+            exe_path: PathBuf::from(env!("CARGO_BIN_EXE_molten")),
+            max_live_mcp_sessions: 16,
+            mcp_ready_wait_ms: 0,
+            mcp_ready_retries: 0,
+            mcp_shutdown_timeout_ms: 200,
+            mcp_notify_timeout_ms: 1_000,
+            compaction_max_block_reads: 8,
+            safe_shutdown: true,
+        },
+        logger.clone(),
+        task_ledger.clone(),
+        context_store.clone(),
+        book.clone(),
+    );
+    mcp_pool.set_port(b_addr.port());
+
+    let driver = MockHarnessDriver::new(false, script);
+    let dyn_driver: Arc<dyn ReasoningDriver> = driver;
+    let engine = TurnEngine::new(
+        cfg,
+        state_dir,
+        Some(dyn_driver),
+        None,
+        book,
+        task_ledger,
+        context_store,
+        Some(mcp_pool),
+        trace_recorder,
+        logger,
+    );
+    engine.ensure_driver_ready().await.expect("driver ready");
+    let router = build_router(engine.clone());
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let b_server = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = shutdown_rx.await;
+        })
+        .await;
+    });
+
+    let a_tools = json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "Read",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "file_path": { "type": "string" } },
+                    "required": ["file_path"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "Edit",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "file_path": { "type": "string" },
+                        "old_string": { "type": "string" },
+                        "new_string": { "type": "string" }
+                    },
+                    "required": ["file_path", "old_string", "new_string"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "AskUserQuestion",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "question": { "type": "string" } },
+                    "required": ["question"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "ExitPlanMode",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "plan": { "type": "string" } }
+                }
+            }
+        }
+    ]);
+
+    let client = reqwest::Client::new();
+    let chat_url = format!("http://{b_addr}/v1/chat/completions");
+
+    let leg1_resp = client
+        .post(&chat_url)
+        .bearer_auth(&key)
+        .header("x-session-id", "abc-distributed-guard-sess")
+        .json(&json!({
+            "model": "claude-sonnet-4-6",
+            "tools": a_tools,
+            "messages": [{ "role": "user", "content": "Inspect Cargo.toml, ask me for version, then bump it." }]
+        }))
+        .send()
+        .await
+        .expect("leg1 send");
+    assert_eq!(leg1_resp.status().as_u16(), 200);
+    let leg1: Value = leg1_resp.json().await.expect("leg1 json");
+    assert_eq!(leg1["choices"][0]["finish_reason"], "tool_calls");
+    let tcalls = leg1["choices"][0]["message"]["tool_calls"]
+        .as_array()
+        .expect("tool_calls");
+    assert_eq!(tcalls.len(), 1);
+    assert_eq!(tcalls[0]["function"]["name"], "AskUserQuestion");
+    let ask_args: Value =
+        serde_json::from_str(tcalls[0]["function"]["arguments"].as_str().unwrap())
+            .expect("parse ask args");
+    assert_eq!(
+        ask_args,
+        json!({ "question": "Which version should we bump to?" }),
+        "AskUserQuestion arguments returned to A must not contain _molten_plane"
+    );
+
+    let tc_id = tcalls[0]["id"].as_str().unwrap().to_string();
+    let leg2_resp = client
+        .post(&chat_url)
+        .bearer_auth(&key)
+        .header("x-session-id", "abc-distributed-guard-sess")
+        .json(&json!({
+            "model": "claude-sonnet-4-6",
+            "tools": a_tools,
+            "messages": [
+                { "role": "user", "content": "Inspect Cargo.toml, ask me for version, then bump it." },
+                leg1["choices"][0]["message"],
+                { "role": "tool", "tool_call_id": tc_id, "content": "2.0.0" }
+            ]
+        }))
+        .send()
+        .await
+        .expect("leg2 send");
+    assert_eq!(leg2_resp.status().as_u16(), 200);
+    let leg2: Value = leg2_resp.json().await.expect("leg2 json");
+    assert_eq!(leg2["choices"][0]["finish_reason"], "stop");
+    assert_eq!(
+        leg2["choices"][0]["message"]["content"],
+        json!("Updated Cargo.toml on gpu_linux to 2.0.0")
+    );
+
+    let recorded_on_c = c_calls.lock().unwrap().clone();
+    assert_eq!(
+        recorded_on_c.len(),
+        2,
+        "Only Read and Edit must hit C; AskUserQuestion must never hit C: {recorded_on_c:?}"
+    );
+    assert_eq!(recorded_on_c[0].0, "Read");
+    assert_eq!(recorded_on_c[1].0, "Edit");
+    assert_eq!(recorded_on_c[1].1["new_string"], json!("2.0.0"));
+
+    engine.shutdown("test_end").await;
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), b_server).await;
+    c_server.abort();
+}
