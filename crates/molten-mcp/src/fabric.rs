@@ -2,12 +2,14 @@
 //! dispatch and forward standard HTTP MCP endpoint calls.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use molten_core::planes::{
     PlaneEndpointSpec, is_valid_plane_id, resolve_plane_endpoint_token, validate_plane_endpoints,
 };
+use molten_core::ssh_auth::{SshTokenManager, url_is_non_local, url_origin};
 use molten_core::store::now_ms;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -50,6 +52,9 @@ struct FabricState {
     workers: HashMap<String, PlaneWorkerRegistration>,
     endpoints: HashMap<String, PlaneEndpointSpec>,
     endpoint_tools: HashMap<String, Vec<Value>>,
+    ssh_key_hint: Option<String>,
+    ssh_cache_dir: Option<PathBuf>,
+    ssh_managers: HashMap<String, Arc<SshTokenManager>>,
     pending: HashMap<String, VecDeque<PendingCall>>,
     inflight: HashMap<String, InflightCall>,
     notifies: HashMap<String, Arc<Notify>>,
@@ -123,7 +128,58 @@ impl ExecutionFabricRegistry {
         state
             .endpoint_tools
             .retain(|plane_id, _| stored.contains_key(plane_id));
+        state.ssh_managers.clear();
         state.endpoints = stored;
+    }
+
+    pub fn set_ssh_auth_defaults(&self, ssh_key_hint: Option<String>, cache_dir: Option<PathBuf>) {
+        let mut state = self.lock_state();
+        state.ssh_key_hint = ssh_key_hint
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        state.ssh_cache_dir = cache_dir;
+        state.ssh_managers.clear();
+    }
+
+    fn endpoint_auth_manager(
+        &self,
+        endpoint: &PlaneEndpointSpec,
+    ) -> Result<Option<Arc<SshTokenManager>>, String> {
+        if endpoint.ssh_auth == Some(false) {
+            return Ok(None);
+        }
+        let static_token = resolve_plane_endpoint_token(endpoint);
+        let non_local = url_is_non_local(&endpoint.mcp_url);
+        let force_ssh = endpoint.ssh_auth == Some(true)
+            || endpoint.ssh_key.is_some()
+            || (non_local && static_token.is_none());
+        if static_token.is_some() && !force_ssh {
+            return Ok(None);
+        }
+        let origin = url_origin(&endpoint.mcp_url)?;
+        let mut state = self.lock_state();
+        let key_hint = endpoint
+            .ssh_key
+            .clone()
+            .or_else(|| state.ssh_key_hint.clone());
+        let cache_key = format!(
+            "{}::{}::{}",
+            origin,
+            key_hint.as_deref().unwrap_or(""),
+            force_ssh
+        );
+        if let Some(existing) = state.ssh_managers.get(&cache_key) {
+            return Ok(Some(Arc::clone(existing)));
+        }
+        let mgr = Arc::new(SshTokenManager::new(
+            &origin,
+            key_hint,
+            static_token,
+            state.ssh_cache_dir.clone(),
+            force_ssh,
+        )?);
+        state.ssh_managers.insert(cache_key, Arc::clone(&mgr));
+        Ok(Some(mgr))
     }
 
     pub fn endpoint(&self, plane_id: &str) -> Option<PlaneEndpointSpec> {
@@ -383,10 +439,8 @@ impl ExecutionFabricRegistry {
                 "no remote MCP endpoint configured for execution plane '{plane}'"
             ));
         };
-        let token = resolve_plane_endpoint_token(&endpoint);
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
+        let auth_mgr = self.endpoint_auth_manager(&endpoint)?;
+        let client = build_endpoint_http_client(&endpoint.mcp_url, Duration::from_secs(10))
             .map_err(|err| format!("failed to build http client for plane '{plane}': {err}"))?;
         let payload = json!({
             "jsonrpc": "2.0",
@@ -394,18 +448,14 @@ impl ExecutionFabricRegistry {
             "method": "tools/list",
             "params": {}
         });
-        let mut request = client.post(&endpoint.mcp_url).json(&payload);
-        if let Some(token) = token {
-            request = request.bearer_auth(token);
-        }
-        let response = request
-            .send()
-            .await
-            .map_err(|err| format!("execution plane '{plane}' tools/list request failed: {err}"))?;
-        let status = response.status();
-        let body_text = response.text().await.map_err(|err| {
-            format!("execution plane '{plane}' tools/list response read failed: {err}")
-        })?;
+        let (status, body_text) = send_endpoint_jsonrpc(
+            &client,
+            &endpoint,
+            auth_mgr.as_deref(),
+            &payload,
+            &format!("execution plane '{plane}' tools/list"),
+        )
+        .await?;
         if !status.is_success() {
             return Err(format!(
                 "execution plane '{plane}' tools/list returned HTTP {}: {}",
@@ -413,7 +463,7 @@ impl ExecutionFabricRegistry {
                 body_text.trim()
             ));
         }
-        let response_json: Value = serde_json::from_str(&body_text).map_err(|err| {
+        let response_json = parse_mcp_http_json(&body_text).map_err(|err| {
             format!("execution plane '{plane}' tools/list returned invalid JSON: {err}")
         })?;
         if let Some(error) = response_json.get("error").filter(|value| !value.is_null()) {
@@ -528,9 +578,25 @@ impl ExecutionFabricRegistry {
             }
             DispatchPlan::Endpoint { call_id, endpoint } => {
                 let arguments = arguments.unwrap_or(Value::Null);
+                let auth_mgr = match self.endpoint_auth_manager(&endpoint) {
+                    Ok(mgr) => mgr,
+                    Err(err) => {
+                        return Some(error_outcome(format!(
+                            "execution plane '{plane}' auth setup error: {err}"
+                        )));
+                    }
+                };
                 Some(
-                    call_endpoint_tool(&call_id, plane, &endpoint, tool_name, arguments, timeout)
-                        .await,
+                    call_endpoint_tool(
+                        &call_id,
+                        plane,
+                        &endpoint,
+                        auth_mgr.as_deref(),
+                        tool_name,
+                        arguments,
+                        timeout,
+                    )
+                    .await,
                 )
             }
             DispatchPlan::None => None,
@@ -575,16 +641,106 @@ fn jsonrpc_error_text(error: &Value) -> String {
     error.to_string()
 }
 
+fn build_endpoint_http_client(
+    url: &str,
+    timeout: Duration,
+) -> Result<reqwest::Client, reqwest::Error> {
+    let mut builder = reqwest::Client::builder().timeout(timeout);
+    if !url_is_non_local(url) {
+        builder = builder.no_proxy();
+    }
+    builder.build()
+}
+
+fn parse_mcp_http_json(body_text: &str) -> Result<Value, String> {
+    if let Ok(val) = serde_json::from_str::<Value>(body_text) {
+        return Ok(val);
+    }
+    // Support standard Streamable HTTP MCP responses framed as SSE (`data: {...}`).
+    let mut last_json = None;
+    for line in body_text.lines() {
+        let trimmed = line.trim();
+        if let Some(payload) = trimmed.strip_prefix("data:") {
+            let data = payload.trim();
+            if data.is_empty() || data == "[DONE]" {
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<Value>(data) {
+                last_json = Some(val);
+            }
+        }
+    }
+    last_json.ok_or_else(|| "expected JSON-RPC 2.0 response payload".to_string())
+}
+
+async fn send_endpoint_jsonrpc(
+    client: &reqwest::Client,
+    endpoint: &PlaneEndpointSpec,
+    auth_mgr: Option<&SshTokenManager>,
+    payload: &Value,
+    label: &str,
+) -> Result<(reqwest::StatusCode, String), String> {
+    let initial_token = match auth_mgr {
+        Some(mgr) => {
+            let tok = mgr
+                .get_token(client)
+                .await
+                .map_err(|err| format!("{label} SSH auth failed: {err}"))?;
+            if tok.is_empty() { None } else { Some(tok) }
+        }
+        None => resolve_plane_endpoint_token(endpoint),
+    };
+
+    let mut request = client
+        .post(&endpoint.mcp_url)
+        .header("accept", "application/json, text/event-stream")
+        .json(payload);
+    if let Some(token) = &initial_token {
+        request = request.bearer_auth(token);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|err| format!("{label} request failed: {err}"))?;
+    let status = response.status();
+    let body_text = response
+        .text()
+        .await
+        .map_err(|err| format!("{label} response read failed: {err}"))?;
+
+    if status.as_u16() == 401
+        && let Some(mgr) = auth_mgr
+        && let Ok(refreshed) = mgr.refresh_via_ssh(client).await
+    {
+        let retry_resp = client
+            .post(&endpoint.mcp_url)
+            .header("accept", "application/json, text/event-stream")
+            .bearer_auth(&refreshed)
+            .json(payload)
+            .send()
+            .await
+            .map_err(|err| format!("{label} retry request failed: {err}"))?;
+        let retry_status = retry_resp.status();
+        let retry_body = retry_resp
+            .text()
+            .await
+            .map_err(|err| format!("{label} retry response read failed: {err}"))?;
+        return Ok((retry_status, retry_body));
+    }
+
+    Ok((status, body_text))
+}
+
 async fn call_endpoint_tool(
     call_id: &str,
     plane_id: &str,
     endpoint: &PlaneEndpointSpec,
+    auth_mgr: Option<&SshTokenManager>,
     tool_name: &str,
     arguments: Value,
     timeout: Duration,
 ) -> FabricToolOutcome {
-    let token = resolve_plane_endpoint_token(endpoint);
-    let client = match reqwest::Client::builder().timeout(timeout).build() {
+    let client = match build_endpoint_http_client(&endpoint.mcp_url, timeout) {
         Ok(client) => client,
         Err(err) => {
             return error_outcome(format!(
@@ -601,26 +757,17 @@ async fn call_endpoint_tool(
             "arguments": arguments,
         }
     });
-    let mut request = client.post(&endpoint.mcp_url).json(&payload);
-    if let Some(token) = token {
-        request = request.bearer_auth(token);
-    }
-    let response = match request.send().await {
-        Ok(response) => response,
-        Err(err) => {
-            return error_outcome(format!(
-                "execution plane '{plane_id}' request failed: {err}"
-            ));
-        }
-    };
-    let status = response.status();
-    let body_text = match response.text().await {
-        Ok(text) => text,
-        Err(err) => {
-            return error_outcome(format!(
-                "execution plane '{plane_id}' response read failed: {err}"
-            ));
-        }
+    let (status, body_text) = match send_endpoint_jsonrpc(
+        &client,
+        endpoint,
+        auth_mgr,
+        &payload,
+        &format!("execution plane '{plane_id}'"),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => return error_outcome(err),
     };
     if !status.is_success() {
         let trimmed = body_text.trim();
@@ -633,7 +780,7 @@ async fn call_endpoint_tool(
             "execution plane '{plane_id}' remote MCP returned HTTP {detail}"
         ));
     }
-    let response_json: Value = match serde_json::from_str(&body_text) {
+    let response_json: Value = match parse_mcp_http_json(&body_text) {
         Ok(value) => value,
         Err(err) => {
             return error_outcome(format!(

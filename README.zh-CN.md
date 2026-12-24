@@ -6,7 +6,7 @@
 
 > **单机即装即用（60 秒接入）**：把 Claude Code、Codex、Qoder、`dsh` 等任意客户端接入本机官方有状态推理运行时（`agy`、`dsh`、`claude`），让每个模型跑在它出厂原生的推理循环里，同时把文件读写、环境路由与权限审批 **100% 留在你自己的客户端**。
 >
-> **四端自由拓扑 · 双向自由互联（同一 `< 10 MB` 二进制）**：既可与任一端同机共驻，也可作为独立的 **第四端会话中枢（Session Hub）** 部署——自由互联任意控制端（凭 `x-molten-session-id` 零历史前缀跨协议热接管）、执行端双向纯 MCP 节点（`plane_endpoints` 直连或内网零大模型密钥主机以 `molten plane-worker` 出站注册，**绝不内置远程命令执行器**）以及推理端分布式槽位（`local` / `remote-peer` / `molten reasoning-worker` 出站注册，支持首包前 `fallback_slots` 自动容灾重放）。
+> **四端自由拓扑 · 双向自由互联（同一 `< 10 MB` 二进制）**：既可与任一端同机共驻，也可作为独立的 **第四端会话中枢（Session Hub）** 部署——自由互联任意控制端（凭 `x-molten-session-id` 零历史前缀跨协议热接管）、执行端双向标准 MCP 节点（远端零密钥主机以 `molten mcp-serve` 发布标准 HTTP(S) MCP 供 `plane_endpoints` 直连，或 NAT 主机以 `molten plane-worker` 出站注册，**绝不内置远程命令执行器**）以及推理端分布式槽位（`local` / `remote-peer` / `molten reasoning-worker` 出站注册，支持首包前 `fallback_slots` 自动容灾重放），所有跨机非本地流量统一采用 **GitHub 风格 SSH 公钥认证**（封装系统 `ssh-keygen -Y`，走普通 HTTP/HTTPS 换取短期 `Bearer` 令牌，无需 SSH 隧道）。
 
 ![molten 实时会话与工具调用总线演示](assets/readme/live-demo.gif)
 
@@ -190,10 +190,11 @@ description = "远端 CUDA 沙箱环境（支持 plane_endpoints 直连、plane-
 inject_plane_key = true         # 若客户端严格校验 Schema 拒绝额外字段，设为 false 仅靠 params 路由
 params = { target = "gpu-dev-01", workdir = "/workspace/repo" }
 
-# 可选：直连可达的远程 HTTP MCP 服务（内网无公网 IP 主机可改用 `molten plane-worker` 出站连接中枢）
+# 可选：直连远端标准 HTTP/HTTPS MCP 服务（远端执行机运行 `molten mcp-serve --host 0.0.0.0 --port 8320 --mcp-stdio ...` 发布）
+# 非本地 URL 自动走 SSH 公钥认证（`molten auth add-key`）；NAT/内网主机可改用 `molten plane-worker` 出站连接中枢。
 # [[plane_endpoints]]
 # plane_id = "gpu_linux"
-# mcp_url = "http://10.0.0.12:9100/mcp"
+# mcp_url = "https://gpu.example.com:8320/mcp"
 
 # 可选：混合编排本机、远程直连与出站注册的推理节点，并配置首包前自动容灾槽位
 # [[reasoning_slots]]
@@ -209,7 +210,7 @@ params = { target = "gpu-dev-01", workdir = "/workspace/repo" }
 # models = ["deepseek-flash", "deepseek-v4-pro"]
 ```
 
-- **四端自由拓扑与双向纯 MCP 互联（`distributed_fabric = true`）**：`molten` 既可与任一端同机共驻，也可独立部署为第四端会话中枢。网络可达的 MCP 宿主通过 `[[plane_endpoints]]` 直连，NAT/容器内零大模型密钥主机通过 `molten plane-worker --hub <url> --plane gpu_linux --mcp-stdio <cmd...>`（或 `--mcp-url <url>`）主动出站注册；推理节点同理支持 `local`、`remote-peer` 与 `molten reasoning-worker` 出站注册及首包前 `fallback_slots` 自动重放；未在 Fabric 挂载的执行面平滑回退给发起请求的控制端执行。
+- **四端自由拓扑、标准 `mcp-serve` 与跨机 SSH 强鉴权（`distributed_fabric = true`）**：`molten` 既可与任一端同机共驻，也可独立部署为第四端会话中枢。网络可达的零密钥执行主机通过 `molten mcp-serve --host 0.0.0.0 --port 8320 --mcp-stdio <cmd...>` 发布标准 HTTP(S) MCP 并在中枢以 `[[plane_endpoints]]` 直连，NAT/容器主机通过 `molten plane-worker --hub https://<hub> --plane gpu_linux --mcp-stdio <cmd...>` 主动出站注册；Hub、`mcp-serve`、各类 Worker 与控制面 CLI 的所有非本地请求均自动走 **GitHub 风格 SSH 公钥认证**（`molten auth add-key` + `ssh-keygen -Y` 经 HTTP/HTTPS 换票，拒用静态密钥且无需 SSH 隧道）。推理节点支持 `local`、`remote-peer` 与 `molten reasoning-worker` 及首包前 `fallback_slots` 自动重放，未挂载执行面平滑回退给发起请求的控制端。
 - **零历史前缀跨协议热接管（`x-molten-session-id`）**：每次流式或非流式响应均返回 `x-molten-session-id` 与 `x-molten-backend-slot` 响应头。任意第二客户端（即使在 OpenAI Chat/Responses 与 Anthropic Messages 协议间切换）无需重传历史消息，仅需携带 `x-molten-session-id` 与最新一条用户消息即可无缝续接同一热会话。
 - **零工具膨胀的多环境路由（`multi_plane = true`）**：无需把 25 个工具复制成 75 个改名工具（`local_bash`、`docker_bash`、`gpu_bash`）。`molten` 为每个环境挂载独立的 `local_mcp_<环境名>`，对模型隐藏锁定的路由参数键，并在分发执行前强制注入锁定的目标环境参数（支持 `x-molten-planes: local,gpu_linux` 请求头或 MCP 动态改绑）。
 - **可逆密钥脱敏（`vault_redaction = true`）**：单向脱敏把密钥替换成 `<REDACTED>` 后，模型下一步改文件极易把 `<REDACTED>` 字面量写进源码造成损坏。`molten` 在输出写入本地临时文件或发上云端前将其替换为定长 `$MOLTEN_VAULT_<16位十六进制>` 占位符，模型在后续工具参数中传回占位符时再于本地内存中精准还原。
@@ -245,10 +246,10 @@ params = { target = "gpu-dev-01", workdir = "/workspace/repo" }
 ![何时使用 molten 与何时建议原生直连](assets/readme/topology-and-boundaries.zh-CN.png)
 
 - **单机 + 已有裸 API Key + 单一工具**：如果你在一台可信机器上已持有直接可用的 API Key，且不需要挂载其他有状态 CLI 登录态、零密钥容器隔离、密钥脱敏或多后端切换，直接运行原生 CLI 是最简单省钱的（省去每题 `0.1–0.5` 美分及 `2–4` 轮工具发现交互）。
-- **只管会话状态与标准 MCP 路由，绝不内置远程命令执行器**：`molten` 不内置任何远程 Shell 或文件执行器；实际工具始终由接入会话的控制客户端，或你在目标主机上自行选定并经 `plane_endpoints` / `molten plane-worker` 桥接的现成标准 MCP 服务承载（未在 Fabric 挂载的执行面自动回退控制客户端执行）。
+- **只管会话状态与标准 MCP 路由，绝不内置远程命令执行器**：`molten`（包括 `molten mcp-serve` 与 `molten plane-worker`）不内置任何远程 Shell 或文件执行器；实际工具始终由接入会话的控制客户端，或你在目标主机上自行选定并经 `plane_endpoints` / `molten plane-worker` 桥接的现成标准 MCP 服务承载（未在 Fabric 挂载的执行面自动回退控制客户端执行）。
 - **首包前容灾边界与下一轮环境生效**：`fallback_slots` 仅在主推理槽位处于冷却期或在**首个输出片段发出前**发生可转移故障时自动重放切换（绝不在半途截断撕裂流式输出）；回合中途调用 `molten_session_bind_planes` 改绑环境会自动暂存，待下一轮入口经 `session/load` 热重挂生效。
 - **基于正则模式与纯内存的 `$MOLTEN_VAULT`**：仅扫描 UTF-8 文本中的匹配规则（9 类内置凭据 + 自定义正则，单会话上限 `4,096` 条且重启即清空以杜绝落盘），不覆盖图片/二进制流或无固定格式特征的口语秘密。
-- **默认回环监听与跨网鉴权门禁**：默认绑定 `127.0.0.1`，非回环绑定时若 `key` 仍为 `"CHANGE_ME"` 将直接拒绝启动（Fail-Closed）；独立第四端中枢跨公网/跨网段互联时请前置 TLS 反向代理、Tailscale 或 SSH 隧道，并确保承载推理槽位的主机已登录对应官方 CLI（`agy`、`dsh`、`claude`）。
+- **默认回环监听与非本地强制 SSH 公钥鉴权**：默认绑定 `127.0.0.1`（接受本地 `key` 或 SSH 令牌）。所有非本地访问（非回环监听、开启 `auth.require_ssh_auth = true`、非回环对端 IP 或携带非回环 `X-Forwarded-For` / `Forwarded` / `X-Real-IP` 代理头）一律拒绝静态 `key`（`401`），强制通过 GitHub 风格 SSH 公钥认证（`molten auth add-key` + 系统 `ssh-keygen -Y`，走标准 HTTP/HTTPS，无需 SSH 隧道；跨公网建议前置 HTTPS 反向代理加密传输，并确保承载推理槽位的主机已登录对应官方 CLI）。
 
 ---
 
@@ -270,7 +271,7 @@ params = { target = "gpu-dev-01", workdir = "/workspace/repo" }
 | 文档 | 内容说明 |
 | :--- | :--- |
 | **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | 四端自由拓扑设计、执行面与推理面双向互联、5-crate Rust 模块拓扑、MCP 总线生命周期与五大演进图景 |
-| **[docs/OPERATIONS.md](docs/OPERATIONS.md)** | CLI 命令（`serve`、`status`、`doctor`、`set-key`、`control-mcp`、`plane-worker`、`reasoning-worker`）、`config.toml` 与 `/v1/fabric/*` 参考、`/health` 及审计日志 |
+| **[docs/OPERATIONS.md](docs/OPERATIONS.md)** | CLI 命令（`serve`、`auth`、`mcp-serve`、`state`/`session`/`workspace`/`plane`、`status`、`doctor`、`set-key`、`control-mcp`、`plane-worker`、`reasoning-worker`）、`[auth]` 与 `config.toml`、`/v1/auth/ssh/*` 与 `/v1/fabric/*` 参考、`/health` 及结构化日志 |
 | **[docs/DRIVERS.md](docs/DRIVERS.md)** | `acp`（`agy`）、`dsh`、`claude-code`、`gemini-api` 四大后端驱动机制、原生工具物理封锁与同端口多后端共驻 |
 | **[docs/harnesses/README.md](docs/harnesses/README.md)** | 客户端协议锚点校准档案（[Qoder](docs/harnesses/qoder.md) · [`dsh`](docs/harnesses/dsh.md)） |
 | **[docs/PROTOCOLS.md](docs/PROTOCOLS.md)** | OpenAI Chat / Responses 与 Anthropic Messages 归一化映射、会话前缀匹配状态机与 HTTP 状态码契约 |

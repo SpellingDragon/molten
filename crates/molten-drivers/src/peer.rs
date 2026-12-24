@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use molten_core::config::{CapabilitySnapshot, ReasoningSlotSpec, UpstreamKind};
 use molten_core::history::PromptBlock;
 use molten_core::planes::is_valid_plane_id;
+use molten_core::ssh_auth::{SshTokenManager, url_is_non_local};
 use molten_core::store::now_ms;
 use molten_core::translate::{ModelEntry, UpstreamUsage};
 use serde::{Deserialize, Serialize};
@@ -960,6 +961,7 @@ enum PeerDriverMode {
     Remote {
         peer_url: String,
         peer_key: String,
+        ssh_tokens: Option<Arc<SshTokenManager>>,
     },
     Registered {
         registry: Arc<ReasoningFabricRegistry>,
@@ -986,6 +988,16 @@ impl PeerReasoningDriver {
         fallback_gateway_key: String,
         mcp_bridge: Option<PeerMcpBridgeCallback>,
     ) -> Self {
+        Self::new_remote_with_ssh(slot_spec, fallback_gateway_key, mcp_bridge, None, None)
+    }
+
+    pub fn new_remote_with_ssh(
+        slot_spec: ReasoningSlotSpec,
+        fallback_gateway_key: String,
+        mcp_bridge: Option<PeerMcpBridgeCallback>,
+        default_ssh_key: Option<String>,
+        cache_dir: Option<PathBuf>,
+    ) -> Self {
         let peer_key = slot_spec.resolve_peer_key(&fallback_gateway_key);
         let peer_url = slot_spec
             .peer_url
@@ -994,9 +1006,32 @@ impl PeerReasoningDriver {
             .unwrap_or("")
             .trim_end_matches('/')
             .to_string();
+        let ssh_key_hint = slot_spec.ssh_key.clone().or(default_ssh_key);
+        let force_ssh = url_is_non_local(&peer_url) || ssh_key_hint.is_some();
+        let ssh_tokens = if !peer_url.is_empty() {
+            SshTokenManager::new(
+                &peer_url,
+                ssh_key_hint,
+                if peer_key.is_empty() {
+                    None
+                } else {
+                    Some(peer_key.clone())
+                },
+                cache_dir,
+                force_ssh,
+            )
+            .ok()
+            .map(Arc::new)
+        } else {
+            None
+        };
         Self::from_parts(
             slot_spec,
-            PeerDriverMode::Remote { peer_url, peer_key },
+            PeerDriverMode::Remote {
+                peer_url,
+                peer_key,
+                ssh_tokens,
+            },
             mcp_bridge,
         )
     }
@@ -1071,8 +1106,12 @@ impl PeerDriverInner {
                     .dispatch_registered_rpc(self.slot_id(), request, timeout)
                     .await?
             }
-            PeerDriverMode::Remote { peer_url, peer_key } => {
-                self.call_remote_rpc(peer_url, peer_key, &request, timeout)
+            PeerDriverMode::Remote {
+                peer_url,
+                peer_key,
+                ssh_tokens,
+            } => {
+                self.call_remote_rpc(peer_url, peer_key, ssh_tokens.as_ref(), &request, timeout)
                     .await?
             }
         };
@@ -1082,10 +1121,30 @@ impl PeerDriverInner {
         Ok(result)
     }
 
+    async fn resolve_remote_token(
+        &self,
+        peer_key: &str,
+        ssh_tokens: Option<&Arc<SshTokenManager>>,
+    ) -> Result<String, DriverError> {
+        let slot_id = self.slot_id();
+        if let Some(mgr) = ssh_tokens {
+            return mgr
+                .get_token(&self.http)
+                .await
+                .map_err(|err| DriverError::UpstreamHttp {
+                    status: 401,
+                    message: format!("reasoning peer slot '{slot_id}' SSH auth failed: {err}"),
+                    retry_after_ms: None,
+                });
+        }
+        Ok(peer_key.to_string())
+    }
+
     async fn call_remote_rpc(
         &self,
         peer_url: &str,
         peer_key: &str,
+        ssh_tokens: Option<&Arc<SshTokenManager>>,
         request: &ReasoningRpcRequest,
         timeout: Duration,
     ) -> Result<ReasoningRpcResult, DriverError> {
@@ -1095,6 +1154,7 @@ impl PeerDriverInner {
                 "remote reasoning slot '{slot_id}' has no peer_url configured"
             )));
         }
+        let initial_token = self.resolve_remote_token(peer_key, ssh_tokens).await?;
         let rpc_id = Uuid::new_v4().to_string();
         let bridge_task = match &self.mcp_bridge {
             Some(bridge) if request_triggers_mcp_bridge(request) => {
@@ -1102,7 +1162,8 @@ impl PeerDriverInner {
                 Some(tokio::spawn(run_remote_mcp_poll_loop(
                     self.http.clone(),
                     peer_url.to_string(),
-                    peer_key.to_string(),
+                    initial_token.clone(),
+                    ssh_tokens.cloned(),
                     rpc_id.clone(),
                     bridge,
                 )))
@@ -1110,7 +1171,14 @@ impl PeerDriverInner {
             _ => None,
         };
         let result = self
-            .send_remote_rpc(peer_url, peer_key, &rpc_id, request, timeout)
+            .send_remote_rpc(
+                peer_url,
+                &initial_token,
+                ssh_tokens,
+                &rpc_id,
+                request,
+                timeout,
+            )
             .await;
         if let Some(handle) = bridge_task {
             handle.abort();
@@ -1122,32 +1190,47 @@ impl PeerDriverInner {
         &self,
         peer_url: &str,
         peer_key: &str,
+        ssh_tokens: Option<&Arc<SshTokenManager>>,
         rpc_id: &str,
         request: &ReasoningRpcRequest,
         timeout: Duration,
     ) -> Result<ReasoningRpcResult, DriverError> {
         let slot_id = self.slot_id();
         let url = join_peer_url(peer_url, REASONING_RPC_PATH);
-        let mut builder = self
-            .http
-            .post(&url)
-            .header("content-type", "application/json")
-            .header("x-molten-rpc-id", rpc_id)
-            .timeout(timeout)
-            .json(request);
-        if !peer_key.is_empty() {
-            builder = builder.bearer_auth(peer_key);
-        }
-        let resp = builder
-            .send()
-            .await
-            .map_err(|err| map_transport_error(slot_id, err))?;
-        let status = resp.status();
-        let retry_after_ms = parse_retry_after_ms(resp.headers());
-        let body = resp
-            .text()
-            .await
-            .map_err(|err| map_transport_error(slot_id, err))?;
+        let mut active_token = peer_key.to_string();
+        let mut retried_ssh = false;
+        let (status, retry_after_ms, body) = loop {
+            let mut builder = self
+                .http
+                .post(&url)
+                .header("content-type", "application/json")
+                .header("x-molten-rpc-id", rpc_id)
+                .timeout(timeout)
+                .json(request);
+            if !active_token.is_empty() {
+                builder = builder.bearer_auth(&active_token);
+            }
+            let resp = builder
+                .send()
+                .await
+                .map_err(|err| map_transport_error(slot_id, err))?;
+            let status = resp.status();
+            let retry_after_ms = parse_retry_after_ms(resp.headers());
+            let body = resp
+                .text()
+                .await
+                .map_err(|err| map_transport_error(slot_id, err))?;
+            if status.as_u16() == 401
+                && !retried_ssh
+                && let Some(mgr) = ssh_tokens
+                && let Ok(refreshed) = mgr.refresh_via_ssh(&self.http).await
+            {
+                active_token = refreshed;
+                retried_ssh = true;
+                continue;
+            }
+            break (status, retry_after_ms, body);
+        };
         if !status.is_success() {
             if let Ok(parsed) = serde_json::from_str::<ReasoningRpcResult>(&body)
                 && matches!(&parsed, ReasoningRpcResult::Error { .. })
@@ -1252,7 +1335,8 @@ fn truncate_body(body: &str) -> String {
 async fn run_remote_mcp_poll_loop(
     client: reqwest::Client,
     peer_url: String,
-    peer_key: String,
+    mut peer_key: String,
+    ssh_tokens: Option<Arc<SshTokenManager>>,
     rpc_id: String,
     bridge: PeerMcpBridgeCallback,
 ) {
@@ -1264,6 +1348,12 @@ async fn run_remote_mcp_poll_loop(
     );
     let reply_url = join_peer_url(&peer_url, REASONING_MCP_REPLY_PATH);
     loop {
+        if let Some(mgr) = &ssh_tokens
+            && mgr.uses_ssh_by_default()
+            && let Ok(tok) = mgr.get_token(&client).await
+        {
+            peer_key = tok;
+        }
         let mut poll_req = client
             .get(&poll_url)
             .timeout(Duration::from_millis(MCP_POLL_WAIT_MS + 2_000));
@@ -1278,6 +1368,13 @@ async fn run_remote_mcp_poll_loop(
             }
         };
         let status = resp.status();
+        if status.as_u16() == 401
+            && let Some(mgr) = &ssh_tokens
+            && let Ok(refreshed) = mgr.refresh_via_ssh(&client).await
+        {
+            peer_key = refreshed;
+            continue;
+        }
         if status.as_u16() == 401 || status.as_u16() == 403 {
             return;
         }

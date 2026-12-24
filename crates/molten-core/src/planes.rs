@@ -57,7 +57,7 @@ pub struct ExecutionPlaneSpec {
 
 /// Remote HTTP MCP endpoint binding for an execution plane (kept separate from
 /// `ExecutionPlaneSpec.params` so transport URLs are never injected into tool arguments).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaneEndpointSpec {
     #[serde(alias = "plane_id")]
@@ -73,6 +73,10 @@ pub struct PlaneEndpointSpec {
     pub auth_env: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "ssh_key")]
+    pub ssh_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "ssh_auth")]
+    pub ssh_auth: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,6 +186,40 @@ pub fn inject_plane_arguments(
         object.remove(MOLTEN_PLANE_ARG_KEY);
     }
     Value::Object(object)
+}
+
+/// Returns true when a raw tool `inputSchema` forbids undeclared properties
+/// (`additionalProperties: false`) without declaring `_molten_plane` in `properties`.
+pub fn schema_rejects_plane_key(schema: &Value) -> bool {
+    let Some(object) = schema.as_object() else {
+        return false;
+    };
+    if object.get("additionalProperties").and_then(Value::as_bool) != Some(false) {
+        return false;
+    }
+    !object
+        .get("properties")
+        .and_then(Value::as_object)
+        .is_some_and(|props| props.contains_key(MOLTEN_PLANE_ARG_KEY))
+}
+
+/// Injects locked plane params while respecting strict tool schemas (`additionalProperties: false`)
+/// that do not declare `_molten_plane`.
+pub fn inject_plane_arguments_for_schema(
+    tool_name: &str,
+    arguments: &Value,
+    plane: &ExecutionPlaneSpec,
+    raw_input_schema: Option<&Value>,
+) -> Value {
+    if is_molten_control_tool(tool_name) {
+        return arguments.clone();
+    }
+    if plane.inject_plane_key && raw_input_schema.is_some_and(schema_rejects_plane_key) {
+        let mut strict_plane = plane.clone();
+        strict_plane.inject_plane_key = false;
+        return inject_plane_arguments(tool_name, arguments, &strict_plane);
+    }
+    inject_plane_arguments(tool_name, arguments, plane)
 }
 
 /// Copies a tool input schema without _molten_plane and the plane's locked params keys in properties/required;
@@ -315,6 +353,8 @@ pub fn validate_plane_endpoints(
             mcp_url,
             auth_env: trimmed_non_empty(endpoint.auth_env.as_deref()),
             token: trimmed_non_empty(endpoint.token.as_deref()),
+            ssh_key: trimmed_non_empty(endpoint.ssh_key.as_deref()),
+            ssh_auth: endpoint.ssh_auth,
         });
     }
     Ok(out)
@@ -980,6 +1020,45 @@ mod wo_01_1_tests {
             strip_plane_keys_from_schema("molten_state_get", &schema, &plane),
             schema
         );
+    }
+
+    #[test]
+    fn strict_schema_omits_undeclared_molten_plane_key() {
+        let plane = spec_with_param("local", "workdir", "/workspace");
+        let args = serde_json::json!({"file_path": "/a.rs"});
+
+        let strict_without_key = serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "file_path": {"type": "string"}
+            }
+        });
+        let out =
+            inject_plane_arguments_for_schema("Edit", &args, &plane, Some(&strict_without_key));
+        assert!(out.get("_molten_plane").is_none());
+        assert_eq!(out["workdir"], serde_json::json!("/workspace"));
+
+        let strict_with_key = serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "file_path": {"type": "string"},
+                "_molten_plane": {"type": "string"}
+            }
+        });
+        let out_allowed =
+            inject_plane_arguments_for_schema("Edit", &args, &plane, Some(&strict_with_key));
+        assert_eq!(out_allowed["_molten_plane"], serde_json::json!("local"));
+
+        let open_schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "file_path": {"type": "string"}
+            }
+        });
+        let out_open = inject_plane_arguments_for_schema("Read", &args, &plane, Some(&open_schema));
+        assert_eq!(out_open["_molten_plane"], serde_json::json!("local"));
     }
 
     #[test]

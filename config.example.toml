@@ -151,6 +151,18 @@ api_base = "https://generativelanguage.googleapis.com/v1beta"
 api_key_env = "GEMINI_API_KEY"
 timeout_ms = 300000
 
+# SSH public-key authentication (GitHub-style authorized_keys over standard HTTP/HTTPS).
+# Local loopback accepts the local `key` or an SSH-issued Bearer token; non-local access
+# (non-loopback bind host, `require_ssh_auth = true`, or non-loopback peer/forwarded IP)
+# strictly requires SSH authentication (`molten auth add-key` + `molten auth login`).
+# Environment overrides: MOLTEN_REQUIRE_SSH_AUTH, MOLTEN_SSH_KEY, MOLTEN_AUTHORIZED_KEYS.
+[auth]
+require_ssh_auth = false
+# authorized_keys_file = "~/.config/molten/authorized_keys"
+# authorized_keys = ["ssh-ed25519 AAAA... user@host"]
+# ssh_key = "~/.ssh/id_ed25519"
+token_ttl_secs = 3600
+
 # Opt-in dual-MCP multi-plane routing, syscall interceptor chain, $MOLTEN_VAULT redaction,
 # and four-end distributed fabric (`/v1/fabric/*` + `plane-worker` / `reasoning-worker`).
 # All default to false for byte-identical single-plane baseline behavior.
@@ -170,14 +182,16 @@ distributed_fabric = false
 # inject_plane_key = true
 # params = { target = "gpu-dev-01", workdir = "/workspace/repo" }
 
-# Optional direct HTTP MCP bindings for execution planes (used when features.distributed_fabric = true).
-# NAT/intranet zero-key hosts can instead dial outbound via:
-#   molten plane-worker --hub http://127.0.0.1:8318 --plane gpu_linux --mcp-stdio npx -y @modelcontextprotocol/server-filesystem /workspace
+# Optional direct standard HTTP/HTTPS MCP bindings for execution planes (used when features.distributed_fabric = true).
+# Expose any remote stdio MCP server with SSH auth via:
+#   molten mcp-serve --host 0.0.0.0 --port 8320 --mcp-stdio npx -y @modelcontextprotocol/server-filesystem /workspace
+# Non-local `plane_endpoints` automatically authenticate via SSH (`ssh-keygen -Y`) unless a static `token`/`auth_env` is set.
+# NAT/intranet zero-key hosts can alternatively dial outbound via `molten plane-worker --hub https://... --plane gpu_linux --mcp-stdio ...`.
 # Any execution plane without a mounted endpoint or active plane-worker falls back to the control client.
 # [[plane_endpoints]]
 # plane_id = "gpu_linux"
-# mcp_url = "http://10.0.0.12:9100/mcp"
-# auth_env = "GPU_MCP_TOKEN"
+# mcp_url = "https://gpu.example.com:8320/mcp"
+# ssh_key = "~/.ssh/id_ed25519"
 
 # Optional distributed reasoning slot topology & pre-first-token failover (used when features.distributed_fabric = true).
 # Modes: "local" (co-located driver), "remote-peer" (direct peer_url), "registered-peer" (outbound `molten reasoning-worker`).

@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs;
+use std::future::Future;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::{ExitCode, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,6 +19,11 @@ use molten_core::planes::{
     is_valid_plane_id, normalize_workspace_path, planes_fingerprint, resolve_target_plane,
 };
 use molten_core::session::{BranchBook, BranchRecord, SessionSelectorError, read_archive};
+use molten_core::ssh_auth::{
+    SSH_TOKEN_PREFIX, SSH_WHOAMI_PATH, SshAuthVerifier, SshTokenManager,
+    add_authorized_key_to_file, load_authorized_keys, remove_authorized_key_from_file,
+    resolve_authorized_keys_path, ssh_keygen_available, url_is_non_local,
+};
 use molten_core::store::{
     default_state_dir, ensure_dir_0700, is_loopback_host, write_bytes_atomic_0600,
 };
@@ -26,7 +33,9 @@ use molten_drivers::peer::{
 };
 use molten_mcp::stdio::run_mcp_stdio;
 use molten_server::router::instantiate_configured_local_driver;
-use molten_server::start_server;
+use molten_server::{
+    McpServeBackend, McpServeState, McpServeToolResult, run_mcp_serve, start_server,
+};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -131,6 +140,24 @@ struct ControlMcpArgs {
 
     #[arg(
         long,
+        help = "Explicit hub base URL (defaults to local config host/port; non-local uses SSH auth)"
+    )]
+    hub: Option<String>,
+
+    #[arg(
+        long,
+        help = "Optional bearer token / local gateway key (non-local defaults to SSH auth)"
+    )]
+    key: Option<String>,
+
+    #[arg(
+        long,
+        help = "SSH private or .pub key path for non-local SSH authentication (defaults to ssh-agent / ~/.ssh/id_*)"
+    )]
+    ssh_key: Option<String>,
+
+    #[arg(
+        long,
         default_value_t = 30_000,
         help = "HTTP request timeout in milliseconds (0 disables the client timeout)"
     )]
@@ -145,14 +172,23 @@ struct HookGateArgs {
 
 #[derive(Debug, Clone, Args)]
 struct PlaneWorkerArgs {
-    #[arg(long, help = "Tier-4 Molten hub base URL (e.g. http://127.0.0.1:8318)")]
+    #[arg(
+        long,
+        help = "Tier-4 Molten hub base URL (e.g. http://127.0.0.1:8318 or https://hub.example.com)"
+    )]
     hub: String,
 
     #[arg(
         long,
-        help = "Hub gateway authentication key (falls back to config key)"
+        help = "Optional bearer token / local gateway key (non-local hubs authenticate via SSH automatically)"
     )]
     key: Option<String>,
+
+    #[arg(
+        long,
+        help = "SSH private or .pub key path for non-local SSH authentication (defaults to ssh-agent / ~/.ssh/id_*)"
+    )]
+    ssh_key: Option<String>,
 
     #[arg(long, help = "Target execution plane identifier to register and serve")]
     plane: String,
@@ -185,14 +221,23 @@ struct PlaneWorkerArgs {
 
 #[derive(Debug, Clone, Args)]
 struct ReasoningWorkerArgs {
-    #[arg(long, help = "Tier-4 Molten hub base URL (e.g. http://127.0.0.1:8318)")]
+    #[arg(
+        long,
+        help = "Tier-4 Molten hub base URL (e.g. http://127.0.0.1:8318 or https://hub.example.com)"
+    )]
     hub: String,
 
     #[arg(
         long,
-        help = "Hub gateway authentication key (falls back to config key)"
+        help = "Optional bearer token / local gateway key (non-local hubs authenticate via SSH automatically)"
     )]
     key: Option<String>,
+
+    #[arg(
+        long,
+        help = "SSH private or .pub key path for non-local SSH authentication (defaults to ssh-agent / ~/.ssh/id_*)"
+    )]
+    ssh_key: Option<String>,
 
     #[arg(long, help = "Target reasoning slot identifier to register on the hub")]
     slot: String,
@@ -211,6 +256,161 @@ struct ReasoningWorkerArgs {
 
     #[arg(long, help = "State directory (default: ~/.config/molten)")]
     dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Args)]
+struct McpServeArgs {
+    #[arg(
+        long,
+        default_value = "127.0.0.1",
+        help = "HTTP bind host (non-loopback enforces SSH auth)"
+    )]
+    host: String,
+
+    #[arg(long, default_value_t = 8320, help = "HTTP bind port")]
+    port: u16,
+
+    #[arg(long, default_value = "/mcp", help = "Standard MCP HTTP JSON-RPC path")]
+    path: String,
+
+    #[arg(
+        long,
+        conflicts_with = "mcp_stdio",
+        help = "Local HTTP MCP JSON-RPC endpoint URL to expose"
+    )]
+    mcp_url: Option<String>,
+
+    #[arg(
+        long,
+        num_args = 1..,
+        allow_hyphen_values = true,
+        conflicts_with = "mcp_url",
+        help = "Local stdio MCP server command and arguments to expose"
+    )]
+    mcp_stdio: Vec<String>,
+
+    #[arg(long, help = "Optional static bearer key for loopback-only access")]
+    key: Option<String>,
+
+    #[arg(long, help = "Optional authorized_keys file path override")]
+    authorized_keys: Option<String>,
+
+    #[arg(
+        long,
+        help = "Require SSH public-key authentication even on loopback (e.g. behind HTTPS reverse proxy)"
+    )]
+    require_ssh_auth: bool,
+
+    #[arg(long, help = "Explicit config file path (.toml or .json)")]
+    config: Option<PathBuf>,
+
+    #[arg(long, help = "State directory (default: ~/.config/molten)")]
+    dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Args)]
+struct AuthArgs {
+    #[command(subcommand)]
+    command: AuthCommands,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+enum AuthCommands {
+    #[command(about = "Register an SSH public key (file path or key line) into authorized_keys")]
+    AddKey {
+        #[arg(
+            help = "Path to a .pub file or raw OpenSSH public key line (reads stdin if omitted)"
+        )]
+        key: Option<String>,
+
+        #[arg(long, help = "Optional human-readable label for this SSH key")]
+        label: Option<String>,
+
+        #[arg(long, help = "Explicit config file path (.toml or .json)")]
+        config: Option<PathBuf>,
+
+        #[arg(long, help = "State directory (default: ~/.config/molten)")]
+        dir: Option<PathBuf>,
+
+        #[arg(long, help = "Emit machine-readable JSON output")]
+        json: bool,
+    },
+    #[command(about = "List registered SSH public keys accepted for non-local authentication")]
+    ListKeys {
+        #[arg(long, help = "Explicit config file path (.toml or .json)")]
+        config: Option<PathBuf>,
+
+        #[arg(long, help = "State directory (default: ~/.config/molten)")]
+        dir: Option<PathBuf>,
+
+        #[arg(long, help = "Emit machine-readable JSON output")]
+        json: bool,
+    },
+    #[command(about = "Remove a registered SSH public key by fingerprint prefix or label")]
+    RemoveKey {
+        #[arg(help = "SHA256 fingerprint (or prefix) or key label to remove")]
+        selector: String,
+
+        #[arg(long, help = "Explicit config file path (.toml or .json)")]
+        config: Option<PathBuf>,
+
+        #[arg(long, help = "State directory (default: ~/.config/molten)")]
+        dir: Option<PathBuf>,
+
+        #[arg(long, help = "Emit machine-readable JSON output")]
+        json: bool,
+    },
+    #[command(
+        about = "Authenticate against a Molten hub or MCP server over HTTP(S) using your SSH key"
+    )]
+    Login {
+        #[arg(
+            long,
+            help = "Target hub or MCP server base URL (defaults to local config host/port)"
+        )]
+        hub: Option<String>,
+
+        #[arg(
+            long,
+            help = "SSH private or .pub key path (defaults to ssh-agent / ~/.ssh/id_*)"
+        )]
+        ssh_key: Option<String>,
+
+        #[arg(long, help = "Explicit config file path (.toml or .json)")]
+        config: Option<PathBuf>,
+
+        #[arg(long, help = "State directory (default: ~/.config/molten)")]
+        dir: Option<PathBuf>,
+
+        #[arg(long, help = "Emit machine-readable JSON output")]
+        json: bool,
+    },
+    #[command(about = "Inspect the active authentication identity against a Molten server")]
+    Whoami {
+        #[arg(
+            long,
+            help = "Target hub or MCP server base URL (defaults to local config host/port)"
+        )]
+        hub: Option<String>,
+
+        #[arg(
+            long,
+            help = "SSH private or .pub key path (defaults to ssh-agent / ~/.ssh/id_*)"
+        )]
+        ssh_key: Option<String>,
+
+        #[arg(long, help = "Optional bearer token / local gateway key")]
+        key: Option<String>,
+
+        #[arg(long, help = "Explicit config file path (.toml or .json)")]
+        config: Option<PathBuf>,
+
+        #[arg(long, help = "State directory (default: ~/.config/molten)")]
+        dir: Option<PathBuf>,
+
+        #[arg(long, help = "Emit machine-readable JSON output")]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Clone, Args, Default)]
@@ -232,16 +432,23 @@ struct ControlConnArgs {
     #[arg(
         long,
         global = true,
-        help = "Explicit hub base URL (defaults to local config host/port)"
+        help = "Explicit hub base URL (defaults to local config host/port; non-local uses SSH auth)"
     )]
     hub: Option<String>,
 
     #[arg(
         long,
         global = true,
-        help = "Explicit gateway authentication key (defaults to config key)"
+        help = "Explicit bearer token / local gateway key (non-local defaults to SSH auth)"
     )]
     key: Option<String>,
+
+    #[arg(
+        long,
+        global = true,
+        help = "SSH private or .pub key path for non-local SSH authentication (defaults to ssh-agent / ~/.ssh/id_*)"
+    )]
+    ssh_key: Option<String>,
 
     #[arg(long, global = true, help = "Emit machine-readable JSON output")]
     json: bool,
@@ -384,6 +591,12 @@ enum Commands {
     Plane(PlaneArgs),
     #[command(about = "Inspect running server state and persisted session branches")]
     Status(StatusArgs),
+    #[command(about = "Manage authorized SSH public keys and authenticate over HTTP(S) via SSH")]
+    Auth(AuthArgs),
+    #[command(
+        about = "Expose a local stdio or HTTP MCP server as a standard HTTP(S) MCP endpoint with SSH auth"
+    )]
+    McpServe(McpServeArgs),
     #[command(about = "Store upstream Gemini API key or generate a gateway auth key")]
     SetKey(SetKeyArgs),
     #[command(about = "Validate configuration, permissions, and upstream driver readiness")]
@@ -1381,6 +1594,44 @@ async fn cmd_doctor(args: DoctorArgs) -> Result<ExitCode, String> {
                 cfg.reasoning_slots.len()
             ),
         });
+        let enforce_ssh_always = !is_loopback_host(Some(&cfg.host)) || cfg.auth.require_ssh_auth;
+        let auth_keys = load_authorized_keys(
+            &state_dir,
+            cfg.auth.authorized_keys_file.as_deref(),
+            &cfg.auth.authorized_keys,
+        );
+        let auth_keys_path =
+            resolve_authorized_keys_path(&state_dir, cfg.auth.authorized_keys_file.as_deref());
+        match ssh_keygen_available() {
+            Ok(ver) => {
+                let status = if enforce_ssh_always && auth_keys.is_empty() {
+                    "warn"
+                } else {
+                    "ok"
+                };
+                let mode = if enforce_ssh_always {
+                    "ssh-required"
+                } else {
+                    "non-local-ssh"
+                };
+                checks.push(DoctorCheck {
+                    name: "ssh_auth",
+                    status,
+                    detail: format!(
+                        "{ver}; mode={mode} authorized_keys={} ({})",
+                        auth_keys.len(),
+                        auth_keys_path.display()
+                    ),
+                });
+            }
+            Err(err) => {
+                checks.push(DoctorCheck {
+                    name: "ssh_auth",
+                    status: if enforce_ssh_always { "fail" } else { "warn" },
+                    detail: err,
+                });
+            }
+        }
     }
 
     let ok = checks.iter().all(|c| c.status != "fail");
@@ -1481,34 +1732,49 @@ enum ControlPostOutcome {
 async fn post_control(
     client: &reqwest::Client,
     url: &str,
-    key: &str,
+    auth: &SshTokenManager,
     payload: &Value,
 ) -> ControlPostOutcome {
-    let mut request = client
-        .post(url)
-        .header("content-type", "application/json")
-        .json(payload);
-    if !key.is_empty() {
-        request = request.header("authorization", format!("Bearer {key}"));
-    }
-    match request.send().await {
-        Err(err) => ControlPostOutcome::Unreachable(err.to_string()),
-        Ok(resp) => {
-            let status = resp.status();
-            if status.as_u16() == 404 {
-                return ControlPostOutcome::Disabled;
-            }
-            if status.as_u16() == 401 || status.as_u16() == 403 {
-                return ControlPostOutcome::Unauthorized;
-            }
-            if !status.is_success() {
-                return ControlPostOutcome::HttpError(status.as_u16());
-            }
-            match resp.json::<Value>().await {
-                Ok(value) => ControlPostOutcome::Body(value),
-                Err(err) => {
-                    ControlPostOutcome::Unreachable(format!("invalid JSON response: {err}"))
+    let mut token = match auth.get_token(client).await {
+        Ok(tok) => tok,
+        Err(_) => return ControlPostOutcome::Unauthorized,
+    };
+    let mut retried_ssh = false;
+    loop {
+        let mut request = client
+            .post(url)
+            .header("content-type", "application/json")
+            .json(payload);
+        if !token.is_empty() {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        match request.send().await {
+            Err(err) => return ControlPostOutcome::Unreachable(err.to_string()),
+            Ok(resp) => {
+                let status = resp.status();
+                if status.as_u16() == 404 {
+                    return ControlPostOutcome::Disabled;
                 }
+                if status.as_u16() == 401 && !retried_ssh {
+                    retried_ssh = true;
+                    if let Ok(refreshed) = auth.refresh_via_ssh(client).await {
+                        token = refreshed;
+                        continue;
+                    }
+                    return ControlPostOutcome::Unauthorized;
+                }
+                if status.as_u16() == 401 || status.as_u16() == 403 {
+                    return ControlPostOutcome::Unauthorized;
+                }
+                if !status.is_success() {
+                    return ControlPostOutcome::HttpError(status.as_u16());
+                }
+                return match resp.json::<Value>().await {
+                    Ok(value) => ControlPostOutcome::Body(value),
+                    Err(err) => {
+                        ControlPostOutcome::Unreachable(format!("invalid JSON response: {err}"))
+                    }
+                };
             }
         }
     }
@@ -1542,7 +1808,7 @@ fn control_reply_with_id(mut reply: Value, id: Value) -> Value {
 async fn handle_control_message(
     client: &reqwest::Client,
     url: &str,
-    key: &str,
+    auth: &SshTokenManager,
     msg: &Value,
 ) -> Option<Value> {
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
@@ -1552,7 +1818,7 @@ async fn handle_control_message(
     }
     match method {
         "ping" => Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
-        "initialize" => match post_control(client, url, key, msg).await {
+        "initialize" => match post_control(client, url, auth, msg).await {
             ControlPostOutcome::Body(reply) => Some(control_reply_with_id(reply, id)),
             ControlPostOutcome::Disabled | ControlPostOutcome::Unreachable(_) => {
                 let protocol = msg
@@ -1576,7 +1842,7 @@ async fn handle_control_message(
             ControlPostOutcome::Unauthorized => Some(control_rpc_error(
                 id,
                 -32001,
-                "control MCP unauthorized: check the gateway key in config",
+                "control MCP unauthorized: check SSH authorized_keys or local gateway key",
             )),
             ControlPostOutcome::HttpError(code) => Some(control_rpc_error(
                 id,
@@ -1584,7 +1850,7 @@ async fn handle_control_message(
                 &format!("control MCP endpoint answered HTTP {code}"),
             )),
         },
-        "tools/list" => match post_control(client, url, key, msg).await {
+        "tools/list" => match post_control(client, url, auth, msg).await {
             ControlPostOutcome::Body(reply) => Some(control_reply_with_id(reply, id)),
             ControlPostOutcome::Disabled | ControlPostOutcome::Unreachable(_) => {
                 Some(json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": [] } }))
@@ -1592,7 +1858,7 @@ async fn handle_control_message(
             ControlPostOutcome::Unauthorized => Some(control_rpc_error(
                 id,
                 -32001,
-                "control MCP unauthorized: check the gateway key in config",
+                "control MCP unauthorized: check SSH authorized_keys or local gateway key",
             )),
             ControlPostOutcome::HttpError(code) => Some(control_rpc_error(
                 id,
@@ -1600,7 +1866,7 @@ async fn handle_control_message(
                 &format!("control MCP endpoint answered HTTP {code}"),
             )),
         },
-        "tools/call" => match post_control(client, url, key, msg).await {
+        "tools/call" => match post_control(client, url, auth, msg).await {
             ControlPostOutcome::Body(reply) => Some(control_reply_with_id(reply, id)),
             ControlPostOutcome::Disabled => Some(control_tool_error(
                 id,
@@ -1613,7 +1879,7 @@ async fn handle_control_message(
             ControlPostOutcome::Unauthorized => Some(control_rpc_error(
                 id,
                 -32001,
-                "control MCP unauthorized: check the gateway key in config",
+                "control MCP unauthorized: check SSH authorized_keys or local gateway key",
             )),
             ControlPostOutcome::HttpError(code) => Some(control_rpc_error(
                 id,
@@ -1621,7 +1887,7 @@ async fn handle_control_message(
                 &format!("control MCP endpoint answered HTTP {code}"),
             )),
         },
-        _ => match post_control(client, url, key, msg).await {
+        _ => match post_control(client, url, auth, msg).await {
             ControlPostOutcome::Body(reply) => Some(control_reply_with_id(reply, id)),
             ControlPostOutcome::Disabled | ControlPostOutcome::Unreachable(_) => {
                 Some(control_rpc_error(id, -32601, "method not found"))
@@ -1629,7 +1895,7 @@ async fn handle_control_message(
             ControlPostOutcome::Unauthorized => Some(control_rpc_error(
                 id,
                 -32001,
-                "control MCP unauthorized: check the gateway key in config",
+                "control MCP unauthorized: check SSH authorized_keys or local gateway key",
             )),
             ControlPostOutcome::HttpError(code) => Some(control_rpc_error(
                 id,
@@ -1643,15 +1909,31 @@ async fn handle_control_message(
 async fn run_control_mcp(args: ControlMcpArgs) -> Result<ExitCode, String> {
     let state_dir = resolve_dir(args.dir.as_deref());
     let loaded = load_or_default_config(&state_dir, args.config.as_deref())?;
-    let connect_host = probe_connect_host(&loaded.cfg.host);
-    let url = format!(
-        "http://{connect_host}:{}{}",
-        loaded.cfg.port, CONTROL_MCP_PATH
-    );
-    let key = loaded.cfg.key.clone();
-    let mut builder = reqwest::Client::builder()
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(2));
+    let hub_base = match args
+        .hub
+        .as_deref()
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+    {
+        Some(raw) => normalize_hub_url(raw)?,
+        None => format!(
+            "http://{}:{}",
+            probe_connect_host(&loaded.cfg.host),
+            loaded.cfg.port
+        ),
+    };
+    let url = format!("{hub_base}{CONTROL_MCP_PATH}");
+    let auth = build_hub_auth_manager(
+        &hub_base,
+        args.key.as_deref(),
+        args.ssh_key.as_deref(),
+        &loaded.cfg,
+        &state_dir,
+    )?;
+    let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(5));
+    if !url_is_non_local(&hub_base) {
+        builder = builder.no_proxy();
+    }
     if args.timeout_ms > 0 {
         builder = builder.timeout(Duration::from_millis(args.timeout_ms));
     }
@@ -1672,7 +1954,7 @@ async fn run_control_mcp(args: ControlMcpArgs) -> Result<ExitCode, String> {
             continue;
         }
         let reply = match serde_json::from_str::<Value>(trimmed) {
-            Ok(msg) => handle_control_message(&client, &url, &key, &msg).await,
+            Ok(msg) => handle_control_message(&client, &url, &auth, &msg).await,
             Err(_) => Some(control_rpc_error(Value::Null, -32700, "parse error")),
         };
         let Some(reply) = reply else { continue };
@@ -1728,20 +2010,49 @@ fn build_url_http_client(url: &str) -> Result<reqwest::Client, String> {
         .map_err(|err| format!("cannot build HTTP client for {url}: {err}"))
 }
 
-fn resolve_hub_key(
-    explicit: Option<&str>,
+fn build_hub_auth_manager(
+    hub_url: &str,
+    explicit_key: Option<&str>,
+    explicit_ssh_key: Option<&str>,
+    cfg: &MoltenConfig,
     state_dir: &Path,
-    config_path: Option<&Path>,
-) -> Result<String, String> {
-    if let Some(key) = explicit.map(str::trim).filter(|key| !key.is_empty()) {
-        return Ok(key.to_string());
-    }
-    let loaded = load_or_default_config(state_dir, config_path)?;
-    let key = loaded.cfg.key.trim();
-    if key.is_empty() {
-        return Err("missing gateway key: pass --key or configure key in config".to_string());
-    }
-    Ok(key.to_string())
+) -> Result<Arc<SshTokenManager>, String> {
+    let explicit_key = explicit_key
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(str::to_string);
+    let explicit_ssh_key = explicit_ssh_key
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(str::to_string);
+    let non_local = url_is_non_local(hub_url);
+    let ssh_key_hint = explicit_ssh_key
+        .clone()
+        .or_else(|| cfg.auth.ssh_key.clone());
+    let static_key = match explicit_key {
+        Some(key) => Some(key),
+        None if !non_local => {
+            let key = cfg.key.trim();
+            if key.is_empty() {
+                None
+            } else {
+                Some(key.to_string())
+            }
+        }
+        None => None,
+    };
+    let force_ssh = explicit_ssh_key.is_some()
+        || (non_local
+            && !static_key
+                .as_deref()
+                .is_some_and(|k| k.starts_with(SSH_TOKEN_PREFIX)));
+    Ok(Arc::new(SshTokenManager::new(
+        hub_url,
+        ssh_key_hint,
+        static_key,
+        Some(state_dir.to_path_buf()),
+        force_ssh,
+    )?))
 }
 
 fn default_worker_id(prefix: &str) -> String {
@@ -1784,29 +2095,44 @@ fn fabric_http_error(status: u16, body: &Value) -> String {
 async fn post_fabric_json(
     client: &reqwest::Client,
     url: &str,
-    key: &str,
+    auth: &SshTokenManager,
     payload: &Value,
     timeout: Duration,
 ) -> Result<(u16, Value), String> {
-    let response = client
-        .post(url)
-        .header("content-type", "application/json")
-        .header("authorization", format!("Bearer {key}"))
-        .timeout(timeout)
-        .json(payload)
-        .send()
-        .await
-        .map_err(|err| format!("request to {url} failed: {err}"))?;
-    let status = response.status().as_u16();
-    let text = response.text().await.unwrap_or_default();
-    let body = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| {
-        if text.trim().is_empty() {
-            Value::Null
-        } else {
-            json!({ "raw": text })
+    let mut token = auth.get_token(client).await?;
+    let mut retried_ssh = false;
+    loop {
+        let mut req = client
+            .post(url)
+            .header("content-type", "application/json")
+            .timeout(timeout)
+            .json(payload);
+        if !token.is_empty() {
+            req = req.header("authorization", format!("Bearer {token}"));
         }
-    });
-    Ok((status, body))
+        let response = req
+            .send()
+            .await
+            .map_err(|err| format!("request to {url} failed: {err}"))?;
+        let status = response.status().as_u16();
+        let text = response.text().await.unwrap_or_default();
+        if status == 401
+            && !retried_ssh
+            && let Ok(refreshed) = auth.refresh_via_ssh(client).await
+        {
+            token = refreshed;
+            retried_ssh = true;
+            continue;
+        }
+        let body = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| {
+            if text.trim().is_empty() {
+                Value::Null
+            } else {
+                json!({ "raw": text })
+            }
+        });
+        return Ok((status, body));
+    }
 }
 
 fn rpc_error_text(error: &Value) -> String {
@@ -2222,7 +2548,7 @@ fn plane_register_payload(plane: &str, worker_id: &str, tools: &[Value]) -> Valu
 async fn register_plane_worker(
     client: &reqwest::Client,
     register_url: &str,
-    hub_key: &str,
+    auth: &SshTokenManager,
     plane: &str,
     worker_id: &str,
     tools: &[Value],
@@ -2231,7 +2557,7 @@ async fn register_plane_worker(
     let (status, body) = post_fabric_json(
         client,
         register_url,
-        hub_key,
+        auth,
         &payload,
         Duration::from_secs(15),
     )
@@ -2264,7 +2590,14 @@ async fn run_plane_worker(args: PlaneWorkerArgs) -> Result<ExitCode, String> {
     }
     let hub_url = normalize_hub_url(&args.hub)?;
     let state_dir = resolve_dir(args.dir.as_deref());
-    let hub_key = resolve_hub_key(args.key.as_deref(), &state_dir, args.config.as_deref())?;
+    let loaded = load_or_default_config(&state_dir, args.config.as_deref())?;
+    let hub_auth = build_hub_auth_manager(
+        &hub_url,
+        args.key.as_deref(),
+        args.ssh_key.as_deref(),
+        &loaded.cfg,
+        &state_dir,
+    )?;
     let worker_id = resolve_worker_id(args.worker_id.as_deref(), &plane)?;
 
     let mut mcp = if let Some(url) = args.mcp_url.as_deref() {
@@ -2298,8 +2631,15 @@ async fn run_plane_worker(args: PlaneWorkerArgs) -> Result<ExitCode, String> {
 
     let client = build_url_http_client(&hub_url)?;
     let register_url = format!("{hub_url}/v1/fabric/planes/register");
-    if let Err(err) =
-        register_plane_worker(&client, &register_url, &hub_key, &plane, &worker_id, &tools).await
+    if let Err(err) = register_plane_worker(
+        &client,
+        &register_url,
+        &hub_auth,
+        &plane,
+        &worker_id,
+        &tools,
+    )
+    .await
     {
         mcp.shutdown().await;
         return Err(err);
@@ -2328,7 +2668,7 @@ async fn run_plane_worker(args: PlaneWorkerArgs) -> Result<ExitCode, String> {
             res = post_fabric_json(
                 &client,
                 &poll_url,
-                &hub_key,
+                &hub_auth,
                 &poll_payload,
                 Duration::from_millis(25_000),
             ) => res,
@@ -2338,7 +2678,7 @@ async fn run_plane_worker(args: PlaneWorkerArgs) -> Result<ExitCode, String> {
                 match register_plane_worker(
                     &client,
                     &register_url,
-                    &hub_key,
+                    &hub_auth,
                     &plane,
                     &worker_id,
                     &tools,
@@ -2373,7 +2713,7 @@ async fn run_plane_worker(args: PlaneWorkerArgs) -> Result<ExitCode, String> {
                 match post_fabric_json(
                     &client,
                     &result_url,
-                    &hub_key,
+                    &hub_auth,
                     &result_payload,
                     Duration::from_secs(30),
                 )
@@ -2416,7 +2756,7 @@ async fn run_plane_worker(args: PlaneWorkerArgs) -> Result<ExitCode, String> {
         match post_fabric_json(
             &client,
             &unregister_url,
-            &hub_key,
+            &hub_auth,
             &payload,
             Duration::from_secs(5),
         )
@@ -2453,13 +2793,13 @@ fn strip_callback_field(value: &mut Value) {
 #[derive(Clone)]
 struct ReasoningRelayState {
     hub_base: String,
-    hub_key: String,
+    hub_auth: Arc<SshTokenManager>,
     client: reqwest::Client,
 }
 
 async fn read_relay_request(
     stream: &mut tokio::net::TcpStream,
-) -> Result<(String, HashMap<String, String>, Vec<u8>), String> {
+) -> Result<(String, String, HashMap<String, String>, Vec<u8>), String> {
     let mut buffer: Vec<u8> = Vec::new();
     let header_end = loop {
         if let Some(pos) = find_subslice_bytes(&buffer, b"\r\n\r\n") {
@@ -2480,11 +2820,9 @@ async fn read_relay_request(
     };
     let head = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
     let mut lines = head.split("\r\n");
-    let method = lines
-        .next()
-        .and_then(|line| line.split_whitespace().next())
-        .unwrap_or("")
-        .to_string();
+    let mut request_line = lines.next().unwrap_or("").split_whitespace();
+    let method = request_line.next().unwrap_or("").to_string();
+    let path = request_line.next().unwrap_or("").to_string();
     let mut headers: HashMap<String, String> = HashMap::new();
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
@@ -2511,7 +2849,7 @@ async fn read_relay_request(
         body.extend_from_slice(&chunk[..read]);
     }
     body.truncate(content_length);
-    Ok((method, headers, body))
+    Ok((method, path, headers, body))
 }
 
 async fn write_relay_response(stream: &mut tokio::net::TcpStream, status: u16, body: &Value) {
@@ -2531,7 +2869,7 @@ async fn write_relay_response(stream: &mut tokio::net::TcpStream, status: u16, b
 }
 
 async fn handle_relay_connection(mut stream: tokio::net::TcpStream, state: ReasoningRelayState) {
-    let (method, headers, body) = match read_relay_request(&mut stream).await {
+    let (method, path, headers, body) = match read_relay_request(&mut stream).await {
         Ok(parts) => parts,
         Err(err) => {
             write_relay_response(&mut stream, 400, &json!({ "error": err })).await;
@@ -2540,6 +2878,22 @@ async fn handle_relay_connection(mut stream: tokio::net::TcpStream, state: Reaso
     };
     if method != "POST" {
         write_relay_response(&mut stream, 405, &json!({ "error": "method not allowed" })).await;
+        return;
+    }
+    if path == "/internal/hook" || path.starts_with("/internal/hook?") {
+        let Ok(parsed) = serde_json::from_slice::<Value>(&body) else {
+            write_relay_response(
+                &mut stream,
+                200,
+                &json!({ "decision": "deny", "reason": "hook could not read the tool call" }),
+            )
+            .await;
+            return;
+        };
+        let decision = hook_decision(&parsed);
+        let payload =
+            serde_json::to_value(decision).unwrap_or_else(|_| json!({ "decision": "deny" }));
+        write_relay_response(&mut stream, 200, &payload).await;
         return;
     }
     let token = headers
@@ -2564,40 +2918,67 @@ async fn handle_relay_connection(mut stream: tokio::net::TcpStream, state: Reaso
         "{}/v1/fabric/reasoning/mcp-bridge",
         state.hub_base.trim_end_matches('/')
     );
-    let mut request = state
-        .client
-        .post(&bridge_url)
-        .header("content-type", "application/json")
-        .header("authorization", format!("Bearer {}", state.hub_key))
-        .timeout(Duration::from_secs(300))
-        .json(&parsed);
-    if !token.is_empty() {
-        request = request.header("x-bridge-mcp-token", token);
-    }
-    match request.send().await {
-        Ok(response) => {
-            let status = response.status().as_u16();
-            let text = response.text().await.unwrap_or_default();
-            let response_body = serde_json::from_str::<Value>(&text)
-                .unwrap_or_else(|_| json!({ "error": response_snippet(&text) }));
-            write_relay_response(&mut stream, status, &response_body).await;
-        }
+    let mut bearer = match state.hub_auth.get_token(&state.client).await {
+        Ok(tok) => tok,
         Err(err) => {
             write_relay_response(
                 &mut stream,
-                502,
-                &json!({ "error": format!("reasoning mcp bridge failed: {err}") }),
+                401,
+                &json!({ "error": format!("reasoning mcp bridge auth failed: {err}") }),
             )
             .await;
+            return;
+        }
+    };
+    let mut retried_ssh = false;
+    loop {
+        let mut request = state
+            .client
+            .post(&bridge_url)
+            .header("content-type", "application/json")
+            .timeout(Duration::from_secs(300))
+            .json(&parsed);
+        if !bearer.is_empty() {
+            request = request.header("authorization", format!("Bearer {bearer}"));
+        }
+        if !token.is_empty() {
+            request = request.header("x-bridge-mcp-token", &token);
+        }
+        match request.send().await {
+            Ok(response) => {
+                let status = response.status().as_u16();
+                let text = response.text().await.unwrap_or_default();
+                if status == 401
+                    && !retried_ssh
+                    && let Ok(refreshed) = state.hub_auth.refresh_via_ssh(&state.client).await
+                {
+                    bearer = refreshed;
+                    retried_ssh = true;
+                    continue;
+                }
+                let response_body = serde_json::from_str::<Value>(&text)
+                    .unwrap_or_else(|_| json!({ "error": response_snippet(&text) }));
+                write_relay_response(&mut stream, status, &response_body).await;
+                break;
+            }
+            Err(err) => {
+                write_relay_response(
+                    &mut stream,
+                    502,
+                    &json!({ "error": format!("reasoning mcp bridge failed: {err}") }),
+                )
+                .await;
+                break;
+            }
         }
     }
 }
 
 async fn start_reasoning_mcp_relay(
     hub_base: String,
-    hub_key: String,
+    hub_auth: Arc<SshTokenManager>,
     client: reqwest::Client,
-) -> Result<(String, tokio::task::JoinHandle<()>), String> {
+) -> Result<(u16, String, tokio::task::JoinHandle<()>), String> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|err| format!("failed to bind reasoning MCP relay: {err}"))?;
@@ -2606,7 +2987,7 @@ async fn start_reasoning_mcp_relay(
         .map_err(|err| format!("reasoning MCP relay address error: {err}"))?;
     let state = ReasoningRelayState {
         hub_base,
-        hub_key,
+        hub_auth,
         client,
     };
     let handle = tokio::spawn(async move {
@@ -2625,6 +3006,7 @@ async fn start_reasoning_mcp_relay(
         }
     });
     Ok((
+        addr.port(),
         format!("http://127.0.0.1:{}/relay/mcp", addr.port()),
         handle,
     ))
@@ -2675,31 +3057,52 @@ fn mcp_bridge_tokens_for_request(request: &ReasoningRpcRequest) -> Vec<String> {
 async fn warm_reasoning_mcp_bridge_tokens(
     client: &reqwest::Client,
     hub_url: &str,
-    hub_key: &str,
+    hub_auth: &SshTokenManager,
     tokens: &[String],
 ) {
     if tokens.is_empty() {
         return;
     }
     let url = format!("{hub_url}/v1/fabric/reasoning/mcp-bridge");
+    let Ok(mut bearer) = hub_auth.get_token(client).await else {
+        return;
+    };
     for token in tokens {
-        let response = client
-            .post(&url)
-            .header("content-type", "application/json")
-            .header("authorization", format!("Bearer {hub_key}"))
-            .header("x-bridge-mcp-token", token)
-            .timeout(Duration::from_secs(5))
-            .json(&json!({ "method": "tools/list" }))
-            .send()
-            .await;
-        match response {
-            Ok(resp) if resp.status().is_success() => {}
-            Ok(resp) => eprintln!(
-                "warning: reasoning mcp-bridge tools/list failed HTTP {}; continuing",
-                resp.status().as_u16()
-            ),
-            Err(err) => {
-                eprintln!("warning: reasoning mcp-bridge tools/list failed: {err}; continuing")
+        let mut retried = false;
+        loop {
+            let mut req = client
+                .post(&url)
+                .header("content-type", "application/json")
+                .header("x-bridge-mcp-token", token)
+                .timeout(Duration::from_secs(5))
+                .json(&json!({ "method": "tools/list" }));
+            if !bearer.is_empty() {
+                req = req.header("authorization", format!("Bearer {bearer}"));
+            }
+            match req.send().await {
+                Ok(resp) if resp.status().is_success() => break,
+                Ok(resp) if resp.status().as_u16() == 401 && !retried => {
+                    retried = true;
+                    if let Ok(refreshed) = hub_auth.refresh_via_ssh(client).await {
+                        bearer = refreshed;
+                        continue;
+                    }
+                    eprintln!(
+                        "warning: reasoning mcp-bridge tools/list failed HTTP 401; continuing"
+                    );
+                    break;
+                }
+                Ok(resp) => {
+                    eprintln!(
+                        "warning: reasoning mcp-bridge tools/list failed HTTP {}; continuing",
+                        resp.status().as_u16()
+                    );
+                    break;
+                }
+                Err(err) => {
+                    eprintln!("warning: reasoning mcp-bridge tools/list failed: {err}; continuing");
+                    break;
+                }
             }
         }
     }
@@ -2734,61 +3137,61 @@ async fn run_reasoning_worker(args: ReasoningWorkerArgs) -> Result<ExitCode, Str
         .as_deref()
         .map(UpstreamKind::parse)
         .unwrap_or_else(|| loaded.cfg.upstream_kind());
-    let hub_key = match args
-        .key
-        .as_deref()
-        .map(str::trim)
-        .filter(|key| !key.is_empty())
-    {
-        Some(key) => key.to_string(),
-        None => {
-            let key = loaded.cfg.key.trim();
-            if key.is_empty() {
-                return Err(
-                    "missing gateway key: pass --key or configure key in config".to_string()
-                );
-            }
-            key.to_string()
-        }
-    };
+    let hub_auth = build_hub_auth_manager(
+        &hub_url,
+        args.key.as_deref(),
+        args.ssh_key.as_deref(),
+        &loaded.cfg,
+        &state_dir,
+    )?;
     let worker_id = resolve_worker_id(args.worker_id.as_deref(), &slot)?;
     let exe_path =
         env::current_exe().map_err(|err| format!("cannot resolve current_exe: {err}"))?;
+    let client = build_url_http_client(&hub_url)?;
+    let (relay_port, relay_url, relay_handle) =
+        start_reasoning_mcp_relay(hub_url.clone(), Arc::clone(&hub_auth), client.clone()).await?;
 
-    let driver = instantiate_configured_local_driver(
+    let driver = match instantiate_configured_local_driver(
         &loaded.cfg,
         kind,
         &state_dir,
-        0,
+        relay_port,
         &exe_path,
         HashMap::new(),
         &None,
-    )
-    .map_err(|err| err.to_string())?
-    .ok_or_else(|| {
-        format!(
-            "upstream kind '{}' has no local stateful reasoning driver",
+    ) {
+        Ok(Some(driver)) => driver,
+        Ok(None) => {
+            relay_handle.abort();
+            return Err(format!(
+                "upstream kind '{}' has no local stateful reasoning driver",
+                kind.as_str()
+            ));
+        }
+        Err(err) => {
+            relay_handle.abort();
+            return Err(err.to_string());
+        }
+    };
+    if let Err(err) = driver.ensure_ready().await {
+        relay_handle.abort();
+        driver.shutdown().await;
+        return Err(format!(
+            "reasoning driver '{}' not ready: {err}",
             kind.as_str()
-        )
-    })?;
-    driver
-        .ensure_ready()
-        .await
-        .map_err(|err| format!("reasoning driver '{}' not ready: {err}", kind.as_str()))?;
+        ));
+    }
     let mut models = driver.list_models().await.unwrap_or_default();
     if models.is_empty() {
         models = configured_models_for_kind(&loaded.cfg, kind);
     }
 
-    let client = build_url_http_client(&hub_url)?;
-    let (relay_url, relay_handle) =
-        start_reasoning_mcp_relay(hub_url.clone(), hub_key.clone(), client.clone()).await?;
     let register_url = format!("{hub_url}/v1/fabric/reasoning/register");
     let register_payload = reasoning_register_payload(&slot, &worker_id, kind, &models);
     match post_fabric_json(
         &client,
         &register_url,
-        &hub_key,
+        &hub_auth,
         &register_payload,
         Duration::from_secs(15),
     )
@@ -2835,7 +3238,7 @@ async fn run_reasoning_worker(args: ReasoningWorkerArgs) -> Result<ExitCode, Str
             res = post_fabric_json(
                 &client,
                 &poll_url,
-                &hub_key,
+                &hub_auth,
                 &poll_payload,
                 Duration::from_millis(25_000),
             ) => res,
@@ -2846,7 +3249,7 @@ async fn run_reasoning_worker(args: ReasoningWorkerArgs) -> Result<ExitCode, Str
                 match post_fabric_json(
                     &client,
                     &register_url,
-                    &hub_key,
+                    &hub_auth,
                     &payload,
                     Duration::from_secs(15),
                 )
@@ -2883,7 +3286,7 @@ async fn run_reasoning_worker(args: ReasoningWorkerArgs) -> Result<ExitCode, Str
                 let task_client = client.clone();
                 let task_hub_base = hub_url.clone();
                 let task_respond_url = respond_url.clone();
-                let task_hub_key = hub_key.clone();
+                let task_hub_auth = Arc::clone(&hub_auth);
                 let task_exe_path = exe_path.clone();
                 let task_relay_url = relay_url.clone();
                 let task_log_path = log_path.clone();
@@ -2902,7 +3305,7 @@ async fn run_reasoning_worker(args: ReasoningWorkerArgs) -> Result<ExitCode, Str
                         warm_reasoning_mcp_bridge_tokens(
                             &task_client,
                             &task_hub_base,
-                            &task_hub_key,
+                            &task_hub_auth,
                             &bridge_tokens,
                         )
                         .await;
@@ -2915,7 +3318,7 @@ async fn run_reasoning_worker(args: ReasoningWorkerArgs) -> Result<ExitCode, Str
                     match post_fabric_json(
                         &task_client,
                         &task_respond_url,
-                        &task_hub_key,
+                        &task_hub_auth,
                         &payload,
                         Duration::from_secs(30),
                     )
@@ -2961,7 +3364,7 @@ async fn run_reasoning_worker(args: ReasoningWorkerArgs) -> Result<ExitCode, Str
         match post_fabric_json(
             &client,
             &unregister_url,
-            &hub_key,
+            &hub_auth,
             &payload,
             Duration::from_secs(5),
         )
@@ -2992,7 +3395,8 @@ struct ControlTarget {
     state_dir: PathBuf,
     cfg: MoltenConfig,
     base_url: String,
-    key: String,
+    auth: Arc<SshTokenManager>,
+    has_local_key: bool,
     explicit_hub: bool,
 }
 
@@ -3021,21 +3425,31 @@ impl ControlTarget {
                 false,
             ),
         };
-        let key = conn
+        let auth = build_hub_auth_manager(
+            &base_url,
+            conn.key.as_deref(),
+            conn.ssh_key.as_deref(),
+            &loaded.cfg,
+            &state_dir,
+        )?;
+        let has_local_key = conn
             .key
             .as_deref()
             .map(str::trim)
-            .filter(|k| !k.is_empty())
-            .unwrap_or_else(|| loaded.cfg.key.trim())
-            .to_string();
-        if explicit_hub && key.is_empty() {
-            return Err("missing gateway key: pass --key or configure key in config".to_string());
+            .is_some_and(|k| !k.is_empty())
+            || !loaded.cfg.key.trim().is_empty();
+        if explicit_hub && !has_local_key && !auth.uses_ssh_by_default() {
+            return Err(
+                "missing gateway key: pass --key or --ssh-key (non-local hubs authenticate via SSH automatically)"
+                    .to_string(),
+            );
         }
         Ok(Self {
             state_dir,
             cfg: loaded.cfg,
             base_url,
-            key,
+            auth,
+            has_local_key,
             explicit_hub,
         })
     }
@@ -3046,47 +3460,70 @@ impl ControlTarget {
         path: &str,
         body: Option<&Value>,
     ) -> Result<HubCallOutcome, String> {
-        if self.key.is_empty() {
+        if !self.has_local_key && !self.auth.uses_ssh_by_default() {
             return Ok(HubCallOutcome::OfflineFallback);
         }
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(5))
+        let mut client_builder = reqwest::Client::builder().timeout(Duration::from_secs(10));
+        if !url_is_non_local(&self.base_url) {
+            client_builder = client_builder.no_proxy();
+        }
+        let client = client_builder
             .build()
             .map_err(|err| format!("cannot build HTTP client: {err}"))?;
-        let url = format!("{}{}", self.base_url, path);
-        let method_label = method.as_str().to_string();
-        let mut req = client
-            .request(method, &url)
-            .header("authorization", format!("Bearer {}", self.key));
-        if let Some(payload) = body {
-            req = req.header("content-type", "application/json").json(payload);
-        }
-        match req.send().await {
+        let mut token = match self.auth.get_token(&client).await {
+            Ok(tok) => tok,
             Err(err) => {
-                if !self.explicit_hub && err.is_connect() {
+                if !self.explicit_hub {
                     return Ok(HubCallOutcome::OfflineFallback);
                 }
-                Err(format!("hub {method_label} {path} failed: {err}"))
+                return Err(err);
             }
-            Ok(resp) => {
-                let status = resp.status();
-                let raw = resp.text().await.unwrap_or_default();
-                if !status.is_success() {
-                    let parsed = serde_json::from_str::<Value>(&raw)
-                        .unwrap_or_else(|_| json!({ "raw": raw }));
-                    return Err(format!(
-                        "hub {method_label} {path} failed ({})",
-                        control_http_error(status.as_u16(), &parsed)
-                    ));
+        };
+        let url = format!("{}{}", self.base_url, path);
+        let method_label = method.as_str().to_string();
+        let mut retried_ssh = false;
+        loop {
+            let mut req = client.request(method.clone(), &url);
+            if !token.is_empty() {
+                req = req.header("authorization", format!("Bearer {token}"));
+            }
+            if let Some(payload) = body {
+                req = req.header("content-type", "application/json").json(payload);
+            }
+            match req.send().await {
+                Err(err) => {
+                    if !self.explicit_hub && err.is_connect() {
+                        return Ok(HubCallOutcome::OfflineFallback);
+                    }
+                    return Err(format!("hub {method_label} {path} failed: {err}"));
                 }
-                let value: Value = serde_json::from_str(&raw).map_err(|err| {
-                    format!(
-                        "hub {method_label} {path} returned invalid JSON: {err} ({})",
-                        response_snippet(&raw)
-                    )
-                })?;
-                Ok(HubCallOutcome::Online(value))
+                Ok(resp) => {
+                    let status = resp.status();
+                    let raw = resp.text().await.unwrap_or_default();
+                    if status.as_u16() == 401
+                        && !retried_ssh
+                        && let Ok(refreshed) = self.auth.refresh_via_ssh(&client).await
+                    {
+                        token = refreshed;
+                        retried_ssh = true;
+                        continue;
+                    }
+                    if !status.is_success() {
+                        let parsed = serde_json::from_str::<Value>(&raw)
+                            .unwrap_or_else(|_| json!({ "raw": raw }));
+                        return Err(format!(
+                            "hub {method_label} {path} failed ({})",
+                            control_http_error(status.as_u16(), &parsed)
+                        ));
+                    }
+                    let value: Value = serde_json::from_str(&raw).map_err(|err| {
+                        format!(
+                            "hub {method_label} {path} returned invalid JSON: {err} ({})",
+                            response_snippet(&raw)
+                        )
+                    })?;
+                    return Ok(HubCallOutcome::Online(value));
+                }
             }
         }
     }
@@ -4556,6 +4993,405 @@ async fn cmd_plane(args: PlaneArgs) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+struct BridgedMcpBackend {
+    client: tokio::sync::Mutex<PlaneMcpClient>,
+}
+
+impl BridgedMcpBackend {
+    fn new(client: PlaneMcpClient) -> Self {
+        Self {
+            client: tokio::sync::Mutex::new(client),
+        }
+    }
+
+    async fn shutdown(&self) {
+        let mut guard = self.client.lock().await;
+        guard.shutdown().await;
+    }
+}
+
+impl McpServeBackend for BridgedMcpBackend {
+    fn list_tools(&self) -> Pin<Box<dyn Future<Output = Result<Vec<Value>, String>> + Send + '_>> {
+        Box::pin(async move {
+            let mut guard = self.client.lock().await;
+            guard.list_tools().await
+        })
+    }
+
+    fn call_tool(
+        &self,
+        name: String,
+        arguments: Value,
+    ) -> Pin<Box<dyn Future<Output = McpServeToolResult> + Send + '_>> {
+        Box::pin(async move {
+            let mut guard = self.client.lock().await;
+            let outcome = guard.call_tool(&name, arguments).await;
+            McpServeToolResult {
+                content: outcome.content,
+                is_error: outcome.is_error,
+            }
+        })
+    }
+}
+
+async fn cmd_mcp_serve(args: McpServeArgs) -> Result<ExitCode, String> {
+    if args
+        .mcp_stdio
+        .iter()
+        .any(|token| token == "--mcp-url" || token.starts_with("--mcp-url="))
+    {
+        return Err("--mcp-url and --mcp-stdio are mutually exclusive".to_string());
+    }
+    let state_dir = resolve_dir(args.dir.as_deref());
+    ensure_dir_0700(&state_dir)
+        .map_err(|err| format!("cannot initialize state_dir {}: {err}", state_dir.display()))?;
+    let loaded = load_or_default_config(&state_dir, args.config.as_deref())?;
+
+    let mut mcp = if let Some(url) = args.mcp_url.as_deref() {
+        if !args.mcp_stdio.is_empty() {
+            return Err("--mcp-url and --mcp-stdio are mutually exclusive".to_string());
+        }
+        let trimmed = url.trim();
+        if !is_valid_http_mcp_url(trimmed) {
+            return Err(format!("invalid --mcp-url: {trimmed}"));
+        }
+        PlaneMcpClient::Http(HttpMcpClient::new(trimmed.to_string())?)
+    } else {
+        if args.mcp_stdio.is_empty() {
+            return Err(
+                "either --mcp-stdio <program> [args...] or --mcp-url <url> is required".to_string(),
+            );
+        }
+        if args.mcp_stdio[0].trim().is_empty() {
+            return Err("--mcp-stdio program must not be empty".to_string());
+        }
+        PlaneMcpClient::Stdio(Box::new(StdioMcpClient::new(args.mcp_stdio.clone())))
+    };
+
+    if let Err(err) = mcp.list_tools().await {
+        mcp.shutdown().await;
+        return Err(format!("failed to list local MCP tools: {err}"));
+    }
+
+    let enforce_ssh_always = !is_loopback_host(Some(&args.host))
+        || args.require_ssh_auth
+        || loaded.cfg.auth.require_ssh_auth;
+    let static_key = args
+        .key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_default();
+    let allow_open_loopback = !enforce_ssh_always && static_key.is_empty();
+    let auth_keys_file = args
+        .authorized_keys
+        .clone()
+        .or_else(|| loaded.cfg.auth.authorized_keys_file.clone());
+    let ssh_auth = Arc::new(SshAuthVerifier::new(
+        state_dir,
+        auth_keys_file,
+        loaded.cfg.auth.authorized_keys.clone(),
+        loaded.cfg.auth.token_ttl_secs,
+        enforce_ssh_always,
+        static_key.clone(),
+    ));
+    let backend = Arc::new(BridgedMcpBackend::new(mcp));
+    let serve_state = Arc::new(McpServeState {
+        path: args.path,
+        static_key,
+        allow_open_loopback,
+        ssh_auth,
+        backend: backend.clone(),
+    });
+    let res = run_mcp_serve(
+        &args.host,
+        args.port,
+        serve_state,
+        wait_for_shutdown_signal(),
+    )
+    .await;
+    backend.shutdown().await;
+    res.map(|_| ExitCode::SUCCESS)
+}
+
+async fn cmd_auth(args: AuthArgs) -> Result<ExitCode, String> {
+    match args.command {
+        AuthCommands::AddKey {
+            key,
+            label,
+            config,
+            dir,
+            json: as_json,
+        } => {
+            let state_dir = resolve_dir(dir.as_deref());
+            ensure_dir_0700(&state_dir).map_err(|err| {
+                format!("cannot initialize state_dir {}: {err}", state_dir.display())
+            })?;
+            let loaded = load_or_default_config(&state_dir, config.as_deref())?;
+            let raw_input = match key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(v) => v.to_string(),
+                None => {
+                    let mut stdin_buf = String::new();
+                    io::stdin().read_to_string(&mut stdin_buf).map_err(|err| {
+                        format!("failed reading SSH public key from stdin: {err}")
+                    })?;
+                    let trimmed = stdin_buf.trim();
+                    if trimmed.is_empty() {
+                        return Err(
+                            "provide a .pub file path, raw SSH public key string, or pipe it via stdin"
+                                .to_string(),
+                        );
+                    }
+                    trimmed.to_string()
+                }
+            };
+            let auth_path = resolve_authorized_keys_path(
+                &state_dir,
+                loaded.cfg.auth.authorized_keys_file.as_deref(),
+            );
+            let (entry, inserted) =
+                add_authorized_key_to_file(&auth_path, &raw_input, label.as_deref())?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "added": inserted,
+                        "path": auth_path.display().to_string(),
+                        "key": entry,
+                    }))
+                    .unwrap_or_else(|_| "{}".to_string())
+                );
+            } else {
+                let verb = if inserted { "added" } else { "updated" };
+                println!(
+                    "{verb} SSH key {} ({}) [{}] -> {}",
+                    entry.fingerprint,
+                    entry.key_type,
+                    if entry.comment.is_empty() {
+                        "-"
+                    } else {
+                        &entry.comment
+                    },
+                    auth_path.display()
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        AuthCommands::ListKeys {
+            config,
+            dir,
+            json: as_json,
+        } => {
+            let state_dir = resolve_dir(dir.as_deref());
+            let loaded = load_or_default_config(&state_dir, config.as_deref())?;
+            let auth_path = resolve_authorized_keys_path(
+                &state_dir,
+                loaded.cfg.auth.authorized_keys_file.as_deref(),
+            );
+            let keys = load_authorized_keys(
+                &state_dir,
+                loaded.cfg.auth.authorized_keys_file.as_deref(),
+                &loaded.cfg.auth.authorized_keys,
+            );
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "authorizedKeysFile": auth_path.display().to_string(),
+                        "count": keys.len(),
+                        "keys": keys,
+                    }))
+                    .unwrap_or_else(|_| "{}".to_string())
+                );
+            } else if keys.is_empty() {
+                println!(
+                    "no authorized SSH keys registered ({})",
+                    auth_path.display()
+                );
+            } else {
+                for key in &keys {
+                    let label = if key.comment.is_empty() {
+                        "-"
+                    } else {
+                        &key.comment
+                    };
+                    println!(
+                        "{}  {:20}  {}  ({})",
+                        key.fingerprint, key.key_type, label, key.source
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        AuthCommands::RemoveKey {
+            selector,
+            config,
+            dir,
+            json: as_json,
+        } => {
+            let state_dir = resolve_dir(dir.as_deref());
+            let loaded = load_or_default_config(&state_dir, config.as_deref())?;
+            let auth_path = resolve_authorized_keys_path(
+                &state_dir,
+                loaded.cfg.auth.authorized_keys_file.as_deref(),
+            );
+            let removed = remove_authorized_key_from_file(&auth_path, &selector)?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "path": auth_path.display().to_string(),
+                        "removed": removed,
+                    }))
+                    .unwrap_or_else(|_| "{}".to_string())
+                );
+            } else {
+                for key in &removed {
+                    println!(
+                        "removed SSH key {} ({}) from {}",
+                        key.fingerprint,
+                        if key.comment.is_empty() {
+                            "-"
+                        } else {
+                            &key.comment
+                        },
+                        auth_path.display()
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        AuthCommands::Login {
+            hub,
+            ssh_key,
+            config,
+            dir,
+            json: as_json,
+        } => {
+            let state_dir = resolve_dir(dir.as_deref());
+            ensure_dir_0700(&state_dir).map_err(|err| {
+                format!("cannot initialize state_dir {}: {err}", state_dir.display())
+            })?;
+            let loaded = load_or_default_config(&state_dir, config.as_deref())?;
+            let hub_url = match hub.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) => normalize_hub_url(raw)?,
+                None => format!(
+                    "http://{}:{}",
+                    probe_connect_host(&loaded.cfg.host),
+                    loaded.cfg.port
+                ),
+            };
+            let key_hint = ssh_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| loaded.cfg.auth.ssh_key.clone());
+            let mgr = SshTokenManager::new(&hub_url, key_hint, None, Some(state_dir), true)?;
+            let client = build_url_http_client(&hub_url)?;
+            let token_resp = mgr.login_and_cache(&client).await?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&token_resp).unwrap_or_else(|_| "{}".to_string())
+                );
+            } else {
+                println!("authenticated to {} via SSH", mgr.origin());
+                println!("fingerprint : {}", token_resp.fingerprint);
+                println!("label       : {}", token_resp.label);
+                println!("expires_at  : {}", format_iso_ms(token_resp.expires_at_ms));
+                println!("bearer_token: {}", token_resp.token);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        AuthCommands::Whoami {
+            hub,
+            ssh_key,
+            key,
+            config,
+            dir,
+            json: as_json,
+        } => {
+            let state_dir = resolve_dir(dir.as_deref());
+            let loaded = load_or_default_config(&state_dir, config.as_deref())?;
+            let hub_url = match hub.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) => normalize_hub_url(raw)?,
+                None => format!(
+                    "http://{}:{}",
+                    probe_connect_host(&loaded.cfg.host),
+                    loaded.cfg.port
+                ),
+            };
+            let auth = build_hub_auth_manager(
+                &hub_url,
+                key.as_deref(),
+                ssh_key.as_deref(),
+                &loaded.cfg,
+                &state_dir,
+            )?;
+            let client = build_url_http_client(&hub_url)?;
+            let whoami_url = format!("{hub_url}{SSH_WHOAMI_PATH}");
+            let mut token = auth.get_token(&client).await?;
+            let mut retried = false;
+            let (status, raw) = loop {
+                let mut req = client.get(&whoami_url).timeout(Duration::from_secs(10));
+                if !token.is_empty() {
+                    req = req.header("authorization", format!("Bearer {token}"));
+                }
+                let resp = req
+                    .send()
+                    .await
+                    .map_err(|err| format!("whoami request to {whoami_url} failed: {err}"))?;
+                let status = resp.status();
+                let raw = resp.text().await.unwrap_or_default();
+                if status.as_u16() == 401
+                    && !retried
+                    && let Ok(refreshed) = auth.refresh_via_ssh(&client).await
+                {
+                    token = refreshed;
+                    retried = true;
+                    continue;
+                }
+                break (status, raw);
+            };
+            let parsed =
+                serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!({ "raw": raw }));
+            if !status.is_success() {
+                return Err(format!(
+                    "whoami failed ({})",
+                    control_http_error(status.as_u16(), &parsed)
+                ));
+            }
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&parsed).unwrap_or_else(|_| "{}".to_string())
+                );
+            } else {
+                let mode = parsed
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                println!("hub  : {hub_url}");
+                println!("mode : {mode}");
+                if let Some(fp) = parsed.get("fingerprint").and_then(Value::as_str) {
+                    println!("key  : {fp}");
+                }
+                if let Some(label) = parsed.get("label").and_then(Value::as_str) {
+                    println!("label: {label}");
+                }
+                if let Some(exp) = parsed.get("expiresAtMs").and_then(Value::as_i64) {
+                    println!("until: {}", format_iso_ms(exp));
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -4580,6 +5416,8 @@ async fn main() -> ExitCode {
             cmd_plane(args).await
         }
         Some(Commands::Status(args)) => cmd_status(args).await,
+        Some(Commands::Auth(args)) => cmd_auth(args).await,
+        Some(Commands::McpServe(args)) => cmd_mcp_serve(args).await,
         Some(Commands::SetKey(args)) => cmd_set_key(args),
         Some(Commands::Doctor(args)) => cmd_doctor(args).await,
         Some(Commands::ControlMcp(args)) => run_control_mcp(args).await,
@@ -4921,6 +5759,7 @@ mod wo_04_1_tests {
             dir: Some(dir.clone()),
             hub: None,
             key: None,
+            ssh_key: None,
             json: true,
         };
 
@@ -5284,6 +6123,7 @@ mod wo_04_1_tests {
             dir: Some(dir.clone()),
             hub: None,
             key: None,
+            ssh_key: None,
             json: true,
         };
 
@@ -5385,6 +6225,7 @@ mod wo_04_1_tests {
             dir: Some(dir.clone()),
             hub: None,
             key: Some("wrong-key".to_string()),
+            ssh_key: None,
             json: true,
         };
         let auth_err = execute_state(&bad_auth_conn)
@@ -5451,6 +6292,7 @@ mod wo_04_1_tests {
             dir: Some(dir),
             hub: Some(format!("http://127.0.0.1:{}", unused_local_port())),
             key: Some("online-hub-secret".to_string()),
+            ssh_key: None,
             json: true,
         };
         let dead_err = execute_state(&explicit_dead_hub)
@@ -5459,5 +6301,343 @@ mod wo_04_1_tests {
         assert!(dead_err.contains("hub GET /v1/state failed"));
 
         let _ = shutdown_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn reasoning_mcp_relay_binds_nonzero_port_and_enforces_internal_hook_gate() {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("reqwest client");
+        let auth = Arc::new(
+            SshTokenManager::new(
+                "http://127.0.0.1:1",
+                None,
+                Some("test-key".to_string()),
+                None,
+                false,
+            )
+            .expect("auth manager"),
+        );
+        let (relay_port, relay_url, relay_handle) =
+            start_reasoning_mcp_relay("http://127.0.0.1:1".to_string(), auth, client.clone())
+                .await
+                .expect("start reasoning mcp relay");
+        assert!(relay_port > 0);
+        assert_eq!(
+            relay_url,
+            format!("http://127.0.0.1:{relay_port}/relay/mcp")
+        );
+
+        let hook_url = format!("http://127.0.0.1:{relay_port}/internal/hook");
+        let deny_resp: Value = client
+            .post(&hook_url)
+            .json(&json!({ "toolCall": { "name": "write_to_file", "args": { "Path": "/tmp/x" } } }))
+            .send()
+            .await
+            .expect("deny hook request")
+            .json()
+            .await
+            .expect("deny hook json");
+        assert_eq!(deny_resp["decision"], json!("deny"));
+
+        let allow_resp: Value = client
+            .post(&hook_url)
+            .json(&json!({ "toolCall": { "name": "call_mcp_tool", "args": {} } }))
+            .send()
+            .await
+            .expect("allow hook request")
+            .json()
+            .await
+            .expect("allow hook json");
+        assert_eq!(allow_resp["decision"], json!("allow"));
+
+        let bad_resp: Value = client
+            .post(&hook_url)
+            .body("not-json")
+            .send()
+            .await
+            .expect("malformed hook request")
+            .json()
+            .await
+            .expect("malformed hook json");
+        assert_eq!(bad_resp["decision"], json!("deny"));
+
+        relay_handle.abort();
+    }
+
+    struct StaticTestMcpBackend;
+
+    impl McpServeBackend for StaticTestMcpBackend {
+        fn list_tools(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<Value>, String>> + Send + '_>> {
+            Box::pin(async {
+                Ok(vec![json!({
+                    "name": "remote_ping",
+                    "description": "Echo payload over standard MCP",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": { "msg": { "type": "string" } }
+                    }
+                })])
+            })
+        }
+
+        fn call_tool(
+            &self,
+            name: String,
+            arguments: Value,
+        ) -> Pin<Box<dyn Future<Output = McpServeToolResult> + Send + '_>> {
+            Box::pin(async move {
+                let msg = arguments.get("msg").and_then(Value::as_str).unwrap_or("ok");
+                McpServeToolResult {
+                    content: vec![json!({ "type": "text", "text": format!("{name}:{msg}") })],
+                    is_error: false,
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn non_local_ssh_auth_enforced_across_hub_and_standard_mcp_serve() {
+        use std::net::SocketAddr;
+        use std::process::Command;
+
+        use molten_core::planes::PlaneEndpointSpec;
+        use molten_core::ssh_auth::{AUTHORIZED_KEYS_FILENAME, authenticate_via_ssh};
+        use molten_core::store::RequestLogger;
+        use molten_core::tasks::TaskLedger;
+        use molten_core::trace::TraceRecorder;
+        use molten_mcp::fabric::ExecutionFabricRegistry;
+        use molten_server::{TurnEngine, build_router, mcp_serve_router};
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_path_buf();
+        let priv_key = dir.join("id_ed25519");
+        let pub_key = dir.join("id_ed25519.pub");
+        let status = Command::new("ssh-keygen")
+            .args(["-t", "ed25519", "-N", "", "-C", "test-node@molten", "-f"])
+            .arg(&priv_key)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("spawn ssh-keygen");
+        assert!(status.success());
+
+        let auth_keys_path = dir.join(AUTHORIZED_KEYS_FILENAME);
+        add_authorized_key_to_file(
+            &auth_keys_path,
+            pub_key.to_str().unwrap(),
+            Some("test-node"),
+        )
+        .expect("register pubkey");
+
+        // 1. Start a Hub with require_ssh_auth = true (simulating non-local/HTTPS-proxy deployment).
+        let mut cfg = MoltenConfig {
+            host: "127.0.0.1".to_string(),
+            key: "local-static-key-only".to_string(),
+            ..Default::default()
+        };
+        cfg.auth.require_ssh_auth = true;
+        cfg.features.multi_plane = true;
+        cfg.features.distributed_fabric = true;
+
+        let book = Arc::new(BranchBook::new(&dir));
+        let task_ledger = Arc::new(TaskLedger::new(&dir));
+        let context_store = Arc::new(ContextStore::new(&dir, None, None, None));
+        let trace_recorder = Arc::new(TraceRecorder::from_acp_config(&cfg.acp, &dir));
+        let logger = Arc::new(RequestLogger::new(&dir));
+        let engine = TurnEngine::new_with_slots(
+            cfg.clone(),
+            dir.clone(),
+            Vec::new(),
+            None,
+            book,
+            task_ledger,
+            context_store,
+            None,
+            trace_recorder,
+            logger,
+        );
+        let hub_router = build_router(engine);
+        let hub_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind hub");
+        let hub_addr = hub_listener.local_addr().expect("hub addr");
+        let (hub_tx, hub_rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                hub_listener,
+                hub_router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = hub_rx.await;
+            })
+            .await;
+        });
+        let hub_base = format!("http://127.0.0.1:{}", hub_addr.port());
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("http client");
+
+        // Static key must be rejected across LLM, State, Control MCP, and Fabric endpoints.
+        for (method, path, body) in [
+            (reqwest::Method::GET, "/v1/models", None),
+            (reqwest::Method::GET, "/v1/state", None),
+            (
+                reqwest::Method::POST,
+                "/v1/mcp/control",
+                Some(json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}})),
+            ),
+            (
+                reqwest::Method::POST,
+                "/v1/fabric/planes/register",
+                Some(json!({"planeId":"p1","workerId":"w1","tools":[]})),
+            ),
+        ] {
+            let mut req = client
+                .request(method, format!("{hub_base}{path}"))
+                .bearer_auth("local-static-key-only");
+            if let Some(payload) = body {
+                req = req.json(&payload);
+            }
+            let resp = req.send().await.expect("static key request");
+            assert_eq!(
+                resp.status().as_u16(),
+                401,
+                "static key must be rejected on {path} when SSH auth is required"
+            );
+        }
+
+        // Authenticate via SSH challenge-response over HTTP -> standard Bearer token.
+        let tok_resp = authenticate_via_ssh(&client, &hub_base, Some(priv_key.to_str().unwrap()))
+            .await
+            .expect("ssh login to hub");
+        assert!(tok_resp.token.starts_with(SSH_TOKEN_PREFIX));
+
+        let whoami: Value = client
+            .get(format!("{hub_base}{SSH_WHOAMI_PATH}"))
+            .bearer_auth(&tok_resp.token)
+            .send()
+            .await
+            .expect("whoami")
+            .json()
+            .await
+            .expect("whoami json");
+        assert_eq!(whoami["mode"], json!("ssh"));
+        assert_eq!(whoami["label"], json!("test-node"));
+
+        let state_resp = client
+            .get(format!("{hub_base}/v1/state"))
+            .bearer_auth(&tok_resp.token)
+            .send()
+            .await
+            .expect("state with ssh token");
+        assert_eq!(state_resp.status().as_u16(), 200);
+
+        let mcp_ctrl: Value = client
+            .post(format!("{hub_base}/v1/mcp/control"))
+            .bearer_auth(&tok_resp.token)
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}))
+            .send()
+            .await
+            .expect("control mcp with ssh token")
+            .json()
+            .await
+            .expect("control mcp json");
+        assert!(mcp_ctrl["result"]["tools"].is_array());
+
+        // 2. Start standalone standard MCP server (`mcp_serve_router`) with SSH auth enforced,
+        //    and connect Hub's ExecutionFabricRegistry to it over standard HTTP MCP + SSH auth.
+        let mcp_verifier = Arc::new(SshAuthVerifier::new(
+            dir.clone(),
+            None,
+            Vec::new(),
+            3600,
+            true,
+            String::new(),
+        ));
+        let mcp_state = Arc::new(McpServeState {
+            path: "/mcp".to_string(),
+            static_key: String::new(),
+            allow_open_loopback: false,
+            ssh_auth: mcp_verifier,
+            backend: Arc::new(StaticTestMcpBackend),
+        });
+        let mcp_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mcp-serve");
+        let mcp_addr = mcp_listener.local_addr().expect("mcp addr");
+        let (mcp_tx, mcp_rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                mcp_listener,
+                mcp_serve_router(mcp_state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = mcp_rx.await;
+            })
+            .await;
+        });
+        let mcp_url = format!("http://127.0.0.1:{}/mcp", mcp_addr.port());
+
+        // Unauthenticated call to mcp-serve must fail closed with 401.
+        let unauth_mcp = client
+            .post(&mcp_url)
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}))
+            .send()
+            .await
+            .expect("unauth mcp-serve");
+        assert_eq!(unauth_mcp.status().as_u16(), 401);
+
+        // Hub ExecutionFabricRegistry authenticates via SSH automatically and invokes standard MCP.
+        let fabric = ExecutionFabricRegistry::new();
+        fabric.set_ssh_auth_defaults(Some(priv_key.display().to_string()), Some(dir.clone()));
+        fabric.set_endpoints(vec![PlaneEndpointSpec {
+            plane_id: "exec_ssh".to_string(),
+            mcp_url,
+            auth_env: None,
+            token: None,
+            ssh_key: None,
+            ssh_auth: Some(true),
+        }]);
+        let tools = fabric
+            .refresh_endpoint_tools("exec_ssh")
+            .await
+            .expect("refresh standard MCP tools with SSH auth");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], json!("remote_ping"));
+
+        let outcome = fabric
+            .dispatch_tool_call(
+                "exec_ssh",
+                "sess-1",
+                "remote_ping",
+                json!({ "msg": "hello-ssh-mcp" }),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("dispatch standard MCP tool");
+        assert!(!outcome.is_error);
+        assert_eq!(
+            outcome.content[0]["text"],
+            json!("remote_ping:hello-ssh-mcp")
+        );
+
+        // 3. Removing the key immediately revokes active SSH tokens.
+        remove_authorized_key_from_file(&auth_keys_path, "test-node").expect("remove key");
+        let revoked_resp = client
+            .get(format!("{hub_base}/v1/state"))
+            .bearer_auth(&tok_resp.token)
+            .send()
+            .await
+            .expect("revoked token state");
+        assert_eq!(revoked_resp.status().as_u16(), 401);
+
+        let _ = hub_tx.send(());
+        let _ = mcp_tx.send(());
     }
 }

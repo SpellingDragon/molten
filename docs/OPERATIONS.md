@@ -13,20 +13,36 @@ molten [serve] [--config <path>] [--dir <dir>] [--host <host>] [--port <port>]
 # 查看服务运行态、已加载后端、归档统计与活跃 BranchBook 分支对账
 molten status [--config <path>] [--dir <dir>] [--json]
 
+# 管理本机受信任 SSH 公钥（authorized_keys）及经 HTTP(S) 完成非本地 SSH 登录与身份检查
+molten auth add-key [<pubkey-path-or-line>] [--label <name>] [--config <path>] [--dir <dir>] [--json]
+molten auth list-keys [--config <path>] [--dir <dir>] [--json]
+molten auth remove-key <fingerprint-or-label> [--config <path>] [--dir <dir>] [--json]
+molten auth login [--hub <url>] [--ssh-key <path>] [--config <path>] [--dir <dir>] [--json]
+molten auth whoami [--hub <url>] [--ssh-key <path>] [--key <key>] [--config <path>] [--dir <dir>] [--json]
+
+# 将本地 stdio 或 HTTP 标准 MCP 服务发布为统一标准 HTTP(S) MCP 端点（非本地强制 SSH 公钥鉴权）
+molten mcp-serve [--host <host>] [--port <port>] [--path <path>] (--mcp-stdio <cmd...> | --mcp-url <url>) [--key <key>] [--authorized-keys <path>] [--require-ssh-auth] [--config <path>] [--dir <dir>]
+
+# 查询/管理统一会话、工作区路由与执行面状态（传入非本地 --hub 时自动走 SSH 公钥鉴权）
+molten state [--hub <url>] [--key <key>] [--ssh-key <path>] [--json]
+molten session <list|show|context|bind|unbind|delete> ... [--hub <url>] [--ssh-key <path>] [--json]
+molten workspace <list|bind|unbind> ... [--hub <url>] [--ssh-key <path>] [--json]
+molten plane list [--hub <url>] [--ssh-key <path>] [--json]
+
 # 生成高熵网关密钥（molten_<hex>）或写入上游 API Key（未传 --key 时从 stdin 读取）
 molten set-key [--config <path>] [--dir <dir>] [--generate-gateway-key] [--key <value>]
 
-# 离线自检配置文件、状态目录权限、主/副后端可执行文件与钩子写盘能力
+# 离线自检配置文件、状态目录权限、SSH 鉴权就绪度、主/副后端可执行文件与钩子写盘能力
 molten doctor [--config <path>] [--dir <dir>] [--json]
 
-# 将客户端 stdio JSON-RPC 2.0 桥接至南向统一控制面端点 POST /v1/mcp/control
-molten control-mcp [--config <path>] [--dir <dir>] [--timeout-ms <ms>]
+# 将客户端 stdio JSON-RPC 2.0 桥接至南向统一控制面端点 POST /v1/mcp/control（非本地 --hub 自动 SSH 鉴权）
+molten control-mcp [--hub <url>] [--key <key>] [--ssh-key <path>] [--config <path>] [--dir <dir>] [--timeout-ms <ms>]
 
-# 内网/容器零密钥主机出站向第四端中枢注册执行面，纯桥接本地 stdio 或 HTTP 标准 MCP 服务（二者必选其一且互斥）
-molten plane-worker --hub <url> --plane <id> (--mcp-stdio <cmd...> | --mcp-url <url>) [--key <key>] [--worker-id <id>] [--config <path>] [--dir <dir>]
+# 内网/容器零密钥主机出站向第四端中枢注册执行面，纯桥接本地 stdio 或 HTTP 标准 MCP 服务（非本地 --hub 自动 SSH 鉴权）
+molten plane-worker --hub <url> --plane <id> (--mcp-stdio <cmd...> | --mcp-url <url>) [--key <key>] [--ssh-key <path>] [--worker-id <id>] [--config <path>] [--dir <dir>]
 
-# 算力主机出站向第四端中枢注册有状态推理槽位（承载 registered-peer 模式推理与远程 MCP 回调）
-molten reasoning-worker --hub <url> --slot <id> [--kind <acp|dsh|claude-code>] [--key <key>] [--worker-id <id>] [--config <path>] [--dir <dir>]
+# 算力主机出站向第四端中枢注册有状态推理槽位（非本地 --hub 自动 SSH 鉴权）
+molten reasoning-worker --hub <url> --slot <id> [--kind <acp|dsh|claude-code>] [--key <key>] [--ssh-key <path>] [--worker-id <id>] [--config <path>] [--dir <dir>]
 ```
 
 内部自举子命令（由 `molten` 主进程按需派生，运维无需手动执行）：
@@ -46,6 +62,9 @@ molten reasoning-worker --hub <url> --slot <id> [--kind <acp|dsh|claude-code>] [
 | `MOLTEN_FEATURE_SYSCALL_INTERCEPTORS` | - | `false` | 覆盖 `features.syscall_interceptors`（开启跨执行面 `InterceptorChain` 双向钩子） |
 | `MOLTEN_FEATURE_VAULT_REDACTION` | - | `false` | 覆盖 `features.vault_redaction`（开启写 `spill/` 前 `$MOLTEN_VAULT_<16-hex>` 盲化还原与南向 Vault 控制工具） |
 | `MOLTEN_FEATURE_DISTRIBUTED_FABRIC` | - | `false` | 覆盖 `features.distributed_fabric`（开启 `/v1/fabric/*` 四端执行面与推理面双向互联端点） |
+| `MOLTEN_REQUIRE_SSH_AUTH` | - | `false` | 覆盖 `auth.require_ssh_auth`（`1/true/yes/on` 即使本机回环也强制要求 SSH 公钥认证，适合前置 HTTPS 反向代理） |
+| `MOLTEN_SSH_KEY` | - | 自动发现 | 覆盖 `auth.ssh_key`（指定非本地客户端签名使用的 SSH 私钥或 `.pub` 路径；缺省自动发现 `ssh-agent` 与 `~/.ssh/id_ed25519` / `id_ecdsa` / `id_rsa`） |
+| `MOLTEN_AUTHORIZED_KEYS` | - | `<state-dir>/authorized_keys` | 覆盖 `auth.authorized_keys_file`（服务端受信任 SSH 公钥列表文件路径） |
 
 ## 2. 配置参考
 
@@ -54,8 +73,8 @@ molten reasoning-worker --hub <url> --slot <id> [--kind <acp|dsh|claude-code>] [
 ### 启动 Fail-Closed 校验
 
 满足以下任一风险条件时，`molten` 直接拒绝启动并返回非零退出码：
-- `key` 去除首尾空白后为空字符串。
-- `host` 绑定在非回环地址（非 `localhost`、`127.x.x.x`、`::1`）且 `key` 仍为示例占位值 `"CHANGE_ME"`（仅绑定回环地址时允许 `"CHANGE_ME"` 并输出启动告警）。
+- `key` 去除首尾空白后为空字符串，且未在 `[auth]` 中配置 `authorized_keys` 或 `authorized_keys_file`。
+- `host` 绑定在非回环地址（非 `localhost`、`127.x.x.x`、`::1`）且 `key` 仍为示例占位值 `"CHANGE_ME"` 且未配置 SSH 公钥（仅绑定回环地址时允许 `"CHANGE_ME"` 并输出启动告警；非回环暴露时运行时还会强制要求 SSH 公钥认证，静态 `key` 一律拒绝）。
 - `acp` 驱动启用 `mcp_only = true` 时，`<state-dir>/workspace/.agents/hooks.json` 写入或权限设置失败。
 - `dsh` 驱动作为主后端或启用 `[dsh] enabled = true` 且 `mcp_only = true` 时，`<state-dir>/dsh-molten.patch.yml` 或 `<state-dir>/workspace/hooks.json` 写入失败。
 - `plane_endpoints`、`execution_planes`、`reasoning_slots` 或 `fallback_slots` 违反跨表引用完整性（如 `plane_id` 非法或未在已声明的 `execution_planes` 中定义、`reasoning_slots` ID 重复、`remote-peer` 缺少合法的 `http(s)://` `peer_url`、`fallback_slots` 自引用或指向不存在的槽位、`allowed_planes`/`default_planes` 引用未知平面）。
@@ -64,9 +83,9 @@ molten reasoning-worker --hub <url> --slot <id> [--kind <acp|dsh|claude-code>] [
 
 | 字段 | 默认值 | 说明 |
 |---|---|---|
-| `host` | `"127.0.0.1"` | HTTP 监听地址 |
+| `host` | `"127.0.0.1"` | HTTP 监听地址（非回环地址自动启用强制 SSH 公钥认证） |
 | `port` | `8318` | HTTP 监听端口（与本机其他桥接器并存时可改为如 `8319`） |
-| `key` | `"CHANGE_ME"` | 下游网关与 `/v1/fabric/*` 互联鉴权密钥（推荐通过 `molten set-key --generate-gateway-key` 生成 `molten_*` 密钥） |
+| `key` | `"CHANGE_ME"` | 本机回环默认静态鉴权密钥（推荐通过 `molten set-key --generate-gateway-key` 生成 `molten_*` 密钥；非本地访问一律拒用静态 `key` 并强制 SSH 公钥认证） |
 | `min_interval_ms` | `500` | 上游请求出站最小间隔（ms） |
 | `jitter_ms` | `250` | 出站间隔随机抖动上限（ms） |
 | `queue_timeout_ms` | `30000` | 并发节流队列最大等待超时（ms） |
@@ -79,10 +98,13 @@ molten reasoning-worker --hub <url> --slot <id> [--kind <acp|dsh|claude-code>] [
 | `max_turn_media_bytes` | `12582912`（12 MiB） | 单轮媒体总字节上限 |
 | `upstream`（alias `driver`） | `"acp"` | 默认主推理驱动：`acp`（`agy`）、`dsh`（`deepseek-harness` / `deepseek`）、`claude-code`（`claude`）、`gemini-api`（`apikey` / `gemini`）；配置非空 `reasoning_slots` 时由槽位表优先接管 |
 | `capabilities` | `null` | 顶层能力覆写（`image_direct`、`safe_shutdown`），优先级低于各驱动段内的 `capabilities` |
+| `auth` | 默认见下节 | GitHub 风格 SSH 公钥认证配置段（`require_ssh_auth`、`authorized_keys_file`、`authorized_keys`、`ssh_key`、`token_ttl_secs`） |
 | `features` | 全 `false` | 按需特性开关段：`multi_plane`、`syscall_interceptors`、`vault_redaction`、`distributed_fabric`（默认全部 `false` 零行为扰动） |
-| `execution_planes` | `[]` | 静态执行面模板列表（支持 `[[execution_planes]]` 数组或 `{ <id> = { ... } }` 映射表；含 `id`、`description`、`params`、`inject_plane_key`）；`[acp]`、`[dsh]`、`[claude]` 及各 `reasoning_slots` 均支持可选 `default_planes` 与 `allowed_planes` 白名单 |
-| `plane_endpoints` | `[]` | 执行面直连远程 HTTP MCP 绑定列表（`[[plane_endpoints]]`：`plane_id`、`mcp_url`、可选 `auth_env` 或 `token`），与 `ExecutionPlaneSpec.params` 物理隔离以防传输层 URL 注入工具参数 |
-| `reasoning_slots` | `[]` | 四端分布式推理槽位列表（`[[reasoning_slots]]`：`id`、`mode` 为 `local` / `remote-peer` / `registered-peer`、`kind`、`peer_url`、`peer_key` / `peer_key_env`、`models`、`fallback_slots`、`default_planes`、`allowed_planes`）；当全部槽位均为远端/注册节点时，`molten` 可作为零本地 CLI 依赖的纯第四端中枢运行 |
+| `default_plane` | `null` | 全局默认执行面 ID（如 `"local"`；路由优先级：请求头覆盖 -> 会话显式绑定 -> `workspace_planes` 最长目录前缀 -> `default_plane` -> 控制端回退） |
+| `workspace_planes` | `{}` | 静态工作区目录前缀到执行面 ID 的映射表（可在运行时通过 `molten workspace bind/unbind` 动态增删） |
+| `execution_planes` | `[]` | 静态执行面模板列表（支持 `[[execution_planes]]` 数组或 `{ <id> = { ... } }` 映射表；含 `id`、`description`、`params`、`inject_plane_key`；声明了 `additionalProperties: false` 且未列 `_molten_plane` 的严格工具 Schema 会自动省略 `_molten_plane` 注入）；`[acp]`、`[dsh]`、`[claude]` 及各 `reasoning_slots` 均支持可选 `default_planes` 与 `allowed_planes` 白名单 |
+| `plane_endpoints` | `[]` | 执行面直连远程标准 HTTP(S) MCP 绑定列表（`[[plane_endpoints]]`：`plane_id`、`mcp_url`、可选 `ssh_key`、`ssh_auth`、`auth_env` 或 `token`；非本地 `mcp_url` 未显式配静态 `token`/`auth_env` 时自动启用 SSH 公钥认证，且兼容标准 JSON 与 SSE 响应），与 `ExecutionPlaneSpec.params` 物理隔离以防传输层 URL 注入工具参数 |
+| `reasoning_slots` | `[]` | 四端分布式推理槽位列表（`[[reasoning_slots]]`：`id`、`mode` 为 `local` / `remote-peer` / `registered-peer`、`kind`、`peer_url`、`ssh_key`、`peer_key` / `peer_key_env`、`models`、`fallback_slots`、`default_planes`、`allowed_planes`；非本地 `peer_url` 自动走 SSH 公钥认证）；当全部槽位均为远端/注册节点时，`molten` 可作为零本地 CLI 依赖的纯第四端中枢运行 |
 
 ### `[acp]` 段（alias `[agy]`）
 
@@ -175,22 +197,45 @@ molten reasoning-worker --hub <url> --slot <id> [--kind <acp|dsh|claude-code>] [
 | `api_key_env` | `"GEMINI_API_KEY"` | 读取 API Key 的环境变量名 |
 | `timeout_ms` | `300000` | 单次 HTTP/SSE 请求超时（ms） |
 
+### `[auth]` 段
+
+`molten` 与 `molten mcp-serve` 共用统一的 GitHub 风格 SSH 公钥认证边界：SSH 仅用于经普通 HTTP/HTTPS 的挑战-签名认证（直接封装系统 `ssh-keygen -Y`，无需 SSH 隧道或自研密码学）。本机回环（`127.0.0.1` / `::1` / `localhost` 且未设 `require_ssh_auth = true`）接受本地 `key` 或 SSH 签发的 `Bearer` 令牌；一旦监听非回环地址、开启 `require_ssh_auth = true`、对端 IP 非回环或请求携带非回环 `X-Forwarded-For` / `Forwarded` / `X-Real-IP` 代理头，静态 `key` 一律拒绝（`401`），强制要求已登记的 SSH 公钥认证。
+
+| 字段 | 默认值 | 说明 |
+|---|---|---|
+| `require_ssh_auth` | `false` | 设为 `true` 时即使本机回环访问也强制要求 SSH 公钥认证（可由 `MOLTEN_REQUIRE_SSH_AUTH` 覆盖） |
+| `authorized_keys_file` | `<state-dir>/authorized_keys` | 服务端受信任 SSH 公钥列表文件路径（可由 `MOLTEN_AUTHORIZED_KEYS` 覆盖；通过 `molten auth add-key/list-keys/remove-key` 管理） |
+| `authorized_keys` | `[]` | 可选：内联写入配置的 OpenSSH 公钥行列表（与 `authorized_keys_file` 合并去重） |
+| `ssh_key` | `null` | 可选：作为客户端连向非本地 Hub/MCP/推理节点时使用的 SSH 私钥或 `.pub` 路径（可由 `MOLTEN_SSH_KEY` 或 `--ssh-key` 覆盖；缺省自动发现 `ssh-agent` 与 `~/.ssh/id_ed25519` / `id_ecdsa` / `id_rsa`） |
+| `token_ttl_secs` | `3600` | SSH 验签后签发的短期标准 `Bearer molten_ssh_<hex>` 令牌有效期（秒）；客户端自动缓存于 `<state-dir>/ssh_tokens.json` 并在过期或 `401` 时自动续期，删除公钥后对应指纹的令牌立即吊销 |
+
 ## 3. HTTP/SSE 端点与响应结构
+
+除下方特别注明者外，所有 `/v1/*` 鉴权端点均遵循统一访问边界：**本机回环接受本地 `key` 或 SSH 签发的 `Bearer` 令牌；非本地访问一律强制要求 SSH 公钥换取的 `Bearer` 令牌**。
 
 | 端点 | 访问边界 | 说明 |
 |---|---|---|
-| `POST /v1/chat/completions`（`/chat/completions`） | 网关密钥（`Bearer`） | OpenAI Chat Completions（流式与非流式；支持 `x-molten-session-id` 零前缀热接管，响应头恒带 `x-molten-session-id` 与 `x-molten-backend-slot`） |
-| `POST /v1/responses`（`/responses`） | 网关密钥（`Bearer`） | OpenAI Responses API（同上返回 `x-molten-session-id` 与 `x-molten-backend-slot`） |
-| `POST /v1/messages`（`/messages`） | 网关密钥（`x-api-key` 或 `Bearer`） | Anthropic Messages API（支持跨 OpenAI <-> Anthropic 方言零前缀热接管同一会话） |
-| `POST /v1/messages/count_tokens` | 网关密钥（`x-api-key` 或 `Bearer`） | Anthropic Token 估算接口 |
-| `GET /v1/models`（`/models`） | 网关密钥 | 聚合基础模型清单（`owned_by` 按模型/后端标记 `google`、`deepseek` 或 `anthropic`） |
-| `GET /v1/quota` | 网关密钥 | 主有状态驱动订阅额度快照（`gemini-api` 返回 `404`） |
-| `POST /v1/mcp/control` | 网关密钥（`Bearer` 或 `x-api-key`） | 南向统一控制面 MCP JSON-RPC 2.0 端点（仅在启用 `features.multi_plane` 或 `features.vault_redaction` 时激活，否则返回 `404`） |
-| `POST /v1/fabric/planes/{register,unregister,poll,result}` | 网关密钥（`Bearer` 或 `x-api-key`） | 执行面 `molten plane-worker` 出站注册、注销、长轮询领单与 MCP 结果回传（需 `features.distributed_fabric = true`，否则返回 `404`） |
-| `POST /v1/fabric/reasoning/{register,unregister,poll,respond,rpc,mcp-bridge,mcp-reply}` & `GET /v1/fabric/reasoning/mcp-poll` | 网关密钥（`Bearer` 或 `x-api-key`） | 推理面 `remote-peer` 直连 RPC、`molten reasoning-worker` 出站领单与跨节点 `local_mcp_<plane>` 回调桥接（需 `features.distributed_fabric = true`） |
+| `POST /v1/auth/ssh/challenge` | 公开挑战 | 签发一次性 SSH 认证 nonce（`namespace = "molten"`，默认 60 秒过期） |
+| `POST /v1/auth/ssh/verify` | 公开验签 | 校验客户端经 `ssh-keygen -Y sign` 生成的签名，签发短期 `Bearer molten_ssh_<hex>` 令牌 |
+| `GET /v1/auth/whoami` | 统一鉴权边界 | 返回当前认证模式（`ssh` / `local-key`）、公钥指纹、标签与令牌过期时间 |
+| `POST /v1/chat/completions`（`/chat/completions`） | 统一鉴权边界（`Bearer`） | OpenAI Chat Completions（流式与非流式；支持 `x-molten-session-id` 零前缀热接管，响应头恒带 `x-molten-session-id` 与 `x-molten-backend-slot`） |
+| `POST /v1/responses`（`/responses`） | 统一鉴权边界（`Bearer`） | OpenAI Responses API（同上返回 `x-molten-session-id` 与 `x-molten-backend-slot`） |
+| `POST /v1/messages`（`/messages`） | 统一鉴权边界（`x-api-key` 或 `Bearer`） | Anthropic Messages API（支持跨 OpenAI <-> Anthropic 方言零前缀热接管同一会话） |
+| `POST /v1/messages/count_tokens` | 统一鉴权边界（`x-api-key` 或 `Bearer`） | Anthropic Token 估算接口 |
+| `GET /v1/models`（`/models`） | 统一鉴权边界 | 聚合基础模型清单（`owned_by` 按模型/后端标记 `google`、`deepseek` 或 `anthropic`） |
+| `GET /v1/quota` | 统一鉴权边界 | 主有状态驱动订阅额度快照（`gemini-api` 返回 `404`） |
+| `GET /v1/state`、`/v1/sessions*`、`GET /v1/planes`、`/v1/workspaces` | 统一鉴权边界 | 统一控制面 REST API：全局状态总览、会话列表/详情/转录/上下文分页/执行面改绑/删除，以及工作区与执行面映射管理（对应 `molten state/session/workspace/plane`） |
+| `POST /v1/mcp/control` | 统一鉴权边界（`Bearer` 或 `x-api-key`） | 南向统一控制面 MCP JSON-RPC 2.0 端点（仅在启用 `features.multi_plane` 或 `features.vault_redaction` 时激活，否则返回 `404`） |
+| `POST /v1/fabric/planes/{register,unregister,poll,result}` | 统一鉴权边界（`Bearer` 或 `x-api-key`） | 执行面 `molten plane-worker` 出站注册、注销、长轮询领单与 MCP 结果回传（需 `features.distributed_fabric = true`，否则返回 `404`） |
+| `POST /v1/fabric/reasoning/{register,unregister,poll,respond,rpc,mcp-bridge,mcp-reply}` & `GET /v1/fabric/reasoning/mcp-poll` | 统一鉴权边界（`Bearer` 或 `x-api-key`） | 推理面 `remote-peer` 直连 RPC、`molten reasoning-worker` 出站领单与跨节点 `local_mcp` 回调桥接（需 `features.distributed_fabric = true`） |
 | `GET /health` | 免鉴权诊断 | 存活、排空、`backends[]` 槽位、`features`、`executionPlanes`、`interceptors`、MCP 会话池与清理统计 |
 | `POST /internal/mcp` | 仅限回环 IP + `x-molten-mcp-token` | 回环 MCP 工具调用挂起、恢复与控制通道 |
 | `POST /internal/hook` | 仅限回环 IP | `molten hook-gate` `PreToolUse` 封锁裁决通道 |
+
+独立标准 MCP 服务端 `molten mcp-serve` 暴露的端点：
+- `POST /mcp`（可通过 `--path` 自定义）：标准 MCP JSON-RPC 2.0 端点（`initialize`、`ping`、`tools/list`、`tools/call`），非本地请求一律强制 SSH 公钥认证。
+- `POST /v1/auth/ssh/challenge`、`POST /v1/auth/ssh/verify`、`GET /v1/auth/whoami`：与 Hub 完全一致的 SSH 公钥挑战-验签端点。
+- `GET /health`：返回 `mode: "mcp-serve"`、`path`、`enforceSshAlways` 与 `authorizedKeys` 计数。
 
 ### `GET /health` 响应示例（单进程双后端模式）
 
@@ -296,6 +341,25 @@ molten reasoning-worker --hub <url> --slot <id> [--kind <acp|dsh|claude-code>] [
   - 处置：冷启动机器可适当调大 `mcp_ready_wait_ms`（如 `5000`）或 `mcp_ready_retries`（如 `2`）。
 - **`429 Too Many Requests`**：
   - 若错误消息为 `another request in the same session is still in flight`，检查下游客户端是否对未透传唯一 `X-Session-Id` 的并发子代理共用了完全相同的首条 `user` 消息。
+
+### 跨机 SSH 公钥鉴权与 `molten mcp-serve` 部署
+
+1. **在 Hub 或执行端登记客户端 SSH 公钥**（类似 GitHub SSH Keys）：
+   ```sh
+   molten auth add-key ~/.ssh/id_ed25519.pub --label laptop
+   molten auth list-keys
+   ```
+   若服务端置于 HTTPS 反向代理后但仍监听 `127.0.0.1`，可在 `[auth]` 设置 `require_ssh_auth = true`（或向 `molten mcp-serve` 传 `--require-ssh-auth`）；同时非回环 `X-Forwarded-For` / `Forwarded` / `X-Real-IP` 代理头也会自动触发非本地 SSH 强校验。
+2. **在远端零密钥执行主机发布标准 HTTP(S) MCP**：
+   ```sh
+   molten auth add-key <hub-host.pub> --label hub
+   molten mcp-serve --host 0.0.0.0 --port 8320 --mcp-stdio npx -y @modelcontextprotocol/server-filesystem /workspace
+   ```
+   随后在 Hub 的 `config.toml` 配置 `[[plane_endpoints]]` 指向 `https://<exec>:8320/mcp`，Hub 会自动经 SSH 公钥换票调用标准 MCP（无需配置静态 `token`）。NAT/内网主机则运行 `molten plane-worker --hub https://<hub> --plane <id> --mcp-stdio ...` 自动完成出站 SSH 认证。
+3. **控制端跨机接入与即时吊销**：
+   - `molten state/session/workspace/plane`、`molten control-mcp` 与 `molten reasoning-worker` 指向非本地 `--hub` 时自动执行 SSH 认证与续期；
+   - 外部 OpenAI/Anthropic 客户端（如 Claude Code、Codex）先执行 `molten auth login --hub https://<hub>` 获取短期 `Bearer` 令牌，并通过 `molten auth whoami --hub https://<hub>` 验证身份；
+   - 执行 `molten auth remove-key <fingerprint-or-label>` 立即吊销该公钥及其全部在用令牌。
 
 ### 优雅重启、隔离调试与 Trace 脱敏
 

@@ -3,7 +3,7 @@
 `molten` 是面向 AI Agent 的**轻量级有状态会话与工具调用总线运行时内核**（单一 `< 10 MB` Rust 静态二进制，`unsafe_code = "deny"`）。它永久驻留在**“有状态会话记忆（`BranchBook` + `ContextStore`）”与“每一次工具系统调用（`local_mcp_<env>` + `SyscallInterceptor`）”的唯一闭环交汇点**上，将传统单机编码工具中 1:1 焊死在同一进程里的**控制端界面**、**原生推理运行时**与**工作区工具执行**彻底拆开：
 
 - **单机共驻模式（60 秒接入）**：将任意 OpenAI / Anthropic 控制客户端（Claude Code、Codex、Qoder Desktop、`dsh`、SDK）接入本机已登录的官方有状态推理运行时（`agy acp`、`dsh --profile acp`、`claude` 以及 `gemini-api`）。每个模型都运行在它出厂原生的有状态推理循环内，而文件读写、多环境路由与权限确认弹窗 **100% 留在你的客户端**，登录凭据 **100% 留在官方 CLI**。
-- **四端自由拓扑 · 双向自由互联（同一 `< 10 MB` 二进制）**：`molten` 既可与控制端、执行端或推理端任一节点同机共驻，也可作为独立的 **第四端会话中枢（Session Hub）** 部署——任意异构控制端可凭 `x-molten-session-id` 零历史前缀跨协议热接管同一会话；执行端支持中枢按 `plane_endpoints` 主动直连 HTTP MCP 或由内网零大模型密钥主机运行 `molten plane-worker` 出站注册（未挂载平面自动回退控制客户端，**绝不内置远程命令执行器**）；推理端支持 `reasoning_slots` 混合编排 `local`、`remote-peer` 与内网出站 `molten reasoning-worker` 节点，并在首包发出前按 `fallback_slots` 自动重放容灾。
+- **四端自由拓扑 · 双向自由互联（同一 `< 10 MB` 二进制）**：`molten` 既可与控制端、执行端或推理端任一节点同机共驻，也可作为独立的 **第四端会话中枢（Session Hub）** 部署——任意异构控制端可凭 `x-molten-session-id` 零历史前缀跨协议热接管同一会话；执行端首选运行 `molten mcp-serve` 发布标准 HTTP(S) MCP 供中枢经 `plane_endpoints` 直连（兼容标准 JSON 与 SSE 响应），NAT/内网零大模型密钥主机亦可运行 `molten plane-worker` 出站注册（未挂载平面自动回退控制客户端，**绝不内置远程命令执行器**）；推理端支持 `reasoning_slots` 混合编排 `local`、`remote-peer` 与内网出站 `molten reasoning-worker` 节点，并在首包发出前按 `fallback_slots` 自动重放容灾。所有跨机非本地流量统一采用 **GitHub 风格 SSH 公钥认证**（封装系统 `ssh-keygen -Y`，经普通 HTTP/HTTPS 换取短期 `Bearer` 令牌，无需 SSH 隧道）。
 
 `molten` 完全基于**官方公开的 ACP、stdio MCP 与 `PreToolUse` Hooks 接口**，衔接会话增量续接与本地工具挂起恢复（`tool_suspend` <-> `tool_resume`）。协议逐字段映射见 [PROTOCOLS.md](PROTOCOLS.md)，后端驱动细节见 [DRIVERS.md](DRIVERS.md)，运维配置见 [OPERATIONS.md](OPERATIONS.md)，564 场实测基准见 [BENCHMARK_OVERVIEW.zh-CN.md](BENCHMARK_OVERVIEW.zh-CN.md)。
 
@@ -157,7 +157,7 @@ flowchart LR
   end
 
   subgraph ExecFabric["执行端纯 MCP 节点 (可选，零大模型密钥)"]
-    E_NODE["plane_endpoints (HTTP MCP)<br/>或内网出站 molten plane-worker"]
+    E_NODE["molten mcp-serve + plane_endpoints (标准 HTTP/HTTPS MCP)<br/>或内网出站 molten plane-worker (自动 SSH 鉴权)"]
   end
 
   subgraph Upstream["推理端有状态运行时 (本机或跨网节点)"]
@@ -173,8 +173,8 @@ flowchart LR
   C_EXEC -->|"tool_resume: 输出先置换 $MOLTEN_VAULT"| K_INT
 ```
 
-- **北向多 `local_mcp_{plane}` 与双向执行面纯 MCP 互联（`features.multi_plane` + `features.distributed_fabric`）**：`McpPoolManager` 按会话绑定的 `ExecutionPlaneSpec { id, description, params, inject_plane_key }` 派生独立 `local_mcp_{id}` 实例（拒绝 `N x M` 异名工具膨胀），向模型隐藏 `_molten_plane` 与锁定的 `params` 键。若该平面在 `ExecutionFabricRegistry` 中已通过 `[[plane_endpoints]]` 直连或 `molten plane-worker` 出站挂载，工具调用经拦截链还原 `$MOLTEN_VAULT_*` 并注入锁定 `params` 后直接通过标准 MCP JSON-RPC 2.0 分发至该 MCP 宿主，返回结果同样执行盲化脱敏与 `> 8 KiB` 溢写分页；若平面未挂载在 Fabric 上，则平滑走 `tool_suspend` 交还控制客户端执行。
-- **南向统一控制面 MCP 与零信任审批回弹（`molten control-mcp` + `POST /v1/mcp/control`）**：统一暴露执行面约定管理（`molten_plane_{list,upsert,delete}`）、会话发现与热改绑（`molten_session_{list,bind_planes}`）及 Vault 规则策略（`molten_vault_{status,add_pattern,set_policy}`）8 项状态工具，受各驱动/槽位 `allowed_planes` 交集白名单约束。模型发起的 `molten_*` 控制调用一律豁免注入执行面参数且**绝不在网关内部静默自执行**，原样经 `tool_suspend` 退回控制客户端走人类审批；在途挂起期间改绑自动暂存 `stagedForReload = true`，待下一轮入口热重挂。
+- **北向多 `local_mcp_{plane}` 与双向执行面纯 MCP 互联（`features.multi_plane` + `features.distributed_fabric`）**：`McpPoolManager` 按会话绑定的 `ExecutionPlaneSpec { id, description, params, inject_plane_key }` 净化工具 Schema（向模型隐藏 `_molten_plane` 与锁定的 `params` 键；若工具原始 `inputSchema` 声明 `additionalProperties: false` 且未列明 `_molten_plane`，则自动省略 `_molten_plane` 注入以兼容严格 Schema 客户端与标准 Zod MCP 服务）。若该平面在 `ExecutionFabricRegistry` 中已通过 `[[plane_endpoints]]` 直连（首选在远端运行 `molten mcp-serve` 发布标准 HTTP(S) MCP）或 `molten plane-worker` 出站挂载，工具调用经拦截链还原 `$MOLTEN_VAULT_*` 并注入锁定 `params` 后直接通过标准 MCP JSON-RPC 2.0（兼容 JSON 与 SSE 响应）分发至该 MCP 宿主，返回结果同样执行盲化脱敏与 `> 8 KiB` 溢写分页；若平面未挂载在 Fabric 上，则平滑走 `tool_suspend` 交还控制客户端执行。
+- **南向统一控制面 MCP 与零信任审批回弹（`molten control-mcp` + `POST /v1/mcp/control`）**：统一暴露执行面约定、会话、工作区路由及 Vault 规则策略共 14 项状态工具，受各驱动/槽位 `allowed_planes` 交集白名单约束。模型发起的 `molten_*` 控制调用一律豁免注入执行面参数且**绝不在网关内部静默自执行**，原样经 `tool_suspend` 退回控制客户端走人类审批；在途挂起期间改绑自动暂存 `stagedForReload = true`，待下一轮入口热重挂。
 - **跨执行面 `SyscallInterceptor` 与写盘前对称 `$MOLTEN_VAULT`（`features.syscall_interceptors` / `vault_redaction`）**：本机挂起与 Fabric 跨网分发统一流经 `on_tool_call`（支持 `Proceed` 或 `ShortCircuit` 当轮原路打回）与 `on_tool_result` 钩子。内建 `VaultSyscallInterceptor` 基于 9 类内置凭据规则与自定义线性 DFA 正则（`1 MiB` 状态机上限防回溯 DoS），**在写入 `spill/` 磁盘文件之前**将敏感值置换为定长 `$MOLTEN_VAULT_<16-hex>` 句柄，并在出站前递归还原 JSON 参数；`molten_vault_status` 仅返回规则名与掩码 SHA-256 摘要，永不回流明文。
 
 ## 8. 已知设计边界与实测适用范围
@@ -182,10 +182,10 @@ flowchart LR
 结合代码契约与 564 场单机基线消融实测（[BENCHMARK_OVERVIEW.zh-CN.md](BENCHMARK_OVERVIEW.zh-CN.md)），`molten` 的明确工程边界如下：
 
 - **单机裸 BYOK Key 直连成本/延迟下界**：在 `0.02x` 前缀缓存定价且固定用户目录不断裂（`95%–97%` 缓存命中）下，`Pure dsh`（`$0.81` / 50 题）与 `Qoder native`（`$0.83` / 50 题）单题成本已逐题 `25:25` 统计打平（`Wilcoxon p = 0.592`）。若在单台可信机器上已持有裸 API Key，且无需挂载 OAuth/钥匙串运行时、无需零凭据容器沙箱、多执行面路由、`$MOLTEN_VAULT` 脱敏或跨栈限流热备，直接原生运行即可免去 MCP 桥接带来的 `+2.6–4.4` 步交互与 `+0.09–0.52 美分/题` 中位开销。
-- **只管会话记忆与标准 MCP 桥接，绝不内置远程命令执行器**：`molten`（包括 `molten plane-worker`）绝不内置任意远程 Shell 或文件改写执行器——`plane-worker` 仅将中枢的 `tools/call` 桥接至目标主机上已有的本地 `stdio` / HTTP 标准 MCP 服务（沙箱与权限规则完全留在该 MCP 宿主或未挂载回退的控制客户端内）。
+- **只管会话记忆与标准 MCP 桥接，绝不内置远程命令执行器**：`molten`（包括 `molten mcp-serve` 与 `molten plane-worker`）绝不内置任意远程 Shell 或文件改写执行器——它们仅将中枢的 `tools/call` 桥接至目标主机上已有的本地 `stdio` / HTTP 标准 MCP 服务（沙箱与权限规则完全留在该 MCP 宿主或未挂载回退的控制客户端内）。
 - **首包前容灾边界与回合边界热重挂**：`fallback_slots` 仅在主槽位冷却或首个输出块发出前故障时重放切换，已输出流式 token 后绝不中途切槽以免撕裂响应；挂起半途改绑执行面待下一轮入口经 `session/load`（不支持 `session/load` 的驱动回退规范化历史重放）生效。
 - **模式匹配范围与纯内存 `$MOLTEN_VAULT`**：盲态保险箱仅扫描 UTF-8 文本工具输出（单会话上限 `4,096` 句柄，守护进程重启即清空以杜绝秘密落盘），不解析图片/二进制流，也无法自动推断未命中任何正则规则的非结构化口语秘密。
-- **钩子进程容错、显式会话键与跨网传输安全**：`hook-gate` 编译进单一静态二进制以避免外部脚本崩溃导致 fail-open；下游既未传 `x-molten-session-id` 也缺失常规会话标识头且两窗口首条 `user` 字节完全相同时协议层无法拆窗；默认绑定 `127.0.0.1`（非回环绑定强制拒绝默认 `"CHANGE_ME"` 密钥），跨公网部署第四端中枢与 `/v1/fabric/*` 节点时应前置 TLS 反向代理、Tailscale 或 SSH 隧道。
+- **钩子进程容错、显式会话键与跨网 SSH 强鉴权**：`hook-gate` 编译进单一静态二进制以避免外部脚本崩溃导致 fail-open；下游既未传 `x-molten-session-id` 也缺失常规会话标识头且两窗口首条 `user` 字节完全相同时协议层无法拆窗；默认绑定 `127.0.0.1`，所有非本地流量（非回环监听、开启 `auth.require_ssh_auth`、非回环对端 IP 或携带非回环 `X-Forwarded-For` / `Forwarded` / `X-Real-IP` 头）一律拒绝静态 `key` 并强制要求 GitHub 风格 SSH 公钥认证（封装系统 `ssh-keygen -Y`，无需 SSH 隧道，跨公网建议配合 HTTPS 反向代理加密传输）。
 
 ## 9. 生态架构范式深度对比
 

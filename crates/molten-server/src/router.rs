@@ -20,7 +20,8 @@ use molten_core::hook_gate::{hook_decision, prepare_mcp_only_workspace};
 use molten_core::planes::SessionPlaneBindings;
 use molten_core::protocol::{DownstreamProtocol, format_error_body, normalize_inbound_request};
 use molten_core::session::{BranchBook, MOLTEN_SESSION_HEADER};
-use molten_core::store::{RequestLogger, ensure_dir_0700, home_dir, now_ms};
+use molten_core::ssh_auth::SshAuthVerifier;
+use molten_core::store::{RequestLogger, ensure_dir_0700, home_dir, is_loopback_host, now_ms};
 use molten_core::tasks::TaskLedger;
 use molten_core::trace::TraceRecorder;
 use molten_core::translate::{ModelEntry, base_models, estimate_window_tokens};
@@ -35,46 +36,45 @@ use molten_mcp::interceptor::{InterceptorChain, VaultSyscallInterceptor};
 use molten_mcp::pool::{McpPoolManager, McpPoolManagerConfig};
 use rand::RngCore;
 use serde_json::{Value, json};
-use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
+use crate::auth::{MaybePeerIp, auth_router, authorize_request, is_loopback_ip};
 use crate::control_mcp::{ControlMcpState, control_mcp_router};
 use crate::engine::{BackendSlot, ClientAbort, HttpOutcome, TurnEngine, quota_windows};
 use crate::fabric_api::{FabricApiState, fabric_router};
 use crate::state_api::{StateApiContext, state_api_router};
 
-fn is_loopback_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_loopback(),
-        IpAddr::V6(v6) => {
-            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+fn check_engine_auth(
+    engine: &TurnEngine,
+    headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+) -> Result<(), &'static str> {
+    let verifier = engine.ssh_auth();
+    let decision = authorize_request(verifier.as_deref(), &engine.cfg.key, headers, peer_ip);
+    if decision.is_ok() {
+        Ok(())
+    } else {
+        let reason = decision.denial_reason();
+        if reason == "unauthorized" {
+            Err("bad key")
+        } else {
+            Err(reason)
         }
     }
 }
 
-fn constant_time_eq(a: &str, b: &str) -> bool {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    ab.len() == bb.len() && bool::from(ab.ct_eq(bb))
-}
-
-fn is_authorized(headers: &HeaderMap, expected_key: &str) -> bool {
-    if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok())
-        && let Some(token) = auth
-            .strip_prefix("Bearer ")
-            .or_else(|| auth.strip_prefix("bearer "))
-        && constant_time_eq(token.trim(), expected_key)
-    {
-        return true;
-    }
-    if let Some(xkey) = headers.get("x-api-key").and_then(|v| v.to_str().ok())
-        && constant_time_eq(xkey.trim(), expected_key)
-    {
-        return true;
-    }
-    false
+fn build_ssh_auth_verifier(cfg: &MoltenConfig, state_dir: &Path) -> Arc<SshAuthVerifier> {
+    let enforce_ssh_always = !is_loopback_host(Some(&cfg.host)) || cfg.auth.require_ssh_auth;
+    Arc::new(SshAuthVerifier::new(
+        state_dir.to_path_buf(),
+        cfg.auth.authorized_keys_file.clone(),
+        cfg.auth.authorized_keys.clone(),
+        cfg.auth.token_ttl_secs,
+        enforce_ssh_always,
+        cfg.key.clone(),
+    ))
 }
 
 fn json_response(status: StatusCode, headers: Vec<(String, String)>, val: Value) -> Response {
@@ -273,7 +273,11 @@ fn collect_model_items(engine: &TurnEngine) -> Vec<Value> {
     }
 }
 
-async fn handle_models(State(engine): State<Arc<TurnEngine>>, headers: HeaderMap) -> Response {
+async fn handle_models(
+    State(engine): State<Arc<TurnEngine>>,
+    MaybePeerIp(peer_ip): MaybePeerIp,
+    headers: HeaderMap,
+) -> Response {
     if engine.is_shutting_down() {
         return error_response(
             DownstreamProtocol::OpenAiChat,
@@ -286,12 +290,12 @@ async fn handle_models(State(engine): State<Arc<TurnEngine>>, headers: HeaderMap
             ],
         );
     }
-    if !is_authorized(&headers, &engine.cfg.key) {
+    if let Err(msg) = check_engine_auth(&engine, &headers, peer_ip) {
         return error_response(
             DownstreamProtocol::OpenAiChat,
             StatusCode::UNAUTHORIZED,
             "invalid_request_error",
-            "bad key",
+            msg,
             Vec::new(),
         );
     }
@@ -337,13 +341,17 @@ async fn handle_models(State(engine): State<Arc<TurnEngine>>, headers: HeaderMap
     )
 }
 
-async fn handle_quota(State(engine): State<Arc<TurnEngine>>, headers: HeaderMap) -> Response {
-    if !is_authorized(&headers, &engine.cfg.key) {
+async fn handle_quota(
+    State(engine): State<Arc<TurnEngine>>,
+    MaybePeerIp(peer_ip): MaybePeerIp,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(msg) = check_engine_auth(&engine, &headers, peer_ip) {
         return error_response(
             DownstreamProtocol::OpenAiChat,
             StatusCode::UNAUTHORIZED,
             "invalid_request_error",
-            "bad key",
+            msg,
             Vec::new(),
         );
     }
@@ -390,15 +398,16 @@ async fn handle_quota(State(engine): State<Arc<TurnEngine>>, headers: HeaderMap)
 
 async fn handle_count_tokens(
     State(engine): State<Arc<TurnEngine>>,
+    MaybePeerIp(peer_ip): MaybePeerIp,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    if !is_authorized(&headers, &engine.cfg.key) {
+    if let Err(msg) = check_engine_auth(&engine, &headers, peer_ip) {
         return error_response(
             DownstreamProtocol::AnthropicMessages,
             StatusCode::UNAUTHORIZED,
             "authentication_error",
-            "bad key",
+            msg,
             Vec::new(),
         );
     }
@@ -437,6 +446,7 @@ async fn handle_count_tokens(
 async fn handle_protocol_turn(
     engine: Arc<TurnEngine>,
     protocol: DownstreamProtocol,
+    MaybePeerIp(peer_ip): MaybePeerIp,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
@@ -454,12 +464,12 @@ async fn handle_protocol_turn(
             ],
         );
     }
-    if !is_authorized(&headers, &engine.cfg.key) {
+    if let Err(msg) = check_engine_auth(&engine, &headers, peer_ip) {
         return error_response(
             protocol,
             StatusCode::UNAUTHORIZED,
             "invalid_request_error",
-            "bad key",
+            msg,
             Vec::new(),
         );
     }
@@ -614,6 +624,7 @@ async fn handle_session_protocol_turn(
     engine: Arc<TurnEngine>,
     protocol: DownstreamProtocol,
     session_selector: String,
+    peer: MaybePeerIp,
     method: Method,
     uri: Uri,
     mut headers: HeaderMap,
@@ -631,12 +642,12 @@ async fn handle_session_protocol_turn(
             ],
         );
     }
-    if !is_authorized(&headers, &engine.cfg.key) {
+    if let Err(msg) = check_engine_auth(&engine, &headers, peer.0) {
         return error_response(
             protocol,
             StatusCode::UNAUTHORIZED,
             "invalid_request_error",
-            "bad key",
+            msg,
             Vec::new(),
         );
     }
@@ -666,13 +677,15 @@ async fn handle_session_protocol_turn(
         };
         headers.insert(HeaderName::from_static(MOLTEN_SESSION_HEADER), header_val);
     }
-    handle_protocol_turn(engine, protocol, method, uri, headers, body).await
+    handle_protocol_turn(engine, protocol, peer, method, uri, headers, body).await
 }
 
 fn assemble_router(
     engine: Arc<TurnEngine>,
     execution_fabric: Arc<ExecutionFabricRegistry>,
+    ssh_auth: Arc<SshAuthVerifier>,
 ) -> Router {
+    engine.set_ssh_auth(ssh_auth.clone());
     let bindings = engine.plane_bindings();
     let vault = engine
         .vault_store()
@@ -691,7 +704,8 @@ fn assemble_router(
     .with_state_dir(engine.dir.clone())
     .with_execution_fabric(execution_fabric.clone())
     .with_context_store(engine.context_store.clone())
-    .with_models_provider(models_provider.clone());
+    .with_models_provider(models_provider.clone())
+    .with_ssh_auth(ssh_auth.clone());
     if let Some(pool) = &engine.mcp_pool {
         control_builder = control_builder.with_mcp_pool(pool.clone());
     }
@@ -700,6 +714,7 @@ fn assemble_router(
     let engine_for_del = engine.clone();
     let state_ctx = Arc::new(StateApiContext {
         key: engine.cfg.key.clone(),
+        ssh_auth: Some(ssh_auth.clone()),
         static_planes: engine.cfg.execution_planes.clone(),
         static_workspaces: engine.cfg.normalized_workspace_planes(),
         static_default_plane: engine.cfg.normalized_default_plane(),
@@ -727,64 +742,113 @@ fn assemble_router(
         .route("/v1/messages/count_tokens", post(handle_count_tokens))
         .route(
             "/v1/chat/completions",
-            post(|State(e): State<Arc<TurnEngine>>, m, u, h, b| {
-                handle_protocol_turn(e, DownstreamProtocol::OpenAiChat, m, u, h, b)
-            }),
+            post(
+                |State(e): State<Arc<TurnEngine>>, peer: MaybePeerIp, m, u, h, b| {
+                    handle_protocol_turn(e, DownstreamProtocol::OpenAiChat, peer, m, u, h, b)
+                },
+            ),
         )
         .route(
             "/chat/completions",
-            post(|State(e): State<Arc<TurnEngine>>, m, u, h, b| {
-                handle_protocol_turn(e, DownstreamProtocol::OpenAiChat, m, u, h, b)
-            }),
+            post(
+                |State(e): State<Arc<TurnEngine>>, peer: MaybePeerIp, m, u, h, b| {
+                    handle_protocol_turn(e, DownstreamProtocol::OpenAiChat, peer, m, u, h, b)
+                },
+            ),
         )
         .route(
             "/v1/responses",
-            post(|State(e): State<Arc<TurnEngine>>, m, u, h, b| {
-                handle_protocol_turn(e, DownstreamProtocol::OpenAiResponses, m, u, h, b)
-            }),
+            post(
+                |State(e): State<Arc<TurnEngine>>, peer: MaybePeerIp, m, u, h, b| {
+                    handle_protocol_turn(e, DownstreamProtocol::OpenAiResponses, peer, m, u, h, b)
+                },
+            ),
         )
         .route(
             "/responses",
-            post(|State(e): State<Arc<TurnEngine>>, m, u, h, b| {
-                handle_protocol_turn(e, DownstreamProtocol::OpenAiResponses, m, u, h, b)
-            }),
+            post(
+                |State(e): State<Arc<TurnEngine>>, peer: MaybePeerIp, m, u, h, b| {
+                    handle_protocol_turn(e, DownstreamProtocol::OpenAiResponses, peer, m, u, h, b)
+                },
+            ),
         )
         .route(
             "/v1/messages",
-            post(|State(e): State<Arc<TurnEngine>>, m, u, h, b| {
-                handle_protocol_turn(e, DownstreamProtocol::AnthropicMessages, m, u, h, b)
-            }),
+            post(
+                |State(e): State<Arc<TurnEngine>>, peer: MaybePeerIp, m, u, h, b| {
+                    handle_protocol_turn(e, DownstreamProtocol::AnthropicMessages, peer, m, u, h, b)
+                },
+            ),
         )
         .route(
             "/messages",
-            post(|State(e): State<Arc<TurnEngine>>, m, u, h, b| {
-                handle_protocol_turn(e, DownstreamProtocol::AnthropicMessages, m, u, h, b)
-            }),
+            post(
+                |State(e): State<Arc<TurnEngine>>, peer: MaybePeerIp, m, u, h, b| {
+                    handle_protocol_turn(e, DownstreamProtocol::AnthropicMessages, peer, m, u, h, b)
+                },
+            ),
         )
         .route(
             "/s/:session_id/v1/chat/completions",
             post(
-                |State(e): State<Arc<TurnEngine>>, AxumPath(sid): AxumPath<String>, m, u, h, b| {
-                    handle_session_protocol_turn(e, DownstreamProtocol::OpenAiChat, sid, m, u, h, b)
+                |State(e): State<Arc<TurnEngine>>,
+                 AxumPath(sid): AxumPath<String>,
+                 peer: MaybePeerIp,
+                 m,
+                 u,
+                 h,
+                 b| {
+                    handle_session_protocol_turn(
+                        e,
+                        DownstreamProtocol::OpenAiChat,
+                        sid,
+                        peer,
+                        m,
+                        u,
+                        h,
+                        b,
+                    )
                 },
             ),
         )
         .route(
             "/s/:session_id/chat/completions",
             post(
-                |State(e): State<Arc<TurnEngine>>, AxumPath(sid): AxumPath<String>, m, u, h, b| {
-                    handle_session_protocol_turn(e, DownstreamProtocol::OpenAiChat, sid, m, u, h, b)
+                |State(e): State<Arc<TurnEngine>>,
+                 AxumPath(sid): AxumPath<String>,
+                 peer: MaybePeerIp,
+                 m,
+                 u,
+                 h,
+                 b| {
+                    handle_session_protocol_turn(
+                        e,
+                        DownstreamProtocol::OpenAiChat,
+                        sid,
+                        peer,
+                        m,
+                        u,
+                        h,
+                        b,
+                    )
                 },
             ),
         )
         .route(
             "/s/:session_id/v1/responses",
             post(
-                |State(e): State<Arc<TurnEngine>>, AxumPath(sid): AxumPath<String>, m, u, h, b| {
+                |State(e): State<Arc<TurnEngine>>,
+                 AxumPath(sid): AxumPath<String>,
+                 peer: MaybePeerIp,
+                 m,
+                 u,
+                 h,
+                 b| {
                     handle_session_protocol_turn(
                         e,
                         DownstreamProtocol::OpenAiResponses,
                         sid,
+                        peer,
                         m,
                         u,
                         h,
@@ -796,11 +860,18 @@ fn assemble_router(
         .route(
             "/s/:session_id/responses",
             post(
-                |State(e): State<Arc<TurnEngine>>, AxumPath(sid): AxumPath<String>, m, u, h, b| {
+                |State(e): State<Arc<TurnEngine>>,
+                 AxumPath(sid): AxumPath<String>,
+                 peer: MaybePeerIp,
+                 m,
+                 u,
+                 h,
+                 b| {
                     handle_session_protocol_turn(
                         e,
                         DownstreamProtocol::OpenAiResponses,
                         sid,
+                        peer,
                         m,
                         u,
                         h,
@@ -812,11 +883,18 @@ fn assemble_router(
         .route(
             "/s/:session_id/v1/messages",
             post(
-                |State(e): State<Arc<TurnEngine>>, AxumPath(sid): AxumPath<String>, m, u, h, b| {
+                |State(e): State<Arc<TurnEngine>>,
+                 AxumPath(sid): AxumPath<String>,
+                 peer: MaybePeerIp,
+                 m,
+                 u,
+                 h,
+                 b| {
                     handle_session_protocol_turn(
                         e,
                         DownstreamProtocol::AnthropicMessages,
                         sid,
+                        peer,
                         m,
                         u,
                         h,
@@ -828,11 +906,18 @@ fn assemble_router(
         .route(
             "/s/:session_id/messages",
             post(
-                |State(e): State<Arc<TurnEngine>>, AxumPath(sid): AxumPath<String>, m, u, h, b| {
+                |State(e): State<Arc<TurnEngine>>,
+                 AxumPath(sid): AxumPath<String>,
+                 peer: MaybePeerIp,
+                 m,
+                 u,
+                 h,
+                 b| {
                     handle_session_protocol_turn(
                         e,
                         DownstreamProtocol::AnthropicMessages,
                         sid,
+                        peer,
                         m,
                         u,
                         h,
@@ -850,16 +935,20 @@ fn assemble_router(
         .layer(DefaultBodyLimit::max(limit))
         .with_state(engine);
 
-    base.merge(control_mcp_router(control))
+    base.merge(auth_router(ssh_auth))
+        .merge(control_mcp_router(control))
         .merge(state_api_router(state_ctx))
 }
 
 pub fn build_router(engine: Arc<TurnEngine>) -> Router {
+    let ssh_auth = build_ssh_auth_verifier(&engine.cfg, &engine.dir);
     let execution_fabric = engine
         .mcp_pool
         .as_ref()
         .and_then(|pool| pool.execution_fabric())
         .unwrap_or_else(|| Arc::new(ExecutionFabricRegistry::new()));
+    execution_fabric
+        .set_ssh_auth_defaults(engine.cfg.auth.ssh_key.clone(), Some(engine.dir.clone()));
     if !engine.cfg.plane_endpoints.is_empty() {
         execution_fabric.set_endpoints(engine.cfg.plane_endpoints.clone());
     }
@@ -868,6 +957,7 @@ pub fn build_router(engine: Arc<TurnEngine>) -> Router {
     }
     let fabric_state = Arc::new(FabricApiState {
         key: engine.cfg.key.clone(),
+        ssh_auth: Some(ssh_auth.clone()),
         features: engine.cfg.features,
         execution_fabric: execution_fabric.clone(),
         reasoning_fabric: Arc::new(ReasoningFabricRegistry::new()),
@@ -876,7 +966,7 @@ pub fn build_router(engine: Arc<TurnEngine>) -> Router {
         local_exe_path: None,
         state_dir: engine.dir.clone(),
     });
-    assemble_router(engine, execution_fabric).merge(fabric_router(fabric_state))
+    assemble_router(engine, execution_fabric, ssh_auth).merge(fabric_router(fabric_state))
 }
 
 pub struct RunningServer {
@@ -1010,8 +1100,15 @@ pub async fn start_server(
     exe_path: PathBuf,
     extra_driver_env: HashMap<String, String>,
 ) -> anyhow::Result<(RunningServer, Vec<String>)> {
-    let warnings = cfg.validate().map_err(|e| anyhow::anyhow!(e))?;
+    let mut warnings = cfg.validate().map_err(|e| anyhow::anyhow!(e))?;
     ensure_dir_0700(&state_dir)?;
+    let ssh_auth = build_ssh_auth_verifier(&cfg, &state_dir);
+    if ssh_auth.enforce_ssh_always() && ssh_auth.list_authorized_keys().is_empty() {
+        warnings.push(format!(
+            "non-local SSH auth is enforced, but no authorized SSH keys were found in {} (register keys with `molten auth add-key <pubkey>`)",
+            ssh_auth.authorized_keys_path().display()
+        ));
+    }
 
     let listener = TcpListener::bind(format!("{}:{}", cfg.host, cfg.port)).await?;
     let local_addr = listener.local_addr()?;
@@ -1076,6 +1173,7 @@ pub async fn start_server(
 
     let execution_fabric = Arc::new(ExecutionFabricRegistry::new());
     let reasoning_fabric = Arc::new(ReasoningFabricRegistry::new());
+    execution_fabric.set_ssh_auth_defaults(cfg.auth.ssh_key.clone(), Some(state_dir.clone()));
     if !cfg.plane_endpoints.is_empty() {
         execution_fabric.set_endpoints(cfg.plane_endpoints.clone());
     }
@@ -1134,11 +1232,15 @@ pub async fn start_server(
                     }
                     local
                 }
-                ReasoningSlotMode::RemotePeer => Arc::new(PeerReasoningDriver::new_remote(
-                    slot_spec.clone(),
-                    cfg.key.clone(),
-                    mcp_bridge.clone(),
-                )),
+                ReasoningSlotMode::RemotePeer => {
+                    Arc::new(PeerReasoningDriver::new_remote_with_ssh(
+                        slot_spec.clone(),
+                        cfg.key.clone(),
+                        mcp_bridge.clone(),
+                        cfg.auth.ssh_key.clone(),
+                        Some(state_dir.clone()),
+                    ))
+                }
                 ReasoningSlotMode::RegisteredPeer => Arc::new(PeerReasoningDriver::new_registered(
                     slot_spec.clone(),
                     reasoning_fabric.clone(),
@@ -1323,6 +1425,7 @@ pub async fn start_server(
 
     let fabric_state = Arc::new(FabricApiState {
         key: engine.cfg.key.clone(),
+        ssh_auth: Some(ssh_auth.clone()),
         features: engine.cfg.features,
         execution_fabric: execution_fabric.clone(),
         reasoning_fabric,
@@ -1331,8 +1434,8 @@ pub async fn start_server(
         local_exe_path: Some(exe_path),
         state_dir: engine.dir.clone(),
     });
-    let router =
-        assemble_router(engine.clone(), execution_fabric).merge(fabric_router(fabric_state));
+    let router = assemble_router(engine.clone(), execution_fabric, ssh_auth)
+        .merge(fabric_router(fabric_state));
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let join = tokio::spawn(async move {
         let _ = axum::serve(

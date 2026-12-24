@@ -12,6 +12,7 @@ use crate::planes::{
     ExecutionPlaneSpec, PlaneEndpointSpec, is_valid_http_mcp_url, is_valid_plane_id,
     validate_plane_endpoints,
 };
+use crate::ssh_auth::DEFAULT_SSH_TOKEN_TTL_SECS;
 use crate::store::is_loopback_host;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -464,6 +465,45 @@ impl Default for GeminiApiConfig {
     }
 }
 
+fn default_ssh_token_ttl_secs() -> u64 {
+    DEFAULT_SSH_TOKEN_TTL_SECS
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AuthConfig {
+    #[serde(alias = "require_ssh_auth")]
+    pub require_ssh_auth: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "authorized_keys_file"
+    )]
+    pub authorized_keys_file: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        alias = "authorized_keys"
+    )]
+    pub authorized_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "ssh_key")]
+    pub ssh_key: Option<String>,
+    #[serde(default = "default_ssh_token_ttl_secs", alias = "token_ttl_secs")]
+    pub token_ttl_secs: u64,
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            require_ssh_auth: false,
+            authorized_keys_file: None,
+            authorized_keys: Vec::new(),
+            ssh_key: None,
+            token_ttl_secs: DEFAULT_SSH_TOKEN_TTL_SECS,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct FeaturesConfig {
@@ -514,6 +554,8 @@ pub struct ReasoningSlotSpec {
     pub peer_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", alias = "peer_key_env")]
     pub peer_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "ssh_key")]
+    pub ssh_key: Option<String>,
     pub models: Vec<String>,
     #[serde(alias = "fallback_slots")]
     pub fallback_slots: Vec<String>,
@@ -540,6 +582,7 @@ impl Default for ReasoningSlotSpec {
             peer_url: None,
             peer_key: None,
             peer_key_env: None,
+            ssh_key: None,
             models: Vec::new(),
             fallback_slots: Vec::new(),
             default_planes: None,
@@ -615,6 +658,8 @@ pub struct MoltenConfig {
     #[serde(alias = "gemini_api")]
     pub gemini_api: GeminiApiConfig,
     pub capabilities: Option<CapabilityOverrides>,
+    #[serde(default)]
+    pub auth: AuthConfig,
     pub features: FeaturesConfig,
     #[serde(
         default,
@@ -669,6 +714,7 @@ impl Default for MoltenConfig {
             claude: ClaudeDriverConfig::default(),
             gemini_api: GeminiApiConfig::default(),
             capabilities: None,
+            auth: AuthConfig::default(),
             features: FeaturesConfig::default(),
             default_plane: None,
             workspace_planes: BTreeMap::new(),
@@ -724,19 +770,27 @@ impl MoltenConfig {
 
     pub fn validate(&self) -> Result<Vec<String>, String> {
         let key = self.key.trim();
-        if key.is_empty() {
+        let has_inline_ssh_keys = !self.auth.authorized_keys.is_empty()
+            || self
+                .auth
+                .authorized_keys_file
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty());
+        if key.is_empty() && !has_inline_ssh_keys {
             return Err("invalid config: key must be a non-empty string".to_string());
         }
         if key == "CHANGE_ME" {
-            if !is_loopback_host(Some(&self.host)) {
+            if !is_loopback_host(Some(&self.host)) && !has_inline_ssh_keys {
                 return Err(format!(
                     "refusing default CHANGE_ME key on non-loopback host \"{}\"",
                     self.host
                 ));
             }
-            return Ok(vec![
-                "using default CHANGE_ME key on loopback host".to_string(),
-            ]);
+            if is_loopback_host(Some(&self.host)) {
+                return Ok(vec![
+                    "using default CHANGE_ME key on loopback host".to_string(),
+                ]);
+            }
         }
         Ok(Vec::new())
     }
@@ -787,6 +841,17 @@ impl MoltenConfig {
             "MOLTEN_FEATURE_DISTRIBUTED_FABRIC",
             &mut self.features.distributed_fabric,
         );
+        apply_env_flag("MOLTEN_REQUIRE_SSH_AUTH", &mut self.auth.require_ssh_auth);
+        if let Ok(v) = env::var("MOLTEN_SSH_KEY")
+            && !v.trim().is_empty()
+        {
+            self.auth.ssh_key = Some(v.trim().to_string());
+        }
+        if let Ok(v) = env::var("MOLTEN_AUTHORIZED_KEYS")
+            && !v.trim().is_empty()
+        {
+            self.auth.authorized_keys_file = Some(v.trim().to_string());
+        }
     }
 
     fn validate_plane_ids(&self) -> Result<(), String> {

@@ -20,13 +20,15 @@ use molten_core::planes::{
     planes_fingerprint, resolve_target_plane, validate_plane_specs,
 };
 use molten_core::session::{BranchBook, SessionSelectorError};
+use molten_core::ssh_auth::SshAuthVerifier;
 use molten_core::vault::{SessionVaultPolicy, SessionVaultStore, VaultPatternSpec};
 use molten_mcp::fabric::{ExecutionFabricRegistry, PlaneWorkerRegistration};
 use molten_mcp::pool::McpPoolManager;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use subtle::ConstantTimeEq;
+
+use crate::auth::{MaybePeerIp, authorize_request};
 
 const MAX_CONTROL_BODY_BYTES: usize = 1024 * 1024;
 const OPENING_SUMMARY_MAX_CHARS: usize = 120;
@@ -75,6 +77,7 @@ pub trait SessionRuntimeInspector: Send + Sync {
 /// Shared state for the control-plane MCP endpoint.
 pub struct ControlMcpState {
     pub key: String,
+    pub ssh_auth: Option<Arc<SshAuthVerifier>>,
     pub features: FeaturesConfig,
     pub static_planes: Vec<ExecutionPlaneSpec>,
     pub allowed_planes: Option<Vec<String>>,
@@ -111,6 +114,7 @@ impl ControlMcpState {
         static_endpoint_plane_ids.dedup();
         Self {
             key: cfg.key.clone(),
+            ssh_auth: None,
             features: cfg.features,
             static_planes: cfg.execution_planes.clone(),
             allowed_planes: None,
@@ -156,6 +160,11 @@ impl ControlMcpState {
         self.models_provider = Some(provider);
         self
     }
+
+    pub fn with_ssh_auth(mut self, verifier: Arc<SshAuthVerifier>) -> Self {
+        self.ssh_auth = Some(verifier);
+        self
+    }
 }
 
 /// Router exposing the control-plane MCP endpoint at `POST /v1/mcp/control`.
@@ -167,11 +176,16 @@ pub fn control_mcp_router(state: Arc<ControlMcpState>) -> Router {
 
 pub async fn handle_control_mcp(
     State(state): State<Arc<ControlMcpState>>,
+    MaybePeerIp(peer_ip): MaybePeerIp,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    if !is_authorized(&headers, &state.key) {
-        return json_response(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" }));
+    let decision = authorize_request(state.ssh_auth.as_deref(), &state.key, &headers, peer_ip);
+    if !decision.is_ok() {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            json!({ "error": decision.denial_reason() }),
+        );
     }
     let bytes = match to_bytes(body, MAX_CONTROL_BODY_BYTES).await {
         Ok(bytes) => bytes,
@@ -227,32 +241,6 @@ pub async fn handle_control_mcp(
         _ => jsonrpc_error(id, -32601, "method not found"),
     };
     json_response(StatusCode::OK, response)
-}
-
-fn is_authorized(headers: &HeaderMap, expected_key: &str) -> bool {
-    if expected_key.is_empty() {
-        return false;
-    }
-    if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok())
-        && let Some(token) = auth
-            .strip_prefix("Bearer ")
-            .or_else(|| auth.strip_prefix("bearer "))
-        && constant_time_eq(token.trim(), expected_key)
-    {
-        return true;
-    }
-    if let Some(xkey) = headers.get("x-api-key").and_then(|v| v.to_str().ok())
-        && constant_time_eq(xkey.trim(), expected_key)
-    {
-        return true;
-    }
-    false
-}
-
-fn constant_time_eq(a: &str, b: &str) -> bool {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    ab.len() == bb.len() && bool::from(ab.ct_eq(bb))
 }
 
 fn json_response(status: StatusCode, value: Value) -> Response {
@@ -1920,8 +1908,13 @@ mod tests {
         headers: HeaderMap,
         payload: Value,
     ) -> (StatusCode, Value) {
-        let response =
-            handle_control_mcp(State(state), headers, Body::from(payload.to_string())).await;
+        let response = handle_control_mcp(
+            State(state),
+            MaybePeerIp(None),
+            headers,
+            Body::from(payload.to_string()),
+        )
+        .await;
         let status = response.status();
         let bytes = to_bytes(response.into_body(), MAX_CONTROL_BODY_BYTES)
             .await
@@ -2171,6 +2164,7 @@ mod tests {
             mcp_url: "http://127.0.0.1:9999/mcp".to_string(),
             auth_env: None,
             token: Some("TOP_SECRET_ENDPOINT_TOKEN".to_string()),
+            ..Default::default()
         }];
 
         let fabric = Arc::new(ExecutionFabricRegistry::new());

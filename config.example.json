@@ -75,6 +75,10 @@
     "apiKeyEnv": "GEMINI_API_KEY",
     "timeoutMs": 300000
   },
+  "auth": {
+    "requireSshAuth": false,
+    "tokenTtlSecs": 3600
+  },
   "features": {
     "multiPlane": false,
     "syscallInterceptors": false,

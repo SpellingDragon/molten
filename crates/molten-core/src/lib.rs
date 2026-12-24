@@ -9,6 +9,7 @@ pub mod planes;
 pub mod protocol;
 pub mod session;
 pub mod spill;
+pub mod ssh_auth;
 pub mod store;
 pub mod tasks;
 pub mod trace;

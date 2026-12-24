@@ -10,8 +10,8 @@ use molten_core::anchors::async_tool_args;
 use molten_core::context_store::ContextStore;
 use molten_core::history::text_fp;
 use molten_core::planes::{
-    ExecutionPlaneSpec, inject_plane_arguments, is_molten_control_tool, planes_fingerprint,
-    strip_plane_keys_from_schema,
+    ExecutionPlaneSpec, inject_plane_arguments_for_schema, is_molten_control_tool,
+    planes_fingerprint, strip_plane_keys_from_schema,
 };
 use molten_core::session::BranchBook;
 use molten_core::spill::{FormattedToolOutput, cap_json_string, format_tool_output};
@@ -2032,6 +2032,7 @@ impl McpPoolManager {
             ClientTool {
                 session_id: String,
                 tool: Value,
+                raw_input_schema: Option<Value>,
                 plane: Option<ExecutionPlaneSpec>,
             },
             UnknownTool,
@@ -2187,9 +2188,28 @@ impl McpPoolManager {
                             .into_iter()
                             .find(|t| t.get("name").and_then(Value::as_str) == Some(&tool_name))
                         {
+                            let raw_input_schema = raw_session_tools
+                                .iter()
+                                .find(|t| t.get("name").and_then(Value::as_str) == Some(&tool_name))
+                                .and_then(|t| t.get("inputSchema").cloned())
+                                .or_else(|| {
+                                    active_plane.as_ref().and_then(|spec| {
+                                        self.execution_fabric().and_then(|fabric| {
+                                            fabric
+                                                .plane_tools(&spec.id)
+                                                .into_iter()
+                                                .find(|t| {
+                                                    t.get("name").and_then(Value::as_str)
+                                                        == Some(&tool_name)
+                                                })
+                                                .and_then(|t| t.get("inputSchema").cloned())
+                                        })
+                                    })
+                                });
                             CallRoute::ClientTool {
                                 session_id: sid,
                                 tool,
+                                raw_input_schema,
                                 plane: active_plane,
                             }
                         } else {
@@ -2332,6 +2352,7 @@ impl McpPoolManager {
             CallRoute::ClientTool {
                 session_id,
                 tool,
+                raw_input_schema,
                 plane,
             } => {
                 let mut args = async_tool_args(&tool, &raw_args);
@@ -2361,7 +2382,12 @@ impl McpPoolManager {
                     }
                 }
                 if !is_control_tool && let Some(spec) = plane.as_ref() {
-                    args = inject_plane_arguments(&tool_name, &args, spec);
+                    args = inject_plane_arguments_for_schema(
+                        &tool_name,
+                        &args,
+                        spec,
+                        raw_input_schema.as_ref(),
+                    );
                 }
                 if let Some(req_arr) = tool
                     .get("inputSchema")
@@ -3427,5 +3453,87 @@ mod tests {
             assert_eq!(code, StatusCode::FORBIDDEN);
             assert_eq!(body["error"], json!("unknown token"));
         }
+    }
+
+    #[tokio::test]
+    async fn strict_schema_client_tool_does_not_receive_undeclared_molten_plane() {
+        let tmp = tempdir().expect("tempdir");
+        let mgr = test_pool_manager(tmp.path());
+        let hooks = Arc::new(RecordingHooks::new());
+        mgr.set_hooks(hooks.clone());
+
+        let raw_tools = vec![
+            json!({
+                "name": "Edit",
+                "description": "Strict edit tool",
+                "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "file_path": { "type": "string" }
+                    },
+                    "required": ["file_path"]
+                }
+            }),
+            json!({
+                "name": "Read",
+                "description": "Open schema read tool",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "file_path": { "type": "string" }
+                    },
+                    "required": ["file_path"]
+                }
+            }),
+        ];
+
+        let sid = "sess-strict-schema";
+        let handle = mgr.acquire_mcp_pool_for_backend("acp", true, "harness", &raw_tools);
+        mgr.attach_session_mcp(sid, &handle.token, &raw_tools, None, None);
+        mgr.set_session_target_plane(
+            sid,
+            Some(ExecutionPlaneSpec {
+                id: "local".to_string(),
+                description: String::new(),
+                params: serde_json::Map::new(),
+                inject_plane_key: true,
+            }),
+        );
+
+        let (st_edit, resp_edit) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": sid,
+                    "name": "Edit",
+                    "arguments": { "file_path": "/repo/README.md" }
+                }),
+            )
+            .await;
+        assert_eq!(st_edit, StatusCode::OK);
+        assert_eq!(resp_edit["isError"], json!(false));
+
+        let (st_read, resp_read) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": sid,
+                    "name": "Read",
+                    "arguments": { "file_path": "/repo/README.md" }
+                }),
+            )
+            .await;
+        assert_eq!(st_read, StatusCode::OK);
+        assert_eq!(resp_read["isError"], json!(false));
+
+        let recorded = hooks.snapshot();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].name, "Edit");
+        assert!(recorded[0].args.get("_molten_plane").is_none());
+        assert_eq!(recorded[1].name, "Read");
+        assert_eq!(recorded[1].args["_molten_plane"], json!("local"));
     }
 }

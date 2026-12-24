@@ -138,15 +138,15 @@ stateDiagram-v2
 ### 北向多执行面 `local_mcp_{plane}` 与请求头约定（`features.multi_plane`）
 
 - **执行面声明优先级**：单次请求头 `x-molten-planes-json`（内联 `ExecutionPlaneSpec` 数组）或 `x-molten-planes`（逗号分隔模板 ID，如 `local,gpu_linux`） -> 会话持久化绑定（`session_planes.json`） -> 目标驱动 `default_planes`；所有平面 ID 必须匹配 `^[a-z0-9][a-z0-9_-]{0,31}$` 且位于驱动 `allowed_planes` 白名单上限内（越界或未知模板返回 `400 Bad Request`）。
-- **Schema 净化与 `tool_suspend` 参数锁定**：对每个绑定的 `ExecutionPlaneSpec { id, description, params, inject_plane_key }`（`inject_plane_key` 默认 `true`），`McpPoolManager` 派生具名回环 `local_mcp_{id}`，从常规客户端工具 `inputSchema` 中剥离 `_molten_plane` 与锁定的 `params` 键；在 `tool_suspend` 回传控制客户端时强制覆盖写入 `params`，并在 `inject_plane_key = true` 时注入 `"_molten_plane": "{id}"`（`inject_plane_key = false` 时移除该键以兼容严格 Schema 校验客户端）。
+- **Schema 净化与 `tool_suspend` 参数锁定**：对每个绑定的 `ExecutionPlaneSpec { id, description, params, inject_plane_key }`（`inject_plane_key` 默认 `true`），`McpPoolManager` 从常规客户端工具 `inputSchema` 中剥离 `_molten_plane` 与锁定的 `params` 键；在工具分发或 `tool_suspend` 回传控制客户端时强制覆盖写入 `params`，并在 `inject_plane_key = true` 且原始 `inputSchema` 未以 `additionalProperties: false` 禁止未声明字段时注入 `"_molten_plane": "{id}"`（若 `inject_plane_key = false` 或工具原始 Schema 声明 `additionalProperties: false` 且未列明 `_molten_plane`，则自动省略该键以兼容 Qoder/Claude Code 及 Zod 标准 MCP 服务等严格 Schema 校验方）。
 
 ### 南向统一控制面 MCP（`POST /v1/mcp/control` 与 `molten control-mcp`）
 
-- **鉴权与开关退化**：`POST /v1/mcp/control` 接受标准 JSON-RPC 2.0 请求（`initialize`、`ping`、`tools/list`、`tools/call`），要求网关密钥鉴权（`Authorization: Bearer` 或 `x-api-key`，请求体上限 `1 MiB`）。当 `multi_plane` 与 `vault_redaction` 均关闭时返回 HTTP `404`；`molten control-mcp` stdio 子命令遇到 `404` 时平滑返回空 `tools: []`，确保常驻配置的客户端不报错。
-- **8 项状态工具与零信任审批回弹**：
-  - `multi_plane = true` 时暴露：`molten_plane_list`（绝不回显 `params` 值）、`molten_plane_upsert`、`molten_plane_delete`、`molten_session_list`、`molten_session_bind_planes`（在途 `tool_suspend` 期间调用返回 `stagedForReload: true`，待下一轮入口检测 `planes_fp != live_planes_fp` 自动 `session/load` 热重挂）。
+- **鉴权与开关退化**：`POST /v1/mcp/control` 接受标准 JSON-RPC 2.0 请求（`initialize`、`ping`、`tools/list`、`tools/call`），遵循统一鉴权边界（本机回环接受网关 `key` 或 SSH `Bearer` 令牌，非本地强制 SSH 公钥认证；请求体上限 `1 MiB`）。当 `multi_plane` 与 `vault_redaction` 均关闭时返回 HTTP `404`；`molten control-mcp` stdio 子命令遇到 `404` 时平滑返回空 `tools: []`，并在指向非本地 `--hub` 时自动执行 SSH 公钥登录与令牌续期。
+- **14 项状态工具与零信任审批回弹**：
+  - `multi_plane = true` 时暴露执行面、会话与工作区路由管理工具：`molten_plane_list`（绝不回显 `params` 值）、`molten_plane_upsert`、`molten_plane_delete`、`molten_session_list`、`molten_session_bind_planes`（在途 `tool_suspend` 期间调用返回 `stagedForReload: true`，待下一轮入口热重挂）、`molten_state_get`、`molten_session_get`、`molten_session_context_get`、`molten_workspace_list`、`molten_workspace_bind`、`molten_workspace_unbind`。
   - `vault_redaction = true` 时暴露：`molten_vault_status`（仅返回句柄名、规则名与掩码 SHA-256 摘要，零秘密明文）、`molten_vault_add_pattern`（`1 MiB` 线性 DFA 上限）、`molten_vault_set_policy`（会话开关与 `exempt_tools`）。
-  - 当客户端挂载了 `molten control-mcp` 并将上述 8 项工具随 `body.tools` 发往北向推理模型时，内核识别 `is_molten_control_tool`：原样保留其 Schema、豁免注入 `_molten_plane` 与 `params`，并在模型调用时经 `tool_suspend` 原样退回客户端走人类审批 UI，绝不在网关内静默自执行。
+  - 当客户端挂载了 `molten control-mcp` 并将上述 14 项工具随 `body.tools` 发往北向推理模型时，内核识别 `is_molten_control_tool`：原样保留其 Schema、豁免注入 `_molten_plane` 与 `params`，并在模型调用时经 `tool_suspend` 原样退回客户端走人类审批 UI，绝不在网关内静默自执行。
 
 ### `SyscallInterceptor` 链与写盘前 `$MOLTEN_VAULT`（`features.syscall_interceptors` / `vault_redaction`）
 
@@ -169,7 +169,7 @@ stateDiagram-v2
 | HTTP 状态码 | 触发条件 | 下游/网关处理语义 |
 |---|---|---|
 | `400 Bad Request` | 非法 JSON、缺少必填协议字段、请求 `n > 1` 或 `x-molten-planes*` 引用未知/越界执行面 | 客户端修正请求参数，不可原样重试 |
-| `401 Unauthorized` | 缺失或错误的网关鉴权密钥（`Authorization` / `x-api-key`） | 检查网关 `key` 配置 |
+| `401 Unauthorized` | 缺失或错误的鉴权凭据（本机回环接受网关 `key` 或 SSH 令牌；非本地访问若使用静态 `key`、令牌过期或对应 SSH 公钥已被 `molten auth remove-key` 吊销则一律拒绝） | 本机检查网关 `key`；非本地请执行 `molten auth add-key` 登记公钥并通过 `POST /v1/auth/ssh/{challenge,verify}`（或 `molten auth login`）换取短期 SSH `Bearer` 令牌 |
 | `403 Forbidden` | 非回环 IP 访问 `/internal/mcp` 或 `/internal/hook` | 内部端点仅限本机回环子进程调用 |
 | `404 Not Found` | 在无状态 `gemini-api` 模式下请求 `GET /v1/quota`，或在未启用 `multi_plane` / `vault_redaction` 时请求 `POST /v1/mcp/control` | 当前驱动或特性开关未开启对应端点 |
 | `413 Payload Too Large` | 入站请求体超过 `max_inbound_bytes`（默认 `256 MiB`） | 缩减单次请求历史或媒体体积 |

@@ -2,13 +2,14 @@
 //! workspace-binding REST API (`GET /v1/state`, `/v1/sessions*`, `/v1/planes`, `/v1/workspaces`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
-use axum::extract::{Path, Query, Request, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{ConnectInfo, Path, Query, Request, State};
+use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::get;
@@ -18,11 +19,12 @@ use molten_core::planes::{
     normalize_workspace_path, resolve_target_plane,
 };
 use molten_core::session::{BranchBook, BranchRecord, SessionSelectorError};
+use molten_core::ssh_auth::SshAuthVerifier;
 use molten_mcp::fabric::ExecutionFabricRegistry;
 use molten_mcp::pool::McpPoolManager;
 use serde_json::{Map, Value, json};
-use subtle::ConstantTimeEq;
 
+use crate::auth::authorize_request;
 use crate::control_mcp::{LiveSessionRuntimeInfo, SessionRuntimeInspector};
 
 const MAX_STATE_API_BODY_BYTES: usize = 1024 * 1024;
@@ -34,6 +36,7 @@ const MAX_BLOCK_ID_LEN: usize = 256;
 
 pub struct StateApiContext {
     pub key: String,
+    pub ssh_auth: Option<Arc<SshAuthVerifier>>,
     pub static_planes: Vec<ExecutionPlaneSpec>,
     pub static_workspaces: BTreeMap<String, String>,
     pub static_default_plane: Option<String>,
@@ -87,44 +90,23 @@ async fn require_gateway_auth(
     request: Request,
     next: Next,
 ) -> Response {
-    if !is_authorized(request.headers(), &ctx.key) {
-        return json_response(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" }));
+    let peer_ip = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip());
+    let decision = authorize_request(
+        ctx.ssh_auth.as_deref(),
+        &ctx.key,
+        request.headers(),
+        peer_ip,
+    );
+    if !decision.is_ok() {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            json!({ "error": decision.denial_reason() }),
+        );
     }
     next.run(request).await
-}
-
-fn strip_bearer_prefix(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim_start();
-    let prefix = trimmed.get(..7)?;
-    if prefix.eq_ignore_ascii_case("bearer ") {
-        Some(trimmed[7..].trim())
-    } else {
-        None
-    }
-}
-
-fn is_authorized(headers: &HeaderMap, expected_key: &str) -> bool {
-    if expected_key.is_empty() {
-        return false;
-    }
-    if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok())
-        && let Some(token) = strip_bearer_prefix(auth)
-        && constant_time_eq(token, expected_key)
-    {
-        return true;
-    }
-    if let Some(xkey) = headers.get("x-api-key").and_then(|v| v.to_str().ok())
-        && constant_time_eq(xkey.trim(), expected_key)
-    {
-        return true;
-    }
-    false
-}
-
-fn constant_time_eq(a: &str, b: &str) -> bool {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    ab.len() == bb.len() && bool::from(ab.ct_eq(bb))
 }
 
 fn json_response(status: StatusCode, value: Value) -> Response {
@@ -1566,6 +1548,7 @@ mod wo_03_1_tests {
 
         let ctx = Arc::new(StateApiContext {
             key: key.to_string(),
+            ssh_auth: None,
             static_planes: vec![
                 plane_spec("ws_alpha", "Alpha plane", "env_tag", "secret_alpha_val"),
                 plane_spec("gpu_beta", "Beta plane", "env_tag", "secret_beta_val"),
@@ -2272,6 +2255,7 @@ mod wo_03_1_tests {
                 mcp_url: "http://127.0.0.1:9999/mcp".to_string(),
                 auth_env: None,
                 token: None,
+                ..Default::default()
             }]);
         h.ctx
             .bindings

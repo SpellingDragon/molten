@@ -3,19 +3,21 @@
 //! peer reasoning RPC with companion MCP callback bridge, and cross-node MCP
 //! relay endpoints.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
-use axum::extract::{Query, Request, State};
+use axum::extract::{ConnectInfo, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{get, post};
 use molten_core::config::FeaturesConfig;
 use molten_core::planes::is_valid_plane_id;
+use molten_core::ssh_auth::SshAuthVerifier;
 use molten_core::translate::ModelEntry;
 use molten_drivers::ReasoningDriver;
 use molten_drivers::peer::{
@@ -25,8 +27,9 @@ use molten_mcp::fabric::{ExecutionFabricRegistry, FabricToolOutcome};
 use molten_mcp::pool::McpPoolManager;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use subtle::ConstantTimeEq;
 use tokio::sync::OnceCell;
+
+use crate::auth::authorize_request;
 
 const MAX_FABRIC_BODY_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_WORKER_WAIT_MS: u64 = 15_000;
@@ -38,6 +41,7 @@ const MCP_BRIDGE_ALT_TOKEN_HEADER: &str = "x-molten-mcp-token";
 
 pub struct FabricApiState {
     pub key: String,
+    pub ssh_auth: Option<Arc<SshAuthVerifier>>,
     pub features: FeaturesConfig,
     pub execution_fabric: Arc<ExecutionFabricRegistry>,
     pub reasoning_fabric: Arc<ReasoningFabricRegistry>,
@@ -296,36 +300,23 @@ async fn fabric_gate_and_auth(
             }),
         );
     }
-    if !is_authorized(request.headers(), &state.api.key) {
-        return json_response(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" }));
+    let peer_ip = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip());
+    let decision = authorize_request(
+        state.api.ssh_auth.as_deref(),
+        &state.api.key,
+        request.headers(),
+        peer_ip,
+    );
+    if !decision.is_ok() {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            json!({ "error": decision.denial_reason() }),
+        );
     }
     next.run(request).await
-}
-
-fn is_authorized(headers: &HeaderMap, expected_key: &str) -> bool {
-    if expected_key.is_empty() {
-        return false;
-    }
-    if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok())
-        && let Some(token) = auth
-            .strip_prefix("Bearer ")
-            .or_else(|| auth.strip_prefix("bearer "))
-        && constant_time_eq(token.trim(), expected_key)
-    {
-        return true;
-    }
-    if let Some(xkey) = headers.get("x-api-key").and_then(|v| v.to_str().ok())
-        && constant_time_eq(xkey.trim(), expected_key)
-    {
-        return true;
-    }
-    false
-}
-
-fn constant_time_eq(a: &str, b: &str) -> bool {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    ab.len() == bb.len() && bool::from(ab.ct_eq(bb))
 }
 
 fn json_response(status: StatusCode, value: Value) -> Response {

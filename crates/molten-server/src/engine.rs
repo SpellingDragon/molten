@@ -1171,6 +1171,7 @@ pub struct TurnEngine {
     plane_bindings: Mutex<Option<Arc<SessionPlaneBindings>>>,
     vault_store: Mutex<Option<Arc<SessionVaultStore>>>,
     interceptor_chain: Mutex<Option<Arc<InterceptorChain>>>,
+    ssh_auth: Mutex<Option<Arc<molten_core::ssh_auth::SshAuthVerifier>>>,
     opening_summaries: Mutex<HashMap<String, String>>,
     shutting_down: AtomicBool,
     next_gate_token: AtomicU64,
@@ -1299,6 +1300,7 @@ impl TurnEngine {
             plane_bindings: Mutex::new(None),
             vault_store: Mutex::new(None),
             interceptor_chain: Mutex::new(None),
+            ssh_auth: Mutex::new(None),
             opening_summaries: Mutex::new(HashMap::new()),
             shutting_down: AtomicBool::new(false),
             next_gate_token: AtomicU64::new(1),
@@ -1348,6 +1350,16 @@ impl TurnEngine {
         if let Some(pool) = &self.mcp_pool {
             pool.set_interceptor_chain(chain);
         }
+    }
+
+    pub fn set_ssh_auth(&self, verifier: Arc<molten_core::ssh_auth::SshAuthVerifier>) {
+        if let Ok(mut guard) = self.ssh_auth.lock() {
+            *guard = Some(verifier);
+        }
+    }
+
+    pub fn ssh_auth(&self) -> Option<Arc<molten_core::ssh_auth::SshAuthVerifier>> {
+        self.ssh_auth.lock().ok().and_then(|g| g.clone())
     }
 
     pub fn vault_store(&self) -> Option<Arc<SessionVaultStore>> {

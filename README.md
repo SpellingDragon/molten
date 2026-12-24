@@ -6,7 +6,7 @@
 
 > **Single workstation (60-second drop-in)**: Connect Claude Code, Codex, Qoder, `dsh`, or any OpenAI/Anthropic client to official stateful CLI runtimes (`agy`, `dsh`, `claude`) — letting every model think inside its vendor's native reasoning loop while keeping **100% of file edits, environment routing, and permission prompts inside your own client**.
 >
-> **Four-end free distributed topology (same `< 10 MB` binary)**: Co-locate `molten` with any plane or run it standalone as a **4th-End Session Hub** — connecting any control client (with zero-history-prefix live takeover via `x-molten-session-id`), bidirectional execution-plane MCP nodes (`plane_endpoints` or outbound `molten plane-worker` with zero LLM API keys and zero built-in shell executor), and distributed reasoning peers (`local` / `remote-peer` / outbound `molten reasoning-worker` with pre-first-token `fallback_slots` failover).
+> **Four-end free distributed topology (same `< 10 MB` binary)**: Co-locate `molten` with any plane or run it standalone as a **4th-End Session Hub** — connecting any control client (with zero-history-prefix live takeover via `x-molten-session-id`), bidirectional execution-plane standard MCP nodes (`molten mcp-serve` + `plane_endpoints` or outbound `molten plane-worker` with zero LLM API keys and zero built-in shell executor), and distributed reasoning peers (`local` / `remote-peer` / outbound `molten reasoning-worker` with pre-first-token `fallback_slots` failover), secured across hosts by **GitHub-style SSH public-key authentication** (`ssh-keygen -Y` over standard HTTP/HTTPS — no SSH tunnels required).
 
 ![molten live session and tool bus walkthrough](assets/readme/live-demo.gif)
 
@@ -190,10 +190,11 @@ description = "Remote CUDA sandbox (bridged via plane_endpoints, plane-worker, o
 inject_plane_key = true         # Set false for strict-schema clients to route via locked params only
 params = { target = "gpu-dev-01", workdir = "/workspace/repo" }
 
-# Optional: direct HTTP MCP endpoint (or dial outbound from NAT host via `molten plane-worker`)
+# Optional: direct standard HTTP/HTTPS MCP endpoint (expose remote stdio MCP via `molten mcp-serve --host 0.0.0.0 --port 8320 --mcp-stdio ...`)
+# Non-local URLs authenticate automatically via SSH (`molten auth add-key`); NAT hosts can dial outbound via `molten plane-worker`.
 # [[plane_endpoints]]
 # plane_id = "gpu_linux"
-# mcp_url = "http://10.0.0.12:9100/mcp"
+# mcp_url = "https://gpu.example.com:8320/mcp"
 
 # Optional: mix local, remote-peer, and registered-peer reasoning slots with pre-first-token failover
 # [[reasoning_slots]]
@@ -209,7 +210,7 @@ params = { target = "gpu-dev-01", workdir = "/workspace/repo" }
 # models = ["deepseek-flash", "deepseek-v4-pro"]
 ```
 
-- **Four-End Free Topology & Pure-MCP Fabric (`distributed_fabric = true`)**: Deploy `molten` co-located on one workstation or standalone as a 4th-end hub. Reachable MCP hosts bind via `[[plane_endpoints]]`, while NAT/container zero-LLM-key hosts dial outbound via `molten plane-worker --hub <url> --plane gpu_linux --mcp-stdio <cmd...>` (or `--mcp-url <url>`). Reasoning hosts similarly run `local`, `remote-peer`, or outbound `molten reasoning-worker` slots with automatic pre-first-token `fallback_slots` replay. Any unmounted plane transparently falls back to the initiating control client.
+- **Four-End Free Topology, Standard `mcp-serve` & SSH Auth (`distributed_fabric = true`)**: Deploy `molten` co-located on one workstation or standalone as a 4th-end hub. Reachable execution hosts expose standard HTTP(S) MCP via `molten mcp-serve --host 0.0.0.0 --port 8320 --mcp-stdio <cmd...>` and bind under `[[plane_endpoints]]`, while NAT/container zero-LLM-key hosts dial outbound via `molten plane-worker --hub https://<hub> --plane gpu_linux --mcp-stdio <cmd...>`. All non-local traffic across Hub, `mcp-serve`, workers, and control CLIs automatically enforces **GitHub-style SSH public-key authentication** (`molten auth add-key` + `ssh-keygen -Y` over HTTP/HTTPS — no static remote keys and no SSH tunnels). Reasoning hosts run `local`, `remote-peer`, or outbound `molten reasoning-worker` slots with automatic pre-first-token `fallback_slots` replay, and any unmounted plane transparently falls back to the initiating control client.
 - **Zero-Prefix Cross-Protocol Live Takeover (`x-molten-session-id`)**: Every HTTP/SSE turn emits `x-molten-session-id` and `x-molten-backend-slot`. Any second client — even switching between OpenAI Chat/Responses and Anthropic Messages — can omit prior chat history and send just `x-molten-session-id` plus the new user message to continue the live session seamlessly.
 - **Multi-Environment Routing Without Tool Bloat (`multi_plane = true`)**: Instead of duplicating 25 tools into 75 prefixed names (`local_bash`, `docker_bash`, `gpu_bash`), `molten` mounts one clean `local_mcp_<env>` server per bound environment, strips locked keys from model-facing schemas, and injects locked target parameters before execution (selectable per request via `x-molten-planes: local,gpu_linux` or dynamically over MCP).
 - **Reversible Secret Vault (`vault_redaction = true`)**: One-way `<REDACTED>` filters break coding agents when the model writes literal `<REDACTED>` back into source files. `molten` tokenizes 9 built-in credential formats plus custom regexes into fixed-width `$MOLTEN_VAULT_<16-hex>` handles *before* temporary spill files hit disk, and restores real values in RAM when passed back in tool arguments.
@@ -245,10 +246,10 @@ Full reports & data: **[Benchmark Overview](docs/BENCHMARK_OVERVIEW.md)** ([中�
 ![When to use molten vs direct native CLIs](assets/readme/topology-and-boundaries.png)
 
 - **Single machine + raw API key + one client**: If you hold a raw API key on one trusted machine and need no login-bound CLI runtimes, zero-key containers, secret redaction, or multi-backend failover, run your native CLI directly to skip `~0.1–0.5` cents and `2–4` extra discovery turns per task.
-- **Pure session & MCP routing — never a built-in remote shell daemon**: `molten` embeds zero arbitrary shell or file executors. Execution tools always live in your attached control client or your chosen standard MCP server bridged via `plane_endpoints` / `molten plane-worker` (with unmounted planes falling back to the control client).
+- **Pure session & MCP routing — never a built-in remote shell daemon**: `molten` (including `molten mcp-serve` and `molten plane-worker`) embeds zero arbitrary shell or file executors. Execution tools always live in your attached control client or your chosen standard MCP server bridged via `plane_endpoints` / `molten plane-worker` (with unmounted planes falling back to the control client).
 - **Pre-first-token failover & next-turn plane activation**: `fallback_slots` replays onto backup reasoning slots only when a primary slot is cooling down or fails *before* emitting the first output chunk (never tearing mid-stream replies); mid-turn `molten_session_bind_planes` changes stage cleanly until the next turn's `session/load`.
 - **Pattern-based, RAM-only `$MOLTEN_VAULT`**: Scans UTF-8 text against 9 built-in formats + custom regexes (`<= 4,096` mappings/session in RAM, cleared on restart); does not inspect images/binaries or unpatterned prose secrets.
-- **Loopback default & fail-closed hub auth**: Binds `127.0.0.1` by default and refuses non-loopback startup if `key` is still `"CHANGE_ME"`. Front cross-network 4th-end hub and `/v1/fabric/*` worker traffic with TLS, Tailscale, or SSH tunnels, and keep vendor CLIs (`agy`, `dsh`, `claude`) logged in on whichever node hosts each reasoning slot.
+- **Loopback default & forced non-local SSH public-key auth**: Binds `127.0.0.1` by default (accepting local `key` or SSH tokens). Any non-local access (non-loopback bind host, `auth.require_ssh_auth = true`, non-loopback peer IP, or non-loopback `X-Forwarded-For` / `Forwarded` / `X-Real-IP` proxy headers) strictly rejects static keys (`401`) and requires GitHub-style SSH public-key auth (`molten auth add-key` + `ssh-keygen -Y` over HTTP/HTTPS; front public deployments with HTTPS reverse proxies for transport encryption, and keep vendor CLIs logged in on whichever node hosts each reasoning slot).
 
 ---
 
@@ -270,7 +271,7 @@ Full reports & data: **[Benchmark Overview](docs/BENCHMARK_OVERVIEW.md)** ([中�
 | Guide | What's Inside |
 | :--- | :--- |
 | **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Four-end free topology, bidirectional MCP & reasoning fabric, 5-crate Rust DAG, local MCP bus lifecycle, and 5-horizon roadmap |
-| **[docs/OPERATIONS.md](docs/OPERATIONS.md)** | CLI commands (`serve`, `status`, `doctor`, `set-key`, `control-mcp`, `plane-worker`, `reasoning-worker`), `config.toml` & `/v1/fabric/*` reference, `/health`, and `requests.jsonl` |
+| **[docs/OPERATIONS.md](docs/OPERATIONS.md)** | CLI commands (`serve`, `auth`, `mcp-serve`, `state`/`session`/`workspace`/`plane`, `status`, `doctor`, `set-key`, `control-mcp`, `plane-worker`, `reasoning-worker`), `[auth]` & `config.toml`, `/v1/auth/ssh/*` & `/v1/fabric/*` reference, `/health`, and structured logs |
 | **[docs/DRIVERS.md](docs/DRIVERS.md)** | Setup and host-tool lockdowns for `acp` (`agy`), `dsh`, `claude-code`, and `gemini-api`, plus multi-backend co-hosting |
 | **[docs/harnesses/README.md](docs/harnesses/README.md)** | Client integration profiles and structural anchors ([Qoder](docs/harnesses/qoder.md) · [`dsh`](docs/harnesses/dsh.md)) |
 | **[docs/PROTOCOLS.md](docs/PROTOCOLS.md)** | OpenAI Chat / Responses & Anthropic Messages normalization, `BranchBook` prefix matching, and HTTP status contracts |
