@@ -14,8 +14,8 @@
   };
 
   var TITLES = {
-    en: "molten — AI Agent Runtime Kernel: Decouple Control, Native Reasoning & Execution",
-    zh: "molten — AI Agent 运行时内核：解耦控制端、原生推理与工具执行"
+    en: "molten — Distributed AI Agent Runtime Kernel: 4-End Topology for Control, Reasoning & Execution",
+    zh: "molten — 分布式 AI Agent 运行时内核：控制、中枢、原生推理与零密钥执行四端自由互联"
   };
 
   function detectInitialLang() {
@@ -150,6 +150,27 @@
             mediaPanes[p].removeAttribute("hidden");
           } else {
             mediaPanes[p].setAttribute("hidden", "");
+          }
+        }
+      });
+    }
+
+    var topoBtns = document.querySelectorAll("[data-topo-tab]");
+    var topoPanes = document.querySelectorAll("[data-topo-pane]");
+    for (var t = 0; t < topoBtns.length; t++) {
+      topoBtns[t].addEventListener("click", function (e) {
+        var target = e.currentTarget.getAttribute("data-topo-tab");
+        for (var u = 0; u < topoBtns.length; u++) {
+          var isTopoAct = topoBtns[u].getAttribute("data-topo-tab") === target;
+          topoBtns[u].classList.toggle("active", isTopoAct);
+          topoBtns[u].setAttribute("aria-selected", isTopoAct ? "true" : "false");
+        }
+        for (var v = 0; v < topoPanes.length; v++) {
+          var showTopo = topoPanes[v].getAttribute("data-topo-pane") === target;
+          if (showTopo) {
+            topoPanes[v].removeAttribute("hidden");
+          } else {
+            topoPanes[v].setAttribute("hidden", "");
           }
         }
       });

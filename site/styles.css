@@ -610,6 +610,7 @@ pre code {
 .section {
   padding: 70px 0;
   border-top: 1px solid var(--border-subtle);
+  scroll-margin-top: 66px;
 }
 
 .section-head {
@@ -1086,6 +1087,12 @@ pre code {
 .wiring-panel {
   display: grid;
   grid-template-columns: 340px 1fr;
+}
+
+.wiring-panel > *,
+.telemetry-grid > *,
+.topo-pane > * {
+  min-width: 0;
 }
 
 .wiring-meta {
@@ -1711,6 +1718,171 @@ table.comp-table {
   margin-top: 10px;
 }
 
+/* Four-End Distributed Spotlight Section */
+.section-distributed {
+  background:
+    radial-gradient(circle at 18% 18%, rgba(59, 130, 246, 0.1), transparent 42%),
+    radial-gradient(circle at 82% 24%, rgba(245, 158, 11, 0.12), transparent 44%),
+    rgba(10, 16, 30, 0.72);
+}
+
+.mode-ribbon {
+  margin-top: 16px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.topo-shell {
+  background: var(--bg-card-strong);
+  border: 1.5px solid rgba(245, 158, 11, 0.42);
+  border-radius: 18px;
+  overflow: hidden;
+  box-shadow: 0 22px 56px rgba(0, 0, 0, 0.46);
+}
+
+.topo-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  background: rgba(30, 41, 59, 0.68);
+  border-bottom: 1px solid var(--border-subtle);
+  flex-wrap: wrap;
+}
+
+.topo-pane[hidden] {
+  display: none;
+}
+
+.topo-pane {
+  display: grid;
+  grid-template-columns: 1.28fr 0.92fr;
+}
+
+.topo-diagram {
+  padding: 18px 20px;
+  border-right: 1px solid var(--border-subtle);
+  background:
+    radial-gradient(circle at 50% 50%, rgba(245, 158, 11, 0.08), transparent 58%),
+    #070b14;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 10px;
+}
+
+.topo-diagram svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.topo-diagram-note {
+  font-size: 0.84rem;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+.topo-code-side {
+  background: var(--bg-code);
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 12px;
+  overflow-x: auto;
+}
+
+.topo-code-side pre {
+  margin: 0;
+  font-size: 0.8rem;
+  line-height: 1.58;
+  color: #e2e8f0;
+  overflow-x: auto;
+}
+
+.four-end-grid {
+  margin-top: 18px;
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 14px;
+}
+
+.end-card {
+  background: var(--bg-card);
+  border-radius: 14px;
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  border: 1px solid var(--border-strong);
+}
+
+.end-card.end-blue { border-color: rgba(59, 130, 246, 0.5); }
+.end-card.end-amber { border-color: rgba(245, 158, 11, 0.55); }
+.end-card.end-green { border-color: rgba(16, 185, 129, 0.5); }
+.end-card.end-cyan { border-color: rgba(56, 189, 248, 0.5); }
+
+.end-num {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.end-blue .end-num { color: var(--blue-bright); }
+.end-amber .end-num { color: var(--amber-bright); }
+.end-green .end-num { color: var(--green-bright); }
+.end-cyan .end-num { color: #38bdf8; }
+
+.end-card h3 {
+  margin: 0;
+  font-size: 1rem;
+  line-height: 1.3;
+}
+
+.end-card p {
+  margin: 0;
+  font-size: 0.84rem;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+.end-cli {
+  margin-top: auto;
+  padding-top: 6px;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  color: var(--amber-bright);
+}
+
+.ssh-auth-bar {
+  margin-top: 14px;
+  padding: 14px 18px;
+  border-radius: 13px;
+  background: linear-gradient(90deg, rgba(16, 185, 129, 0.11) 0%, rgba(245, 158, 11, 0.1) 100%);
+  border: 1px solid rgba(16, 185, 129, 0.42);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  font-size: 0.87rem;
+  color: var(--text-secondary);
+}
+
+.ssh-auth-bar strong {
+  color: var(--green-bright);
+}
+
+.tab-btn-featured {
+  border-color: rgba(245, 158, 11, 0.36);
+  color: #fde68a;
+}
+
 /* Bilingual visibility */
 html[data-lang="en"] [data-i18n="zh"] {
   display: none !important;
@@ -1730,8 +1902,16 @@ html[data-lang="zh"] [data-i18n="en"] {
   .security-strip,
   .trust-grid,
   .wall-banner,
-  .bench-kpi-grid {
+  .bench-kpi-grid,
+  .four-end-grid {
     grid-template-columns: repeat(2, 1fr);
+  }
+  .topo-pane {
+    grid-template-columns: 1fr;
+  }
+  .topo-diagram {
+    border-right: 0;
+    border-bottom: 1px solid var(--border-subtle);
   }
   .triplane-grid,
   .pillars-grid,
@@ -1759,14 +1939,24 @@ html[data-lang="zh"] [data-i18n="en"] {
   }
 }
 
+.mode-ribbon .mat-badge,
+.decision-chips .mat-badge {
+  white-space: normal;
+  line-height: 1.4;
+}
+
 @media (max-width: 560px) {
   .metrics-grid,
   .kpi-strip,
   .security-strip,
   .trust-grid,
   .wall-banner,
-  .bench-kpi-grid {
+  .bench-kpi-grid,
+  .four-end-grid {
     grid-template-columns: 1fr;
+  }
+  .mat-badge {
+    white-space: normal;
   }
   .hero {
     padding-top: 40px;
