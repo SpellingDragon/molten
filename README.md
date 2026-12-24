@@ -1,6 +1,6 @@
 # ![molten](assets/readme/icon-36.png) molten
 
-**English** | [简体中文](README.zh-CN.md) | [Website](https://spellingdragon.github.io/molten/) | [Why & Vision](#why-molten--from-monolithic-agents-to-tri-plane-computing) | [Quick Start](#60-second-quick-start) | [Clients & Backends](#supported-clients--backends) | [How It Works](#core-mechanisms--opt-in-capabilities) | [Benchmarks](#benchmarks-564-live-runs) | [Comparison](#how-molten-compares) | [Docs](#documentation)
+**English** | [简体中文](README.zh-CN.md) | [Website](https://spellingdragon.github.io/molten/) | [User Guide & Recipes](docs/USER_GUIDE.md) | [Quick Start](#60-second-quick-start) | [Clients & Backends](#supported-clients--backends) | [How It Works](#core-mechanisms--opt-in-capabilities) | [Benchmarks](#benchmarks-564-live-runs) | [Comparison](#how-molten-compares) | [Docs](#documentation)
 
 **A lightweight runtime kernel for AI agents (`< 10 MB` single Rust binary) — decoupling Control Surfaces, Native Reasoning Runtimes, and Tool Execution around one shared session memory and tool-call bus.**
 
@@ -112,6 +112,17 @@ providers:
       - id: gemini-3.1-pro-high
       - id: claude-opus-4-6-thinking
 ```
+
+### 3. Common Setups at a Glance (Step-by-Step Recipes)
+
+Looking for a specific multi-machine or multi-client workflow? Jump straight to a copy-paste recipe in **[docs/USER_GUIDE.md](docs/USER_GUIDE.md)**:
+
+| Scenario | One-Line How It Works | Recipe |
+| :--- | :--- | :--- |
+| **Remote Linux / GPU / Container (0 API Keys, 0 Idle Processes)** | Run `molten plane-worker --hub https://<hub> --plane gpu_box --harness claude` on the remote box (SSH public-key auth, sleeps at 0 processes when idle) and point your client at `https://<hub>/p/gpu_box` | **[Recipe 2](docs/USER_GUIDE.md#recipe-2-remote-dev-box--container-with-zero-api-keys--zero-idle-processes)** |
+| **Four-End Separated Execution (`A -> Hub -> B -> C`)** | Mount `molten plane-mcp --plane target_repo` on Control `A` and use `/p/target_repo/v1`: workspace edits & tests execute on Cold `C`, while interactive UI tools (`AskUserQuestion`, `ExitPlanMode`) fall back to `A` | **[Recipe 3](docs/USER_GUIDE.md#recipe-3-four-end-separated-execution-pplanev1--molten-plane-mcp)** |
+| **`tmux`-Style Cross-Client Live Session Handoff** | Point any second CLI/IDE at `http://127.0.0.1:8318/s/latest/v1` (or send `x-molten-session-id`) to continue a live session across OpenAI <-> Anthropic dialects with zero history resend | **[Recipe 4](docs/USER_GUIDE.md#recipe-4-tmux-style-live-session-handoff-across-clients--protocols)** |
+| **High-Availability Failover & Reversible `$MOLTEN_VAULT`** | Single-session CLI glitches self-heal silently on the same slot without poisoning slot cooldowns; true quota/timeout faults fail over to `fallback_slots`; secrets round-trip via `$MOLTEN_VAULT_<16-hex>` without `<REDACTED>` file corruption | **[Recipe 5](docs/USER_GUIDE.md#recipe-5-automatic-failover-self-healing-sessions--reversible-secret-vault)** |
 
 ---
 
@@ -255,14 +266,15 @@ Full reports & data: **[Benchmark Overview](docs/BENCHMARK_OVERVIEW.md)** ([中�
 
 ## How `molten` Compares
 
-`molten` operates at a different architectural layer than stateless API proxies or multi-branch GUIs — and composes directly underneath them:
+`molten` operates at a different architectural layer than stateless API proxies, MCP server toolkits, or multi-branch GUIs — and composes directly underneath them (full side-by-side matrix in **[docs/USER_GUIDE.md](docs/USER_GUIDE.md#3-choosing-the-right-tool--competitor-comparison)**):
 
 | Project | Architectural Layer | Scope & Relationship to `molten` |
 | :--- | :--- | :--- |
-| **LiteLLM / Claude Code Router / CLIProxyAPI** | **Stateless HTTP API Routers** | Great for unifying `100+` cloud HTTP endpoints, key rotation, and spend dashboards — but sit outside the tool execution loop, cannot let stdio-only ACP CLIs call back into your IDE's tools, and resend full 30 KB chat histories every turn |
+| **LiteLLM / OpenRouter / Claude Code Router / CLIProxyAPI** | **Stateless HTTP API Routers** | Great for unifying `100+` cloud HTTP endpoints, key rotation, and spend dashboards — but sit outside the tool execution loop, cannot let stdio-only ACP CLIs call back into your IDE's tools, and resend full 30 KB chat histories every turn |
+| **Docker MCP Toolkit & Gateway** | **Containerized MCP Server Catalog & Aggregator** | One-click Dockerized third-party MCP servers (Postgres, Playwright, GitHub); **composes directly with `molten`** (`molten plane-worker --mcp-stdio docker mcp gateway run`), while `molten` adds stateful CLI reasoning, `30 KB -> 200 B` delta continuation, and zero-key remote `--harness` execution |
 | **[Liftgate](https://github.com/acking-you/liftgate)** | **All-in-One Local Agent Gateway + Launcher** | Bundles CLI launchers (`lg cc`, `lg cx`), routing graphs, and TUI/Web dashboards out of the box (using prompt-XML tool adaptation on some ACP paths) |
 | **[Orca](https://github.com/stablyai/orca)** | **Multi-Worktree Visual Agent IDE** | Supervises parallel Git worktree tabs and Slack/GitHub bots across desktop & mobile (spawning standalone CLIs inside worktrees, often with `--yolo`); **`molten` stacks cleanly underneath Orca** to add zero-`--yolo` tool sandboxing, live backend hot-swap, and `$MOLTEN_VAULT` |
-| **`molten`** | **Headless Session & Tool-Bus Runtime Kernel (`< 10 MB`)** | Ships no UI wrapper; owns the closed-loop intersection of **stateful session memory (`30 KB -> 200 B` + `x-molten-session-id` takeover) + real MCP tool routing**, operating either co-located on one workstation or as a standalone 4th-end distributed session hub |
+| **`molten`** | **Headless Session & Tool-Bus Runtime Kernel (`< 10 MB`)** | Ships no UI wrapper; owns the closed-loop intersection of **stateful session memory (`30 KB -> 200 B` + `/s/:id/v1` live takeover) + real MCP tool routing & self-healing slots**, operating either co-located on one workstation or as a standalone 4th-end distributed session hub |
 
 ---
 
@@ -270,8 +282,9 @@ Full reports & data: **[Benchmark Overview](docs/BENCHMARK_OVERVIEW.md)** ([中�
 
 | Guide | What's Inside |
 | :--- | :--- |
+| **[docs/USER_GUIDE.md](docs/USER_GUIDE.md)** | **Start here**: 30-second scenario chooser, 5 copy-paste recipes (local drop-in, remote zero-key `--harness`, 4-end `/p/<plane>/v1`, `tmux`-style `/s/latest/v1` handoff, failover & `$MOLTEN_VAULT`), competitor decision guide, and FAQ |
 | **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Four-end free topology, bidirectional MCP & reasoning fabric, 5-crate Rust DAG, local MCP bus lifecycle, and 5-horizon roadmap |
-| **[docs/OPERATIONS.md](docs/OPERATIONS.md)** | CLI commands (`serve`, `auth`, `mcp-serve`, `state`/`session`/`workspace`/`plane`, `status`, `doctor`, `set-key`, `control-mcp`, `plane-worker`, `reasoning-worker`), `[auth]` & `config.toml`, `/v1/auth/ssh/*` & `/v1/fabric/*` reference, `/health`, and structured logs |
+| **[docs/OPERATIONS.md](docs/OPERATIONS.md)** | CLI commands (`serve`, `auth`, `mcp-serve`, `plane-mcp`, `mcp-harness`, `state`/`session`/`workspace`/`plane`, `status`, `doctor`, `set-key`, `control-mcp`, `plane-worker`, `reasoning-worker`), `[auth]` & `config.toml`, `/v1/auth/ssh/*` & `/v1/fabric/*` reference, `/health`, and structured logs |
 | **[docs/DRIVERS.md](docs/DRIVERS.md)** | Setup and host-tool lockdowns for `acp` (`agy`), `dsh`, `claude-code`, and `gemini-api`, plus multi-backend co-hosting |
 | **[docs/harnesses/README.md](docs/harnesses/README.md)** | Client integration profiles and structural anchors ([Qoder](docs/harnesses/qoder.md) · [`dsh`](docs/harnesses/dsh.md)) |
 | **[docs/PROTOCOLS.md](docs/PROTOCOLS.md)** | OpenAI Chat / Responses & Anthropic Messages normalization, `BranchBook` prefix matching, and HTTP status contracts |

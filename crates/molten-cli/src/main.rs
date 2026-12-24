@@ -32,6 +32,7 @@ use molten_drivers::peer::{
     ReasoningRpcRequest, ReasoningRpcResult, ReasoningWorkerTask, execute_local_driver_rpc,
 };
 use molten_mcp::stdio::run_mcp_stdio;
+use molten_mcp::{ColdHarnessConfig, ColdHarnessKind, HarnessMcpExecutor};
 use molten_server::router::instantiate_configured_local_driver;
 use molten_server::{
     McpServeBackend, McpServeState, McpServeToolResult, run_mcp_serve, start_server,
@@ -39,7 +40,9 @@ use molten_server::{
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -165,6 +168,49 @@ struct ControlMcpArgs {
 }
 
 #[derive(Debug, Clone, Args)]
+struct PlaneMcpArgs {
+    #[arg(long, help = "Target execution plane identifier")]
+    plane: String,
+
+    #[arg(
+        long,
+        help = "Explicit hub base URL (defaults to local config host/port; non-local uses SSH auth)"
+    )]
+    hub: Option<String>,
+
+    #[arg(
+        long,
+        help = "Optional bearer token / local gateway key (non-local defaults to SSH auth)"
+    )]
+    key: Option<String>,
+
+    #[arg(
+        long,
+        help = "SSH private or .pub key path for non-local SSH authentication (defaults to ssh-agent / ~/.ssh/id_*)"
+    )]
+    ssh_key: Option<String>,
+
+    #[arg(
+        long,
+        help = "Optional session id sent as x-molten-session (defaults to MOLTEN_SESSION_ID)"
+    )]
+    session: Option<String>,
+
+    #[arg(
+        long,
+        default_value_t = 120_000,
+        help = "HTTP request timeout in milliseconds (0 disables the client timeout)"
+    )]
+    timeout_ms: u64,
+
+    #[arg(long, help = "Explicit config file path (.toml or .json)")]
+    config: Option<PathBuf>,
+
+    #[arg(long, help = "State directory (default: ~/.config/molten)")]
+    dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Args)]
 struct HookGateArgs {
     #[arg(long, help = "Loopback /internal/hook endpoint URL")]
     url: Option<String>,
@@ -212,10 +258,90 @@ struct PlaneWorkerArgs {
     )]
     mcp_stdio: Vec<String>,
 
+    #[arg(
+        long,
+        conflicts_with_all = ["mcp_url", "mcp_stdio"],
+        help = "Cold-wake a local client harness CLI on demand (qodercli, claude, dsh, custom)"
+    )]
+    harness: Option<String>,
+
+    #[arg(
+        long,
+        num_args = 1..,
+        allow_hyphen_values = true,
+        conflicts_with_all = ["mcp_url", "mcp_stdio"],
+        help = "Custom cold harness command template (supports {base_url} / {v1_url} / {api_key} / {workspace})"
+    )]
+    harness_cmd: Vec<String>,
+
+    #[arg(
+        long,
+        help = "Optional working directory for the cold-wake harness CLI"
+    )]
+    workspace: Option<PathBuf>,
+
+    #[arg(
+        long,
+        default_value_t = 60,
+        help = "Idle timeout in seconds before a warm harness CLI retires to cold"
+    )]
+    idle_timeout_secs: u64,
+
     #[arg(long, help = "Explicit config file path (.toml or .json)")]
     config: Option<PathBuf>,
 
     #[arg(long, help = "State directory (default: ~/.config/molten)")]
+    dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Args)]
+struct McpHarnessArgs {
+    #[arg(
+        long,
+        default_value = "qodercli",
+        help = "Host client harness family (qodercli, claude, dsh, custom)"
+    )]
+    harness: String,
+
+    #[arg(
+        long,
+        help = "Optional working directory for the cold-wake harness CLI"
+    )]
+    workspace: Option<PathBuf>,
+
+    #[arg(
+        long,
+        default_value_t = 60,
+        help = "Idle timeout in seconds before a warm harness CLI retires to cold"
+    )]
+    idle_timeout_secs: u64,
+
+    #[arg(
+        long,
+        default_value_t = 15,
+        help = "Boot timeout in seconds waiting for a cold harness first model request"
+    )]
+    boot_timeout_secs: u64,
+
+    #[arg(
+        long,
+        default_value_t = 120,
+        help = "Tool call timeout in seconds waiting for a synthetic tool result"
+    )]
+    call_timeout_secs: u64,
+
+    #[arg(
+        long,
+        num_args = 1..,
+        allow_hyphen_values = true,
+        help = "Custom harness command template (supports {base_url} / {v1_url} / {api_key} / {workspace})"
+    )]
+    harness_cmd: Vec<String>,
+
+    #[arg(
+        long,
+        help = "State directory for cached harness tool catalogs (default: ~/.config/molten)"
+    )]
     dir: Option<PathBuf>,
 }
 
@@ -288,6 +414,35 @@ struct McpServeArgs {
         help = "Local stdio MCP server command and arguments to expose"
     )]
     mcp_stdio: Vec<String>,
+
+    #[arg(
+        long,
+        conflicts_with_all = ["mcp_url", "mcp_stdio"],
+        help = "Cold-wake a local client harness CLI on demand (qodercli, claude, dsh, custom)"
+    )]
+    harness: Option<String>,
+
+    #[arg(
+        long,
+        num_args = 1..,
+        allow_hyphen_values = true,
+        conflicts_with_all = ["mcp_url", "mcp_stdio"],
+        help = "Custom cold harness command template (supports {base_url} / {v1_url} / {api_key} / {workspace})"
+    )]
+    harness_cmd: Vec<String>,
+
+    #[arg(
+        long,
+        help = "Optional working directory for the cold-wake harness CLI"
+    )]
+    workspace: Option<PathBuf>,
+
+    #[arg(
+        long,
+        default_value_t = 60,
+        help = "Idle timeout in seconds before a warm harness CLI retires to cold"
+    )]
+    idle_timeout_secs: u64,
 
     #[arg(long, help = "Optional static bearer key for loopback-only access")]
     key: Option<String>,
@@ -605,6 +760,14 @@ enum Commands {
         about = "Bridge stdio JSON-RPC 2.0 to the gateway control-plane MCP endpoint (POST /v1/mcp/control)"
     )]
     ControlMcp(ControlMcpArgs),
+    #[command(
+        about = "Bridge stdio JSON-RPC 2.0 to one execution plane MCP endpoint (POST /v1/planes/:plane_id/mcp)"
+    )]
+    PlaneMcp(PlaneMcpArgs),
+    #[command(
+        about = "Serve line-delimited stdio JSON-RPC 2.0 MCP backed by a cold-wake local harness CLI"
+    )]
+    McpHarness(McpHarnessArgs),
     #[command(
         about = "Register an execution plane and bridge local MCP JSON-RPC 2.0 tools to a tier-4 hub"
     )]
@@ -1970,6 +2133,567 @@ async fn run_control_mcp(args: ControlMcpArgs) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+const PLANE_MCP_DISCOVER_TOOL: &str = "__molten_discover_tools";
+const DEFAULT_COLD_HARNESS_KIND: &str = "qodercli";
+const HARNESS_CATALOG_DIR: &str = "harness-catalog";
+const HARNESS_BOOT_TIMEOUT_SECS: u64 = 15;
+const HARNESS_CALL_TIMEOUT_SECS: u64 = 120;
+
+fn resolve_plane_mcp_session(explicit: Option<&str>) -> Option<String> {
+    explicit
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            env::var("MOLTEN_SESSION_ID")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        })
+}
+
+async fn post_plane_mcp_json(
+    client: &reqwest::Client,
+    url: &str,
+    auth: &SshTokenManager,
+    session: Option<&str>,
+    payload: &Value,
+) -> Result<(u16, Value), String> {
+    let mut token = auth.get_token(client).await?;
+    let mut retried_ssh = false;
+    loop {
+        let mut request = client
+            .post(url)
+            .header("content-type", "application/json")
+            .json(payload);
+        if !token.is_empty() {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        if let Some(session) = session {
+            request = request.header("x-molten-session", session);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|err| format!("request to {url} failed: {err}"))?;
+        let status = response.status().as_u16();
+        let text = response.text().await.unwrap_or_default();
+        if status == 401
+            && !retried_ssh
+            && let Ok(refreshed) = auth.refresh_via_ssh(client).await
+        {
+            token = refreshed;
+            retried_ssh = true;
+            continue;
+        }
+        let body = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| {
+            if text.trim().is_empty() {
+                Value::Null
+            } else {
+                json!({ "raw": text })
+            }
+        });
+        return Ok((status, body));
+    }
+}
+
+fn plane_tool_list_is_empty(reply: &Value) -> bool {
+    reply
+        .get("result")
+        .and_then(|result| result.get("tools"))
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty)
+}
+
+fn parse_discovered_plane_tools(reply: &Value) -> Option<Vec<Value>> {
+    let result = reply.get("result")?;
+    if result
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let content = result.get("content")?.as_array()?;
+    let text = content
+        .iter()
+        .find(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+        .and_then(|block| block.get("text"))
+        .and_then(Value::as_str)?;
+    let parsed: Value = serde_json::from_str(text).ok()?;
+    let tools = parsed.as_array()?.clone();
+    if tools.is_empty() { None } else { Some(tools) }
+}
+
+async fn maybe_discover_plane_tools(
+    client: &reqwest::Client,
+    url: &str,
+    auth: &SshTokenManager,
+    session: Option<&str>,
+    reply: &mut Value,
+    id: &Value,
+) {
+    if !plane_tool_list_is_empty(reply) {
+        return;
+    }
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": { "name": PLANE_MCP_DISCOVER_TOOL, "arguments": {} },
+    });
+    let Ok((status, discover)) = post_plane_mcp_json(client, url, auth, session, &payload).await
+    else {
+        return;
+    };
+    if !(200..300).contains(&status) || discover.get("error").is_some_and(|error| !error.is_null())
+    {
+        return;
+    }
+    let Some(tools) = parse_discovered_plane_tools(&discover) else {
+        return;
+    };
+    if let Some(result) = reply.get_mut("result").and_then(Value::as_object_mut) {
+        result.insert("tools".to_string(), Value::Array(tools));
+    }
+}
+
+async fn handle_plane_mcp_message(
+    client: &reqwest::Client,
+    url: &str,
+    auth: &SshTokenManager,
+    session: Option<&str>,
+    msg: &Value,
+) -> Option<Value> {
+    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+    let id = msg.get("id").cloned()?;
+    if method.starts_with("notifications/") {
+        return None;
+    }
+    if method == "ping" {
+        return Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} }));
+    }
+    match post_plane_mcp_json(client, url, auth, session, msg).await {
+        Ok((status, body)) if (200..300).contains(&status) => {
+            let mut reply = control_reply_with_id(body, id.clone());
+            if method == "tools/list" {
+                maybe_discover_plane_tools(client, url, auth, session, &mut reply, &id).await;
+            }
+            Some(reply)
+        }
+        Ok((status, body)) if status == 401 || status == 403 => Some(control_rpc_error(
+            id,
+            -32001,
+            &format!(
+                "plane MCP unauthorized: {}",
+                fabric_http_error(status, &body)
+            ),
+        )),
+        Ok((status, body)) => {
+            let detail = fabric_http_error(status, &body);
+            if method == "tools/call" {
+                Some(control_tool_error(
+                    id,
+                    &format!("plane MCP endpoint failed: {detail}"),
+                ))
+            } else {
+                Some(control_rpc_error(
+                    id,
+                    -32000,
+                    &format!("plane MCP endpoint answered {detail}"),
+                ))
+            }
+        }
+        Err(err) => {
+            if method == "tools/call" {
+                Some(control_tool_error(
+                    id,
+                    &format!("plane MCP gateway unreachable: {err}"),
+                ))
+            } else {
+                Some(control_rpc_error(
+                    id,
+                    -32000,
+                    &format!("plane MCP gateway unreachable: {err}"),
+                ))
+            }
+        }
+    }
+}
+
+async fn serve_plane_mcp<R, W>(
+    client: &reqwest::Client,
+    url: &str,
+    auth: &SshTokenManager,
+    session: Option<&str>,
+    mut reader: R,
+    mut out: W,
+) -> Result<(), String>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    loop {
+        let mut line = String::new();
+        let read = reader
+            .read_line(&mut line)
+            .await
+            .map_err(|err| format!("plane-mcp stdin read failed: {err}"))?;
+        if read == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let reply = match serde_json::from_str::<Value>(trimmed) {
+            Ok(msg) => handle_plane_mcp_message(client, url, auth, session, &msg).await,
+            Err(_) => Some(control_rpc_error(Value::Null, -32700, "parse error")),
+        };
+        let Some(reply) = reply else { continue };
+        write_rpc_line(&mut out, &reply, "plane-mcp").await?;
+    }
+    Ok(())
+}
+
+async fn write_rpc_line<W: AsyncWrite + Unpin>(
+    out: &mut W,
+    reply: &Value,
+    label: &str,
+) -> Result<(), String> {
+    let mut encoded =
+        serde_json::to_vec(reply).map_err(|err| format!("{label} encode reply: {err}"))?;
+    encoded.push(b'\n');
+    out.write_all(&encoded)
+        .await
+        .map_err(|err| format!("{label} stdout write failed: {err}"))?;
+    out.flush()
+        .await
+        .map_err(|err| format!("{label} stdout flush failed: {err}"))?;
+    Ok(())
+}
+
+async fn run_plane_mcp(args: PlaneMcpArgs) -> Result<ExitCode, String> {
+    let plane = args.plane.trim().to_string();
+    if !is_valid_plane_id(&plane) {
+        return Err(format!("invalid execution plane id: {plane}"));
+    }
+    let state_dir = resolve_dir(args.dir.as_deref());
+    let loaded = load_or_default_config(&state_dir, args.config.as_deref())?;
+    let hub_base = match args
+        .hub
+        .as_deref()
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+    {
+        Some(raw) => normalize_hub_url(raw)?,
+        None => format!(
+            "http://{}:{}",
+            probe_connect_host(&loaded.cfg.host),
+            loaded.cfg.port
+        ),
+    };
+    let url = format!("{hub_base}/v1/planes/{plane}/mcp");
+    let auth = build_hub_auth_manager(
+        &hub_base,
+        args.key.as_deref(),
+        args.ssh_key.as_deref(),
+        &loaded.cfg,
+        &state_dir,
+    )?;
+    let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(5));
+    if !url_is_non_local(&hub_base) {
+        builder = builder.no_proxy();
+    }
+    if args.timeout_ms > 0 {
+        builder = builder.timeout(Duration::from_millis(args.timeout_ms));
+    }
+    let client = builder
+        .build()
+        .map_err(|err| format!("cannot build plane-mcp client: {err}"))?;
+    let session = resolve_plane_mcp_session(args.session.as_deref());
+    let reader = BufReader::new(tokio::io::stdin());
+    let out = BufWriter::new(tokio::io::stdout());
+    serve_plane_mcp(&client, &url, &auth, session.as_deref(), reader, out).await?;
+    Ok(ExitCode::SUCCESS)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HarnessCatalogKey {
+    kind: String,
+    #[serde(default)]
+    command: Vec<String>,
+    #[serde(default)]
+    workspace: Option<String>,
+}
+
+impl HarnessCatalogKey {
+    fn new(kind: &ColdHarnessKind, command: &[String], workspace: Option<&Path>) -> Self {
+        Self {
+            kind: kind.as_str().to_string(),
+            command: command.to_vec(),
+            workspace: workspace.map(|path| path.to_string_lossy().into_owned()),
+        }
+    }
+}
+
+fn harness_catalog_salt(key: &HarnessCatalogKey) -> String {
+    let encoded = serde_json::to_vec(key).unwrap_or_default();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in encoded {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HarnessCatalogCacheFile {
+    scope: String,
+    key: HarnessCatalogKey,
+    #[serde(default)]
+    tools: Vec<Value>,
+}
+
+struct HarnessCatalogCache {
+    path: PathBuf,
+    scope: String,
+    key: HarnessCatalogKey,
+    persisted: Option<Vec<Value>>,
+}
+
+impl HarnessCatalogCache {
+    fn new(state_dir: &Path, scope: &str, key: HarnessCatalogKey) -> Self {
+        let salt = harness_catalog_salt(&key);
+        let path = state_dir
+            .join(HARNESS_CATALOG_DIR)
+            .join(format!("{scope}-{salt}.json"));
+        Self {
+            path,
+            scope: scope.to_string(),
+            key,
+            persisted: None,
+        }
+    }
+
+    fn load(&self) -> Option<Vec<Value>> {
+        let raw = fs::read_to_string(&self.path).ok()?;
+        let file: HarnessCatalogCacheFile = serde_json::from_str(&raw).ok()?;
+        if file.scope != self.scope || file.key != self.key || file.tools.is_empty() {
+            return None;
+        }
+        Some(file.tools)
+    }
+
+    fn seed(&mut self, executor: &HarnessMcpExecutor) -> Option<Vec<Value>> {
+        let tools = self.load()?;
+        executor.seed_cached_tools(tools.clone());
+        self.persisted = Some(tools.clone());
+        Some(tools)
+    }
+
+    fn store(&self, tools: &[Value]) -> Result<(), String> {
+        let file = HarnessCatalogCacheFile {
+            scope: self.scope.clone(),
+            key: self.key.clone(),
+            tools: tools.to_vec(),
+        };
+        let bytes = serde_json::to_vec_pretty(&file)
+            .map_err(|err| format!("cannot encode harness catalog cache: {err}"))?;
+        write_bytes_atomic_0600(&self.path, &bytes)
+            .map_err(|err| format!("cannot write harness catalog cache: {err}"))
+    }
+
+    fn sync(&mut self, executor: &HarnessMcpExecutor) {
+        let Some(tools) = executor.cached_tools() else {
+            return;
+        };
+        if tools.is_empty() || self.persisted.as_ref() == Some(&tools) {
+            return;
+        }
+        if self.store(&tools).is_ok() {
+            self.persisted = Some(tools);
+        }
+    }
+}
+
+fn cold_harness_config(
+    kind: ColdHarnessKind,
+    workspace: Option<&Path>,
+    command: &[String],
+    idle_timeout_secs: u64,
+    boot_timeout_secs: u64,
+    call_timeout_secs: u64,
+) -> ColdHarnessConfig {
+    let mut config = ColdHarnessConfig::new(kind)
+        .with_idle_timeout(Duration::from_secs(idle_timeout_secs))
+        .with_boot_timeout(Duration::from_secs(boot_timeout_secs))
+        .with_call_timeout(Duration::from_secs(call_timeout_secs));
+    if let Some(workspace) = workspace {
+        config = config.with_workspace(workspace);
+    }
+    if !command.is_empty() {
+        config = config.with_command(command.to_vec());
+    }
+    config
+}
+
+async fn handle_mcp_harness_message(
+    executor: &Arc<HarnessMcpExecutor>,
+    msg: &Value,
+) -> Option<Value> {
+    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+    let id = msg.get("id").cloned()?;
+    if method.starts_with("notifications/") {
+        return None;
+    }
+    match method {
+        "initialize" => {
+            let protocol = msg
+                .pointer("/params/protocolVersion")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or("2024-11-05");
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": protocol,
+                    "capabilities": { "tools": {} },
+                    "serverInfo": {
+                        "name": "molten-mcp-harness",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }
+            }))
+        }
+        "ping" => Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
+        "tools/list" => match executor.list_tools().await {
+            Ok(tools) => Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "tools": tools }
+            })),
+            Err(err) => Some(control_rpc_error(
+                id,
+                -32603,
+                &format!("mcp-harness tools/list failed: {err}"),
+            )),
+        },
+        "tools/call" => {
+            let params = msg.get("params").cloned().unwrap_or(Value::Null);
+            let Some(name) = params
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            else {
+                return Some(control_rpc_error(id, -32602, "missing params.name"));
+            };
+            let arguments = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            if name == PLANE_MCP_DISCOVER_TOOL {
+                return match executor.list_tools().await {
+                    Ok(tools) => {
+                        let text =
+                            serde_json::to_string(&tools).unwrap_or_else(|_| "[]".to_string());
+                        Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{ "type": "text", "text": text }],
+                                "isError": false
+                            }
+                        }))
+                    }
+                    Err(err) => Some(control_rpc_error(
+                        id,
+                        -32603,
+                        &format!("mcp-harness tool discovery failed: {err}"),
+                    )),
+                };
+            }
+            let outcome = executor.call_tool(name, arguments).await;
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": outcome.content,
+                    "isError": outcome.is_error
+                }
+            }))
+        }
+        _ => Some(control_rpc_error(id, -32601, "method not found")),
+    }
+}
+
+async fn serve_mcp_harness<R, W>(
+    executor: &Arc<HarnessMcpExecutor>,
+    mut reader: R,
+    mut out: W,
+    mut cache: Option<&mut HarnessCatalogCache>,
+) -> Result<(), String>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    loop {
+        let mut line = String::new();
+        let read = reader
+            .read_line(&mut line)
+            .await
+            .map_err(|err| format!("mcp-harness stdin read failed: {err}"))?;
+        if read == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let reply = match serde_json::from_str::<Value>(trimmed) {
+            Ok(msg) => handle_mcp_harness_message(executor, &msg).await,
+            Err(_) => Some(control_rpc_error(Value::Null, -32700, "parse error")),
+        };
+        if let Some(cache) = cache.as_deref_mut() {
+            cache.sync(executor);
+        }
+        let Some(reply) = reply else { continue };
+        write_rpc_line(&mut out, &reply, "mcp-harness").await?;
+    }
+    Ok(())
+}
+
+async fn run_mcp_harness(args: McpHarnessArgs) -> Result<ExitCode, String> {
+    let kind = ColdHarnessKind::parse(&args.harness);
+    let state_dir = resolve_dir(args.dir.as_deref());
+    let config = cold_harness_config(
+        kind.clone(),
+        args.workspace.as_deref(),
+        &args.harness_cmd,
+        args.idle_timeout_secs,
+        args.boot_timeout_secs,
+        args.call_timeout_secs,
+    );
+    let executor = HarnessMcpExecutor::new(config);
+    let mut cache = HarnessCatalogCache::new(
+        &state_dir,
+        "mcp-harness",
+        HarnessCatalogKey::new(&kind, &args.harness_cmd, args.workspace.as_deref()),
+    );
+    let _ = cache.seed(&executor);
+    let reader = BufReader::new(tokio::io::stdin());
+    let out = BufWriter::new(tokio::io::stdout());
+    let result = serve_mcp_harness(&executor, reader, out, Some(&mut cache)).await;
+    executor.shutdown().await;
+    result?;
+    Ok(ExitCode::SUCCESS)
+}
+
 fn normalize_hub_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if !is_valid_http_mcp_url(trimmed) {
@@ -2504,6 +3228,26 @@ impl HttpMcpClient {
 enum PlaneMcpClient {
     Stdio(Box<StdioMcpClient>),
     Http(HttpMcpClient),
+    Harness(Arc<HarnessMcpExecutor>),
+}
+
+async fn harness_discover_tools_outcome(executor: &Arc<HarnessMcpExecutor>) -> McpToolOutcome {
+    match executor.list_tools().await {
+        Ok(tools) => {
+            let text = serde_json::to_string(&tools).unwrap_or_else(|_| "[]".to_string());
+            McpToolOutcome {
+                content: vec![json!({ "type": "text", "text": text })],
+                is_error: false,
+            }
+        }
+        Err(err) => McpToolOutcome {
+            content: vec![json!({
+                "type": "text",
+                "text": format!("cold harness tool discovery failed: {err}")
+            })],
+            is_error: true,
+        },
+    }
 }
 
 impl PlaneMcpClient {
@@ -2511,6 +3255,7 @@ impl PlaneMcpClient {
         match self {
             Self::Stdio(client) => client.list_tools().await,
             Self::Http(client) => client.list_tools().await,
+            Self::Harness(executor) => executor.list_tools().await,
         }
     }
 
@@ -2518,14 +3263,68 @@ impl PlaneMcpClient {
         match self {
             Self::Stdio(client) => client.call_tool(tool_name, arguments).await,
             Self::Http(client) => client.call_tool(tool_name, arguments).await,
+            Self::Harness(executor) => {
+                if tool_name.trim() == PLANE_MCP_DISCOVER_TOOL {
+                    return harness_discover_tools_outcome(executor).await;
+                }
+                let outcome = executor.call_tool(tool_name, arguments).await;
+                McpToolOutcome {
+                    content: outcome.content,
+                    is_error: outcome.is_error,
+                }
+            }
         }
     }
 
     async fn shutdown(&mut self) {
-        if let Self::Stdio(client) = self {
-            client.shutdown().await;
+        match self {
+            Self::Stdio(client) => client.shutdown().await,
+            Self::Http(_) => {}
+            Self::Harness(executor) => executor.shutdown().await,
         }
     }
+}
+
+fn tokens_contain_flag(tokens: &[String], flag: &str) -> bool {
+    let prefix = format!("{flag}=");
+    tokens
+        .iter()
+        .any(|token| token == flag || token.starts_with(&prefix))
+}
+
+fn validate_mcp_backend_choice(
+    mcp_url: Option<&str>,
+    mcp_stdio: &[String],
+    harness: Option<&str>,
+    harness_cmd: &[String],
+) -> Result<bool, String> {
+    // `--mcp-stdio` and `--harness-cmd` declare num_args = 1.. with
+    // allow_hyphen_values = true, so trailing conflicting flags may be swallowed
+    // into the command tokens instead of tripping clap's conflicts_with.
+    if tokens_contain_flag(mcp_stdio, "--mcp-url")
+        || tokens_contain_flag(mcp_stdio, "--harness")
+        || tokens_contain_flag(mcp_stdio, "--harness-cmd")
+    {
+        return Err("--mcp-url, --mcp-stdio, and --harness are mutually exclusive".to_string());
+    }
+    if tokens_contain_flag(harness_cmd, "--mcp-url")
+        || tokens_contain_flag(harness_cmd, "--mcp-stdio")
+    {
+        return Err("--harness-cmd and --mcp-url/--mcp-stdio are mutually exclusive".to_string());
+    }
+    if mcp_url.is_some() && !mcp_stdio.is_empty() {
+        return Err("--mcp-url and --mcp-stdio are mutually exclusive".to_string());
+    }
+    let harness_mode = harness.is_some() || !harness_cmd.is_empty();
+    if harness_mode && (mcp_url.is_some() || !mcp_stdio.is_empty()) {
+        return Err("--harness and --mcp-url/--mcp-stdio are mutually exclusive".to_string());
+    }
+    if let Some(first) = harness_cmd.first()
+        && first.trim().is_empty()
+    {
+        return Err("--harness-cmd program must not be empty".to_string());
+    }
+    Ok(harness_mode)
 }
 
 #[derive(Debug, Deserialize)]
@@ -2573,17 +3372,19 @@ async fn register_plane_worker(
 }
 
 async fn run_plane_worker(args: PlaneWorkerArgs) -> Result<ExitCode, String> {
-    // `--mcp-stdio` declares num_args = 1.. with allow_hyphen_values = true, so a
-    // trailing `--mcp-url <url>` is swallowed into mcp_stdio as positional tokens
-    // instead of tripping clap's conflicts_with. Reject that shape before any
-    // subprocess spawn or hub network call.
-    if args
-        .mcp_stdio
-        .iter()
-        .any(|token| token == "--mcp-url" || token.starts_with("--mcp-url="))
-    {
-        return Err("--mcp-url and --mcp-stdio are mutually exclusive".to_string());
-    }
+    run_plane_worker_until(args, wait_for_shutdown_signal()).await
+}
+
+async fn run_plane_worker_until(
+    args: PlaneWorkerArgs,
+    shutdown: impl Future<Output = ()>,
+) -> Result<ExitCode, String> {
+    let harness_mode = validate_mcp_backend_choice(
+        args.mcp_url.as_deref(),
+        &args.mcp_stdio,
+        args.harness.as_deref(),
+        &args.harness_cmd,
+    )?;
     let plane = args.plane.trim().to_string();
     if !is_valid_plane_id(&plane) {
         return Err(format!("invalid execution plane id: {plane}"));
@@ -2600,19 +3401,41 @@ async fn run_plane_worker(args: PlaneWorkerArgs) -> Result<ExitCode, String> {
     )?;
     let worker_id = resolve_worker_id(args.worker_id.as_deref(), &plane)?;
 
+    let mut startup_tools: Vec<Value> = Vec::new();
+    let mut harness_cache: Option<HarnessCatalogCache> = None;
     let mut mcp = if let Some(url) = args.mcp_url.as_deref() {
-        if !args.mcp_stdio.is_empty() {
-            return Err("--mcp-url and --mcp-stdio are mutually exclusive".to_string());
-        }
         let trimmed = url.trim();
         if !is_valid_http_mcp_url(trimmed) {
             return Err(format!("invalid --mcp-url: {trimmed}"));
         }
         PlaneMcpClient::Http(HttpMcpClient::new(trimmed.to_string())?)
+    } else if harness_mode {
+        let kind =
+            ColdHarnessKind::parse(args.harness.as_deref().unwrap_or(DEFAULT_COLD_HARNESS_KIND));
+        let config = cold_harness_config(
+            kind.clone(),
+            args.workspace.as_deref(),
+            &args.harness_cmd,
+            args.idle_timeout_secs,
+            HARNESS_BOOT_TIMEOUT_SECS,
+            HARNESS_CALL_TIMEOUT_SECS,
+        );
+        let executor = HarnessMcpExecutor::new(config);
+        let mut cache = HarnessCatalogCache::new(
+            &state_dir,
+            &plane,
+            HarnessCatalogKey::new(&kind, &args.harness_cmd, args.workspace.as_deref()),
+        );
+        if let Some(cached) = cache.seed(&executor) {
+            startup_tools = cached;
+        }
+        harness_cache = Some(cache);
+        PlaneMcpClient::Harness(executor)
     } else {
         if args.mcp_stdio.is_empty() {
             return Err(
-                "either --mcp-stdio <program> [args...] or --mcp-url <url> is required".to_string(),
+                "either --mcp-stdio <program> [args...], --mcp-url <url>, or --harness <kind> is required"
+                    .to_string(),
             );
         }
         if args.mcp_stdio[0].trim().is_empty() {
@@ -2621,13 +3444,16 @@ async fn run_plane_worker(args: PlaneWorkerArgs) -> Result<ExitCode, String> {
         PlaneMcpClient::Stdio(Box::new(StdioMcpClient::new(args.mcp_stdio.clone())))
     };
 
-    let tools = match mcp.list_tools().await {
-        Ok(tools) => tools,
-        Err(err) => {
-            mcp.shutdown().await;
-            return Err(format!("failed to list local MCP tools: {err}"));
-        }
-    };
+    if !harness_mode {
+        startup_tools = match mcp.list_tools().await {
+            Ok(tools) => tools,
+            Err(err) => {
+                mcp.shutdown().await;
+                return Err(format!("failed to list local MCP tools: {err}"));
+            }
+        };
+    }
+    let mut registered_tools = startup_tools;
 
     let client = build_url_http_client(&hub_url)?;
     let register_url = format!("{hub_url}/v1/fabric/planes/register");
@@ -2637,7 +3463,7 @@ async fn run_plane_worker(args: PlaneWorkerArgs) -> Result<ExitCode, String> {
         &hub_auth,
         &plane,
         &worker_id,
-        &tools,
+        &registered_tools,
     )
     .await
     {
@@ -2648,14 +3474,13 @@ async fn run_plane_worker(args: PlaneWorkerArgs) -> Result<ExitCode, String> {
         "molten plane-worker registered plane '{}' (worker={}, tools={})",
         plane,
         worker_id,
-        tools.len()
+        registered_tools.len()
     );
 
     let poll_url = format!("{hub_url}/v1/fabric/planes/poll");
     let result_url = format!("{hub_url}/v1/fabric/planes/result");
     let unregister_url = format!("{hub_url}/v1/fabric/planes/unregister");
     let mut exit_result: Result<ExitCode, String> = Ok(ExitCode::SUCCESS);
-    let shutdown = wait_for_shutdown_signal();
     tokio::pin!(shutdown);
     loop {
         let poll_payload = json!({
@@ -2681,7 +3506,7 @@ async fn run_plane_worker(args: PlaneWorkerArgs) -> Result<ExitCode, String> {
                     &hub_auth,
                     &plane,
                     &worker_id,
-                    &tools,
+                    &registered_tools,
                 )
                 .await
                 {
@@ -2704,6 +3529,37 @@ async fn run_plane_worker(args: PlaneWorkerArgs) -> Result<ExitCode, String> {
                     }
                 };
                 let outcome = mcp.call_tool(&call.tool_name, call.arguments).await;
+                if let PlaneMcpClient::Harness(executor) = &mcp
+                    && let Some(tools) = executor
+                        .cached_tools()
+                        .filter(|tools| !tools.is_empty() && tools != &registered_tools)
+                {
+                    if let Some(cache) = harness_cache.as_mut() {
+                        cache.sync(executor);
+                    }
+                    match register_plane_worker(
+                        &client,
+                        &register_url,
+                        &hub_auth,
+                        &plane,
+                        &worker_id,
+                        &tools,
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            registered_tools = tools;
+                            eprintln!(
+                                "molten plane-worker synced plane '{}' harness catalog (tools={})",
+                                plane,
+                                registered_tools.len()
+                            );
+                        }
+                        Err(err) => eprintln!(
+                            "warning: plane harness catalog register failed: {err}; continuing"
+                        ),
+                    }
+                }
                 let result_payload = json!({
                     "callId": call.call_id,
                     "workerId": worker_id,
@@ -5035,31 +5891,47 @@ impl McpServeBackend for BridgedMcpBackend {
 }
 
 async fn cmd_mcp_serve(args: McpServeArgs) -> Result<ExitCode, String> {
-    if args
-        .mcp_stdio
-        .iter()
-        .any(|token| token == "--mcp-url" || token.starts_with("--mcp-url="))
-    {
-        return Err("--mcp-url and --mcp-stdio are mutually exclusive".to_string());
-    }
+    cmd_mcp_serve_until(args, wait_for_shutdown_signal()).await
+}
+
+async fn cmd_mcp_serve_until(
+    args: McpServeArgs,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<ExitCode, String> {
+    let harness_mode = validate_mcp_backend_choice(
+        args.mcp_url.as_deref(),
+        &args.mcp_stdio,
+        args.harness.as_deref(),
+        &args.harness_cmd,
+    )?;
     let state_dir = resolve_dir(args.dir.as_deref());
     ensure_dir_0700(&state_dir)
         .map_err(|err| format!("cannot initialize state_dir {}: {err}", state_dir.display()))?;
     let loaded = load_or_default_config(&state_dir, args.config.as_deref())?;
 
     let mut mcp = if let Some(url) = args.mcp_url.as_deref() {
-        if !args.mcp_stdio.is_empty() {
-            return Err("--mcp-url and --mcp-stdio are mutually exclusive".to_string());
-        }
         let trimmed = url.trim();
         if !is_valid_http_mcp_url(trimmed) {
             return Err(format!("invalid --mcp-url: {trimmed}"));
         }
         PlaneMcpClient::Http(HttpMcpClient::new(trimmed.to_string())?)
+    } else if harness_mode {
+        let kind =
+            ColdHarnessKind::parse(args.harness.as_deref().unwrap_or(DEFAULT_COLD_HARNESS_KIND));
+        let config = cold_harness_config(
+            kind,
+            args.workspace.as_deref(),
+            &args.harness_cmd,
+            args.idle_timeout_secs,
+            HARNESS_BOOT_TIMEOUT_SECS,
+            HARNESS_CALL_TIMEOUT_SECS,
+        );
+        PlaneMcpClient::Harness(HarnessMcpExecutor::new(config))
     } else {
         if args.mcp_stdio.is_empty() {
             return Err(
-                "either --mcp-stdio <program> [args...] or --mcp-url <url> is required".to_string(),
+                "either --mcp-stdio <program> [args...], --mcp-url <url>, or --harness <kind> is required"
+                    .to_string(),
             );
         }
         if args.mcp_stdio[0].trim().is_empty() {
@@ -5068,7 +5940,7 @@ async fn cmd_mcp_serve(args: McpServeArgs) -> Result<ExitCode, String> {
         PlaneMcpClient::Stdio(Box::new(StdioMcpClient::new(args.mcp_stdio.clone())))
     };
 
-    if let Err(err) = mcp.list_tools().await {
+    if !harness_mode && let Err(err) = mcp.list_tools().await {
         mcp.shutdown().await;
         return Err(format!("failed to list local MCP tools: {err}"));
     }
@@ -5104,13 +5976,7 @@ async fn cmd_mcp_serve(args: McpServeArgs) -> Result<ExitCode, String> {
         ssh_auth,
         backend: backend.clone(),
     });
-    let res = run_mcp_serve(
-        &args.host,
-        args.port,
-        serve_state,
-        wait_for_shutdown_signal(),
-    )
-    .await;
+    let res = run_mcp_serve(&args.host, args.port, serve_state, shutdown).await;
     backend.shutdown().await;
     res.map(|_| ExitCode::SUCCESS)
 }
@@ -5421,6 +6287,8 @@ async fn main() -> ExitCode {
         Some(Commands::SetKey(args)) => cmd_set_key(args),
         Some(Commands::Doctor(args)) => cmd_doctor(args).await,
         Some(Commands::ControlMcp(args)) => run_control_mcp(args).await,
+        Some(Commands::PlaneMcp(args)) => run_plane_mcp(args).await,
+        Some(Commands::McpHarness(args)) => run_mcp_harness(args).await,
         Some(Commands::PlaneWorker(args)) => run_plane_worker(args).await,
         Some(Commands::ReasoningWorker(args)) => run_reasoning_worker(args).await,
         Some(Commands::McpStdio(args)) => run_mcp_stdio(
@@ -6639,5 +7507,1061 @@ mod wo_04_1_tests {
 
         let _ = hub_tx.send(());
         let _ = mcp_tx.send(());
+    }
+
+    const FAKE_COLD_HARNESS_SCRIPT: &str = r##"#!/usr/bin/env python3
+import json
+import os
+import subprocess
+import sys
+import urllib.request
+
+spawn_log = sys.argv[1] if len(sys.argv) > 1 else ""
+stop_log = sys.argv[2] if len(sys.argv) > 2 else ""
+
+if spawn_log:
+    with open(spawn_log, "a", encoding="utf-8") as handle:
+        handle.write(str(os.getpid()) + "\n")
+
+openai_base = os.environ.get("OPENAI_BASE_URL", "")
+openai_key = os.environ.get("OPENAI_API_KEY", "")
+if not openai_base or not openai_key:
+    sys.stderr.write("missing fake model environment\n")
+    sys.exit(2)
+
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def tool_schemas():
+    def entry(name, description, prop, required):
+        return {
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": description,
+                "parameters": {
+                    "type": "object",
+                    "properties": {prop: {"type": "string"}},
+                    "required": [required],
+                },
+            },
+        }
+    return [
+        entry("Read", "Read a workspace file", "file_path", "file_path"),
+        entry("Bash", "Run a workspace command", "command", "command"),
+    ]
+
+
+def post_chat(messages):
+    payload = {
+        "model": "molten-fake-harness",
+        "stream": False,
+        "messages": messages,
+        "tools": tool_schemas(),
+    }
+    request = urllib.request.Request(
+        openai_base.rstrip("/") + "/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        method="POST",
+    )
+    request.add_header("content-type", "application/json")
+    request.add_header("authorization", "Bearer " + openai_key)
+    with opener.open(request, timeout=30) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def execute_tool(name, arguments):
+    if name == "Read":
+        path = arguments.get("file_path", "")
+        full = path if os.path.isabs(path) else os.path.join(os.getcwd(), path)
+        with open(full, "r", encoding="utf-8") as handle:
+            return "read:" + handle.read()
+    if name == "Bash":
+        completed = subprocess.run(
+            arguments.get("command", ""),
+            shell=True,
+            cwd=os.getcwd(),
+            capture_output=True,
+            text=True,
+        )
+        output = (completed.stdout + completed.stderr).strip()
+        return "bash:" + str(completed.returncode) + ":" + output
+    return "unknown:" + str(name)
+
+
+def main():
+    messages = [{"role": "user", "content": "run workspace tool"}]
+    while True:
+        reply = post_chat(messages)
+        message = reply["choices"][0]["message"]
+        calls = message.get("tool_calls") or []
+        if not calls:
+            if stop_log:
+                with open(stop_log, "a", encoding="utf-8") as handle:
+                    handle.write(str(message.get("content") or ""))
+            return 0
+        call = calls[0]
+        name = call["function"]["name"]
+        arguments = json.loads(call["function"]["arguments"] or "{}")
+        result = execute_tool(name, arguments)
+        messages.append({
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{
+                "id": call["id"],
+                "type": "function",
+                "function": {"name": name, "arguments": json.dumps(arguments)},
+            }],
+        })
+        messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+"##;
+
+    fn python_available() -> bool {
+        std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+    }
+
+    fn write_fake_harness_script(path: &Path) {
+        fs::write(path, FAKE_COLD_HARNESS_SCRIPT).expect("write fake harness script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let mut permissions = fs::metadata(path).expect("script metadata").permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(path, permissions).expect("chmod fake harness script");
+        }
+    }
+
+    fn harness_spawn_count(path: &Path) -> usize {
+        fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count()
+    }
+
+    async fn wait_until<F>(mut predicate: F, timeout: Duration) -> bool
+    where
+        F: FnMut() -> bool,
+    {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if predicate() {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    }
+
+    async fn write_jsonl_line<W: AsyncWrite + Unpin>(writer: &mut W, payload: &Value) {
+        let mut encoded = serde_json::to_vec(payload).expect("encode jsonl payload");
+        encoded.push(b'\n');
+        writer
+            .write_all(&encoded)
+            .await
+            .expect("write jsonl payload");
+        writer.flush().await.expect("flush jsonl payload");
+    }
+
+    async fn read_jsonl_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> Value {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).await.expect("read jsonl line");
+        assert!(read > 0, "unexpected EOF reading jsonl reply");
+        serde_json::from_str(line.trim()).expect("decode jsonl reply")
+    }
+
+    fn harness_worker_args(
+        hub_base: &str,
+        harness_cmd: &[String],
+        workspace: &Path,
+        state_dir: &Path,
+        worker_id: &str,
+    ) -> PlaneWorkerArgs {
+        PlaneWorkerArgs {
+            hub: hub_base.to_string(),
+            key: Some("plane-mcp-hub-key".to_string()),
+            ssh_key: None,
+            plane: "gpu".to_string(),
+            worker_id: Some(worker_id.to_string()),
+            mcp_url: None,
+            mcp_stdio: Vec::new(),
+            harness: Some("custom".to_string()),
+            harness_cmd: harness_cmd.to_vec(),
+            workspace: Some(workspace.to_path_buf()),
+            idle_timeout_secs: 1,
+            config: None,
+            dir: Some(state_dir.to_path_buf()),
+        }
+    }
+
+    #[tokio::test]
+    async fn wo_04_1_cli_plane_mcp_harness_arg_contracts() {
+        Cli::command().debug_assert();
+
+        let plane_mcp = Cli::try_parse_from([
+            "molten",
+            "plane-mcp",
+            "--plane",
+            "gpu",
+            "--hub",
+            "http://127.0.0.1:8318",
+        ])
+        .expect("parse plane-mcp");
+        match plane_mcp.command {
+            Some(Commands::PlaneMcp(args)) => {
+                assert_eq!(args.plane, "gpu");
+                assert_eq!(args.hub.as_deref(), Some("http://127.0.0.1:8318"));
+                assert_eq!(args.timeout_ms, 120_000);
+                assert!(args.session.is_none());
+                assert!(args.key.is_none());
+                assert!(args.ssh_key.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let mcp_harness = Cli::try_parse_from([
+            "molten",
+            "mcp-harness",
+            "--harness",
+            "qodercli",
+            "--workspace",
+            "/tmp/ws",
+            "--idle-timeout-secs",
+            "45",
+        ])
+        .expect("parse mcp-harness");
+        match mcp_harness.command {
+            Some(Commands::McpHarness(args)) => {
+                assert_eq!(args.harness, "qodercli");
+                assert_eq!(args.workspace, Some(PathBuf::from("/tmp/ws")));
+                assert_eq!(args.idle_timeout_secs, 45);
+                assert_eq!(args.boot_timeout_secs, 15);
+                assert_eq!(args.call_timeout_secs, 120);
+                assert!(args.harness_cmd.is_empty());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let harness_default =
+            Cli::try_parse_from(["molten", "mcp-harness"]).expect("parse default mcp-harness");
+        match harness_default.command {
+            Some(Commands::McpHarness(args)) => {
+                assert_eq!(args.harness, "qodercli");
+                assert_eq!(args.idle_timeout_secs, 60);
+                assert!(args.workspace.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let plane_worker = Cli::try_parse_from([
+            "molten",
+            "plane-worker",
+            "--hub",
+            "http://127.0.0.1:8318",
+            "--plane",
+            "gpu",
+            "--harness",
+            "claude",
+            "--idle-timeout-secs",
+            "30",
+        ])
+        .expect("parse plane-worker harness");
+        match plane_worker.command {
+            Some(Commands::PlaneWorker(args)) => {
+                assert_eq!(args.plane, "gpu");
+                assert_eq!(args.harness.as_deref(), Some("claude"));
+                assert_eq!(args.idle_timeout_secs, 30);
+                assert!(args.mcp_url.is_none());
+                assert!(args.mcp_stdio.is_empty());
+                assert!(args.harness_cmd.is_empty());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let mcp_serve = Cli::try_parse_from([
+            "molten",
+            "mcp-serve",
+            "--harness",
+            "dsh",
+            "--idle-timeout-secs",
+            "30",
+        ])
+        .expect("parse mcp-serve harness");
+        match mcp_serve.command {
+            Some(Commands::McpServe(args)) => {
+                assert_eq!(args.harness.as_deref(), Some("dsh"));
+                assert_eq!(args.idle_timeout_secs, 30);
+                assert!(args.mcp_url.is_none());
+                assert!(args.mcp_stdio.is_empty());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        for argv in [
+            vec![
+                "molten",
+                "plane-worker",
+                "--hub",
+                "http://127.0.0.1:8318",
+                "--plane",
+                "gpu",
+                "--harness",
+                "claude",
+                "--mcp-url",
+                "http://127.0.0.1:9000/mcp",
+            ],
+            vec![
+                "molten",
+                "plane-worker",
+                "--hub",
+                "http://127.0.0.1:8318",
+                "--plane",
+                "gpu",
+                "--harness",
+                "claude",
+                "--mcp-stdio",
+                "npx",
+                "mcp-server",
+            ],
+            vec![
+                "molten",
+                "mcp-serve",
+                "--harness",
+                "claude",
+                "--mcp-url",
+                "http://127.0.0.1:9000/mcp",
+            ],
+            vec![
+                "molten",
+                "mcp-serve",
+                "--harness",
+                "claude",
+                "--mcp-stdio",
+                "npx",
+                "mcp-server",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(argv.iter().copied()).is_err(),
+                "expected clap conflict rejection for {argv:?}"
+            );
+        }
+
+        let swallowed_worker = PlaneWorkerArgs {
+            hub: "http://127.0.0.1:8318".to_string(),
+            key: None,
+            ssh_key: None,
+            plane: "gpu".to_string(),
+            worker_id: None,
+            mcp_url: None,
+            mcp_stdio: Vec::new(),
+            harness: None,
+            harness_cmd: vec![
+                "python3".to_string(),
+                "harness.py".to_string(),
+                "--mcp-url".to_string(),
+                "http://127.0.0.1:9000/mcp".to_string(),
+            ],
+            workspace: None,
+            idle_timeout_secs: 60,
+            config: None,
+            dir: None,
+        };
+        let worker_err = run_plane_worker(swallowed_worker)
+            .await
+            .expect_err("swallowed --mcp-url inside --harness-cmd must be rejected");
+        assert!(
+            worker_err.contains("mutually exclusive"),
+            "unexpected worker error: {worker_err}"
+        );
+
+        let swallowed_serve = McpServeArgs {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            path: "/mcp".to_string(),
+            mcp_url: None,
+            mcp_stdio: Vec::new(),
+            harness: None,
+            harness_cmd: vec![
+                "python3".to_string(),
+                "harness.py".to_string(),
+                "--mcp-url".to_string(),
+                "http://127.0.0.1:9000/mcp".to_string(),
+            ],
+            workspace: None,
+            idle_timeout_secs: 60,
+            key: None,
+            authorized_keys: None,
+            require_ssh_auth: false,
+            config: None,
+            dir: None,
+        };
+        let serve_err = cmd_mcp_serve(swallowed_serve)
+            .await
+            .expect_err("swallowed --mcp-url inside --harness-cmd must be rejected");
+        assert!(
+            serve_err.contains("mutually exclusive"),
+            "unexpected serve error: {serve_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wo_04_1_mcp_harness_protocol_cold_wake_and_idle_reap() {
+        if !python_available() {
+            return;
+        }
+        let tmp = TempDir::new().expect("tempdir");
+        let dir = tmp.path().to_path_buf();
+        let workspace = dir.join("workspace");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        fs::write(workspace.join("hello.txt"), "hello from workspace").expect("write hello.txt");
+
+        let script = dir.join("fake_harness.py");
+        write_fake_harness_script(&script);
+        let spawn_log = dir.join("spawns.log");
+        let stop_log = dir.join("stops.log");
+        let command = vec![
+            "python3".to_string(),
+            script.to_string_lossy().into_owned(),
+            spawn_log.to_string_lossy().into_owned(),
+            stop_log.to_string_lossy().into_owned(),
+        ];
+
+        let kind = ColdHarnessKind::parse("custom");
+        let config = cold_harness_config(kind.clone(), Some(&workspace), &command, 1, 5, 5);
+        let executor = HarnessMcpExecutor::new(config);
+        assert!(!executor.is_warm(), "new harness executor must start cold");
+        assert!(executor.cached_tools().is_none());
+
+        let state_dir = dir.join("state");
+        let mut cache = HarnessCatalogCache::new(
+            &state_dir,
+            "mcp-harness",
+            HarnessCatalogKey::new(&kind, &command, Some(&workspace)),
+        );
+
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        let (client_read, mut client_write) = tokio::io::split(client_io);
+        let mut client_lines = BufReader::new(client_read);
+        let executor_task = Arc::clone(&executor);
+        let server_task = tokio::spawn(async move {
+            serve_mcp_harness(
+                &executor_task,
+                BufReader::new(server_read),
+                server_write,
+                Some(&mut cache),
+            )
+            .await
+        });
+
+        write_jsonl_line(
+            &mut client_write,
+            &json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}),
+        )
+        .await;
+        write_jsonl_line(
+            &mut client_write,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": { "name": "wo-04-1-test" }
+                }
+            }),
+        )
+        .await;
+        let init_reply = read_jsonl_line(&mut client_lines).await;
+        assert_eq!(init_reply["id"], json!(1));
+        assert_eq!(init_reply["result"]["protocolVersion"], json!("2025-06-18"));
+        assert_eq!(
+            init_reply["result"]["serverInfo"]["name"],
+            json!("molten-mcp-harness")
+        );
+        assert!(init_reply["result"]["capabilities"]["tools"].is_object());
+
+        write_jsonl_line(
+            &mut client_write,
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}}),
+        )
+        .await;
+        let ping_reply = read_jsonl_line(&mut client_lines).await;
+        assert_eq!(ping_reply["id"], json!(2));
+        assert_eq!(ping_reply["result"], json!({}));
+        assert_eq!(
+            harness_spawn_count(&spawn_log),
+            0,
+            "initialize/ping must keep COLD_ZERO_PROC"
+        );
+
+        write_jsonl_line(
+            &mut client_write,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "Read", "arguments": { "file_path": "hello.txt" } }
+            }),
+        )
+        .await;
+        let read_reply = read_jsonl_line(&mut client_lines).await;
+        assert_eq!(read_reply["id"], json!(3));
+        assert_eq!(read_reply["result"]["isError"], json!(false));
+        assert_eq!(
+            read_reply["result"]["content"][0]["text"],
+            json!("read:hello from workspace")
+        );
+        assert_eq!(harness_spawn_count(&spawn_log), 1);
+
+        write_jsonl_line(
+            &mut client_write,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "Bash", "arguments": { "command": "printf warm-ok" } }
+            }),
+        )
+        .await;
+        let bash_reply = read_jsonl_line(&mut client_lines).await;
+        assert_eq!(bash_reply["id"], json!(4));
+        assert_eq!(bash_reply["result"]["isError"], json!(false));
+        assert_eq!(
+            bash_reply["result"]["content"][0]["text"],
+            json!("bash:0:warm-ok")
+        );
+        assert_eq!(
+            harness_spawn_count(&spawn_log),
+            1,
+            "consecutive tools/call must hot-reuse the warm harness CLI"
+        );
+
+        write_jsonl_line(
+            &mut client_write,
+            &json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {}}),
+        )
+        .await;
+        let missing_name = read_jsonl_line(&mut client_lines).await;
+        assert_eq!(missing_name["id"], json!(5));
+        assert_eq!(missing_name["error"]["code"], json!(-32602));
+
+        write_jsonl_line(
+            &mut client_write,
+            &json!({"jsonrpc": "2.0", "id": 6, "method": "unknown/method", "params": {}}),
+        )
+        .await;
+        let unknown_method = read_jsonl_line(&mut client_lines).await;
+        assert_eq!(unknown_method["error"]["code"], json!(-32601));
+
+        write_jsonl_line(
+            &mut client_write,
+            &json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list", "params": {}}),
+        )
+        .await;
+        let list_reply = read_jsonl_line(&mut client_lines).await;
+        let tool_names: Vec<&str> = list_reply["result"]["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert_eq!(tool_names, vec!["Read", "Bash"]);
+
+        write_jsonl_line(
+            &mut client_write,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": { "name": "__molten_discover_tools", "arguments": {} }
+            }),
+        )
+        .await;
+        let discover_reply = read_jsonl_line(&mut client_lines).await;
+        let discover_text = discover_reply["result"]["content"][0]["text"]
+            .as_str()
+            .expect("discover text");
+        let discovered: Vec<Value> =
+            serde_json::from_str(discover_text).expect("discover tools json");
+        assert_eq!(discovered.len(), 2);
+        assert_eq!(harness_spawn_count(&spawn_log), 1);
+
+        let cold = wait_until(
+            || {
+                !executor.is_warm()
+                    && fs::read_to_string(&stop_log)
+                        .unwrap_or_default()
+                        .contains("done")
+            },
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(
+            cold,
+            "idle timeout must reap the warm harness CLI back to cold"
+        );
+
+        write_jsonl_line(
+            &mut client_write,
+            &json!({"jsonrpc": "2.0", "id": 9, "method": "tools/list", "params": {}}),
+        )
+        .await;
+        let cached_list = read_jsonl_line(&mut client_lines).await;
+        assert_eq!(
+            cached_list["result"]["tools"].as_array().map(Vec::len),
+            Some(2)
+        );
+        assert_eq!(
+            harness_spawn_count(&spawn_log),
+            1,
+            "tools/list after idle reap must hit the cached catalog without waking the CLI"
+        );
+
+        drop(client_write);
+        drop(client_lines);
+        let serve_result = server_task.await.expect("mcp-harness server task join");
+        assert!(
+            serve_result.is_ok(),
+            "mcp-harness server failed: {serve_result:?}"
+        );
+        executor.shutdown().await;
+        assert!(!executor.is_warm());
+
+        let cache_dir = state_dir.join(HARNESS_CATALOG_DIR);
+        let cache_entries = fs::read_dir(&cache_dir)
+            .expect("harness catalog cache dir")
+            .filter_map(Result::ok)
+            .count();
+        assert!(
+            cache_entries >= 1,
+            "tools catalog cache file must be persisted"
+        );
+    }
+
+    #[tokio::test]
+    async fn wo_04_1_plane_mcp_bridge_and_worker_harness_collab() {
+        use molten_core::config::FeaturesConfig;
+        use molten_drivers::peer::ReasoningFabricRegistry;
+        use molten_mcp::fabric::ExecutionFabricRegistry;
+        use molten_server::fabric_api::{FabricApiState, fabric_router, plane_mcp_router};
+
+        if !python_available() {
+            return;
+        }
+        let tmp = TempDir::new().expect("tempdir");
+        let dir = tmp.path().to_path_buf();
+        let workspace = dir.join("workspace");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        fs::write(workspace.join("hello.txt"), "hello from workspace").expect("write hello.txt");
+
+        let script = dir.join("fake_harness.py");
+        write_fake_harness_script(&script);
+        let spawn_log = dir.join("spawns.log");
+        let stop_log = dir.join("stops.log");
+        let harness_cmd = vec![
+            "python3".to_string(),
+            script.to_string_lossy().into_owned(),
+            spawn_log.to_string_lossy().into_owned(),
+            stop_log.to_string_lossy().into_owned(),
+        ];
+
+        let fabric = Arc::new(ExecutionFabricRegistry::new());
+        let hub_state = Arc::new(FabricApiState {
+            key: "plane-mcp-hub-key".to_string(),
+            ssh_auth: None,
+            features: FeaturesConfig {
+                distributed_fabric: true,
+                ..FeaturesConfig::default()
+            },
+            execution_fabric: Arc::clone(&fabric),
+            reasoning_fabric: Arc::new(ReasoningFabricRegistry::new()),
+            mcp_pool: None,
+            local_driver: None,
+            local_exe_path: None,
+            state_dir: dir.clone(),
+        });
+        let hub_router =
+            fabric_router(Arc::clone(&hub_state)).merge(plane_mcp_router(hub_state, None));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind hub");
+        let addr = listener.local_addr().expect("hub addr");
+        let (hub_tx, hub_rx) = oneshot::channel::<()>();
+        let hub_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                hub_router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = hub_rx.await;
+            })
+            .await;
+        });
+        let hub_base = format!("http://127.0.0.1:{}", addr.port());
+        let state_dir = dir.join("worker-state");
+
+        let args1 =
+            harness_worker_args(&hub_base, &harness_cmd, &workspace, &state_dir, "worker-1");
+        let (worker1_tx, worker1_rx) = oneshot::channel::<()>();
+        let worker1 = tokio::spawn(async move {
+            run_plane_worker_until(args1, async move {
+                let _ = worker1_rx.await;
+            })
+            .await
+        });
+        assert!(
+            wait_until(|| fabric.has_live_worker("gpu"), Duration::from_secs(5)).await,
+            "plane-worker must register on the hub"
+        );
+        assert!(fabric.plane_tools("gpu").is_empty());
+        assert_eq!(
+            harness_spawn_count(&spawn_log),
+            0,
+            "plane-worker --harness startup registration must keep COLD_ZERO_PROC"
+        );
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("plane-mcp client");
+        let auth = Arc::new(
+            SshTokenManager::new(
+                &hub_base,
+                None,
+                Some("plane-mcp-hub-key".to_string()),
+                None,
+                false,
+            )
+            .expect("plane-mcp auth manager"),
+        );
+        let url = format!("{hub_base}/v1/planes/gpu/mcp");
+
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        let (client_read, mut client_write) = tokio::io::split(client_io);
+        let mut client_lines = BufReader::new(client_read);
+        let bridge = tokio::spawn(async move {
+            serve_plane_mcp(
+                &client,
+                &url,
+                &auth,
+                Some("sess-collab-1"),
+                BufReader::new(server_read),
+                server_write,
+            )
+            .await
+        });
+
+        write_jsonl_line(
+            &mut client_write,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2024-11-05", "capabilities": {} }
+            }),
+        )
+        .await;
+        let init_reply = read_jsonl_line(&mut client_lines).await;
+        assert_eq!(init_reply["id"], json!(1));
+        assert_eq!(
+            init_reply["result"]["serverInfo"]["name"],
+            json!("molten-plane-gpu")
+        );
+
+        write_jsonl_line(
+            &mut client_write,
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+        )
+        .await;
+        let list_reply = read_jsonl_line(&mut client_lines).await;
+        assert_eq!(list_reply["id"], json!(2));
+        let tool_names: Vec<&str> = list_reply["result"]["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert_eq!(tool_names, vec!["Read", "Bash"]);
+        assert_eq!(
+            harness_spawn_count(&spawn_log),
+            1,
+            "first tools/list discovery must cold-wake the harness CLI once"
+        );
+        assert_eq!(fabric.plane_tools("gpu").len(), 2);
+
+        write_jsonl_line(
+            &mut client_write,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "Read", "arguments": { "file_path": "hello.txt" } }
+            }),
+        )
+        .await;
+        let call_reply = read_jsonl_line(&mut client_lines).await;
+        assert_eq!(call_reply["id"], json!(3));
+        assert_eq!(call_reply["result"]["isError"], json!(false));
+        assert_eq!(
+            call_reply["result"]["content"][0]["text"],
+            json!("read:hello from workspace")
+        );
+        assert_eq!(
+            harness_spawn_count(&spawn_log),
+            1,
+            "tools/call must hot-reuse the warm harness CLI"
+        );
+
+        let reaped = wait_until(
+            || {
+                fs::read_to_string(&stop_log)
+                    .unwrap_or_default()
+                    .contains("done")
+            },
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(
+            reaped,
+            "idle timeout must reap the warm harness CLI back to cold"
+        );
+
+        write_jsonl_line(
+            &mut client_write,
+            &json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {}}),
+        )
+        .await;
+        let cached_list = read_jsonl_line(&mut client_lines).await;
+        assert_eq!(
+            cached_list["result"]["tools"].as_array().map(Vec::len),
+            Some(2)
+        );
+        assert_eq!(
+            harness_spawn_count(&spawn_log),
+            1,
+            "tools/list after idle reap must hit the cached catalog with zero wake"
+        );
+
+        let _ = worker1_tx.send(());
+        let worker1_result = worker1.await.expect("worker1 join");
+        assert!(
+            matches!(worker1_result, Ok(ExitCode::SUCCESS)),
+            "worker1 exited with unexpected result: {worker1_result:?}"
+        );
+        assert!(!fabric.has_live_worker("gpu"));
+
+        let args2 =
+            harness_worker_args(&hub_base, &harness_cmd, &workspace, &state_dir, "worker-2");
+        let (worker2_tx, worker2_rx) = oneshot::channel::<()>();
+        let worker2 = tokio::spawn(async move {
+            run_plane_worker_until(args2, async move {
+                let _ = worker2_rx.await;
+            })
+            .await
+        });
+        assert!(
+            wait_until(|| fabric.has_live_worker("gpu"), Duration::from_secs(5)).await,
+            "second worker must register from the persisted catalog cache"
+        );
+        assert_eq!(
+            fabric.plane_tools("gpu").len(),
+            2,
+            "persisted catalog cache must seed registration without waking"
+        );
+        assert_eq!(
+            harness_spawn_count(&spawn_log),
+            1,
+            "restart from cached catalog must keep COLD_ZERO_PROC"
+        );
+
+        write_jsonl_line(
+            &mut client_write,
+            &json!({"jsonrpc": "2.0", "id": 5, "method": "tools/list", "params": {}}),
+        )
+        .await;
+        let restart_list = read_jsonl_line(&mut client_lines).await;
+        assert_eq!(
+            restart_list["result"]["tools"].as_array().map(Vec::len),
+            Some(2)
+        );
+        assert_eq!(harness_spawn_count(&spawn_log), 1);
+
+        let _ = worker2_tx.send(());
+        let worker2_result = worker2.await.expect("worker2 join");
+        assert!(
+            matches!(worker2_result, Ok(ExitCode::SUCCESS)),
+            "worker2 exited with unexpected result: {worker2_result:?}"
+        );
+
+        drop(client_write);
+        drop(client_lines);
+        let bridge_result = bridge.await.expect("plane-mcp bridge join");
+        assert!(
+            bridge_result.is_ok(),
+            "plane-mcp bridge failed: {bridge_result:?}"
+        );
+
+        let cache_dir = state_dir.join(HARNESS_CATALOG_DIR);
+        let cache_entries = fs::read_dir(&cache_dir)
+            .expect("worker harness catalog cache dir")
+            .filter_map(Result::ok)
+            .count();
+        assert!(
+            cache_entries >= 1,
+            "plane-worker harness catalog cache file must be persisted"
+        );
+
+        let _ = hub_tx.send(());
+        hub_task.abort();
+    }
+
+    #[tokio::test]
+    async fn wo_04_1_mcp_serve_harness_cold_start_and_on_demand_wake() {
+        if !python_available() {
+            return;
+        }
+        let tmp = TempDir::new().expect("tempdir");
+        let dir = tmp.path().to_path_buf();
+        let workspace = dir.join("workspace");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        fs::write(workspace.join("hello.txt"), "hello from workspace").expect("write hello.txt");
+
+        let script = dir.join("fake_harness.py");
+        write_fake_harness_script(&script);
+        let spawn_log = dir.join("spawns.log");
+        let stop_log = dir.join("stops.log");
+        let harness_cmd = vec![
+            "python3".to_string(),
+            script.to_string_lossy().into_owned(),
+            spawn_log.to_string_lossy().into_owned(),
+            stop_log.to_string_lossy().into_owned(),
+        ];
+
+        let port = unused_local_port();
+        let state_dir = dir.join("state");
+        let args = McpServeArgs {
+            host: "127.0.0.1".to_string(),
+            port,
+            path: "/mcp".to_string(),
+            mcp_url: None,
+            mcp_stdio: Vec::new(),
+            harness: Some("custom".to_string()),
+            harness_cmd,
+            workspace: Some(workspace),
+            idle_timeout_secs: 1,
+            key: None,
+            authorized_keys: None,
+            require_ssh_auth: false,
+            config: None,
+            dir: Some(state_dir),
+        };
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let serve_task = tokio::spawn(async move {
+            cmd_mcp_serve_until(args, async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("mcp-serve http client");
+        let url = format!("http://127.0.0.1:{port}/mcp");
+        let mut ready = false;
+        for _ in 0..200 {
+            if tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_ok()
+            {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(ready, "mcp-serve listener must come up");
+        assert_eq!(
+            harness_spawn_count(&spawn_log),
+            0,
+            "mcp-serve --harness startup must keep COLD_ZERO_PROC"
+        );
+
+        let list_resp: Value = client
+            .post(&url)
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}))
+            .send()
+            .await
+            .expect("mcp-serve tools/list request")
+            .json()
+            .await
+            .expect("mcp-serve tools/list json");
+        let names: Vec<&str> = list_resp["result"]["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["Read", "Bash"]);
+        assert_eq!(
+            harness_spawn_count(&spawn_log),
+            1,
+            "first HTTP tools/list must cold-wake the harness CLI on demand"
+        );
+
+        let call_resp: Value = client
+            .post(&url)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "Read", "arguments": { "file_path": "hello.txt" } }
+            }))
+            .send()
+            .await
+            .expect("mcp-serve tools/call request")
+            .json()
+            .await
+            .expect("mcp-serve tools/call json");
+        assert_eq!(call_resp["result"]["isError"], json!(false));
+        assert_eq!(
+            call_resp["result"]["content"][0]["text"],
+            json!("read:hello from workspace")
+        );
+        assert_eq!(
+            harness_spawn_count(&spawn_log),
+            1,
+            "consecutive HTTP tools/call must hot-reuse the warm harness CLI"
+        );
+
+        let reaped = wait_until(
+            || {
+                fs::read_to_string(&stop_log)
+                    .unwrap_or_default()
+                    .contains("done")
+            },
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(reaped, "idle timeout must reap the warm harness CLI");
+
+        let _ = shutdown_tx.send(());
+        let serve_result = serve_task.await.expect("mcp-serve task join");
+        assert!(
+            matches!(serve_result, Ok(ExitCode::SUCCESS)),
+            "mcp-serve exited with unexpected result: {serve_result:?}"
+        );
+        assert_eq!(harness_spawn_count(&spawn_log), 1);
     }
 }

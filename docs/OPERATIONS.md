@@ -20,8 +20,8 @@ molten auth remove-key <fingerprint-or-label> [--config <path>] [--dir <dir>] [-
 molten auth login [--hub <url>] [--ssh-key <path>] [--config <path>] [--dir <dir>] [--json]
 molten auth whoami [--hub <url>] [--ssh-key <path>] [--key <key>] [--config <path>] [--dir <dir>] [--json]
 
-# 将本地 stdio 或 HTTP 标准 MCP 服务发布为统一标准 HTTP(S) MCP 端点（非本地强制 SSH 公钥鉴权）
-molten mcp-serve [--host <host>] [--port <port>] [--path <path>] (--mcp-stdio <cmd...> | --mcp-url <url>) [--key <key>] [--authorized-keys <path>] [--require-ssh-auth] [--config <path>] [--dir <dir>]
+# 将本地 stdio/HTTP MCP 服务或按需冷唤醒的本地编码 CLI（--harness）发布为标准 HTTP(S) MCP 端点（非本地强制 SSH 公钥鉴权）
+molten mcp-serve [--host <host>] [--port <port>] [--path <path>] (--mcp-stdio <cmd...> | --mcp-url <url> | --harness <qodercli|claude|dsh|custom> [--harness-cmd <cmd...>] [--workspace <dir>] [--idle-timeout-secs <secs>]) [--key <key>] [--authorized-keys <path>] [--require-ssh-auth] [--config <path>] [--dir <dir>]
 
 # 查询/管理统一会话、工作区路由与执行面状态（传入非本地 --hub 时自动走 SSH 公钥鉴权）
 molten state [--hub <url>] [--key <key>] [--ssh-key <path>] [--json]
@@ -38,8 +38,14 @@ molten doctor [--config <path>] [--dir <dir>] [--json]
 # 将客户端 stdio JSON-RPC 2.0 桥接至南向统一控制面端点 POST /v1/mcp/control（非本地 --hub 自动 SSH 鉴权）
 molten control-mcp [--hub <url>] [--key <key>] [--ssh-key <path>] [--config <path>] [--dir <dir>] [--timeout-ms <ms>]
 
-# 内网/容器零密钥主机出站向第四端中枢注册执行面，纯桥接本地 stdio 或 HTTP 标准 MCP 服务（非本地 --hub 自动 SSH 鉴权）
-molten plane-worker --hub <url> --plane <id> (--mcp-stdio <cmd...> | --mcp-url <url>) [--key <key>] [--ssh-key <path>] [--worker-id <id>] [--config <path>] [--dir <dir>]
+# 将控制客户端 stdio JSON-RPC 2.0 桥接至指定执行面端点 POST /v1/planes/:plane_id/mcp（支持四端分离执行，非本地 --hub 自动 SSH 鉴权）
+molten plane-mcp --plane <id> [--hub <url>] [--key <key>] [--ssh-key <path>] [--session <sid>] [--timeout-ms <ms>] [--config <path>] [--dir <dir>]
+
+# 以本地冷唤醒编码 CLI 暴露行分隔 stdio JSON-RPC 2.0 MCP（缓存工具目录至 harness-catalog/，空闲超时自动回收至 0 进程）
+molten mcp-harness [--harness <qodercli|claude|dsh|custom>] [--harness-cmd <cmd...>] [--workspace <dir>] [--idle-timeout-secs <secs>] [--dir <dir>]
+
+# 内网/容器零密钥主机出站向第四端中枢注册执行面，纯桥接标准 MCP 或按需冷唤醒本地编码 CLI（非本地 --hub 自动 SSH 鉴权）
+molten plane-worker --hub <url> --plane <id> (--mcp-stdio <cmd...> | --mcp-url <url> | --harness <qodercli|claude|dsh|custom> [--harness-cmd <cmd...>] [--workspace <dir>] [--idle-timeout-secs <secs>]) [--key <key>] [--ssh-key <path>] [--worker-id <id>] [--config <path>] [--dir <dir>]
 
 # 算力主机出站向第四端中枢注册有状态推理槽位（非本地 --hub 自动 SSH 鉴权）
 molten reasoning-worker --hub <url> --slot <id> [--kind <acp|dsh|claude-code>] [--key <key>] [--ssh-key <path>] [--worker-id <id>] [--config <path>] [--dir <dir>]
@@ -222,6 +228,9 @@ molten reasoning-worker --hub <url> --slot <id> [--kind <acp|dsh|claude-code>] [
 | `POST /v1/responses`（`/responses`） | 统一鉴权边界（`Bearer`） | OpenAI Responses API（同上返回 `x-molten-session-id` 与 `x-molten-backend-slot`） |
 | `POST /v1/messages`（`/messages`） | 统一鉴权边界（`x-api-key` 或 `Bearer`） | Anthropic Messages API（支持跨 OpenAI <-> Anthropic 方言零前缀热接管同一会话） |
 | `POST /v1/messages/count_tokens` | 统一鉴权边界（`x-api-key` 或 `Bearer`） | Anthropic Token 估算接口 |
+| `POST /s/:session_id/v1/{chat/completions,responses,messages}`（及无 `/v1` 短路径） | 统一鉴权边界 | 免自定义请求头的 URL 路径热会话接管（支持 `latest` 或会话 UUID 前缀，等效于 `x-molten-session-id`） |
+| `POST /p/:plane_id/v1/{chat/completions,responses,messages}` & `GET /p/:plane_id/v1/models` | 统一鉴权边界 | 执行面直绑推理路由：自动启用该执行面的分离目录工具路由（工作区目录工具派往 `:plane_id`，客户端专属交互 UI 工具自动回落控制端） |
+| `POST /v1/planes/:plane_id/mcp` | 统一鉴权边界（`Bearer` 或 `x-api-key`） | 供 `molten plane-mcp --plane <id>` 桥接的执行面标准 MCP JSON-RPC 2.0 端点（自动完成 `$MOLTEN_VAULT` 脱敏与参数还原） |
 | `GET /v1/models`（`/models`） | 统一鉴权边界 | 聚合基础模型清单（`owned_by` 按模型/后端标记 `google`、`deepseek` 或 `anthropic`） |
 | `GET /v1/quota` | 统一鉴权边界 | 主有状态驱动订阅额度快照（`gemini-api` 返回 `404`） |
 | `GET /v1/state`、`/v1/sessions*`、`GET /v1/planes`、`/v1/workspaces` | 统一鉴权边界 | 统一控制面 REST API：全局状态总览、会话列表/详情/转录/上下文分页/执行面改绑/删除，以及工作区与执行面映射管理（对应 `molten state/session/workspace/plane`） |
@@ -340,7 +349,8 @@ molten reasoning-worker --hub <url> --slot <id> [--kind <acp|dsh|claude-code>] [
   - 含义：上游子进程首次拉起较慢，`local_mcp` 未在 `mcp_ready_wait_ms` 内完成 `tools/list` 握手。
   - 处置：冷启动机器可适当调大 `mcp_ready_wait_ms`（如 `5000`）或 `mcp_ready_retries`（如 `2`）。
 - **`429 Too Many Requests`**：
-  - 若错误消息为 `another request in the same session is still in flight`，检查下游客户端是否对未透传唯一 `X-Session-Id` 的并发子代理共用了完全相同的首条 `user` 消息。
+  - 若错误消息为 `another request in the same session is still in flight`，检查下游客户端是否对未透传唯一 `X-Session-Id` 的并发子代理共用了完全相同的首条 `user` 消息；
+  - 若错误消息为 `cooling down (rate_limited)` 或 `cooling down (upstream_errors)`，表示该推理槽位命中了上游速率/订阅额度上限（`usage limit` / `credit limit` / `429`）或连续 3 次槽位级连接/超时故障（配置了 `fallback_slots` 时会自动切换备用槽位）。单会话本地 CLI 子进程异常退出不会计入槽位冷却，引擎会在首包发出前自动记录 `how = "session_rebuild_retry"` 并在同槽位静默重建一次新会话重试（常见场景食谱见 [USER_GUIDE.zh-CN.md](USER_GUIDE.zh-CN.md)）。
 
 ### 跨机 SSH 公钥鉴权与 `molten mcp-serve` 部署
 

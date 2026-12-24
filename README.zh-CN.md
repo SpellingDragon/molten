@@ -1,6 +1,6 @@
 # ![molten](assets/readme/icon-36.png) molten
 
-[English](README.md) | **简体中文** | [官方网站](https://spellingdragon.github.io/molten/?lang=zh) | [为什么与架构愿景](#为什么做-molten从单机单体走向三端解耦) | [60 秒快速上手](#60-秒快速上手) | [支持的客户端与后端](#支持的客户端与后端) | [核心机制](#核心机制与可选进阶能力) | [564 场实测](#564-场真机实测表现) | [同类项目对比](#与同类开源项目的定位对比) | [文档导航](#文档导航)
+[English](README.md) | **简体中文** | [官方网站](https://spellingdragon.github.io/molten/?lang=zh) | [用户指南与食谱](docs/USER_GUIDE.zh-CN.md) | [60 秒快速上手](#60-秒快速上手) | [支持的客户端与后端](#支持的客户端与后端) | [核心机制](#核心机制与可选进阶能力) | [564 场实测](#564-场真机实测表现) | [同类项目对比](#与同类开源项目的定位对比) | [文档导航](#文档导航)
 
 **面向 AI Agent 的轻量运行时内核（`< 10 MB` 单一 Rust 二进制）——把焊死在单一窗口里的“控制界面 · 原生推理 · 工具执行”彻底拆开，围绕统一的会话记忆与工具调用总线自由组合。**
 
@@ -112,6 +112,17 @@ providers:
       - id: gemini-3.1-pro-high
       - id: claude-opus-4-6-thinking
 ```
+
+### 3. 常见进阶场景一屏速览（复制即用食谱）
+
+需要跨机无密钥开发、四端隔离或跨客户端接力会话？直接跳转 **[docs/USER_GUIDE.zh-CN.md](docs/USER_GUIDE.zh-CN.md)** 复制对应食谱：
+
+| 常见场景 | 一句话实现方式 | 直达食谱 |
+| :--- | :--- | :--- |
+| **远端 Linux / GPU / 容器（零 API Key、空闲 0 驻留进程）** | 在远端执行 `molten plane-worker --hub https://<hub> --plane gpu_box --harness claude`（SSH 公钥鉴权，空闲自动回收到 0 进程），本地客户端 Base URL 指向 `https://<hub>/p/gpu_box` | **[食谱 2](docs/USER_GUIDE.zh-CN.md#食谱-2远端开发机与容器零-api-key零空闲驻留进程--harness)** |
+| **四端分离执行（`控制端 A -> 中枢 -> 推理端 B -> 冷执行端 C`）** | 控制端挂载 `molten plane-mcp --plane target_repo` 并走 `/p/target_repo/v1`：工作区读写命令在冷节点 `C` 执行，`AskUserQuestion` / `ExitPlanMode` 等交互工具自动回退给 `A` | **[食谱 3](docs/USER_GUIDE.zh-CN.md#食谱-3四端分离执行pplanev1--molten-plane-mcp)** |
+| **`tmux` 式跨客户端、跨协议实时会话接力** | 任意第二客户端将 Base URL 指向 `http://127.0.0.1:8318/s/latest/v1`（或携带 `x-molten-session-id`），即可在 OpenAI <-> Anthropic 协议间零历史重传无缝接管热会话 | **[食谱 4](docs/USER_GUIDE.zh-CN.md#食谱-4tmux-式跨客户端跨协议实时会话接力)** |
+| **主备容灾、单会话自愈与 `$MOLTEN_VAULT` 可逆脱敏** | 单会话偶发中断在同槽位静默重建重试 1 次（不误伤槽位冷却）；真实配额/连续超时故障自动切向 `fallback_slots`；敏感凭据经 `$MOLTEN_VAULT_<16-hex>` 双向无损还原 | **[食谱 5](docs/USER_GUIDE.zh-CN.md#食谱-5主备自动容灾单会话静默自愈与可逆密钥保险箱)** |
 
 ---
 
@@ -255,14 +266,15 @@ params = { target = "gpu-dev-01", workdir = "/workspace/repo" }
 
 ## 与同类开源项目的定位对比
 
-`molten` 与现有网关及工作台并非零和替代关系，而是处在不同系统抽象层上（甚至可直接上下叠合使用）：
+`molten` 与现有网关、MCP 工具箱及多工作树工作台并非零和替代关系，而是处在不同系统抽象层上，可直接上下叠合使用（完整逐项对比矩阵见 **[docs/USER_GUIDE.zh-CN.md](docs/USER_GUIDE.zh-CN.md#3-选型参考与主流同类项目对比)**）：
 
 | 项目 | 所处系统层级 | 核心边界与与 `molten` 的关系 |
 | :--- | :--- | :--- |
-| **LiteLLM / Claude Code Router / CLIProxyAPI** | **无状态 HTTP API 路由层** | 擅长统一转发上百家云端 HTTP 模型接口、Key 轮询与费用看板；但不掌握工具执行闭环，无法驱动只走本地 stdio ACP 的有状态运行时回调客户端工具，也无法消除每轮重传的 30 KB 历史载荷 |
+| **LiteLLM / OpenRouter / Claude Code Router / CLIProxyAPI** | **无状态 HTTP API 路由层** | 擅长统一转发上百家云端 HTTP 模型接口、Key 轮询与费用看板；但不掌握工具执行闭环，无法驱动只走本地 stdio ACP 的有状态运行时回调客户端工具，也无法消除每轮重传的 30 KB 历史载荷 |
+| **Docker MCP Toolkit & Gateway** | **容器化 MCP 服务目录与聚合网关** | 一键运行容器化第三方 MCP 服务（数据库、Playwright、GitHub 等）；**可直接与 `molten` 组合**（`molten plane-worker --mcp-stdio docker mcp gateway run`），由 `molten` 补齐有状态 CLI 推理、`30 KB -> 200 B` 增量续接与远端零密钥 `--harness` 冷唤醒执行 |
 | **[Liftgate](https://github.com/acking-you/liftgate)** | **一体化本地 Agent 网关 + 启动器** | 捆绑了 CLI 快捷启动器（`lg cc`、`lg cx`）、路由图与终端/Web 仪表盘，开箱即用；部分 ACP 路径通过提示词 XML 模拟工具适配 |
 | **[Orca](https://github.com/stablyai/orca)** | **上层多 Git Worktree 可视化工作台** | 桌面与手机端并行编排多个分支会话与 Slack/GitHub Bot（其内部直接拉起各独立 CLI，多分支常配合 `--yolo`）；**`molten` 可直接垫在 Orca 下层**，为其补齐零 `--yolo` 工具沙箱、跨后端热切与 `$MOLTEN_VAULT` 脱敏 |
-| **`molten`** | **无头有状态会话与工具调用运行时内核（`< 10 MB`）** | 不做 UI 外壳，专注扼守**“会话记忆（`30 KB -> 200 B` + `x-molten-session-id` 热接管）+ 真实标准 MCP 工具调用总线”**的闭环中心：既可单机共驻，也可作为独立第四端会话中枢驱动四端自由互联 |
+| **`molten`** | **无头有状态会话与工具调用运行时内核（`< 10 MB`）** | 不做 UI 外壳，专注扼守**“会话记忆（`30 KB -> 200 B` + `/s/:id/v1` 热接管）+ 真实标准 MCP 工具总线与槽位自愈”**的闭环中心：既可单机共驻，也可作为独立第四端会话中枢驱动四端自由互联 |
 
 ---
 
@@ -270,8 +282,9 @@ params = { target = "gpu-dev-01", workdir = "/workspace/repo" }
 
 | 文档 | 内容说明 |
 | :--- | :--- |
+| **[docs/USER_GUIDE.zh-CN.md](docs/USER_GUIDE.zh-CN.md)** | **推荐先读**：30 秒场景选型表、5 个复制即用食谱（单机即插即用、远端零密钥 `--harness`、四端 `/p/<plane>/v1` 分离、`tmux` 式 `/s/latest/v1` 接力、容灾与 `$MOLTEN_VAULT`）、同类项目选型矩阵与常见问题 FAQ |
 | **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | 四端自由拓扑设计、执行面与推理面双向互联、5-crate Rust 模块拓扑、MCP 总线生命周期与五大演进图景 |
-| **[docs/OPERATIONS.md](docs/OPERATIONS.md)** | CLI 命令（`serve`、`auth`、`mcp-serve`、`state`/`session`/`workspace`/`plane`、`status`、`doctor`、`set-key`、`control-mcp`、`plane-worker`、`reasoning-worker`）、`[auth]` 与 `config.toml`、`/v1/auth/ssh/*` 与 `/v1/fabric/*` 参考、`/health` 及结构化日志 |
+| **[docs/OPERATIONS.md](docs/OPERATIONS.md)** | CLI 命令（`serve`、`auth`、`mcp-serve`、`plane-mcp`、`mcp-harness`、`state`/`session`/`workspace`/`plane`、`status`、`doctor`、`set-key`、`control-mcp`、`plane-worker`、`reasoning-worker`）、`[auth]` 与 `config.toml`、`/v1/auth/ssh/*` 与 `/v1/fabric/*` 参考、`/health` 及结构化日志 |
 | **[docs/DRIVERS.md](docs/DRIVERS.md)** | `acp`（`agy`）、`dsh`、`claude-code`、`gemini-api` 四大后端驱动机制、原生工具物理封锁与同端口多后端共驻 |
 | **[docs/harnesses/README.md](docs/harnesses/README.md)** | 客户端协议锚点校准档案（[Qoder](docs/harnesses/qoder.md) · [`dsh`](docs/harnesses/dsh.md)） |
 | **[docs/PROTOCOLS.md](docs/PROTOCOLS.md)** | OpenAI Chat / Responses 与 Anthropic Messages 归一化映射、会话前缀匹配状态机与 HTTP 状态码契约 |

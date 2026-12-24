@@ -24,7 +24,7 @@ use crate::{
 #[derive(Debug, Clone)]
 struct ClaudeSessionState {
     model_id: String,
-    turns_completed: usize,
+    session_started: bool,
     mcp_config_path: Option<PathBuf>,
 }
 
@@ -159,7 +159,7 @@ impl ReasoningDriver for Arc<ClaudeCodeHarnessDriver> {
                 session_id.clone(),
                 ClaudeSessionState {
                     model_id: default_model,
-                    turns_completed: 0,
+                    session_started: false,
                     mcp_config_path,
                 },
             );
@@ -188,7 +188,7 @@ impl ReasoningDriver for Arc<ClaudeCodeHarnessDriver> {
                 session_id.to_string(),
                 ClaudeSessionState {
                     model_id: prev_model.unwrap_or(default_model),
-                    turns_completed: 1,
+                    session_started: true,
                     mcp_config_path,
                 },
             );
@@ -260,10 +260,10 @@ impl ReasoningDriver for Arc<ClaudeCodeHarnessDriver> {
         if !sess.model_id.is_empty() {
             cmd.args(["--model", &sess.model_id]);
         }
-        if sess.turns_completed == 0 {
-            cmd.args(["--session-id", session_id]);
-        } else {
+        if sess.session_started {
             cmd.args(["--resume", session_id]);
+        } else {
+            cmd.args(["--session-id", session_id]);
         }
         cmd.args(&self.cfg.args)
             .current_dir(&self.cwd)
@@ -281,6 +281,12 @@ impl ReasoningDriver for Arc<ClaudeCodeHarnessDriver> {
         let mut child = cmd
             .spawn()
             .map_err(|e| DriverError::Spawn(format!("failed to spawn {}: {e}", self.cfg.bin)))?;
+        // Mark started on spawn so cancelled or interrupted turns retry with --resume.
+        if let Ok(mut g) = self.sessions.lock()
+            && let Some(st) = g.get_mut(session_id)
+        {
+            st.session_started = true;
+        }
         let pid = child.id().unwrap_or(0);
         if let Ok(mut active) = self.active_pids.lock() {
             active.insert(session_id.to_string(), pid);
@@ -475,12 +481,6 @@ impl ReasoningDriver for Arc<ClaudeCodeHarnessDriver> {
         }
         if is_err_result {
             return Err(DriverError::Rpc(final_text));
-        }
-
-        if let Ok(mut g) = self.sessions.lock()
-            && let Some(st) = g.get_mut(session_id)
-        {
-            st.turns_completed += 1;
         }
 
         Ok(PromptOutcome {

@@ -2,21 +2,34 @@
 //! dispatch and forward standard HTTP MCP endpoint calls.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use molten_core::planes::{
-    PlaneEndpointSpec, is_valid_plane_id, resolve_plane_endpoint_token, validate_plane_endpoints,
+    PlaneEndpointSpec, SshPlaneTarget, is_valid_plane_id, parse_ssh_plane_url,
+    resolve_plane_endpoint_token, validate_plane_endpoints,
 };
 use molten_core::ssh_auth::{SshTokenManager, url_is_non_local, url_origin};
 use molten_core::store::now_ms;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Notify, oneshot};
 
 /// Default lease duration for registered plane workers.
 pub const DEFAULT_WORKER_LEASE_MS: i64 = 60_000;
+
+/// Default idle timeout after which a warm `ssh://` stdio MCP session is reaped.
+const DEFAULT_SSH_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Timeout for the line-delimited stdio MCP handshake and `tools/list` control requests.
+const SSH_CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+/// File name prefix for persisted `ssh://` endpoint tool catalogs under `ssh_cache_dir`.
+const SSH_CATALOG_CACHE_PREFIX: &str = "ssh_plane_catalog_";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -65,6 +78,9 @@ struct FabricState {
     ssh_key_hint: Option<String>,
     ssh_cache_dir: Option<PathBuf>,
     ssh_managers: HashMap<String, Arc<SshTokenManager>>,
+    ssh_program: Option<PathBuf>,
+    ssh_idle_timeout: Option<Duration>,
+    ssh_sessions: HashMap<String, Arc<SshWarmSession>>,
     pending: HashMap<String, VecDeque<PendingCall>>,
     inflight: HashMap<String, InflightCall>,
     notifies: HashMap<String, Arc<Notify>>,
@@ -96,6 +112,159 @@ enum DispatchPlan {
         remote_tool_name: String,
     },
     None,
+}
+
+struct SshWarmSession {
+    plane_id: String,
+    endpoint_url: String,
+    pipe: tokio::sync::Mutex<Option<SshPipe>>,
+    last_used: Mutex<Instant>,
+    closed: AtomicBool,
+}
+
+impl SshWarmSession {
+    fn new(plane_id: &str, endpoint_url: &str) -> Self {
+        Self {
+            plane_id: plane_id.to_string(),
+            endpoint_url: endpoint_url.to_string(),
+            pipe: tokio::sync::Mutex::new(None),
+            last_used: Mutex::new(Instant::now()),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    fn touch(&self) {
+        *self.last_used.lock().unwrap_or_else(|err| err.into_inner()) = Instant::now();
+    }
+
+    fn idle_for(&self) -> Duration {
+        self.last_used
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .elapsed()
+    }
+
+    fn mark_closed(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    async fn close(&self) {
+        self.mark_closed();
+        let mut guard = self.pipe.lock().await;
+        if let Some(mut pipe) = guard.take() {
+            pipe.shutdown().await;
+        }
+    }
+
+    fn close_blocking(&self) {
+        self.mark_closed();
+        if let Ok(mut guard) = self.pipe.try_lock()
+            && let Some(mut pipe) = guard.take()
+        {
+            pipe.stdin.take();
+            let _ = pipe.child.start_kill();
+        }
+    }
+}
+
+struct SshPipe {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+    next_id: u64,
+}
+
+enum SshRpcError {
+    Transport(String),
+    Timeout(String),
+}
+
+impl SshRpcError {
+    fn message(&self) -> &str {
+        match self {
+            Self::Transport(message) | Self::Timeout(message) => message,
+        }
+    }
+
+    fn is_retryable(&self) -> bool {
+        matches!(self, Self::Transport(_))
+    }
+}
+
+impl SshPipe {
+    async fn send_message(&mut self, message: &Value) -> Result<(), String> {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| "ssh stdin is closed".to_string())?;
+        let mut line = serde_json::to_string(message)
+            .map_err(|err| format!("ssh MCP request encode failed: {err}"))?;
+        line.push('\n');
+        stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|err| format!("ssh stdin write failed: {err}"))?;
+        stdin
+            .flush()
+            .await
+            .map_err(|err| format!("ssh stdin flush failed: {err}"))
+    }
+
+    async fn read_response(
+        &mut self,
+        expected_id: &Value,
+        timeout: Duration,
+    ) -> Result<Value, SshRpcError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(SshRpcError::Timeout(
+                    "ssh MCP response timed out".to_string(),
+                ));
+            }
+            let mut line = String::new();
+            let read = tokio::time::timeout(remaining, self.stdout.read_line(&mut line)).await;
+            let bytes = match read {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(err)) => {
+                    return Err(SshRpcError::Transport(format!(
+                        "ssh stdout read failed: {err}"
+                    )));
+                }
+                Err(_) => {
+                    return Err(SshRpcError::Timeout(
+                        "ssh MCP response timed out".to_string(),
+                    ));
+                }
+            };
+            if bytes == 0 {
+                return Err(SshRpcError::Transport(
+                    "ssh process closed stdout before responding".to_string(),
+                ));
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let value: Value = serde_json::from_str(trimmed).map_err(|err| {
+                SshRpcError::Transport(format!("ssh MCP returned invalid JSON: {err}"))
+            })?;
+            if value.get("id") == Some(expected_id) {
+                return Ok(value);
+            }
+        }
+    }
+
+    async fn shutdown(&mut self) {
+        self.stdin.take();
+        let _ = self.child.start_kill();
+        let _ = self.child.wait().await;
+    }
 }
 
 #[derive(Clone)]
@@ -135,12 +304,46 @@ impl ExecutionFabricRegistry {
                 stored.entry(endpoint.plane_id.clone()).or_insert(endpoint);
             }
         }
-        let mut state = self.lock_state();
-        state
-            .endpoint_tools
-            .retain(|plane_id, _| stored.contains_key(plane_id));
-        state.ssh_managers.clear();
-        state.endpoints = stored;
+        let mut retired: Vec<Arc<SshWarmSession>> = Vec::new();
+        {
+            let mut state = self.lock_state();
+            let previous = std::mem::replace(&mut state.endpoints, stored);
+            let unchanged: HashSet<String> = state
+                .endpoints
+                .iter()
+                .filter(|(plane_id, endpoint)| {
+                    previous
+                        .get(*plane_id)
+                        .is_some_and(|old| old.mcp_url == endpoint.mcp_url)
+                })
+                .map(|(plane_id, _)| plane_id.clone())
+                .collect();
+            state
+                .endpoint_tools
+                .retain(|plane_id, _| unchanged.contains(plane_id));
+            let stale_sessions: Vec<String> = state
+                .ssh_sessions
+                .iter()
+                .filter(|(plane_id, session)| {
+                    state
+                        .endpoints
+                        .get(*plane_id)
+                        .is_none_or(|endpoint| endpoint.mcp_url != session.endpoint_url)
+                })
+                .map(|(plane_id, _)| plane_id.clone())
+                .collect();
+            for plane_id in stale_sessions {
+                if let Some(session) = state.ssh_sessions.remove(&plane_id) {
+                    session.mark_closed();
+                    retired.push(session);
+                }
+            }
+            load_cached_ssh_catalogs_locked(&mut state);
+            state.ssh_managers.clear();
+        }
+        for session in retired {
+            Self::spawn_session_close(session);
+        }
     }
 
     pub fn set_ssh_auth_defaults(&self, ssh_key_hint: Option<String>, cache_dir: Option<PathBuf>) {
@@ -150,6 +353,408 @@ impl ExecutionFabricRegistry {
             .filter(|s| !s.is_empty());
         state.ssh_cache_dir = cache_dir;
         state.ssh_managers.clear();
+        load_cached_ssh_catalogs_locked(&mut state);
+    }
+
+    pub fn set_ssh_program(&self, program: impl Into<PathBuf>) {
+        let program = program.into();
+        let mut state = self.lock_state();
+        state.ssh_program = if program.as_os_str().to_string_lossy().trim().is_empty() {
+            None
+        } else {
+            Some(program)
+        };
+    }
+
+    pub fn set_ssh_idle_timeout(&self, idle_timeout: Duration) {
+        self.lock_state().ssh_idle_timeout = Some(idle_timeout);
+    }
+
+    pub fn has_warm_ssh_session(&self, plane_id: &str) -> bool {
+        let plane = plane_id.trim();
+        let session = {
+            let state = self.lock_state();
+            state.ssh_sessions.get(plane).cloned()
+        };
+        let Some(session) = session else {
+            return false;
+        };
+        let exited = match session.pipe.try_lock() {
+            Ok(mut guard) => match guard.as_mut() {
+                Some(pipe) => match pipe.child.try_wait() {
+                    Ok(None) => false,
+                    Ok(Some(_)) | Err(_) => true,
+                },
+                None => return false,
+            },
+            Err(_) => return true,
+        };
+        if !exited {
+            return true;
+        }
+        self.retire_ssh_session(plane, &session);
+        false
+    }
+
+    pub fn seed_endpoint_tools(&self, plane_id: &str, tools: Vec<Value>) {
+        let plane = plane_id.trim();
+        let tools = sanitize_endpoint_tools(tools);
+        self.store_endpoint_tools(plane, tools);
+    }
+
+    fn ssh_idle_timeout(&self) -> Duration {
+        self.lock_state()
+            .ssh_idle_timeout
+            .unwrap_or(DEFAULT_SSH_IDLE_TIMEOUT)
+    }
+
+    fn ssh_program_path(&self) -> PathBuf {
+        let configured = self.lock_state().ssh_program.clone();
+        if let Some(program) = configured
+            && !program.as_os_str().to_string_lossy().trim().is_empty()
+        {
+            return program;
+        }
+        std::env::var("MOLTEN_SSH_BIN")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("ssh"))
+    }
+
+    fn ssh_command_args(
+        &self,
+        endpoint: &PlaneEndpointSpec,
+        target: &SshPlaneTarget,
+    ) -> Vec<String> {
+        let mut args = vec![
+            "-T".to_string(),
+            "-o".to_string(),
+            "BatchMode=yes".to_string(),
+        ];
+        if let Some(port) = target.port {
+            args.push("-p".to_string());
+            args.push(port.to_string());
+        }
+        let ssh_key = endpoint
+            .ssh_key
+            .clone()
+            .filter(|key| !key.trim().is_empty())
+            .or_else(|| self.lock_state().ssh_key_hint.clone());
+        if let Some(key) = ssh_key {
+            args.push("-i".to_string());
+            args.push(key);
+        }
+        args.push("--".to_string());
+        args.push(target.destination.clone());
+        args.push(self.ssh_remote_command(target));
+        args
+    }
+
+    fn ssh_remote_command(&self, target: &SshPlaneTarget) -> String {
+        if let Some(cmd) = target
+            .remote_cmd
+            .as_deref()
+            .map(str::trim)
+            .filter(|cmd| !cmd.is_empty())
+        {
+            return cmd.to_string();
+        }
+        let bin = target
+            .molten_bin
+            .as_deref()
+            .map(str::trim)
+            .filter(|bin| !bin.is_empty())
+            .unwrap_or("molten");
+        let idle_secs = self.ssh_idle_timeout().as_secs().max(1);
+        let mut parts = vec![shell_quote_arg(bin), "mcp-harness".to_string()];
+        if let Some(harness) = target
+            .harness
+            .as_deref()
+            .map(str::trim)
+            .filter(|harness| !harness.is_empty())
+        {
+            parts.push("--harness".to_string());
+            parts.push(shell_quote_arg(harness));
+        }
+        if let Some(workspace) = target
+            .workspace
+            .as_deref()
+            .map(str::trim)
+            .filter(|workspace| !workspace.is_empty())
+        {
+            parts.push("--workspace".to_string());
+            parts.push(shell_quote_arg(workspace));
+        }
+        parts.push("--idle-timeout-secs".to_string());
+        parts.push(idle_secs.to_string());
+        parts.join(" ")
+    }
+
+    fn store_endpoint_tools(&self, plane_id: &str, tools: Vec<Value>) {
+        let persist_target = {
+            let mut state = self.lock_state();
+            let Some(endpoint) = state.endpoints.get(plane_id) else {
+                return;
+            };
+            let mcp_url = endpoint.mcp_url.clone();
+            let is_ssh = is_ssh_plane_url(&mcp_url);
+            state
+                .endpoint_tools
+                .insert(plane_id.to_string(), tools.clone());
+            if is_ssh {
+                state.ssh_cache_dir.clone().map(|dir| (dir, mcp_url))
+            } else {
+                None
+            }
+        };
+        if let Some((cache_dir, mcp_url)) = persist_target {
+            let _ = write_ssh_catalog_cache(&cache_dir, plane_id, &mcp_url, &tools);
+        }
+    }
+
+    fn ssh_session_for(&self, plane_id: &str, endpoint_url: &str) -> Arc<SshWarmSession> {
+        let mut replaced: Option<Arc<SshWarmSession>> = None;
+        let mut created = false;
+        let session = {
+            let mut state = self.lock_state();
+            let reusable = state
+                .ssh_sessions
+                .get(plane_id)
+                .filter(|current| !current.is_closed() && current.endpoint_url == endpoint_url)
+                .cloned();
+            if let Some(current) = reusable {
+                current
+            } else {
+                if let Some(old) = state.ssh_sessions.remove(plane_id) {
+                    old.mark_closed();
+                    replaced = Some(old);
+                }
+                let session = Arc::new(SshWarmSession::new(plane_id, endpoint_url));
+                state
+                    .ssh_sessions
+                    .insert(plane_id.to_string(), Arc::clone(&session));
+                created = true;
+                session
+            }
+        };
+        if let Some(old) = replaced {
+            Self::spawn_session_close(old);
+        }
+        if created && let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let registry = self.clone();
+            let watchdog_session = Arc::clone(&session);
+            handle.spawn(async move {
+                registry.run_ssh_idle_watchdog(watchdog_session).await;
+            });
+        }
+        session
+    }
+
+    fn retire_ssh_session(&self, plane_id: &str, session: &Arc<SshWarmSession>) {
+        session.mark_closed();
+        let removed = {
+            let mut state = self.lock_state();
+            let current = state
+                .ssh_sessions
+                .get(plane_id)
+                .is_some_and(|current| Arc::ptr_eq(current, session));
+            if current {
+                state.ssh_sessions.remove(plane_id);
+            }
+            current
+        };
+        if removed {
+            Self::spawn_session_close(Arc::clone(session));
+        }
+    }
+
+    fn spawn_session_close(session: Arc<SshWarmSession>) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                session.close().await;
+            });
+        } else {
+            session.close_blocking();
+        }
+    }
+
+    async fn run_ssh_idle_watchdog(&self, session: Arc<SshWarmSession>) {
+        loop {
+            if session.is_closed() {
+                return;
+            }
+            let idle_timeout = self.ssh_idle_timeout();
+            let elapsed = session.idle_for();
+            if elapsed < idle_timeout {
+                tokio::time::sleep(idle_timeout - elapsed).await;
+                continue;
+            }
+            let mut guard = session.pipe.lock().await;
+            if session.is_closed() {
+                return;
+            }
+            if session.idle_for() < self.ssh_idle_timeout() {
+                drop(guard);
+                continue;
+            }
+            let plane_id = session.plane_id.clone();
+            let current = {
+                let mut state = self.lock_state();
+                let current = state
+                    .ssh_sessions
+                    .get(&plane_id)
+                    .is_some_and(|current| Arc::ptr_eq(current, &session));
+                if current {
+                    state.ssh_sessions.remove(&plane_id);
+                }
+                current
+            };
+            if !current {
+                return;
+            }
+            session.mark_closed();
+            if let Some(mut pipe) = guard.take() {
+                pipe.shutdown().await;
+            }
+            return;
+        }
+    }
+
+    async fn ssh_rpc_request(
+        &self,
+        plane_id: &str,
+        endpoint: &PlaneEndpointSpec,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let target = parse_ssh_plane_url(&endpoint.mcp_url)
+            .map_err(|err| format!("execution plane '{plane_id}' invalid ssh endpoint: {err}"))?;
+        let program = self.ssh_program_path();
+        let args = self.ssh_command_args(endpoint, &target);
+        let mut retried = false;
+        let mut iterations = 0;
+        loop {
+            iterations += 1;
+            if iterations > 4 {
+                return Err(format!(
+                    "execution plane '{plane_id}' ssh MCP request aborted after reconnect attempts"
+                ));
+            }
+            let session = self.ssh_session_for(plane_id, &endpoint.mcp_url);
+            let mut guard = session.pipe.lock().await;
+            if session.is_closed() {
+                drop(guard);
+                continue;
+            }
+            if guard.is_none() {
+                match spawn_ssh_pipe(&program, &args).await {
+                    Ok(pipe) => {
+                        *guard = Some(pipe);
+                    }
+                    Err(err) => {
+                        drop(guard);
+                        self.retire_ssh_session(plane_id, &session);
+                        return Err(format!(
+                            "execution plane '{plane_id}' ssh wake failed: {err}"
+                        ));
+                    }
+                }
+            }
+            session.touch();
+            let result = match guard.as_mut() {
+                Some(pipe) => send_ssh_rpc(pipe, method, params.clone(), timeout).await,
+                None => Err(SshRpcError::Transport(
+                    "ssh pipe is unavailable".to_string(),
+                )),
+            };
+            match result {
+                Ok(response) => {
+                    session.touch();
+                    return Ok(response);
+                }
+                Err(error) => {
+                    let retryable = error.is_retryable();
+                    let message = error.message().to_string();
+                    if let Some(mut pipe) = guard.take() {
+                        pipe.shutdown().await;
+                    }
+                    drop(guard);
+                    if retryable && !retried {
+                        retried = true;
+                        continue;
+                    }
+                    self.retire_ssh_session(plane_id, &session);
+                    return Err(format!(
+                        "execution plane '{plane_id}' ssh MCP failed: {message}"
+                    ));
+                }
+            }
+        }
+    }
+
+    async fn refresh_ssh_endpoint_tools(
+        &self,
+        plane: &str,
+        endpoint: &PlaneEndpointSpec,
+    ) -> Result<Vec<Value>, String> {
+        let response = self
+            .ssh_rpc_request(
+                plane,
+                endpoint,
+                "tools/list",
+                json!({}),
+                SSH_CONTROL_TIMEOUT,
+            )
+            .await?;
+        if let Some(error) = response.get("error").filter(|value| !value.is_null()) {
+            return Err(format!(
+                "execution plane '{plane}' tools/list error: {}",
+                jsonrpc_error_text(error)
+            ));
+        }
+        let tools = response
+            .get("result")
+            .and_then(|result| result.get("tools"))
+            .and_then(Value::as_array)
+            .cloned()
+            .ok_or_else(|| {
+                format!("execution plane '{plane}' tools/list missing result.tools array")
+            })?;
+        let tools = sanitize_endpoint_tools(tools);
+        self.store_endpoint_tools(plane, tools.clone());
+        Ok(tools)
+    }
+
+    async fn call_ssh_endpoint_tool(
+        &self,
+        plane_id: &str,
+        endpoint: &PlaneEndpointSpec,
+        tool_name: &str,
+        arguments: Value,
+        timeout: Duration,
+    ) -> FabricToolOutcome {
+        let params = json!({
+            "name": tool_name,
+            "arguments": arguments,
+        });
+        let response = match self
+            .ssh_rpc_request(plane_id, endpoint, "tools/call", params, timeout)
+            .await
+        {
+            Ok(response) => response,
+            Err(err) => return error_outcome(err),
+        };
+        if let Some(error) = response.get("error").filter(|value| !value.is_null()) {
+            return error_outcome(format!(
+                "execution plane '{plane_id}' remote MCP error: {}",
+                jsonrpc_error_text(error)
+            ));
+        }
+        let result = response.get("result").cloned().unwrap_or(Value::Null);
+        fabric_outcome_from_result(&result)
     }
 
     fn endpoint_auth_manager(
@@ -473,6 +1078,9 @@ impl ExecutionFabricRegistry {
                 "no remote MCP endpoint configured for execution plane '{plane}'"
             ));
         };
+        if is_ssh_plane_url(&endpoint.mcp_url) {
+            return self.refresh_ssh_endpoint_tools(plane, &endpoint).await;
+        }
         let auth_mgr = self.endpoint_auth_manager(&endpoint)?;
         let client = build_endpoint_http_client(&endpoint.mcp_url, Duration::from_secs(10))
             .map_err(|err| format!("failed to build http client for plane '{plane}': {err}"))?;
@@ -514,21 +1122,20 @@ impl ExecutionFabricRegistry {
             .ok_or_else(|| {
                 format!("execution plane '{plane}' tools/list missing result.tools array")
             })?;
-        {
-            let mut state = self.lock_state();
-            if state.endpoints.contains_key(plane) {
-                state
-                    .endpoint_tools
-                    .insert(plane.to_string(), tools.clone());
-            }
-        }
+        let tools = sanitize_endpoint_tools(tools);
+        self.store_endpoint_tools(plane, tools.clone());
         Ok(tools)
     }
 
     pub async fn refresh_all_endpoints(&self) {
         let plane_ids: Vec<String> = {
             let state = self.lock_state();
-            let mut ids: Vec<String> = state.endpoints.keys().cloned().collect();
+            let mut ids: Vec<String> = state
+                .endpoints
+                .iter()
+                .filter(|(_, endpoint)| !is_ssh_plane_url(&endpoint.mcp_url))
+                .map(|(plane_id, _)| plane_id.clone())
+                .collect();
             ids.sort();
             ids
         };
@@ -635,6 +1242,18 @@ impl ExecutionFabricRegistry {
                 remote_tool_name,
             } => {
                 let arguments = arguments.unwrap_or(Value::Null);
+                if is_ssh_plane_url(&endpoint.mcp_url) {
+                    return Some(
+                        self.call_ssh_endpoint_tool(
+                            plane,
+                            &endpoint,
+                            &remote_tool_name,
+                            arguments,
+                            timeout,
+                        )
+                        .await,
+                    );
+                }
                 let auth_mgr = match self.endpoint_auth_manager(&endpoint) {
                     Ok(mgr) => mgr,
                     Err(err) => {
@@ -915,9 +1534,14 @@ async fn call_endpoint_tool(
         ));
     }
     let result = response_json.get("result").cloned().unwrap_or(Value::Null);
+    fabric_outcome_from_result(&result)
+}
+
+fn fabric_outcome_from_result(result: &Value) -> FabricToolOutcome {
     let is_error = result
         .get("isError")
         .and_then(Value::as_bool)
+        .or_else(|| result.get("is_error").and_then(Value::as_bool))
         .unwrap_or(false);
     let content = match result.get("content").and_then(Value::as_array) {
         Some(items) if !items.is_empty() => items.clone(),
@@ -926,12 +1550,693 @@ async fn call_endpoint_tool(
     FabricToolOutcome { content, is_error }
 }
 
+fn is_ssh_plane_url(mcp_url: &str) -> bool {
+    mcp_url.trim().starts_with("ssh://")
+}
+
+fn sanitize_endpoint_tools(tools: Vec<Value>) -> Vec<Value> {
+    tools
+        .into_iter()
+        .map(|tool| match tool {
+            Value::Object(mut object) => {
+                object.retain(|key, _| !key.starts_with("_molten_"));
+                Value::Object(object)
+            }
+            other => other,
+        })
+        .collect()
+}
+
+fn shell_quote_arg(value: &str) -> String {
+    if value == "~" {
+        return "\"$HOME\"".to_string();
+    }
+    if let Some(rest) = value.strip_prefix("~/") {
+        return format!("\"$HOME/\"{}", shell_single_quote(rest));
+    }
+    shell_single_quote(value)
+}
+
+fn shell_single_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for ch in value.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SshCatalogCacheFile {
+    plane_id: String,
+    mcp_url: String,
+    tools: Vec<Value>,
+}
+
+fn ssh_catalog_cache_path(cache_dir: &Path, plane_id: &str) -> PathBuf {
+    cache_dir.join(format!("{SSH_CATALOG_CACHE_PREFIX}{plane_id}.json"))
+}
+
+fn write_ssh_catalog_cache(
+    cache_dir: &Path,
+    plane_id: &str,
+    mcp_url: &str,
+    tools: &[Value],
+) -> std::io::Result<()> {
+    fs::create_dir_all(cache_dir)?;
+    let payload = SshCatalogCacheFile {
+        plane_id: plane_id.to_string(),
+        mcp_url: mcp_url.to_string(),
+        tools: tools.to_vec(),
+    };
+    let bytes = serde_json::to_vec_pretty(&payload).map_err(std::io::Error::other)?;
+    fs::write(ssh_catalog_cache_path(cache_dir, plane_id), bytes)
+}
+
+fn load_ssh_catalog_cache(cache_dir: &Path, plane_id: &str, mcp_url: &str) -> Option<Vec<Value>> {
+    let bytes = fs::read(ssh_catalog_cache_path(cache_dir, plane_id)).ok()?;
+    let cached: SshCatalogCacheFile = serde_json::from_slice(&bytes).ok()?;
+    if cached.plane_id != plane_id || cached.mcp_url.trim() != mcp_url.trim() {
+        return None;
+    }
+    Some(sanitize_endpoint_tools(cached.tools))
+}
+
+fn load_cached_ssh_catalogs_locked(state: &mut FabricState) {
+    let Some(cache_dir) = state.ssh_cache_dir.clone() else {
+        return;
+    };
+    let missing: Vec<(String, String)> = state
+        .endpoints
+        .iter()
+        .filter(|(plane_id, endpoint)| {
+            is_ssh_plane_url(&endpoint.mcp_url) && !state.endpoint_tools.contains_key(*plane_id)
+        })
+        .map(|(plane_id, endpoint)| (plane_id.clone(), endpoint.mcp_url.clone()))
+        .collect();
+    for (plane_id, mcp_url) in missing {
+        if let Some(tools) = load_ssh_catalog_cache(&cache_dir, &plane_id, &mcp_url) {
+            state.endpoint_tools.insert(plane_id, tools);
+        }
+    }
+}
+
+async fn spawn_ssh_pipe(program: &Path, args: &[String]) -> Result<SshPipe, String> {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let mut child = command
+        .spawn()
+        .map_err(|err| format!("failed to spawn ssh program {}: {err}", program.display()))?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "ssh stdin pipe is unavailable".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "ssh stdout pipe is unavailable".to_string())?;
+    let mut pipe = SshPipe {
+        child,
+        stdin: Some(stdin),
+        stdout: BufReader::new(stdout),
+        next_id: 2,
+    };
+    let initialize = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {
+                "name": "molten-fabric-ssh",
+                "version": env!("CARGO_PKG_VERSION"),
+            },
+        },
+    });
+    if let Err(err) = pipe.send_message(&initialize).await {
+        pipe.shutdown().await;
+        return Err(format!("ssh MCP initialize write failed: {err}"));
+    }
+    let response = match pipe.read_response(&json!(1), SSH_CONTROL_TIMEOUT).await {
+        Ok(response) => response,
+        Err(err) => {
+            let message = err.message().to_string();
+            pipe.shutdown().await;
+            return Err(format!("ssh MCP initialize failed: {message}"));
+        }
+    };
+    if let Some(error) = response.get("error").filter(|value| !value.is_null()) {
+        let message = jsonrpc_error_text(error);
+        pipe.shutdown().await;
+        return Err(format!("ssh MCP initialize error: {message}"));
+    }
+    let initialized = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized",
+        "params": {},
+    });
+    if let Err(err) = pipe.send_message(&initialized).await {
+        pipe.shutdown().await;
+        return Err(format!("ssh MCP initialized notification failed: {err}"));
+    }
+    Ok(pipe)
+}
+
+async fn send_ssh_rpc(
+    pipe: &mut SshPipe,
+    method: &str,
+    params: Value,
+    timeout: Duration,
+) -> Result<Value, SshRpcError> {
+    let id = pipe.next_id;
+    pipe.next_id += 1;
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": params,
+    });
+    pipe.send_message(&request)
+        .await
+        .map_err(SshRpcError::Transport)?;
+    pipe.read_response(&json!(id), timeout).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::Router;
     use axum::routing::post;
     use tokio::net::TcpListener;
+
+    #[cfg(unix)]
+    const FAKE_SSH_SCRIPT: &str = r#"#!/usr/bin/env python3
+import json
+import sys
+
+LOG_PATH = __LOG_PATH__
+CATALOG_PATH = __CATALOG_PATH__
+
+
+def append_argv(argv):
+    with open(LOG_PATH, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"argv": argv}) + "\n")
+
+
+def main():
+    append_argv(sys.argv[1:])
+    with open(CATALOG_PATH, "r", encoding="utf-8") as handle:
+        tools = json.load(handle)
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            message = json.loads(line)
+        except Exception:
+            continue
+        message_id = message.get("id")
+        if message_id is None:
+            continue
+        method = message.get("method")
+        if method == "initialize":
+            response = {
+                "jsonrpc": "2.0",
+                "id": message_id,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "serverInfo": {"name": "fake-ssh", "version": "0.1"},
+                },
+            }
+        elif method == "tools/list":
+            response = {"jsonrpc": "2.0", "id": message_id, "result": {"tools": tools}}
+        elif method == "tools/call":
+            params = message.get("params") or {}
+            text = "ssh:" + str(params.get("name", "")) + ":" + json.dumps(
+                params.get("arguments"), sort_keys=True
+            )
+            response = {
+                "jsonrpc": "2.0",
+                "id": message_id,
+                "result": {"content": [{"type": "text", "text": text}], "isError": False},
+            }
+        else:
+            response = {
+                "jsonrpc": "2.0",
+                "id": message_id,
+                "error": {"code": -32601, "message": "unknown method"},
+            }
+        sys.stdout.write(json.dumps(response) + "\n")
+        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()
+"#;
+
+    #[cfg(unix)]
+    struct FakeSshProgram {
+        _dir: tempfile::TempDir,
+        program: PathBuf,
+        log_path: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl FakeSshProgram {
+        fn new(tools: &Value) -> Self {
+            let dir = tempfile::tempdir().expect("fake ssh tempdir");
+            let program = dir.path().join("fake-ssh.py");
+            let log_path = dir.path().join("spawns.jsonl");
+            let catalog_path = dir.path().join("catalog.json");
+            std::fs::write(
+                &catalog_path,
+                serde_json::to_vec(tools).expect("serialize catalog"),
+            )
+            .expect("write catalog");
+            let log_literal = serde_json::to_string(&log_path.to_string_lossy().into_owned())
+                .expect("log path literal");
+            let catalog_literal =
+                serde_json::to_string(&catalog_path.to_string_lossy().into_owned())
+                    .expect("catalog path literal");
+            let script = FAKE_SSH_SCRIPT
+                .replace("__LOG_PATH__", &log_literal)
+                .replace("__CATALOG_PATH__", &catalog_literal);
+            std::fs::write(&program, script).expect("write fake ssh script");
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+                    .expect("chmod fake ssh");
+            }
+            Self {
+                _dir: dir,
+                program,
+                log_path,
+            }
+        }
+
+        fn program(&self) -> PathBuf {
+            self.program.clone()
+        }
+
+        fn spawn_argv(&self) -> Vec<Vec<String>> {
+            let Ok(text) = std::fs::read_to_string(&self.log_path) else {
+                return Vec::new();
+            };
+            text.lines()
+                .filter_map(|line| {
+                    let value: Value = serde_json::from_str(line).ok()?;
+                    let argv = value.get("argv")?.as_array()?;
+                    Some(
+                        argv.iter()
+                            .filter_map(|item| item.as_str().map(str::to_string))
+                            .collect(),
+                    )
+                })
+                .collect()
+        }
+
+        fn spawn_count(&self) -> usize {
+            self.spawn_argv().len()
+        }
+    }
+
+    fn ssh_endpoint(plane_id: &str, mcp_url: &str) -> PlaneEndpointSpec {
+        PlaneEndpointSpec {
+            plane_id: plane_id.to_string(),
+            mcp_url: mcp_url.to_string(),
+            auth_env: None,
+            token: None,
+            ssh_key: None,
+            ssh_auth: Some(true),
+        }
+    }
+
+    fn argv_flag_value<'a>(argv: &'a [String], flag: &str) -> Option<&'a str> {
+        let index = argv.iter().position(|item| item == flag)?;
+        argv.get(index + 1).map(String::as_str)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wo_02_3_refresh_all_endpoints_skips_ssh_cold_wakeup() {
+        let ssh = FakeSshProgram::new(&json!([
+            {
+                "name": "Read",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "file_path": { "type": "string" } }
+                }
+            }
+        ]));
+        let cache = tempfile::tempdir().expect("cache dir");
+        let fabric = ExecutionFabricRegistry::new();
+        fabric.set_ssh_program(ssh.program());
+        fabric.set_ssh_auth_defaults(
+            Some("/tmp/molten_hint_id_ed25519".to_string()),
+            Some(cache.path().to_path_buf()),
+        );
+        fabric.set_endpoints(vec![ssh_endpoint(
+            "cold_plane",
+            "ssh://alice@builder.example/~/work/proj?harness=qodercli",
+        )]);
+
+        fabric.refresh_all_endpoints().await;
+
+        assert_eq!(
+            ssh.spawn_count(),
+            0,
+            "refresh_all_endpoints must not wake cold ssh endpoints"
+        );
+        assert!(!fabric.has_warm_ssh_session("cold_plane"));
+        assert!(!fabric.has_endpoint_catalog("cold_plane"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wo_02_3_dispatch_twice_cold_wakes_once_and_reuses_warm_pipe() {
+        let ssh = FakeSshProgram::new(&json!([
+            {
+                "name": "Read",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "file_path": { "type": "string" } }
+                }
+            }
+        ]));
+        let cache = tempfile::tempdir().expect("cache dir");
+        let fabric = ExecutionFabricRegistry::new();
+        fabric.set_ssh_program(ssh.program());
+        fabric.set_ssh_idle_timeout(Duration::from_secs(30));
+        fabric.set_ssh_auth_defaults(None, Some(cache.path().to_path_buf()));
+        fabric.set_endpoints(vec![ssh_endpoint(
+            "cold_dispatch",
+            "ssh://alice@builder.example/~/work/proj?harness=claude",
+        )]);
+
+        assert!(!fabric.has_endpoint_catalog("cold_dispatch"));
+        let first = fabric
+            .dispatch_tool_call(
+                "cold_dispatch",
+                "sess-1",
+                "Read",
+                json!({ "file_path": "a.rs" }),
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("first dispatch wakes ssh endpoint");
+        assert!(!first.is_error, "unexpected error outcome: {first:?}");
+        assert_eq!(
+            first.content[0]["text"],
+            json!("ssh:Read:{\"file_path\": \"a.rs\"}")
+        );
+        let second = fabric
+            .dispatch_tool_call(
+                "cold_dispatch",
+                "sess-1",
+                "Read",
+                json!({ "file_path": "b.rs" }),
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("second dispatch reuses warm pipe");
+        assert!(!second.is_error);
+        assert_eq!(
+            second.content[0]["text"],
+            json!("ssh:Read:{\"file_path\": \"b.rs\"}")
+        );
+
+        assert_eq!(
+            ssh.spawn_count(),
+            1,
+            "two consecutive dispatches must cold wake once and reuse the warm ssh pipe"
+        );
+        assert!(fabric.has_warm_ssh_session("cold_dispatch"));
+        assert!(fabric.has_endpoint_catalog("cold_dispatch"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wo_02_3_ssh_warm_pipe_reuse_idle_reap_and_catalog_cache() {
+        let ssh = FakeSshProgram::new(&json!([
+            {
+                "name": "Read",
+                "description": "Read a file",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "file_path": { "type": "string" } }
+                }
+            },
+            {
+                "name": "Bash",
+                "description": "Run a command",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "command": { "type": "string" } }
+                }
+            }
+        ]));
+        let cache = tempfile::tempdir().expect("cache dir");
+        let endpoint = PlaneEndpointSpec {
+            plane_id: "cold_c".to_string(),
+            mcp_url:
+                "ssh://alice@builder.example:2222/~/work/proj?harness=qodercli&bin=/opt/molten"
+                    .to_string(),
+            auth_env: None,
+            token: None,
+            ssh_key: Some("/tmp/molten_explicit_key".to_string()),
+            ssh_auth: Some(true),
+        };
+        let fabric = ExecutionFabricRegistry::new();
+        fabric.set_ssh_program(ssh.program());
+        fabric.set_ssh_idle_timeout(Duration::from_millis(200));
+        fabric.set_ssh_auth_defaults(
+            Some("/tmp/molten_hint_key".to_string()),
+            Some(cache.path().to_path_buf()),
+        );
+        fabric.set_endpoints(vec![endpoint.clone()]);
+
+        // (1) pure chat refresh must not wake the cold ssh endpoint
+        fabric.refresh_all_endpoints().await;
+        assert_eq!(ssh.spawn_count(), 0);
+        assert!(!fabric.has_warm_ssh_session("cold_c"));
+
+        // (2) explicit refresh cold-wakes once and reuses the warm pipe afterwards
+        let listed = fabric
+            .refresh_endpoint_tools("cold_c")
+            .await
+            .expect("ssh tools/list");
+        assert_eq!(listed.len(), 2);
+        assert_eq!(ssh.spawn_count(), 1);
+        assert!(fabric.has_warm_ssh_session("cold_c"));
+        assert!(fabric.has_endpoint_catalog("cold_c"));
+        assert_eq!(fabric.plane_tools("cold_c").len(), 2);
+
+        let spawns = ssh.spawn_argv();
+        let argv = &spawns[0];
+        assert_eq!(argv.first().map(String::as_str), Some("-T"));
+        assert_eq!(argv_flag_value(argv, "-o"), Some("BatchMode=yes"));
+        assert_eq!(argv_flag_value(argv, "-p"), Some("2222"));
+        assert_eq!(
+            argv_flag_value(argv, "-i"),
+            Some("/tmp/molten_explicit_key")
+        );
+        let separator = argv
+            .iter()
+            .position(|item| item == "--")
+            .expect("ssh argv separator --");
+        assert_eq!(
+            argv.get(separator + 1).map(String::as_str),
+            Some("alice@builder.example")
+        );
+        let remote_command = argv.get(separator + 2).expect("remote command argument");
+        assert!(
+            remote_command.contains("'/opt/molten' mcp-harness"),
+            "unexpected remote command: {remote_command}"
+        );
+        assert!(
+            remote_command.contains("--harness 'qodercli'"),
+            "unexpected remote command: {remote_command}"
+        );
+        assert!(
+            remote_command.contains("--workspace \"$HOME/\"'work/proj'"),
+            "unexpected remote command: {remote_command}"
+        );
+        assert!(
+            remote_command.contains("--idle-timeout-secs 1"),
+            "unexpected remote command: {remote_command}"
+        );
+
+        for (tool, arguments) in [
+            ("Read", json!({ "file_path": "a.rs" })),
+            ("Bash", json!({ "command": "echo hi" })),
+        ] {
+            let outcome = fabric
+                .dispatch_tool_call("cold_c", "sess-1", tool, arguments, Duration::from_secs(2))
+                .await
+                .expect("ssh tool call");
+            assert!(!outcome.is_error, "unexpected error outcome: {outcome:?}");
+            assert!(
+                outcome.content[0]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with(&format!("ssh:{tool}:")))
+            );
+        }
+        assert_eq!(
+            ssh.spawn_count(),
+            1,
+            "warm ssh pipe must be reused across consecutive tool calls"
+        );
+        assert!(fabric.has_warm_ssh_session("cold_c"));
+
+        // (3) idle reap closes the warm child but keeps the catalog cache
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while fabric.has_warm_ssh_session("cold_c") {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "warm ssh session was not reaped after idle timeout"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(fabric.has_endpoint_catalog("cold_c"));
+        assert_eq!(fabric.plane_tools("cold_c").len(), 2);
+        assert!(matches!(
+            fabric.classify_tool_target("cold_c", "Read"),
+            FabricToolTarget::RemotePlane { ref remote_tool_name, .. } if remote_tool_name == "Read"
+        ));
+        assert_eq!(
+            ssh.spawn_count(),
+            1,
+            "cached catalog hits after idle reap must not wake the cold ssh endpoint"
+        );
+
+        // catalog cache survives a registry restart with zero wakeups
+        let restarted = ExecutionFabricRegistry::new();
+        restarted.set_ssh_program(ssh.program());
+        restarted.set_ssh_idle_timeout(Duration::from_millis(200));
+        restarted.set_ssh_auth_defaults(None, Some(cache.path().to_path_buf()));
+        restarted.set_endpoints(vec![endpoint]);
+        assert!(restarted.has_endpoint_catalog("cold_c"));
+        assert_eq!(restarted.plane_tools("cold_c").len(), 2);
+        assert!(matches!(
+            restarted.classify_tool_target("cold_c", "Bash"),
+            FabricToolTarget::RemotePlane { ref remote_tool_name, .. } if remote_tool_name == "Bash"
+        ));
+        assert!(!restarted.has_warm_ssh_session("cold_c"));
+        assert_eq!(ssh.spawn_count(), 1);
+
+        // a subsequent real tool call cold-wakes again
+        let outcome = restarted
+            .dispatch_tool_call(
+                "cold_c",
+                "sess-2",
+                "Read",
+                json!({ "file_path": "c.rs" }),
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("cold re-wake on dispatch");
+        assert!(!outcome.is_error);
+        assert_eq!(ssh.spawn_count(), 2);
+        assert!(restarted.has_warm_ssh_session("cold_c"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wo_02_3_seed_endpoint_tools_persists_and_set_endpoints_retires_warm_ssh() {
+        let ssh = FakeSshProgram::new(&json!([
+            {
+                "name": "Read",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "file_path": { "type": "string" } }
+                }
+            }
+        ]));
+        let cache = tempfile::tempdir().expect("cache dir");
+        let endpoint = ssh_endpoint("seed_plane", "ssh://dev@seed.example/~/seed");
+
+        let fabric = ExecutionFabricRegistry::new();
+        fabric.set_ssh_program(ssh.program());
+        fabric.set_ssh_idle_timeout(Duration::from_secs(60));
+        fabric.set_ssh_auth_defaults(None, Some(cache.path().to_path_buf()));
+        fabric.set_endpoints(vec![endpoint.clone()]);
+        assert!(!fabric.has_endpoint_catalog("seed_plane"));
+
+        fabric.seed_endpoint_tools("missing_plane", vec![json!({ "name": "Nope" })]);
+        assert!(!fabric.has_endpoint_catalog("missing_plane"));
+
+        let seeded = vec![json!({
+            "name": "Read",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "file_path": { "type": "string" } }
+            }
+        })];
+        fabric.seed_endpoint_tools("seed_plane", seeded.clone());
+        assert!(fabric.has_endpoint_catalog("seed_plane"));
+        assert_eq!(fabric.plane_tools("seed_plane"), seeded);
+        assert!(!fabric.has_warm_ssh_session("seed_plane"));
+        assert_eq!(ssh.spawn_count(), 0);
+
+        let reloaded = ExecutionFabricRegistry::new();
+        reloaded.set_ssh_auth_defaults(None, Some(cache.path().to_path_buf()));
+        reloaded.set_endpoints(vec![endpoint.clone()]);
+        assert!(reloaded.has_endpoint_catalog("seed_plane"));
+        assert_eq!(reloaded.plane_tools("seed_plane"), seeded);
+        assert!(!reloaded.has_warm_ssh_session("seed_plane"));
+        assert_eq!(ssh.spawn_count(), 0);
+
+        let listed = fabric
+            .refresh_endpoint_tools("seed_plane")
+            .await
+            .expect("warm ssh session");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(ssh.spawn_count(), 1);
+        assert!(fabric.has_warm_ssh_session("seed_plane"));
+
+        fabric.set_endpoints(vec![endpoint.clone()]);
+        assert!(
+            fabric.has_warm_ssh_session("seed_plane"),
+            "re-setting identical endpoints must keep the warm ssh session"
+        );
+
+        let mut changed = endpoint.clone();
+        changed.mcp_url = "ssh://dev@seed.example:2200/~/seed-other".to_string();
+        fabric.set_endpoints(vec![changed]);
+        assert!(
+            !fabric.has_warm_ssh_session("seed_plane"),
+            "mcp_url change must retire the warm ssh session"
+        );
+        assert!(
+            !fabric.has_endpoint_catalog("seed_plane"),
+            "mcp_url change must drop the mismatched catalog cache"
+        );
+
+        let _ = fabric
+            .refresh_endpoint_tools("seed_plane")
+            .await
+            .expect("re-wake after url change");
+        assert!(fabric.has_warm_ssh_session("seed_plane"));
+        assert_eq!(ssh.spawn_count(), 2);
+
+        fabric.set_endpoints(vec![]);
+        assert!(
+            !fabric.has_warm_ssh_session("seed_plane"),
+            "removing the endpoint must retire the warm ssh session"
+        );
+    }
 
     #[tokio::test]
     async fn dispatch_falls_back_to_none_for_client_only_ui_tools_not_in_plane_catalog() {

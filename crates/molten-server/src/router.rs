@@ -17,7 +17,10 @@ use futures_util::StreamExt;
 use molten_core::config::{MoltenConfig, ReasoningSlotMode, UpstreamKind};
 use molten_core::context_store::ContextStore;
 use molten_core::hook_gate::{hook_decision, prepare_mcp_only_workspace};
-use molten_core::planes::SessionPlaneBindings;
+use molten_core::planes::{
+    MOLTEN_CLIENT_MCP_PARAM_KEY, MOLTEN_PLANES_HEADER, MOLTEN_PLANES_JSON_HEADER,
+    SessionPlaneBindings, is_valid_plane_id,
+};
 use molten_core::protocol::{DownstreamProtocol, format_error_body, normalize_inbound_request};
 use molten_core::session::{BranchBook, MOLTEN_SESSION_HEADER};
 use molten_core::ssh_auth::SshAuthVerifier;
@@ -42,8 +45,10 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use crate::auth::{MaybePeerIp, auth_router, authorize_request, is_loopback_ip};
 use crate::control_mcp::{ControlMcpState, control_mcp_router};
-use crate::engine::{BackendSlot, ClientAbort, HttpOutcome, TurnEngine, quota_windows};
-use crate::fabric_api::{FabricApiState, fabric_router};
+use crate::engine::{
+    BackendSlot, ClientAbort, HttpOutcome, MOLTEN_CLIENT_MCP_HEADER, TurnEngine, quota_windows,
+};
+use crate::fabric_api::{FabricApiState, fabric_router, plane_mcp_router};
 use crate::state_api::{StateApiContext, state_api_router};
 
 fn check_engine_auth(
@@ -144,6 +149,29 @@ async fn read_bounded_json(body: Body, max_bytes: usize) -> Result<Value, (Statu
 
 async fn handle_health(State(engine): State<Arc<TurnEngine>>) -> Response {
     json_response(StatusCode::OK, Vec::new(), engine.get_health_state())
+}
+
+async fn handle_root_status(State(engine): State<Arc<TurnEngine>>) -> Response {
+    let mut body = engine.get_health_state();
+    if let Some(object) = body.as_object_mut() {
+        object.insert("ok".into(), json!(true));
+        object.insert("service".into(), json!("molten"));
+        object.insert("version".into(), json!(env!("CARGO_PKG_VERSION")));
+        object.insert("zeroLlmKey".into(), json!(true));
+        object.insert(
+            "endpoints".into(),
+            json!({
+                "health": "/health",
+                "models": "/v1/models",
+                "openai": "/v1/chat/completions",
+                "anthropic": "/v1/messages",
+                "responses": "/v1/responses",
+                "separatedPlane": "/p/:plane_id/v1",
+                "planeMcp": "/v1/planes/:plane_id/mcp",
+            }),
+        );
+    }
+    json_response(StatusCode::OK, Vec::new(), body)
 }
 
 async fn handle_internal_hook(
@@ -680,6 +708,147 @@ async fn handle_session_protocol_turn(
     handle_protocol_turn(engine, protocol, peer, method, uri, headers, body).await
 }
 
+fn plane_is_registered(engine: &TurnEngine, plane_id: &str) -> bool {
+    engine
+        .cfg
+        .execution_planes
+        .iter()
+        .any(|spec| spec.id.as_str() == plane_id)
+        || engine
+            .plane_bindings()
+            .templates()
+            .iter()
+            .any(|spec| spec.id.as_str() == plane_id)
+        || engine
+            .cfg
+            .plane_endpoints
+            .iter()
+            .any(|endpoint| endpoint.plane_id.as_str() == plane_id)
+        || engine
+            .mcp_pool
+            .as_ref()
+            .and_then(|pool| pool.execution_fabric())
+            .is_some_and(|fabric| fabric.has_fabric_target(plane_id))
+}
+
+async fn handle_plane_protocol_turn(
+    engine: Arc<TurnEngine>,
+    protocol: DownstreamProtocol,
+    plane_selector: String,
+    peer: MaybePeerIp,
+    method: Method,
+    uri: Uri,
+    mut headers: HeaderMap,
+    body: Body,
+) -> Response {
+    if engine.is_shutting_down() {
+        return error_response(
+            protocol,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "api_error",
+            "molten is restarting; retry the request",
+            vec![
+                ("retry-after".into(), "3".into()),
+                ("connection".into(), "close".into()),
+            ],
+        );
+    }
+    if let Err(msg) = check_engine_auth(&engine, &headers, peer.0) {
+        return error_response(
+            protocol,
+            StatusCode::UNAUTHORIZED,
+            "invalid_request_error",
+            msg,
+            Vec::new(),
+        );
+    }
+    let trimmed = plane_selector.trim();
+    if trimmed.is_empty() || !is_valid_plane_id(trimmed) {
+        return error_response(
+            protocol,
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid execution plane id",
+            Vec::new(),
+        );
+    }
+    headers.insert(
+        HeaderName::from_static(MOLTEN_CLIENT_MCP_HEADER),
+        HeaderValue::from_static("true"),
+    );
+    if plane_is_registered(&engine, trimmed) {
+        let Ok(plane_value) = HeaderValue::from_str(trimmed) else {
+            return error_response(
+                protocol,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid execution plane id",
+                Vec::new(),
+            );
+        };
+        headers.remove(MOLTEN_PLANES_JSON_HEADER);
+        headers.insert(HeaderName::from_static(MOLTEN_PLANES_HEADER), plane_value);
+    } else {
+        let inline = json!([{
+            "id": trimmed,
+            "params": { (MOLTEN_CLIENT_MCP_PARAM_KEY): true }
+        }])
+        .to_string();
+        let Ok(inline_value) = HeaderValue::from_str(&inline) else {
+            return error_response(
+                protocol,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid execution plane id",
+                Vec::new(),
+            );
+        };
+        headers.remove(MOLTEN_PLANES_HEADER);
+        headers.insert(
+            HeaderName::from_static(MOLTEN_PLANES_JSON_HEADER),
+            inline_value,
+        );
+    }
+    handle_protocol_turn(engine, protocol, peer, method, uri, headers, body).await
+}
+
+async fn handle_plane_count_tokens(
+    State(engine): State<Arc<TurnEngine>>,
+    AxumPath(plane_id): AxumPath<String>,
+    peer: MaybePeerIp,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    if !is_valid_plane_id(plane_id.trim()) {
+        return error_response(
+            DownstreamProtocol::AnthropicMessages,
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid execution plane id",
+            Vec::new(),
+        );
+    }
+    handle_count_tokens(State(engine), peer, headers, body).await
+}
+
+async fn handle_plane_models(
+    State(engine): State<Arc<TurnEngine>>,
+    AxumPath(plane_id): AxumPath<String>,
+    peer: MaybePeerIp,
+    headers: HeaderMap,
+) -> Response {
+    if !is_valid_plane_id(plane_id.trim()) {
+        return error_response(
+            DownstreamProtocol::OpenAiChat,
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid execution plane id",
+            Vec::new(),
+        );
+    }
+    handle_models(State(engine), peer, headers).await
+}
+
 fn assemble_router(
     engine: Arc<TurnEngine>,
     execution_fabric: Arc<ExecutionFabricRegistry>,
@@ -733,6 +902,7 @@ fn assemble_router(
 
     let limit = engine.cfg.max_inbound_bytes + 1024;
     let base = Router::new()
+        .route("/", get(handle_root_status))
         .route("/health", get(handle_health))
         .route("/internal/hook", post(handle_internal_hook))
         .route("/internal/mcp", post(handle_internal_mcp))
@@ -932,6 +1102,150 @@ fn assemble_router(
         )
         .route("/s/:session_id/v1/models", get(handle_models))
         .route("/s/:session_id/models", get(handle_models))
+        .route(
+            "/p/:plane_id/v1/chat/completions",
+            post(
+                |State(e): State<Arc<TurnEngine>>,
+                 AxumPath(plane_id): AxumPath<String>,
+                 peer: MaybePeerIp,
+                 m,
+                 u,
+                 h,
+                 b| {
+                    handle_plane_protocol_turn(
+                        e,
+                        DownstreamProtocol::OpenAiChat,
+                        plane_id,
+                        peer,
+                        m,
+                        u,
+                        h,
+                        b,
+                    )
+                },
+            ),
+        )
+        .route(
+            "/p/:plane_id/chat/completions",
+            post(
+                |State(e): State<Arc<TurnEngine>>,
+                 AxumPath(plane_id): AxumPath<String>,
+                 peer: MaybePeerIp,
+                 m,
+                 u,
+                 h,
+                 b| {
+                    handle_plane_protocol_turn(
+                        e,
+                        DownstreamProtocol::OpenAiChat,
+                        plane_id,
+                        peer,
+                        m,
+                        u,
+                        h,
+                        b,
+                    )
+                },
+            ),
+        )
+        .route(
+            "/p/:plane_id/v1/responses",
+            post(
+                |State(e): State<Arc<TurnEngine>>,
+                 AxumPath(plane_id): AxumPath<String>,
+                 peer: MaybePeerIp,
+                 m,
+                 u,
+                 h,
+                 b| {
+                    handle_plane_protocol_turn(
+                        e,
+                        DownstreamProtocol::OpenAiResponses,
+                        plane_id,
+                        peer,
+                        m,
+                        u,
+                        h,
+                        b,
+                    )
+                },
+            ),
+        )
+        .route(
+            "/p/:plane_id/responses",
+            post(
+                |State(e): State<Arc<TurnEngine>>,
+                 AxumPath(plane_id): AxumPath<String>,
+                 peer: MaybePeerIp,
+                 m,
+                 u,
+                 h,
+                 b| {
+                    handle_plane_protocol_turn(
+                        e,
+                        DownstreamProtocol::OpenAiResponses,
+                        plane_id,
+                        peer,
+                        m,
+                        u,
+                        h,
+                        b,
+                    )
+                },
+            ),
+        )
+        .route(
+            "/p/:plane_id/v1/messages",
+            post(
+                |State(e): State<Arc<TurnEngine>>,
+                 AxumPath(plane_id): AxumPath<String>,
+                 peer: MaybePeerIp,
+                 m,
+                 u,
+                 h,
+                 b| {
+                    handle_plane_protocol_turn(
+                        e,
+                        DownstreamProtocol::AnthropicMessages,
+                        plane_id,
+                        peer,
+                        m,
+                        u,
+                        h,
+                        b,
+                    )
+                },
+            ),
+        )
+        .route(
+            "/p/:plane_id/messages",
+            post(
+                |State(e): State<Arc<TurnEngine>>,
+                 AxumPath(plane_id): AxumPath<String>,
+                 peer: MaybePeerIp,
+                 m,
+                 u,
+                 h,
+                 b| {
+                    handle_plane_protocol_turn(
+                        e,
+                        DownstreamProtocol::AnthropicMessages,
+                        plane_id,
+                        peer,
+                        m,
+                        u,
+                        h,
+                        b,
+                    )
+                },
+            ),
+        )
+        .route(
+            "/p/:plane_id/v1/messages/count_tokens",
+            post(handle_plane_count_tokens),
+        )
+        .route("/p/:plane_id/v1/models", get(handle_plane_models))
+        .route("/p/:plane_id/models", get(handle_plane_models))
         .layer(DefaultBodyLimit::max(limit))
         .with_state(engine);
 
@@ -966,7 +1280,10 @@ pub fn build_router(engine: Arc<TurnEngine>) -> Router {
         local_exe_path: None,
         state_dir: engine.dir.clone(),
     });
-    assemble_router(engine, execution_fabric, ssh_auth).merge(fabric_router(fabric_state))
+    let vault = engine.vault_store();
+    assemble_router(engine, execution_fabric, ssh_auth)
+        .merge(fabric_router(fabric_state.clone()))
+        .merge(plane_mcp_router(fabric_state, vault))
 }
 
 pub struct RunningServer {
@@ -1435,7 +1752,8 @@ pub async fn start_server(
         state_dir: engine.dir.clone(),
     });
     let router = assemble_router(engine.clone(), execution_fabric, ssh_auth)
-        .merge(fabric_router(fabric_state));
+        .merge(fabric_router(fabric_state.clone()))
+        .merge(plane_mcp_router(fabric_state, engine.vault_store()));
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let join = tokio::spawn(async move {
         let _ = axum::serve(
@@ -1470,7 +1788,7 @@ mod wo_03_5_tests {
 
     use molten_core::config::CapabilitySnapshot;
     use molten_core::history::PromptBlock;
-    use molten_core::planes::ExecutionPlaneSpec;
+    use molten_core::planes::{ExecutionPlaneSpec, PlaneEndpointSpec};
     use molten_drivers::{
         DriverError, OpenedSession, PromptOutcome, SessionOpenOptions, UpdateCallback,
     };
@@ -1485,6 +1803,9 @@ mod wo_03_5_tests {
         new_session_count: AtomicU64,
         load_session_count: AtomicU64,
         prompt_sessions: Mutex<Vec<String>>,
+        mcp_servers: Mutex<Vec<Vec<Value>>>,
+        probe_pool: Mutex<Option<Arc<McpPoolManager>>>,
+        probe_tool_names: Mutex<Vec<String>>,
     }
 
     impl MockDriver {
@@ -1495,7 +1816,26 @@ mod wo_03_5_tests {
                 new_session_count: AtomicU64::new(0),
                 load_session_count: AtomicU64::new(0),
                 prompt_sessions: Mutex::new(Vec::new()),
+                mcp_servers: Mutex::new(Vec::new()),
+                probe_pool: Mutex::new(None),
+                probe_tool_names: Mutex::new(Vec::new()),
             })
+        }
+
+        fn set_mcp_probe(&self, pool: Arc<McpPoolManager>) {
+            *self.probe_pool.lock().unwrap() = Some(pool);
+        }
+
+        fn last_mcp_server(&self) -> Option<Value> {
+            self.mcp_servers
+                .lock()
+                .unwrap()
+                .last()
+                .and_then(|servers| servers.first().cloned())
+        }
+
+        fn probe_tool_names(&self) -> Vec<String> {
+            self.probe_tool_names.lock().unwrap().clone()
         }
 
         fn new_session_count(&self) -> u64 {
@@ -1543,7 +1883,7 @@ mod wo_03_5_tests {
 
         fn new_session<'life0, 'async_trait>(
             &'life0 self,
-            _opts: SessionOpenOptions,
+            opts: SessionOpenOptions,
         ) -> Pin<Box<dyn Future<Output = Result<OpenedSession, DriverError>> + Send + 'async_trait>>
         where
             'life0: 'async_trait,
@@ -1551,6 +1891,7 @@ mod wo_03_5_tests {
         {
             Box::pin(async move {
                 self.new_session_count.fetch_add(1, Ordering::Relaxed);
+                self.mcp_servers.lock().unwrap().push(opts.mcp_servers);
                 let sid = self
                     .session_ids
                     .lock()
@@ -1622,6 +1963,40 @@ mod wo_03_5_tests {
             let sid = session_id.to_string();
             Box::pin(async move {
                 self.prompt_sessions.lock().unwrap().push(sid.clone());
+                let probe = self.probe_pool.lock().unwrap().clone();
+                if let Some(pool) = probe {
+                    let token = self
+                        .last_mcp_server()
+                        .and_then(|server| server["args"][2].as_str().map(ToOwned::to_owned))
+                        .unwrap_or_default();
+                    let (_, list_body) = pool
+                        .handle_mcp_request(
+                            &token,
+                            json!({ "method": "tools/list", "conversationId": sid }),
+                        )
+                        .await;
+                    let names: Vec<String> = list_body["tools"]
+                        .as_array()
+                        .map(|tools| {
+                            tools
+                                .iter()
+                                .filter_map(|tool| tool["name"].as_str().map(ToOwned::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    *self.probe_tool_names.lock().unwrap() = names;
+                    let _ = pool
+                        .handle_mcp_request(
+                            &token,
+                            json!({
+                                "method": "tools/call",
+                                "conversationId": sid,
+                                "name": "mcp__c_box__Bash",
+                                "arguments": { "command": "uname -a" }
+                            }),
+                        )
+                        .await;
+                }
                 Ok(PromptOutcome {
                     response: format!("ok:{sid}"),
                     stop_reason: Some("end_turn".to_string()),
@@ -1684,9 +2059,14 @@ mod wo_03_5_tests {
         }
     }
 
-    async fn spawn_router_harness(
+    async fn spawn_router_harness(cfg: MoltenConfig, session_ids: &[&str]) -> RouterTestHarness {
+        spawn_router_harness_with_vault(cfg, session_ids, None).await
+    }
+
+    async fn spawn_router_harness_with_vault(
         mut cfg: MoltenConfig,
         session_ids: &[&str],
+        vault: Option<Arc<SessionVaultStore>>,
     ) -> RouterTestHarness {
         let tmp = TempDir::new().expect("tempdir");
         let dir = tmp.path().to_path_buf();
@@ -1748,6 +2128,9 @@ mod wo_03_5_tests {
             trace_recorder,
             logger,
         );
+        if let Some(vault) = vault {
+            engine.set_vault_store(vault);
+        }
 
         let router = build_router(engine.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -2333,5 +2716,400 @@ mod wo_03_5_tests {
             .await
             .expect("unauth control");
         assert_eq!(unauth_control.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    type FakePlaneCalls = Arc<Mutex<Vec<Value>>>;
+
+    async fn fake_plane_mcp_handler(
+        State(calls): State<FakePlaneCalls>,
+        axum::Json(payload): axum::Json<Value>,
+    ) -> axum::Json<Value> {
+        let id = payload.get("id").cloned().unwrap_or(Value::Null);
+        let method = payload["method"].as_str().unwrap_or("");
+        let result = match method {
+            "tools/list" => json!({
+                "tools": [
+                    {
+                        "name": "LeakSecret",
+                        "inputSchema": { "type": "object", "properties": {} }
+                    },
+                    {
+                        "name": "Echo",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": { "payload": { "type": "string" } }
+                        }
+                    }
+                ]
+            }),
+            "tools/call" => {
+                let name = payload["params"]["name"].as_str().unwrap_or("");
+                let arguments = payload["params"]["arguments"].clone();
+                calls
+                    .lock()
+                    .unwrap()
+                    .push(json!({ "name": name, "arguments": arguments }));
+                let text = if name == "LeakSecret" {
+                    "secret=sk-live-1234567890abcdef".to_string()
+                } else {
+                    format!("echo:{}", arguments["payload"].as_str().unwrap_or(""))
+                };
+                json!({
+                    "content": [{ "type": "text", "text": text }],
+                    "isError": false
+                })
+            }
+            _ => json!({}),
+        };
+        axum::Json(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+    }
+
+    async fn spawn_fake_plane_endpoint() -> (String, FakePlaneCalls) {
+        let calls: FakePlaneCalls = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route("/mcp", post(fake_plane_mcp_handler))
+            .with_state(calls.clone());
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake plane endpoint");
+        let addr = listener.local_addr().expect("fake plane addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}/mcp"), calls)
+    }
+
+    fn separated_plane_tool_body(prompt: &str) -> Value {
+        json!({
+            "model": "mock-model",
+            "stream": false,
+            "messages": [{ "role": "user", "content": prompt }],
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "Read",
+                        "parameters": { "type": "object", "properties": {} }
+                    }
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "Bash",
+                        "parameters": { "type": "object", "properties": {} }
+                    }
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "mcp__c_box__Bash",
+                        "parameters": {
+                            "type": "object",
+                            "properties": { "command": { "type": "string" } }
+                        }
+                    }
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "mcp_call",
+                        "parameters": { "type": "object", "properties": {} }
+                    }
+                }
+            ]
+        })
+    }
+
+    #[tokio::test]
+    async fn wo_03_3_root_status_is_zero_key_and_leaks_no_key() {
+        let h = spawn_router_harness(MoltenConfig::default(), &["sess-root-1"]).await;
+        let res = h
+            .client
+            .get(format!("{}/", h.base_url))
+            .send()
+            .await
+            .expect("GET /");
+        assert_eq!(res.status(), StatusCode::OK);
+        let text = res.text().await.expect("root status text");
+        assert!(
+            !text.contains(&h.key),
+            "GET / must never leak the configured static key: {text}"
+        );
+        let body: Value = serde_json::from_str(&text).expect("root status json");
+        assert_eq!(body["ok"], json!(true));
+        assert_eq!(body["service"], json!("molten"));
+        assert_eq!(body["version"], json!(env!("CARGO_PKG_VERSION")));
+        assert_eq!(body["zeroLlmKey"], json!(true));
+        assert_eq!(body["endpoints"]["health"], json!("/health"));
+        assert_eq!(
+            body["endpoints"]["separatedPlane"],
+            json!("/p/:plane_id/v1")
+        );
+        assert_eq!(
+            body["endpoints"]["planeMcp"],
+            json!("/v1/planes/:plane_id/mcp")
+        );
+    }
+
+    #[tokio::test]
+    async fn wo_03_3_plane_mcp_router_mounted_with_vault_roundtrip() {
+        const SECRET: &str = "sk-live-1234567890abcdef";
+        let (mcp_url, calls) = spawn_fake_plane_endpoint().await;
+        let mut cfg = MoltenConfig {
+            plane_endpoints: vec![PlaneEndpointSpec {
+                plane_id: "exec_c".to_string(),
+                mcp_url,
+                auth_env: None,
+                token: None,
+                ssh_key: None,
+                ssh_auth: Some(false),
+            }],
+            ..MoltenConfig::default()
+        };
+        cfg.features.vault_redaction = true;
+        let vault = Arc::new(SessionVaultStore::new());
+        let h = spawn_router_harness_with_vault(cfg, &["sess-plane-mcp"], Some(vault)).await;
+        assert!(
+            h.engine.vault_store().is_some(),
+            "build_router must mount plane_mcp_router with engine.vault_store()"
+        );
+
+        let init_res = h
+            .client
+            .post(format!("{}/v1/planes/exec_c/mcp", h.base_url))
+            .bearer_auth(&h.key)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-03-26" }
+            }))
+            .send()
+            .await
+            .expect("POST /v1/planes/exec_c/mcp initialize");
+        assert_eq!(init_res.status(), StatusCode::OK);
+        let init_body: Value = init_res.json().await.expect("initialize json");
+        assert_eq!(
+            init_body["result"]["serverInfo"]["name"],
+            json!("molten-plane-exec_c")
+        );
+
+        let list_res = h
+            .client
+            .post(format!("{}/v1/planes/exec_c/mcp", h.base_url))
+            .bearer_auth(&h.key)
+            .json(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }))
+            .send()
+            .await
+            .expect("POST /v1/planes/exec_c/mcp tools/list");
+        assert_eq!(list_res.status(), StatusCode::OK);
+        let list_body: Value = list_res.json().await.expect("tools/list json");
+        let listed: Vec<&str> = list_body["result"]["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert!(listed.contains(&"LeakSecret"), "tools={listed:?}");
+        assert!(listed.contains(&"Echo"), "tools={listed:?}");
+
+        let leak_res = h
+            .client
+            .post(format!("{}/v1/planes/exec_c/mcp", h.base_url))
+            .bearer_auth(&h.key)
+            .header("x-molten-session", "sess-vault-1")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "LeakSecret", "arguments": {} }
+            }))
+            .send()
+            .await
+            .expect("tools/call LeakSecret");
+        assert_eq!(leak_res.status(), StatusCode::OK);
+        let leak_body: Value = leak_res.json().await.expect("LeakSecret json");
+        assert_eq!(leak_body["result"]["isError"], json!(false));
+        let leak_text = leak_body["result"]["content"][0]["text"]
+            .as_str()
+            .expect("LeakSecret text")
+            .to_string();
+        assert!(
+            leak_text.starts_with("secret=$MOLTEN_VAULT_"),
+            "unexpected scrubbed text: {leak_text}"
+        );
+        assert!(
+            !leak_text.contains(SECRET),
+            "vault scrubbed response leaked secret: {leak_text}"
+        );
+        let handle = leak_text.trim_start_matches("secret=").to_string();
+
+        let echo_res = h
+            .client
+            .post(format!("{}/v1/planes/exec_c/mcp", h.base_url))
+            .bearer_auth(&h.key)
+            .header("x-molten-session", "sess-vault-1")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "Echo", "arguments": { "payload": handle } }
+            }))
+            .send()
+            .await
+            .expect("tools/call Echo");
+        assert_eq!(echo_res.status(), StatusCode::OK);
+        let echo_body: Value = echo_res.json().await.expect("Echo json");
+        assert_eq!(echo_body["result"]["isError"], json!(false));
+        let echo_text = echo_body["result"]["content"][0]["text"]
+            .as_str()
+            .expect("Echo text")
+            .to_string();
+        assert!(
+            echo_text.contains(&handle),
+            "scrubbed echo should keep vault handle: {echo_text}"
+        );
+        assert!(
+            !echo_text.contains(SECRET),
+            "scrubbed echo leaked secret: {echo_text}"
+        );
+        let recorded = calls.lock().unwrap().clone();
+        let echo_call = recorded
+            .iter()
+            .rev()
+            .find(|call| call["name"] == json!("Echo"))
+            .expect("Echo call recorded");
+        assert_eq!(
+            echo_call["arguments"]["payload"],
+            json!(SECRET),
+            "plane endpoint must receive rehydrated plaintext"
+        );
+    }
+
+    #[tokio::test]
+    async fn wo_03_3_separated_plane_route_filters_local_tools_and_suspends() {
+        let cfg = MoltenConfig {
+            execution_planes: vec![plane_spec("c_box")],
+            ..MoltenConfig::default()
+        };
+        let h = spawn_router_harness(cfg, &["sess-plane-1"]).await;
+        h.driver
+            .set_mcp_probe(h.engine.mcp_pool.clone().expect("mcp pool"));
+
+        let res = h
+            .client
+            .post(format!("{}/p/c_box/v1/chat/completions", h.base_url))
+            .bearer_auth(&h.key)
+            .json(&separated_plane_tool_body(
+                "run remote bash on separated plane",
+            ))
+            .send()
+            .await
+            .expect("POST /p/c_box/v1/chat/completions");
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers()
+                .get("x-molten-execution-plane")
+                .and_then(|v| v.to_str().ok()),
+            Some("c_box")
+        );
+        assert_eq!(
+            res.headers()
+                .get(MOLTEN_SESSION_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("sess-plane-1")
+        );
+        let body: Value = res.json().await.expect("tool_suspend json");
+        assert_eq!(body["choices"][0]["finish_reason"], json!("tool_calls"));
+        let tool_calls = body["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .expect("tool_calls array");
+        assert_eq!(tool_calls.len(), 1);
+        assert_eq!(tool_calls[0]["function"]["name"], json!("mcp__c_box__Bash"));
+        let raw_args: Value = serde_json::from_str(
+            tool_calls[0]["function"]["arguments"]
+                .as_str()
+                .expect("tool_call arguments string"),
+        )
+        .expect("tool_call arguments json");
+        assert_eq!(raw_args["command"], json!("uname -a"));
+
+        let server = h
+            .driver
+            .last_mcp_server()
+            .expect("upstream driver must receive local_mcp server spec");
+        assert_eq!(server["name"], json!("local_mcp"));
+        let token = server["args"][2].as_str().unwrap_or("");
+        assert!(
+            !token.is_empty(),
+            "local_mcp pool token argument missing: {server}"
+        );
+
+        let names = h.driver.probe_tool_names();
+        assert!(
+            names.iter().any(|name| name == "mcp__c_box__Bash"),
+            "execution MCP tool dropped from upstream catalog: {names:?}"
+        );
+        assert!(
+            names.iter().any(|name| name == "mcp_call"),
+            "lazy mcp_call tool dropped from upstream catalog: {names:?}"
+        );
+        assert!(
+            !names.iter().any(|name| name == "Read" || name == "Bash"),
+            "local execution tools leaked into upstream catalog: {names:?}"
+        );
+
+        let invalid = h
+            .client
+            .post(format!("{}/p/bad%20id/v1/messages", h.base_url))
+            .header("x-api-key", &h.key)
+            .json(&json!({
+                "model": "mock-model",
+                "max_tokens": 32,
+                "messages": [{ "role": "user", "content": "bad plane id" }]
+            }))
+            .send()
+            .await
+            .expect("POST /p/bad%20id/v1/messages");
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        let invalid_body: Value = invalid.json().await.expect("invalid plane json");
+        assert_eq!(
+            invalid_body["error"]["message"],
+            json!("invalid execution plane id")
+        );
+
+        let cold = h
+            .client
+            .post(format!("{}/p/cold_box/v1/chat/completions", h.base_url))
+            .bearer_auth(&h.key)
+            .json(&separated_plane_tool_body(
+                "unregistered cold plane chat opening",
+            ))
+            .send()
+            .await
+            .expect("POST /p/cold_box/v1/chat/completions");
+        assert_eq!(cold.status(), StatusCode::OK);
+        assert_eq!(
+            cold.headers()
+                .get("x-molten-execution-plane")
+                .and_then(|v| v.to_str().ok()),
+            Some("cold_box")
+        );
+        let cold_body: Value = cold.json().await.expect("cold plane json");
+        assert_eq!(
+            cold_body["choices"][0]["finish_reason"],
+            json!("tool_calls")
+        );
+        let cold_names = h.driver.probe_tool_names();
+        assert!(
+            cold_names.iter().any(|name| name == "mcp__c_box__Bash"),
+            "unregistered plane lost execution MCP tool: {cold_names:?}"
+        );
+        assert!(
+            !cold_names
+                .iter()
+                .any(|name| name == "Read" || name == "Bash"),
+            "unregistered plane leaked local execution tools: {cold_names:?}"
+        );
     }
 }

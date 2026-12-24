@@ -85,7 +85,7 @@ claude -p \
 ```
 
 - **原生工具封锁**：默认 `disable_native_tools = true`（传入 `--tools ""`）且 `strict_mcp = true`（传入 `--strict-mcp-config` 仅加载每会话生成的 `<loopback.json>`），确保全部工具调用均经 `molten mcp-stdio` 回环至下游客户端。
-- **有状态续接**：新分支首轮传入 `--session-id <uuid>`，严格前缀命中轮传入 `--resume <uuid>`，支持完整的 `tool_suspend -> tool_replay -> tool_resume` 工具链。
+- **有状态续接与中断恢复**：以 `session_started` 追踪子进程落盘状态——新会话首次 `spawn` 传入 `--session-id <uuid>` 并在进程拉起后立即标记已启动；后续无论是常规续轮还是 `tool_interrupt` 取消后重入，一律切换为 `--resume <uuid>`，消除 `--session-id` 重复占用冲突。若上游本地会话文件损坏导致单会话 RPC 失败，`TurnEngine` 在首包发出前自动于同槽位基于 `BranchBook` 历史与最新请求体静默重建一次新会话重试（不计入槽位级熔断冷却）。
 - **默认参数**：`bin = "claude"`、`effort = "high"`、`ephemeral_model = "claude-haiku-4-5"`、`permission_mode = "bypassPermissions"`、`models = ["claude-sonnet-4-6", "claude-opus-4-7", "claude-haiku-4-5"]`。
 
 ## 5. `gemini-api` 驱动（别名 `apikey` / `gemini`）

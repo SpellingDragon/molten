@@ -13,6 +13,12 @@ use sha2::{Digest, Sha256};
 
 /// Argument key carrying the target plane id.
 pub const MOLTEN_PLANE_ARG_KEY: &str = "_molten_plane";
+/// Reserved internal param key marking a separated execution plane whose remote catalog is
+/// exposed as a client-callable molten execution MCP endpoint.
+pub const MOLTEN_CLIENT_MCP_PARAM_KEY: &str = "_molten_client_mcp";
+/// Reserved internal param key listing client-local tool names disabled while the plane is active.
+pub const MOLTEN_DISABLED_CLIENT_TOOLS_PARAM_KEY: &str = "_molten_disabled_client_tools";
+const MOLTEN_INTERNAL_PARAM_PREFIX: &str = "_molten_";
 pub const MOLTEN_PLANES_HEADER: &str = "x-molten-planes";
 pub const MOLTEN_PLANES_JSON_HEADER: &str = "x-molten-planes-json";
 pub const MOLTEN_WORKSPACE_HEADER: &str = "x-molten-workspace";
@@ -53,6 +59,57 @@ pub struct ExecutionPlaneSpec {
     pub params: Map<String, Value>,
     #[serde(default = "default_inject_plane_key", alias = "inject_plane_key")]
     pub inject_plane_key: bool,
+}
+
+impl ExecutionPlaneSpec {
+    /// Marks the plane as a separated execution plane that exposes its remote tool catalog as a
+    /// client-callable molten execution MCP; `false` clears the reserved policy flag from params.
+    pub fn with_client_mcp(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.params
+                .insert(MOLTEN_CLIENT_MCP_PARAM_KEY.to_string(), Value::Bool(true));
+        } else {
+            self.params.remove(MOLTEN_CLIENT_MCP_PARAM_KEY);
+        }
+        self
+    }
+
+    /// Returns true when the separated client-MCP policy flag is set on this plane.
+    pub fn is_client_mcp(&self) -> bool {
+        self.params
+            .get(MOLTEN_CLIENT_MCP_PARAM_KEY)
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    /// Replaces the client-local tool names to disable while this plane is active; an empty list
+    /// clears the reserved policy key from params.
+    pub fn with_disabled_client_tools(mut self, tools: Vec<String>) -> Self {
+        if tools.is_empty() {
+            self.params.remove(MOLTEN_DISABLED_CLIENT_TOOLS_PARAM_KEY);
+        } else {
+            self.params.insert(
+                MOLTEN_DISABLED_CLIENT_TOOLS_PARAM_KEY.to_string(),
+                Value::Array(tools.into_iter().map(Value::String).collect()),
+            );
+        }
+        self
+    }
+
+    /// Returns the configured client-local tool names disabled while this plane is active.
+    pub fn disabled_client_tools(&self) -> Vec<String> {
+        self.params
+            .get(MOLTEN_DISABLED_CLIENT_TOOLS_PARAM_KEY)
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
 }
 
 /// Remote HTTP MCP endpoint binding for an execution plane (kept separate from
@@ -175,6 +232,9 @@ pub fn inject_plane_arguments(
     }
     let mut object = arguments.as_object().cloned().unwrap_or_default();
     for (key, value) in &plane.params {
+        if key.starts_with(MOLTEN_INTERNAL_PARAM_PREFIX) {
+            continue;
+        }
         object.insert(key.clone(), value.clone());
     }
     if plane.inject_plane_key {
@@ -186,6 +246,82 @@ pub fn inject_plane_arguments(
         object.remove(MOLTEN_PLANE_ARG_KEY);
     }
     Value::Object(object)
+}
+
+/// Returns true when `tool_name` is a client-local execution tool that the bridge should hide
+/// from the model-facing catalog while a separated execution plane is active.
+///
+/// Bridge built-ins, control-plane tools, mounted MCP tools, and interactive/planning/memory/
+/// skill/orchestration tools are never classified as client-local execution tools. Explicit
+/// `extra_disabled` names (trimmed) and bare names present in `remote_catalog_names` are
+/// classified as execution tools, as are the standard local disk and shell tools.
+pub fn is_client_local_exec_tool(
+    tool_name: &str,
+    remote_catalog_names: &[&str],
+    extra_disabled: &[String],
+) -> bool {
+    if is_molten_control_tool(tool_name)
+        || matches!(
+            tool_name,
+            "harness_control_plane" | "get_runtime_context" | "get_context_block" | "task_result"
+        )
+        || tool_name.starts_with("mcp__")
+        || matches!(tool_name, "mcp_list" | "mcp_get" | "mcp_call")
+        || matches!(
+            tool_name,
+            "AskUserQuestion"
+                | "ExitPlanMode"
+                | "EnterPlanMode"
+                | "TodoWrite"
+                | "TodoRead"
+                | "GetMemory"
+                | "SearchMemory"
+                | "UpdateMemory"
+                | "CreateGoal"
+                | "GetGoal"
+                | "UpdateGoal"
+                | "Skill"
+                | "Agent"
+                | "create_team_task"
+                | "WebSearch"
+                | "WebFetch"
+        )
+    {
+        return false;
+    }
+    if extra_disabled.iter().any(|tool| tool.trim() == tool_name) {
+        return true;
+    }
+    if remote_catalog_names.contains(&tool_name) {
+        return true;
+    }
+    matches!(
+        tool_name,
+        "Read"
+            | "Write"
+            | "Edit"
+            | "MultiEdit"
+            | "NotebookEdit"
+            | "Bash"
+            | "Glob"
+            | "Grep"
+            | "LS"
+            | "SearchWorkspace"
+            | "Monitor"
+            | "TaskStop"
+            | "BashOutput"
+            | "KillShell"
+            | "apply_patch"
+            | "run_command"
+            | "execute_command"
+            | "read_file"
+            | "write_file"
+            | "edit_file"
+            | "list_dir"
+            | "list_directory"
+            | "grep_search"
+            | "find_by_name"
+    )
 }
 
 /// Returns true when a raw tool `inputSchema` forbids undeclared properties
@@ -319,6 +455,201 @@ pub fn is_valid_http_mcp_url(url: &str) -> bool {
     !host.is_empty()
 }
 
+/// Parsed target of an `ssh://` execution plane endpoint used for on-demand cold wake-up.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshPlaneTarget {
+    pub destination: String,
+    pub port: Option<u16>,
+    pub workspace: Option<String>,
+    pub harness: Option<String>,
+    pub molten_bin: Option<String>,
+    pub remote_cmd: Option<String>,
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_component(raw: &str) -> Result<String, String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return Err(format!("invalid percent-encoding in {raw:?}"));
+            }
+            let Some(high) = hex_nibble(bytes[index + 1]) else {
+                return Err(format!("invalid percent-encoding in {raw:?}"));
+            };
+            let Some(low) = hex_nibble(bytes[index + 2]) else {
+                return Err(format!("invalid percent-encoding in {raw:?}"));
+            };
+            out.push((high << 4) | low);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| format!("percent-decoded value is not valid UTF-8: {raw:?}"))
+}
+
+fn is_valid_ssh_destination_part(part: &str) -> bool {
+    !part.is_empty()
+        && !part.starts_with('-')
+        && part
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+/// Parses `ssh://[user@]host[:port][/workspace_path][?harness=...&bin=...&cmd=...]` into an
+/// [`SshPlaneTarget`], decoding `%XX` escapes in the path and query values.
+///
+/// Rejects empty hosts, whitespace or control characters, destinations starting with `-`
+/// (ssh option injection), malformed hosts, and ports that are zero or non-numeric. A path of
+/// `/` yields no workspace; paths beginning with `~/` stay relative to the remote home directory.
+pub fn parse_ssh_plane_url(url: &str) -> Result<SshPlaneTarget, String> {
+    let trimmed = url.trim();
+    let Some(rest) = trimmed.strip_prefix("ssh://") else {
+        return Err(format!(
+            "execution plane ssh url must start with ssh://: {trimmed:?}"
+        ));
+    };
+    if trimmed.chars().any(char::is_whitespace) || trimmed.chars().any(char::is_control) {
+        return Err(format!(
+            "ssh plane url contains whitespace or control characters: {trimmed:?}"
+        ));
+    }
+    let (before_query, query) = match rest.split_once('?') {
+        Some((left, right)) => (left, Some(right)),
+        None => (rest, None),
+    };
+    let (authority, raw_path) = match before_query.split_once('/') {
+        Some((left, right)) => (left, Some(right)),
+        None => (before_query, None),
+    };
+    if authority.is_empty() {
+        return Err("ssh plane url is missing a destination host".to_string());
+    }
+
+    let (user, host_port) = match authority.split_once('@') {
+        Some((user, host_port)) => {
+            if host_port.contains('@') {
+                return Err(format!(
+                    "ssh plane url destination is malformed: {authority:?}"
+                ));
+            }
+            (Some(user), host_port)
+        }
+        None => (None, authority),
+    };
+    if let Some(user) = user
+        && !is_valid_ssh_destination_part(user)
+    {
+        return Err(format!("invalid ssh user in plane url: {user:?}"));
+    }
+
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((host, raw_port)) => {
+            if raw_port.is_empty() || !raw_port.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(format!("ssh plane url has an invalid port: {raw_port:?}"));
+            }
+            let port: u16 = raw_port
+                .parse()
+                .map_err(|_| format!("ssh plane url port is out of range: {raw_port:?}"))?;
+            if port == 0 {
+                return Err("ssh plane url port must not be zero".to_string());
+            }
+            (host, Some(port))
+        }
+        None => (host_port, None),
+    };
+    if !is_valid_ssh_destination_part(host) {
+        return Err(format!("invalid ssh destination host: {host:?}"));
+    }
+    let destination = match user {
+        Some(user) => format!("{user}@{host}"),
+        None => host.to_string(),
+    };
+    if destination.starts_with('-') {
+        return Err(format!(
+            "ssh plane url destination must not start with '-': {destination:?}"
+        ));
+    }
+
+    let workspace = match raw_path {
+        None => None,
+        Some(raw) => {
+            let decoded = percent_decode_component(raw)?;
+            if decoded.chars().any(char::is_control) {
+                return Err("ssh plane url workspace path contains control characters".to_string());
+            }
+            let candidate = if decoded == "~" || decoded.starts_with("~/") {
+                decoded
+            } else {
+                let trimmed_slashes = decoded.trim_start_matches('/');
+                if trimmed_slashes.is_empty() {
+                    String::new()
+                } else {
+                    format!("/{trimmed_slashes}")
+                }
+            };
+            if candidate.is_empty() {
+                None
+            } else {
+                Some(candidate)
+            }
+        }
+    };
+
+    let mut target = SshPlaneTarget {
+        destination,
+        port,
+        workspace,
+        harness: None,
+        molten_bin: None,
+        remote_cmd: None,
+    };
+    if let Some(query) = query {
+        for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+            let (raw_key, raw_value) = match pair.split_once('=') {
+                Some((key, value)) => (key, value),
+                None => (pair, ""),
+            };
+            let key = percent_decode_component(raw_key)?;
+            let value = percent_decode_component(raw_value)?;
+            if key.chars().any(char::is_control) || value.chars().any(char::is_control) {
+                return Err("ssh plane url query parameters contain control characters".to_string());
+            }
+            let trimmed = value.trim();
+            let value = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+            match key.as_str() {
+                "harness" => target.harness = value,
+                "bin" => target.molten_bin = value,
+                "cmd" => target.remote_cmd = value,
+                _ => {}
+            }
+        }
+    }
+    Ok(target)
+}
+
+/// Returns true when `url` is a valid execution-plane MCP endpoint: an `http(s)://` URL or a
+/// valid `ssh://` cold-wake target.
+pub fn is_valid_plane_mcp_url(url: &str) -> bool {
+    is_valid_http_mcp_url(url) || parse_ssh_plane_url(url).is_ok()
+}
+
 fn trimmed_non_empty(value: Option<&str>) -> Option<String> {
     let trimmed = value?.trim();
     if trimmed.is_empty() {
@@ -340,7 +671,7 @@ pub fn validate_plane_endpoints(
         if !is_valid_plane_id(&plane_id) {
             return Err(PlaneResolveError::InvalidPlaneId(plane_id));
         }
-        if !is_valid_http_mcp_url(&mcp_url) {
+        if !is_valid_plane_mcp_url(&mcp_url) {
             return Err(PlaneResolveError::InvalidHeader(format!(
                 "invalid mcp_url for plane {plane_id}: {mcp_url}"
             )));
@@ -1764,5 +2095,319 @@ mod wo_01_1_tests {
             json,
             serde_json::json!({"workspace": "/proj/alpha", "planeId": "alpha"})
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(id: &str) -> ExecutionPlaneSpec {
+        ExecutionPlaneSpec {
+            id: id.to_string(),
+            description: String::new(),
+            params: Map::new(),
+            inject_plane_key: true,
+        }
+    }
+
+    #[test]
+    fn parse_ssh_plane_url_parses_destination_port_workspace_and_query() {
+        let target = parse_ssh_plane_url("ssh://dev@gpu-box:2222/srv/cuda?harness=qodercli")
+            .expect("parse ssh plane url");
+        assert_eq!(target.destination, "dev@gpu-box");
+        assert_eq!(target.port, Some(2222));
+        assert_eq!(target.workspace.as_deref(), Some("/srv/cuda"));
+        assert_eq!(target.harness.as_deref(), Some("qodercli"));
+        assert_eq!(target.molten_bin, None);
+        assert_eq!(target.remote_cmd, None);
+
+        let target = parse_ssh_plane_url(
+            "ssh://dev@gpu-box/~/my%20project?harness=dsh&bin=%2Fopt%2Fmolten%20bin/molten&cmd=molten%20mcp-harness%20--idle%3D5",
+        )
+        .expect("parse encoded ssh plane url");
+        assert_eq!(target.destination, "dev@gpu-box");
+        assert_eq!(target.port, None);
+        assert_eq!(target.workspace.as_deref(), Some("~/my project"));
+        assert_eq!(target.harness.as_deref(), Some("dsh"));
+        assert_eq!(target.molten_bin.as_deref(), Some("/opt/molten bin/molten"));
+        assert_eq!(
+            target.remote_cmd.as_deref(),
+            Some("molten mcp-harness --idle=5")
+        );
+
+        let encoded_slash = parse_ssh_plane_url("ssh://dev@gpu/srv%2Fcuda")
+            .expect("percent-encoded path separator");
+        assert_eq!(encoded_slash.workspace.as_deref(), Some("/srv/cuda"));
+
+        let bare = parse_ssh_plane_url("ssh://gpu-box").expect("bare host");
+        assert_eq!(bare.destination, "gpu-box");
+        assert_eq!(bare.port, None);
+        assert_eq!(bare.workspace, None);
+
+        let root = parse_ssh_plane_url("ssh://gpu-box/").expect("root path");
+        assert_eq!(root.workspace, None);
+
+        let home = parse_ssh_plane_url("ssh://dev@gpu/~/proj").expect("home relative workspace");
+        assert_eq!(home.workspace.as_deref(), Some("~/proj"));
+
+        let empty_query = parse_ssh_plane_url("ssh://dev@gpu/srv?harness=&bin=&cmd=")
+            .expect("empty query values stay unset");
+        assert_eq!(empty_query.harness, None);
+        assert_eq!(empty_query.molten_bin, None);
+        assert_eq!(empty_query.remote_cmd, None);
+    }
+
+    #[test]
+    fn parse_ssh_plane_url_rejects_injection_and_malformed_urls() {
+        for bad in [
+            "",
+            "http://dev@gpu/srv",
+            "ssh://",
+            "ssh:///srv/cuda",
+            "ssh://dev@:2222/srv",
+            "ssh://dev@gpu:0/srv",
+            "ssh://dev@gpu:abc/srv",
+            "ssh://dev@gpu:70000/srv",
+            "ssh://dev@gpu:/srv",
+            "ssh://-oProxyCommand=evil/srv",
+            "ssh://-oProxyCommand=evil@gpu/srv",
+            "ssh://-dev@gpu/srv",
+            "ssh://dev@-oProxyCommand=evil/srv",
+            "ssh://dev@gpu;rm/srv",
+            "ssh://dev;rm@gpu/srv",
+            "ssh://dev@gpu/with space",
+            "ssh://dev@gpu/with\tspace",
+            "ssh://dev@gpu/bad\nline",
+            "ssh://dev@gpu/%0a/bad",
+            "ssh://@gpu/srv",
+            "ssh://dev@/srv",
+            "ssh://dev@gpu/srv?cmd=bad%00zero",
+            "ssh://dev@gpu/srv?unknown=%0Acontrol",
+            "ssh://dev@gpu/srv?bin=%zz",
+            "ssh://dev@gpu/srv?cmd=trailing%",
+        ] {
+            assert!(
+                parse_ssh_plane_url(bad).is_err(),
+                "unexpectedly accepted {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_plane_endpoints_accepts_http_and_ssh_urls() {
+        let endpoints = validate_plane_endpoints(vec![
+            PlaneEndpointSpec {
+                plane_id: " gpu ".to_string(),
+                mcp_url: " ssh://dev@gpu-box:2222/srv/cuda?harness=qodercli ".to_string(),
+                ..PlaneEndpointSpec::default()
+            },
+            PlaneEndpointSpec {
+                plane_id: "http".to_string(),
+                mcp_url: "https://example.test/mcp".to_string(),
+                ..PlaneEndpointSpec::default()
+            },
+        ])
+        .expect("ssh and http endpoints accepted");
+        assert_eq!(endpoints.len(), 2);
+        assert_eq!(endpoints[0].plane_id, "gpu");
+        assert_eq!(
+            endpoints[0].mcp_url,
+            "ssh://dev@gpu-box:2222/srv/cuda?harness=qodercli"
+        );
+        assert_eq!(endpoints[1].mcp_url, "https://example.test/mcp");
+
+        let err = validate_plane_endpoints(vec![PlaneEndpointSpec {
+            plane_id: "gpu".to_string(),
+            mcp_url: "ssh://-oProxyCommand=evil/srv".to_string(),
+            ..PlaneEndpointSpec::default()
+        }])
+        .expect_err("injection ssh url rejected");
+        assert!(
+            matches!(err, PlaneResolveError::InvalidHeader(message) if message.contains("gpu"))
+        );
+    }
+
+    #[test]
+    fn is_valid_plane_mcp_url_covers_http_and_ssh() {
+        assert!(is_valid_plane_mcp_url("http://127.0.0.1:8080/mcp"));
+        assert!(is_valid_plane_mcp_url("https://example.test/mcp"));
+        assert!(is_valid_plane_mcp_url("ssh://dev@gpu-box:2222/srv/cuda"));
+        assert!(!is_valid_plane_mcp_url("ssh://-oProxyCommand=evil"));
+        assert!(!is_valid_plane_mcp_url("ftp://example.test/mcp"));
+        assert!(!is_valid_plane_mcp_url(""));
+        assert!(is_valid_http_mcp_url("http://127.0.0.1:8080/mcp"));
+        assert!(!is_valid_http_mcp_url("ssh://dev@gpu-box"));
+    }
+
+    #[test]
+    fn is_client_local_exec_tool_disables_local_exec_and_preserves_remote_and_interactive() {
+        let remote = ["build_project", "Bash"];
+        let extra = vec!["custom_exec".to_string(), "  spaced_exec  ".to_string()];
+
+        for local in [
+            "Read",
+            "Write",
+            "Edit",
+            "MultiEdit",
+            "NotebookEdit",
+            "Bash",
+            "Glob",
+            "Grep",
+            "LS",
+            "SearchWorkspace",
+            "Monitor",
+            "apply_patch",
+            "run_command",
+            "execute_command",
+            "read_file",
+            "write_file",
+            "edit_file",
+            "list_dir",
+            "grep_search",
+            "find_by_name",
+        ] {
+            assert!(
+                is_client_local_exec_tool(local, &[], &[]),
+                "{local} should be disabled"
+            );
+        }
+        assert!(is_client_local_exec_tool("custom_exec", &[], &extra));
+        assert!(is_client_local_exec_tool("spaced_exec", &[], &extra));
+        assert!(is_client_local_exec_tool("build_project", &remote, &[]));
+        assert!(is_client_local_exec_tool("Bash", &remote, &[]));
+
+        for protected in [
+            "mcp__gpu__Bash",
+            "mcp__local_mcp__molten_state_get",
+            "mcp_list",
+            "mcp_get",
+            "mcp_call",
+            "AskUserQuestion",
+            "ExitPlanMode",
+            "EnterPlanMode",
+            "TodoWrite",
+            "TodoRead",
+            "GetMemory",
+            "SearchMemory",
+            "UpdateMemory",
+            "CreateGoal",
+            "GetGoal",
+            "UpdateGoal",
+            "Skill",
+            "Agent",
+            "create_team_task",
+            "WebSearch",
+            "WebFetch",
+            "harness_control_plane",
+            "get_runtime_context",
+            "get_context_block",
+            "task_result",
+            "molten_plane_list",
+        ] {
+            assert!(
+                !is_client_local_exec_tool(protected, &remote, &extra),
+                "{protected} should stay visible"
+            );
+        }
+        assert!(!is_client_local_exec_tool(
+            "AskUserQuestion",
+            &["AskUserQuestion"],
+            &["AskUserQuestion".to_string()]
+        ));
+        assert!(!is_client_local_exec_tool("SomeUnknownTool", &[], &[]));
+    }
+
+    #[test]
+    fn execution_plane_policy_helpers_and_reserved_params_are_not_injected() {
+        let base = spec("gpu");
+        assert!(!base.is_client_mcp());
+        assert!(base.disabled_client_tools().is_empty());
+
+        let plane = base
+            .clone()
+            .with_client_mcp(true)
+            .with_disabled_client_tools(vec!["Read".to_string(), "Bash".to_string()]);
+        assert!(plane.is_client_mcp());
+        assert_eq!(
+            plane.disabled_client_tools(),
+            vec!["Read".to_string(), "Bash".to_string()]
+        );
+        assert_eq!(
+            plane.params.get(MOLTEN_CLIENT_MCP_PARAM_KEY),
+            Some(&Value::Bool(true))
+        );
+        assert_eq!(
+            plane.params.get(MOLTEN_DISABLED_CLIENT_TOOLS_PARAM_KEY),
+            Some(&serde_json::json!(["Read", "Bash"]))
+        );
+
+        let cleared = plane.clone().with_client_mcp(false);
+        assert!(!cleared.is_client_mcp());
+        assert!(!cleared.params.contains_key(MOLTEN_CLIENT_MCP_PARAM_KEY));
+        let cleared_tools = plane.clone().with_disabled_client_tools(Vec::new());
+        assert!(cleared_tools.disabled_client_tools().is_empty());
+        assert!(
+            !cleared_tools
+                .params
+                .contains_key(MOLTEN_DISABLED_CLIENT_TOOLS_PARAM_KEY)
+        );
+
+        let mut with_business = plane.clone();
+        with_business.params.insert(
+            "workspace_root".to_string(),
+            Value::String("/srv/cuda".to_string()),
+        );
+        let args = serde_json::json!({"command": "ls"});
+        let injected = inject_plane_arguments("Bash", &args, &with_business);
+        assert_eq!(injected["command"], serde_json::json!("ls"));
+        assert_eq!(injected["workspace_root"], serde_json::json!("/srv/cuda"));
+        assert_eq!(injected[MOLTEN_PLANE_ARG_KEY], serde_json::json!("gpu"));
+        assert!(injected.get(MOLTEN_CLIENT_MCP_PARAM_KEY).is_none());
+        assert!(
+            injected
+                .get(MOLTEN_DISABLED_CLIENT_TOOLS_PARAM_KEY)
+                .is_none()
+        );
+        let rendered = injected.to_string();
+        assert!(!rendered.contains("_molten_client_mcp"));
+        assert!(!rendered.contains("_molten_disabled_client_tools"));
+
+        let mut no_plane_key = plane.clone();
+        no_plane_key.inject_plane_key = false;
+        no_plane_key
+            .params
+            .insert("_molten_custom_internal".to_string(), Value::Bool(true));
+        let injected = inject_plane_arguments("Read", &args, &no_plane_key);
+        assert!(injected.get(MOLTEN_PLANE_ARG_KEY).is_none());
+        assert!(injected.get("_molten_custom_internal").is_none());
+        assert!(injected.get(MOLTEN_CLIENT_MCP_PARAM_KEY).is_none());
+        assert!(
+            injected
+                .get(MOLTEN_DISABLED_CLIENT_TOOLS_PARAM_KEY)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn ssh_plane_target_and_plane_policy_serde_roundtrip() {
+        let target = parse_ssh_plane_url(
+            "ssh://dev@gpu-box:2222/srv/cuda?harness=qodercli&bin=/usr/local/bin/molten&cmd=molten%20mcp-harness",
+        )
+        .expect("parse ssh target");
+        let encoded = serde_json::to_string(&target).expect("serialize ssh target");
+        let decoded: SshPlaneTarget =
+            serde_json::from_str(&encoded).expect("deserialize ssh target");
+        assert_eq!(decoded, target);
+
+        let plane = spec("gpu")
+            .with_client_mcp(true)
+            .with_disabled_client_tools(vec!["Bash".to_string()]);
+        let encoded = serde_json::to_string(&plane).expect("serialize plane");
+        let decoded: ExecutionPlaneSpec =
+            serde_json::from_str(&encoded).expect("deserialize plane");
+        assert_eq!(decoded, plane);
+        assert!(decoded.is_client_mcp());
+        assert_eq!(decoded.disabled_client_tools(), vec!["Bash".to_string()]);
     }
 }

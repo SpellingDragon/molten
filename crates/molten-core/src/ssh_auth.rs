@@ -3,8 +3,8 @@
 //! Wraps the system `ssh-keygen -Y` process for challenge-response signing and
 //! verification (no custom cryptography or SSH tunneling required). Once a
 //! client proves possession of a registered SSH private key, the server mints a
-//! short-lived standard `Bearer` token (`molten_ssh_<hex>`) for subsequent
-//! HTTP/HTTPS and standard MCP requests.
+//! standard `Bearer` token (`molten_ssh_<hex>`), persisted in the state
+//! directory, for subsequent HTTP/HTTPS and standard MCP requests.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
@@ -31,9 +31,11 @@ pub const SSH_VERIFY_PATH: &str = "/v1/auth/ssh/verify";
 pub const SSH_WHOAMI_PATH: &str = "/v1/auth/whoami";
 pub const AUTHORIZED_KEYS_FILENAME: &str = "authorized_keys";
 pub const SSH_TOKENS_FILENAME: &str = "ssh_tokens.json";
+pub const SSH_ISSUED_TOKENS_FILENAME: &str = "ssh_issued_tokens.json";
 pub const SSH_TOKEN_PREFIX: &str = "molten_ssh_";
-pub const DEFAULT_SSH_TOKEN_TTL_SECS: u64 = 3600;
+pub const DEFAULT_SSH_TOKEN_TTL_SECS: u64 = 0;
 pub const DEFAULT_CHALLENGE_TTL_MS: i64 = 60_000;
+const PERSISTENT_TOKEN_TTL_MS: i64 = 100 * 365 * 24 * 3600 * 1000;
 
 const MAX_PENDING_CHALLENGES: usize = 1024;
 const MAX_ISSUED_TOKENS: usize = 4096;
@@ -773,15 +775,65 @@ struct VerifierState {
     tokens: HashMap<String, SshSessionInfo>,
 }
 
-/// Server-side SSH public-key challenge-response verifier and short-lived Bearer token issuer.
+/// Server-side SSH public-key challenge-response verifier and Bearer token issuer.
 pub struct SshAuthVerifier {
     state_dir: PathBuf,
     authorized_keys_file: Option<String>,
     inline_authorized_keys: Vec<String>,
-    token_ttl_ms: i64,
+    token_ttl_ms: Option<i64>,
     enforce_ssh_always: bool,
     static_key: String,
     state: Mutex<VerifierState>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IssuedTokensFile {
+    #[serde(default)]
+    tokens: BTreeMap<String, SshSessionInfo>,
+}
+
+fn issued_tokens_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(SSH_ISSUED_TOKENS_FILENAME)
+}
+
+fn load_issued_tokens(
+    state_dir: &Path,
+    authorized_keys_file: Option<&str>,
+    inline_authorized_keys: &[String],
+) -> VerifierState {
+    let now = now_ms();
+    let authorized: HashSet<String> =
+        load_authorized_keys(state_dir, authorized_keys_file, inline_authorized_keys)
+            .into_iter()
+            .map(|key| key.fingerprint)
+            .collect();
+    let mut tokens: HashMap<String, SshSessionInfo> =
+        fs::read_to_string(issued_tokens_path(state_dir))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<IssuedTokensFile>(&raw).ok())
+            .map(|file| {
+                file.tokens
+                    .into_iter()
+                    .filter(|(_, session)| session.expires_at_ms > now)
+                    .filter(|(_, session)| authorized.contains(&session.fingerprint))
+                    .collect()
+            })
+            .unwrap_or_default();
+    while tokens.len() > MAX_ISSUED_TOKENS {
+        let Some(oldest) = tokens
+            .iter()
+            .min_by_key(|(_, session)| session.expires_at_ms)
+            .map(|(token, _)| token.clone())
+        else {
+            break;
+        };
+        tokens.remove(&oldest);
+    }
+    VerifierState {
+        challenges: HashMap::new(),
+        tokens,
+    }
 }
 
 impl SshAuthVerifier {
@@ -793,19 +845,33 @@ impl SshAuthVerifier {
         enforce_ssh_always: bool,
         static_key: String,
     ) -> Self {
-        let ttl_secs = if token_ttl_secs == 0 {
-            DEFAULT_SSH_TOKEN_TTL_SECS
-        } else {
-            token_ttl_secs
-        };
+        let token_ttl_ms = (token_ttl_secs > 0)
+            .then(|| i64::try_from(token_ttl_secs.saturating_mul(1000)).unwrap_or(i64::MAX));
+        let state = load_issued_tokens(
+            &state_dir,
+            authorized_keys_file.as_deref(),
+            &inline_authorized_keys,
+        );
         Self {
             state_dir,
             authorized_keys_file,
             inline_authorized_keys,
-            token_ttl_ms: (ttl_secs.min(86_400 * 30) as i64) * 1000,
+            token_ttl_ms,
             enforce_ssh_always,
             static_key,
-            state: Mutex::new(VerifierState::default()),
+            state: Mutex::new(state),
+        }
+    }
+
+    fn persist_issued_tokens(&self, tokens: &HashMap<String, SshSessionInfo>) {
+        let file = IssuedTokensFile {
+            tokens: tokens
+                .iter()
+                .map(|(token, session)| (token.clone(), session.clone()))
+                .collect(),
+        };
+        if let Ok(bytes) = serde_json::to_vec_pretty(&file) {
+            let _ = write_bytes_atomic_0600(&issued_tokens_path(&self.state_dir), &bytes);
         }
     }
 
@@ -894,7 +960,10 @@ impl SshAuthVerifier {
         .map_err(|err| format!("SSH verification task failed: {err}"))??;
 
         let issued_at_ms = now_ms();
-        let expires_at_ms = issued_at_ms + self.token_ttl_ms;
+        let expires_at_ms = match self.token_ttl_ms {
+            Some(ttl_ms) => issued_at_ms.saturating_add(ttl_ms),
+            None => issued_at_ms.saturating_add(PERSISTENT_TOKEN_TTL_MS),
+        };
         let mut tok_bytes = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut tok_bytes);
         let token = format!("{SSH_TOKEN_PREFIX}{}", hex::encode(tok_bytes));
@@ -922,6 +991,7 @@ impl SshAuthVerifier {
             guard.tokens.remove(&oldest_tok);
         }
         guard.tokens.insert(token.clone(), info);
+        self.persist_issued_tokens(&guard.tokens);
 
         Ok(SshTokenResponse {
             token,
@@ -939,8 +1009,14 @@ impl SshAuthVerifier {
         let now = now_ms();
         let session = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let before = guard.tokens.len();
             guard.tokens.retain(|_, t| t.expires_at_ms > now);
-            guard.tokens.get(token).cloned()
+            let pruned = guard.tokens.len() != before;
+            let session = guard.tokens.get(token).cloned();
+            if pruned {
+                self.persist_issued_tokens(&guard.tokens);
+            }
+            session
         }?;
         if session.expires_at_ms <= now {
             return None;
@@ -952,7 +1028,9 @@ impl SshAuthVerifier {
             .any(|k| k.fingerprint == session.fingerprint);
         if !still_authorized {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.tokens.remove(token);
+            if guard.tokens.remove(token).is_some() {
+                self.persist_issued_tokens(&guard.tokens);
+            }
             return None;
         }
         Some(session)
@@ -1452,6 +1530,188 @@ mod tests {
         assert!(
             !verifier
                 .authorize_token(Some(&tok_resp.token), true)
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn persistent_default_ttl_survives_verifier_restart() {
+        let dir = tempdir().expect("tempdir");
+        let (priv_ed, pub_ed) = generate_test_keypair(dir.path(), "id_persistent", "ed25519");
+        let auth_keys_path = dir.path().join(AUTHORIZED_KEYS_FILENAME);
+        let (added_key, inserted) = add_authorized_key_to_file(
+            &auth_keys_path,
+            pub_ed.to_str().unwrap(),
+            Some("persist-mac"),
+        )
+        .expect("add key");
+        assert!(inserted);
+        assert_eq!(DEFAULT_SSH_TOKEN_TTL_SECS, 0);
+
+        let first = Arc::new(SshAuthVerifier::new(
+            dir.path().to_path_buf(),
+            None,
+            Vec::new(),
+            DEFAULT_SSH_TOKEN_TTL_SECS,
+            false,
+            "local-static-secret".to_string(),
+        ));
+        let ch = first.issue_challenge();
+        let sig = sign_challenge_with_ssh_keygen(&ch.challenge, Some(priv_ed.to_str().unwrap()))
+            .expect("sign challenge");
+        let tok = first
+            .verify_challenge(SshVerifyRequest {
+                challenge_id: ch.challenge_id,
+                signature: sig,
+            })
+            .await
+            .expect("verify authorized key");
+        assert_eq!(tok.fingerprint, added_key.fingerprint);
+        let now = now_ms();
+        assert!(
+            tok.expires_at_ms >= now.saturating_add(PERSISTENT_TOKEN_TTL_MS - 60_000),
+            "default TTL should mint a far-future expiry: {}",
+            tok.expires_at_ms
+        );
+
+        let persisted_path = dir.path().join(SSH_ISSUED_TOKENS_FILENAME);
+        let raw = fs::read_to_string(&persisted_path).expect("persisted issued tokens file");
+        assert!(raw.contains(&tok.token));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&persisted_path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "ssh_issued_tokens.json permission");
+        }
+
+        // Simulate a server restart over the same state directory.
+        let restarted = Arc::new(SshAuthVerifier::new(
+            dir.path().to_path_buf(),
+            None,
+            Vec::new(),
+            DEFAULT_SSH_TOKEN_TTL_SECS,
+            false,
+            "local-static-secret".to_string(),
+        ));
+        let decision = restarted.authorize_token(Some(&tok.token), true);
+        assert!(
+            decision.is_ok(),
+            "persisted token should stay valid after restart: {}",
+            decision.denial_reason()
+        );
+    }
+
+    #[tokio::test]
+    async fn removing_key_immediately_revokes_persisted_token_and_explicit_ttl_expires() {
+        let dir = tempdir().expect("tempdir");
+        let (priv_ed, pub_ed) = generate_test_keypair(dir.path(), "id_revoke", "ed25519");
+        let auth_keys_path = dir.path().join(AUTHORIZED_KEYS_FILENAME);
+        add_authorized_key_to_file(
+            &auth_keys_path,
+            pub_ed.to_str().unwrap(),
+            Some("revoke-mac"),
+        )
+        .expect("add key");
+
+        let verifier = Arc::new(SshAuthVerifier::new(
+            dir.path().to_path_buf(),
+            None,
+            Vec::new(),
+            DEFAULT_SSH_TOKEN_TTL_SECS,
+            false,
+            "local-static-secret".to_string(),
+        ));
+        let ch = verifier.issue_challenge();
+        let sig = sign_challenge_with_ssh_keygen(&ch.challenge, Some(priv_ed.to_str().unwrap()))
+            .expect("sign challenge");
+        let tok = verifier
+            .verify_challenge(SshVerifyRequest {
+                challenge_id: ch.challenge_id,
+                signature: sig,
+            })
+            .await
+            .expect("verify authorized key");
+        assert!(verifier.authorize_token(Some(&tok.token), true).is_ok());
+
+        remove_authorized_key_from_file(&auth_keys_path, "revoke-mac").expect("remove key");
+        assert!(
+            !verifier.authorize_token(Some(&tok.token), true).is_ok(),
+            "removed key should revoke the token on the live verifier"
+        );
+        let persisted_path = dir.path().join(SSH_ISSUED_TOKENS_FILENAME);
+        let raw = fs::read_to_string(&persisted_path).expect("persisted issued tokens file");
+        assert!(
+            !raw.contains(&tok.token),
+            "revoked token should be dropped from disk"
+        );
+
+        let restarted = Arc::new(SshAuthVerifier::new(
+            dir.path().to_path_buf(),
+            None,
+            Vec::new(),
+            DEFAULT_SSH_TOKEN_TTL_SECS,
+            false,
+            "local-static-secret".to_string(),
+        ));
+        assert!(!restarted.authorize_token(Some(&tok.token), true).is_ok());
+
+        add_authorized_key_to_file(&auth_keys_path, pub_ed.to_str().unwrap(), Some("ttl-mac"))
+            .expect("re-add key");
+        let ttl_verifier = Arc::new(SshAuthVerifier::new(
+            dir.path().to_path_buf(),
+            None,
+            Vec::new(),
+            1,
+            false,
+            "local-static-secret".to_string(),
+        ));
+        let ch_ttl = ttl_verifier.issue_challenge();
+        let sig_ttl =
+            sign_challenge_with_ssh_keygen(&ch_ttl.challenge, Some(priv_ed.to_str().unwrap()))
+                .expect("sign challenge");
+        let ttl_tok = ttl_verifier
+            .verify_challenge(SshVerifyRequest {
+                challenge_id: ch_ttl.challenge_id,
+                signature: sig_ttl,
+            })
+            .await
+            .expect("verify authorized key with explicit ttl");
+        assert!(
+            ttl_tok.expires_at_ms <= now_ms().saturating_add(1000 + 5_000),
+            "explicit ttl should bound expiry: {}",
+            ttl_tok.expires_at_ms
+        );
+        assert!(
+            ttl_verifier
+                .authorize_token(Some(&ttl_tok.token), true)
+                .is_ok()
+        );
+
+        let deadline = ttl_tok.expires_at_ms + 50;
+        while now_ms() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            !ttl_verifier
+                .authorize_token(Some(&ttl_tok.token), true)
+                .is_ok(),
+            "explicit positive TTL token should expire"
+        );
+        let ttl_restarted = Arc::new(SshAuthVerifier::new(
+            dir.path().to_path_buf(),
+            None,
+            Vec::new(),
+            1,
+            false,
+            "local-static-secret".to_string(),
+        ));
+        assert!(
+            !ttl_restarted
+                .authorize_token(Some(&ttl_tok.token), true)
                 .is_ok()
         );
     }

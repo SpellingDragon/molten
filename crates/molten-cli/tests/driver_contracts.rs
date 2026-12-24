@@ -196,6 +196,162 @@ emit({"type": "result", "result": "Hello world", "usage": {"input_tokens": 12, "
     driver.shutdown().await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn driver_contract_claude_code_cancelled_first_turn_resumes_next_prompt() {
+    use std::collections::HashMap;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    use std::time::Duration;
+
+    use molten_core::history::PromptBlock;
+    use molten_drivers::ReasoningDriver;
+    use molten_drivers::SessionOpenOptions;
+    use molten_drivers::claude_code::ClaudeCodeHarnessDriver;
+    use tempfile::tempdir;
+
+    if !Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return;
+    }
+
+    let tmp = tempdir().expect("tempdir");
+    let state_dir = tmp.path().to_path_buf();
+    let cwd = state_dir.join("workspace");
+    fs::create_dir_all(&cwd).expect("mkdir workspace");
+    let log_path = state_dir.join("claude_cancel_calls.jsonl");
+    let ready_path = state_dir.join("first_started");
+    let script_path = state_dir.join("fake_claude_cancel.py");
+    let script = r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+log_path = os.environ["FAKE_CLAUDE_LOG"]
+ready_path = os.environ["FAKE_CLAUDE_READY"]
+argv = sys.argv[1:]
+prompt = sys.stdin.read()
+with open(log_path, "a", encoding="utf-8") as f:
+    f.write(json.dumps({"argv": argv, "prompt": prompt}) + "\n")
+
+if "--session-id" in argv:
+    with open(ready_path, "w", encoding="utf-8") as f:
+        f.write("started\n")
+    time.sleep(30)
+    sys.exit(0)
+
+if "--resume" not in argv:
+    sys.stderr.write("expected --resume after cancelled first turn\n")
+    sys.exit(2)
+
+sys.stdout.write(json.dumps({"type": "result", "result": "resumed ok"}) + "\n")
+sys.stdout.flush()
+"#;
+    fs::write(&script_path, script).expect("write fake cancel script");
+    let mut perms = fs::metadata(&script_path).expect("meta").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script_path, perms).expect("chmod fake cancel script");
+
+    let cfg = MoltenConfig {
+        upstream: "claude-code".into(),
+        claude: molten_core::config::ClaudeDriverConfig {
+            bin: script_path.to_string_lossy().to_string(),
+            disable_native_tools: true,
+            strict_mcp: false,
+            models: vec!["claude-sonnet-4-6".into()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let extra_env = HashMap::from([
+        (
+            "FAKE_CLAUDE_LOG".to_string(),
+            log_path.to_string_lossy().to_string(),
+        ),
+        (
+            "FAKE_CLAUDE_READY".to_string(),
+            ready_path.to_string_lossy().to_string(),
+        ),
+    ]);
+    let driver = ClaudeCodeHarnessDriver::new(&cfg, &cfg.claude, state_dir, cwd, extra_env);
+    let opened = driver
+        .new_session(SessionOpenOptions::default())
+        .await
+        .expect("new_session");
+
+    let driver_cl = driver.clone();
+    let sid = opened.session_id.clone();
+    let first = tokio::spawn(async move {
+        driver_cl
+            .prompt(
+                &sid,
+                vec![PromptBlock::Text {
+                    text: "first interrupted turn".into(),
+                }],
+                10_000,
+                Box::new(|_| {}),
+            )
+            .await
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !ready_path.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "first child did not start"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    driver.cancel(&opened.session_id);
+    let outcome1 = tokio::time::timeout(Duration::from_secs(5), first)
+        .await
+        .expect("first prompt join timeout")
+        .expect("first prompt join")
+        .expect("cancelled prompt returns Ok");
+    assert_eq!(outcome1.stop_reason.as_deref(), Some("cancelled"));
+
+    let outcome2 = driver
+        .prompt(
+            &opened.session_id,
+            vec![PromptBlock::Text {
+                text: "follow-up after interrupt".into(),
+            }],
+            5_000,
+            Box::new(|_| {}),
+        )
+        .await
+        .expect("second prompt after cancel must succeed with --resume");
+    assert_eq!(outcome2.response, "resumed ok");
+
+    let raw = fs::read_to_string(&log_path).expect("read cancel call log");
+    let calls: Vec<Value> = raw
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).expect("call json"))
+        .collect();
+    assert_eq!(calls.len(), 2);
+    let argv0: Vec<&str> = calls[0]["argv"]
+        .as_array()
+        .expect("argv0")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let argv1: Vec<&str> = calls[1]["argv"]
+        .as_array()
+        .expect("argv1")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(argv0.contains(&"--session-id"));
+    assert!(!argv0.contains(&"--resume"));
+    assert!(argv1.contains(&"--resume"));
+    assert!(!argv1.contains(&"--session-id"));
+
+    driver.shutdown().await;
+}
+
 #[tokio::test]
 async fn driver_contract_gemini_api() {
     let captured: Arc<Mutex<Vec<(String, String, Value)>>> = Arc::new(Mutex::new(Vec::new()));

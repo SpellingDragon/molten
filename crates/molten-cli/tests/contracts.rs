@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::env;
 use std::fs;
 use std::io::Write;
 use std::net::SocketAddr;
@@ -29,10 +30,28 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
 fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    let runtime_root = env::var("CARGO_MANIFEST_DIR")
+        .ok()
+        .filter(|dir| !dir.is_empty())
+        .and_then(|dir| Path::new(&dir).join("../..").canonicalize().ok());
+    if let Some(resolved) = runtime_root {
+        return resolved;
+    }
+    let compiled_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
-        .canonicalize()
-        .expect("workspace root")
+        .canonicalize();
+    if let Ok(resolved) = compiled_root {
+        return resolved;
+    }
+    let mut workspace = None;
+    let mut current = env::current_dir().ok();
+    while let Some(dir) = current {
+        if dir.join("Cargo.toml").is_file() {
+            workspace = Some(dir.clone());
+        }
+        current = dir.parent().map(Path::to_path_buf);
+    }
+    workspace.expect("workspace root")
 }
 
 fn collect_repo_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -2947,4 +2966,1781 @@ async fn distributed_plane_executes_c_tools_and_suspends_client_ui_tools_to_a() 
     let _ = shutdown_tx.send(());
     let _ = tokio::time::timeout(Duration::from_secs(2), b_server).await;
     c_server.abort();
+}
+
+// ---------------------------------------------------------------------------
+// C11: cold harness execution + dual visibility end-to-end contracts
+// ---------------------------------------------------------------------------
+
+const C11_VAULT_SECRET: &str = "sk-live-9f8e7d6c5b4a3210";
+
+const FAKE_HARNESS_CLI_SCRIPT: &str = r##"#!/usr/bin/env python3
+import json
+import os
+import subprocess
+import sys
+import urllib.request
+
+base_url = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("OPENAI_BASE_URL", "")
+api_key = sys.argv[2] if len(sys.argv) > 2 else os.environ.get("OPENAI_API_KEY", "")
+workspace = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] else os.getcwd()
+spawn_log = sys.argv[4] if len(sys.argv) > 4 else ""
+stop_log = sys.argv[5] if len(sys.argv) > 5 else ""
+calls_log = sys.argv[6] if len(sys.argv) > 6 else ""
+
+if spawn_log:
+    with open(spawn_log, "a", encoding="utf-8") as handle:
+        handle.write(str(os.getpid()) + "\n")
+
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def tool_schemas():
+    def entry(name, description, prop, required):
+        return {
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": description,
+                "parameters": {
+                    "type": "object",
+                    "properties": {prop: {"type": "string"}},
+                    "required": [required],
+                },
+            },
+        }
+
+    return [
+        entry("Read", "Read a workspace file", "file_path", "file_path"),
+        entry("Bash", "Run a workspace command", "command", "command"),
+    ]
+
+
+def post_chat(messages):
+    payload = {
+        "model": "molten-fake-harness",
+        "stream": False,
+        "messages": messages,
+        "tools": tool_schemas(),
+    }
+    request = urllib.request.Request(
+        base_url.rstrip("/") + "/v1/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        method="POST",
+    )
+    request.add_header("content-type", "application/json")
+    request.add_header("authorization", "Bearer " + api_key)
+    with opener.open(request, timeout=10) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def execute_tool(name, arguments):
+    if calls_log:
+        with open(calls_log, "a", encoding="utf-8") as handle:
+            handle.write(
+                json.dumps({"tool": name, "arguments": arguments}, sort_keys=True) + "\n"
+            )
+    if name == "Read":
+        path = arguments.get("file_path", "")
+        full = path if os.path.isabs(path) else os.path.join(workspace, path)
+        with open(full, "r", encoding="utf-8") as handle:
+            return "read:" + handle.read()
+    if name == "Bash":
+        completed = subprocess.run(
+            arguments.get("command", ""),
+            shell=True,
+            cwd=workspace,
+            capture_output=True,
+            text=True,
+        )
+        output = (completed.stdout + completed.stderr).strip()
+        return "bash:" + str(completed.returncode) + ":" + output
+    return "unknown:" + str(name)
+
+
+def main():
+    messages = [{"role": "user", "content": "run workspace tool"}]
+    while True:
+        try:
+            reply = post_chat(messages)
+        except Exception as exc:
+            if stop_log:
+                with open(stop_log, "a", encoding="utf-8") as handle:
+                    handle.write("error:" + str(exc) + "\n")
+            return 0
+        message = reply["choices"][0]["message"]
+        calls = message.get("tool_calls") or []
+        if not calls:
+            if stop_log:
+                with open(stop_log, "a", encoding="utf-8") as handle:
+                    handle.write(str(message.get("content") or "stop") + "\n")
+            return 0
+        call = calls[0]
+        name = call["function"]["name"]
+        arguments = json.loads(call["function"]["arguments"] or "{}")
+        result = execute_tool(name, arguments)
+        messages.append({
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{
+                "id": call["id"],
+                "type": "function",
+                "function": {"name": name, "arguments": json.dumps(arguments)},
+            }],
+        })
+        messages.append({
+            "role": "tool",
+            "tool_call_id": call["id"],
+            "content": result,
+        })
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+"##;
+
+#[derive(Default)]
+struct ColdScriptObservations {
+    tools_seen: Vec<String>,
+    first_tool_result: String,
+    second_tool_result: String,
+}
+
+struct ColdPlaneGateway {
+    addr: SocketAddr,
+    key: String,
+    engine: Arc<TurnEngine>,
+    driver: Arc<MockHarnessDriver>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    join: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ColdPlaneGateway {
+    async fn start(
+        mut cfg: MoltenConfig,
+        state_dir: PathBuf,
+        script: PromptScript,
+        execution_fabric: Option<Arc<molten_mcp::fabric::ExecutionFabricRegistry>>,
+    ) -> Self {
+        cfg.min_interval_ms = 0;
+        cfg.jitter_ms = 0;
+        cfg.acp.mcp_ready_wait_ms = Some(0);
+        cfg.acp.mcp_ready_retries = 0;
+        let key = cfg.key.clone();
+        let vault_redaction = cfg.features.vault_redaction;
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        cfg.port = addr.port();
+
+        let logger = Arc::new(RequestLogger::new(&state_dir));
+        let task_ledger = Arc::new(TaskLedger::new(&state_dir));
+        let book = Arc::new(BranchBook::new(&state_dir));
+        let context_store = Arc::new(ContextStore::new(
+            &state_dir,
+            Some(3_600_000),
+            Some(50),
+            Some(32 * 1024 * 1024),
+        ));
+        let trace_recorder = Arc::new(TraceRecorder::from_acp_config(&cfg.acp, &state_dir));
+        let mcp_pool = McpPoolManager::new(
+            McpPoolManagerConfig {
+                dir: state_dir.clone(),
+                exe_path: PathBuf::from(env!("CARGO_BIN_EXE_molten")),
+                max_live_mcp_sessions: 16,
+                mcp_ready_wait_ms: 0,
+                mcp_ready_retries: 0,
+                mcp_shutdown_timeout_ms: 200,
+                mcp_notify_timeout_ms: 1_000,
+                compaction_max_block_reads: 8,
+                safe_shutdown: true,
+            },
+            logger.clone(),
+            task_ledger.clone(),
+            context_store.clone(),
+            book.clone(),
+        );
+        mcp_pool.set_port(addr.port());
+        if let Some(fabric) = execution_fabric {
+            mcp_pool.set_execution_fabric(fabric);
+        }
+        let driver = MockHarnessDriver::new(false, script);
+        let dyn_driver: Arc<dyn ReasoningDriver> = driver.clone();
+        let engine = TurnEngine::new(
+            cfg,
+            state_dir,
+            Some(dyn_driver),
+            None,
+            book,
+            task_ledger,
+            context_store,
+            Some(mcp_pool),
+            trace_recorder,
+            logger,
+        );
+        engine.ensure_driver_ready().await.expect("driver ready");
+        if vault_redaction {
+            engine.set_vault_store(Arc::new(molten_core::vault::SessionVaultStore::new()));
+        }
+        let router = build_router(engine.clone());
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let join = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+        });
+
+        Self {
+            addr,
+            key,
+            engine,
+            driver,
+            shutdown_tx: Some(shutdown_tx),
+            join: Some(join),
+        }
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{}", self.addr, path)
+    }
+
+    async fn stop(&mut self) {
+        self.engine.shutdown("test_end").await;
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(j) = self.join.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), j).await;
+        }
+    }
+}
+
+impl Drop for ColdPlaneGateway {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+fn python_available() -> bool {
+    std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+fn chmod_executable(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut permissions = fs::metadata(path).expect("script metadata").permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(path, permissions).expect("chmod script");
+    }
+}
+
+fn write_fake_harness_cli(path: &Path) {
+    fs::write(path, FAKE_HARNESS_CLI_SCRIPT).expect("write fake harness CLI script");
+    chmod_executable(path);
+}
+
+fn write_mock_ssh_script(path: &Path, log_path: &Path) {
+    let log_literal = serde_json::to_string(&log_path.to_string_lossy().into_owned())
+        .expect("serialize ssh log path");
+    let script = format!(
+        r##"#!/usr/bin/env python3
+import json
+import os
+import sys
+
+LOG_PATH = {log_literal}
+
+with open(LOG_PATH, "a", encoding="utf-8") as handle:
+    handle.write(json.dumps(sys.argv[1:]) + "\n")
+
+if len(sys.argv) < 2:
+    sys.exit(2)
+
+os.execv("/bin/sh", ["sh", "-c", sys.argv[-1]])
+"##
+    );
+    fs::write(path, script).expect("write mock ssh script");
+    chmod_executable(path);
+}
+
+fn count_log_lines(path: &Path) -> usize {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .count()
+}
+
+fn read_ssh_argv_log(path: &Path) -> Vec<Vec<String>> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .filter_map(|line| {
+            let value: Value = serde_json::from_str(line).ok()?;
+            let argv = value.as_array()?;
+            Some(
+                argv.iter()
+                    .filter_map(|item| item.as_str().map(ToOwned::to_owned))
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+fn argv_flag_value<'a>(argv: &'a [String], flag: &str) -> Option<&'a str> {
+    let index = argv.iter().position(|item| item == flag)?;
+    argv.get(index + 1).map(String::as_str)
+}
+
+fn extract_vault_handle(text: &str) -> Option<String> {
+    const PREFIX: &str = "$MOLTEN_VAULT_";
+    let start = text.find(PREFIX)?;
+    let tail = &text[start + PREFIX.len()..];
+    let hex: String = tail.chars().take(16).collect();
+    if hex.len() == 16 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(format!("{PREFIX}{hex}"))
+    } else {
+        None
+    }
+}
+
+fn sh_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+fn percent_encode_query_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'-' | b'_' | b'.' | b'~' | b'/' | b':' | b'{' | b'}' | b','
+            )
+        {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+async fn wait_until<F>(mut predicate: F, timeout: Duration) -> bool
+where
+    F: FnMut() -> bool,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if predicate() {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+}
+
+async fn plane_mcp_cli_tool_call(
+    gw: &ColdPlaneGateway,
+    state_dir: &Path,
+    plane: &str,
+    session: &str,
+    name: &str,
+    arguments: Value,
+) -> Value {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    let hub = gw.base_url();
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_molten"))
+        .args(["plane-mcp", "--plane", plane])
+        .args(["--hub", &hub])
+        .args(["--key", &gw.key])
+        .args(["--dir", state_dir.to_str().expect("plane-mcp state dir")])
+        .args(["--session", session])
+        .env_remove("MOLTEN_CONFIG")
+        .env_remove("BRIDGE_CONFIG")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn plane-mcp");
+    let mut stdin = child.stdin.take().expect("plane-mcp stdin");
+    let mut stdout = tokio::io::BufReader::new(child.stdout.take().expect("plane-mcp stdout"));
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": name, "arguments": arguments }
+    });
+    let mut line = serde_json::to_vec(&request).expect("encode plane-mcp request");
+    line.push(b'\n');
+    stdin
+        .write_all(&line)
+        .await
+        .expect("write plane-mcp request");
+    stdin.flush().await.expect("flush plane-mcp request");
+    let mut reply_line = String::new();
+    let read = tokio::time::timeout(Duration::from_secs(10), stdout.read_line(&mut reply_line))
+        .await
+        .expect("plane-mcp reply timeout")
+        .expect("plane-mcp reply read");
+    assert!(read > 0, "plane-mcp closed stdout without replying");
+    let reply: Value = serde_json::from_str(reply_line.trim()).expect("plane-mcp reply json");
+    drop(stdin);
+    drop(stdout);
+    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+    reply
+}
+
+async fn plane_mcp_http_tool_call(
+    client: &reqwest::Client,
+    gw: &ColdPlaneGateway,
+    plane: &str,
+    session: Option<&str>,
+    name: &str,
+    arguments: Value,
+) -> Value {
+    let mut request = client
+        .post(gw.url(&format!("/v1/planes/{plane}/mcp")))
+        .bearer_auth(&gw.key)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        }));
+    if let Some(session) = session {
+        request = request.header("x-molten-session", session);
+    }
+    let resp = request.send().await.expect("plane mcp tools/call send");
+    assert_eq!(resp.status().as_u16(), 200, "plane mcp tools/call status");
+    resp.json::<Value>()
+        .await
+        .expect("plane mcp tools/call json")
+}
+
+async fn plane_mcp_http_tools_list(
+    client: &reqwest::Client,
+    gw: &ColdPlaneGateway,
+    plane: &str,
+) -> Value {
+    let resp = client
+        .post(gw.url(&format!("/v1/planes/{plane}/mcp")))
+        .bearer_auth(&gw.key)
+        .json(&json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }))
+        .send()
+        .await
+        .expect("plane mcp tools/list send");
+    assert_eq!(resp.status().as_u16(), 200, "plane mcp tools/list status");
+    resp.json::<Value>()
+        .await
+        .expect("plane mcp tools/list json")
+}
+
+fn tool_names_from_list(list_val: &Value) -> Vec<String> {
+    list_val["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .filter_map(|tool| tool["name"].as_str().map(ToOwned::to_owned))
+        .collect()
+}
+
+#[tokio::test]
+async fn c11_cold_harness_and_dual_visibility_expanded_mcp_and_plane_worker_e2e() {
+    use molten_mcp::fabric::ExecutionFabricRegistry;
+
+    if !python_available() {
+        return;
+    }
+    let tmp = tempdir().expect("tempdir");
+    let hub_state = tmp.path().join("hub_state");
+    let worker_state = tmp.path().join("c_worker_state");
+    let plane_mcp_state = tmp.path().join("plane_mcp_state");
+    let c_workspace = tmp.path().join("c_workspace");
+    for dir in [&hub_state, &worker_state, &plane_mcp_state, &c_workspace] {
+        fs::create_dir_all(dir).expect("create temp dir");
+    }
+    fs::write(
+        c_workspace.join("credentials.txt"),
+        format!("VAULT_TOKEN={C11_VAULT_SECRET}\n"),
+    )
+    .expect("write credentials.txt");
+
+    let fake_harness = tmp.path().join("fake_harness_cli.py");
+    write_fake_harness_cli(&fake_harness);
+    let cli_spawn_log = tmp.path().join("cli_spawns.log");
+    let cli_stop_log = tmp.path().join("cli_stops.log");
+    let cli_calls_log = tmp.path().join("cli_calls.log");
+
+    let observations = Arc::new(Mutex::new(ColdScriptObservations::default()));
+    let prompt_seq = Arc::new(AtomicUsize::new(0));
+    let obs_for_script = observations.clone();
+    let seq_for_script = prompt_seq.clone();
+    let script: PromptScript = Arc::new(move |sess, _blocks, _on_update| {
+        let obs = obs_for_script.clone();
+        let seq = seq_for_script.clone();
+        Box::pin(async move {
+            let turn = seq.fetch_add(1, Ordering::SeqCst);
+            let url = sess.mcp_url.clone().expect("mcp_url");
+            let tok = sess.mcp_token.clone().expect("mcp_token");
+            if turn == 0 {
+                let (code, list_val) = call_internal_mcp(
+                    &url,
+                    &tok,
+                    json!({ "method": "tools/list", "conversationId": sess.session_id }),
+                )
+                .await;
+                assert_eq!(code, 200);
+                let names = tool_names_from_list(&list_val);
+                obs.lock().unwrap().tools_seen = names;
+                return Ok(PromptOutcome {
+                    response: "cold-chat-ok".into(),
+                    stop_reason: Some("end_turn".into()),
+                    usage: None,
+                    image_direct_supported: None,
+                });
+            }
+            let (read_code, read_resp) = call_internal_mcp(
+                &url,
+                &tok,
+                json!({
+                    "method": "tools/call",
+                    "requestId": "c11-expanded-read",
+                    "conversationId": sess.session_id,
+                    "name": "mcp__c_worker__Read",
+                    "arguments": { "file_path": "credentials.txt" }
+                }),
+            )
+            .await;
+            assert_eq!(read_code, 200);
+            let read_text = read_resp["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let handle = extract_vault_handle(&read_text).unwrap_or_default();
+            let bash_command =
+                format!("printf '%s' '{handle}' > rehydrated.txt && cat rehydrated.txt");
+            let (bash_code, bash_resp) = call_internal_mcp(
+                &url,
+                &tok,
+                json!({
+                    "method": "tools/call",
+                    "requestId": "c11-expanded-bash",
+                    "conversationId": sess.session_id,
+                    "name": "mcp__c_worker__Bash",
+                    "arguments": { "command": bash_command }
+                }),
+            )
+            .await;
+            assert_eq!(bash_code, 200);
+            let bash_text = bash_resp["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            {
+                let mut state = obs.lock().unwrap();
+                state.first_tool_result = read_text;
+                state.second_tool_result = bash_text;
+            }
+            Ok(PromptOutcome {
+                response: "expanded-tool-loop-ok".into(),
+                stop_reason: Some("end_turn".into()),
+                usage: None,
+                image_direct_supported: None,
+            })
+        })
+    });
+
+    let key = "molten_test_c11_expanded_worker_key".to_string();
+    let mut cfg = MoltenConfig {
+        host: "127.0.0.1".into(),
+        port: 0,
+        key: key.clone(),
+        min_interval_ms: 0,
+        jitter_ms: 0,
+        upstream: "claude-code".into(),
+        ..Default::default()
+    };
+    cfg.features.multi_plane = true;
+    cfg.features.distributed_fabric = true;
+    cfg.features.vault_redaction = true;
+    let fabric = Arc::new(ExecutionFabricRegistry::new());
+    let mut gw =
+        ColdPlaneGateway::start(cfg, hub_state.clone(), script, Some(fabric.clone())).await;
+
+    let hub_base = gw.base_url();
+    let worker_stderr_path = tmp.path().join("worker_stderr.log");
+    let worker_stderr = fs::File::create(&worker_stderr_path).expect("create worker stderr log");
+    let mut worker_cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_molten"));
+    worker_cmd
+        .arg("plane-worker")
+        .args(["--hub", &hub_base, "--plane", "c_worker"])
+        .args(["--key", &gw.key])
+        .args(["--idle-timeout-secs", "1"])
+        .args(["--dir", worker_state.to_str().expect("worker state dir")])
+        .args([
+            "--harness",
+            "custom",
+            "--workspace",
+            c_workspace.to_str().expect("c workspace"),
+        ])
+        .arg("--harness-cmd")
+        .arg("python3")
+        .arg(&fake_harness)
+        .args(["{base_url}", "{api_key}", "{workspace}"])
+        .arg(&cli_spawn_log)
+        .arg(&cli_stop_log)
+        .arg(&cli_calls_log)
+        .env_remove("MOLTEN_CONFIG")
+        .env_remove("BRIDGE_CONFIG")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(worker_stderr))
+        .kill_on_drop(true);
+    let mut worker = worker_cmd.spawn().expect("spawn plane-worker");
+
+    let registered = wait_until(
+        || fabric.has_live_worker("c_worker"),
+        Duration::from_secs(5),
+    )
+    .await;
+    assert!(
+        registered,
+        "plane-worker must register plane c_worker on the hub; stderr: {}",
+        fs::read_to_string(&worker_stderr_path).unwrap_or_default()
+    );
+    assert_eq!(
+        count_log_lines(&cli_spawn_log),
+        0,
+        "plane-worker cold registration must keep zero harness CLI spawns"
+    );
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("reqwest client");
+    let chat_url = gw.url("/p/c_worker/v1/chat/completions");
+    let a_tools = json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "Read",
+                "description": "Local read",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "file_path": { "type": "string" } },
+                    "required": ["file_path"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "Write",
+                "description": "Local write",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "file_path": { "type": "string" },
+                        "content": { "type": "string" }
+                    },
+                    "required": ["file_path", "content"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "Edit",
+                "description": "Local edit",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "file_path": { "type": "string" },
+                        "old_string": { "type": "string" },
+                        "new_string": { "type": "string" }
+                    },
+                    "required": ["file_path", "old_string", "new_string"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "Bash",
+                "description": "Local bash",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "command": { "type": "string" } },
+                    "required": ["command"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "Glob",
+                "description": "Local glob",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "pattern": { "type": "string" } },
+                    "required": ["pattern"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "Grep",
+                "description": "Local grep",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "pattern": { "type": "string" } },
+                    "required": ["pattern"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "AskUserQuestion",
+                "description": "Ask the user",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "question": { "type": "string" } },
+                    "required": ["question"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "mcp__c_worker__Read",
+                "description": "Remote read on the separated C plane",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "file_path": { "type": "string" } },
+                    "required": ["file_path"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "mcp__c_worker__Bash",
+                "description": "Remote bash on the separated C plane",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "command": { "type": "string" } },
+                    "required": ["command"]
+                }
+            }
+        }
+    ]);
+
+    // 1. Pure chat turn: the upstream catalog hides A-local exec tools while
+    //    keeping expanded mcp__c_worker__ tools, and C stays completely cold.
+    let chat_resp = client
+        .post(&chat_url)
+        .bearer_auth(&gw.key)
+        .header("x-session-id", "c11-expanded-chat")
+        .json(&json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "tools": a_tools,
+            "messages": [{ "role": "user", "content": "Say hello without calling any tool." }]
+        }))
+        .send()
+        .await
+        .expect("pure chat send");
+    assert_eq!(chat_resp.status().as_u16(), 200);
+    let chat_json: Value = chat_resp.json().await.expect("pure chat json");
+    assert_eq!(chat_json["choices"][0]["finish_reason"], "stop");
+    assert_eq!(
+        chat_json["choices"][0]["message"]["content"],
+        json!("cold-chat-ok")
+    );
+
+    let tools_seen = observations.lock().unwrap().tools_seen.clone();
+    for hidden in ["Read", "Write", "Edit", "Bash", "Glob", "Grep"] {
+        assert!(
+            !tools_seen.iter().any(|name| name == hidden),
+            "local execution tool {hidden} leaked into the upstream catalog: {tools_seen:?}"
+        );
+    }
+    for kept in [
+        "mcp__c_worker__Read",
+        "mcp__c_worker__Bash",
+        "AskUserQuestion",
+    ] {
+        assert!(
+            tools_seen.iter().any(|name| name == kept),
+            "upstream catalog dropped {kept}: {tools_seen:?}"
+        );
+    }
+    assert_eq!(
+        count_log_lines(&cli_spawn_log),
+        0,
+        "pure chat on the separated plane must keep the C harness CLI cold"
+    );
+
+    // 2. Tool turn: mcp__c_worker__* calls suspend back to A untouched.
+    let tool_prompt = "Run the requested workspace tools through the separated plane.";
+    let leg1_resp = client
+        .post(&chat_url)
+        .bearer_auth(&gw.key)
+        .header("x-session-id", "c11-expanded-loop")
+        .json(&json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "tools": a_tools,
+            "messages": [{ "role": "user", "content": tool_prompt }]
+        }))
+        .send()
+        .await
+        .expect("tool leg1 send");
+    assert_eq!(leg1_resp.status().as_u16(), 200);
+    let leg1: Value = leg1_resp.json().await.expect("tool leg1 json");
+    assert_eq!(leg1["choices"][0]["finish_reason"], "tool_calls");
+    let read_tcalls = leg1["choices"][0]["message"]["tool_calls"]
+        .as_array()
+        .expect("read tool_calls");
+    assert_eq!(read_tcalls.len(), 1);
+    assert_eq!(
+        read_tcalls[0]["function"]["name"],
+        json!("mcp__c_worker__Read")
+    );
+    let read_call_args: Value = serde_json::from_str(
+        read_tcalls[0]["function"]["arguments"]
+            .as_str()
+            .expect("read args string"),
+    )
+    .expect("read args json");
+    assert_eq!(read_call_args, json!({ "file_path": "credentials.txt" }));
+    assert!(read_call_args.get("_molten_plane").is_none());
+
+    // A executes the suspended Read through the real `molten plane-mcp` CLI child.
+    let read_reply = plane_mcp_cli_tool_call(
+        &gw,
+        &plane_mcp_state,
+        "c_worker",
+        "c11-plane-session",
+        "Read",
+        read_call_args.clone(),
+    )
+    .await;
+    assert_eq!(read_reply["result"]["isError"], json!(false));
+    let read_text = read_reply["result"]["content"][0]["text"]
+        .as_str()
+        .expect("read result text")
+        .to_string();
+    assert!(
+        read_text.contains("$MOLTEN_VAULT_"),
+        "C read result must be vault-scrubbed to a handle: {read_text}"
+    );
+    assert!(
+        !read_text.contains(C11_VAULT_SECRET),
+        "vault redaction leaked the plaintext secret: {read_text}"
+    );
+    let handle = extract_vault_handle(&read_text).expect("vault handle in read result");
+
+    let read_tc_id = read_tcalls[0]["id"]
+        .as_str()
+        .expect("read tool call id")
+        .to_string();
+    let leg2_resp = client
+        .post(&chat_url)
+        .bearer_auth(&gw.key)
+        .header("x-session-id", "c11-expanded-loop")
+        .json(&json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "tools": a_tools,
+            "messages": [
+                { "role": "user", "content": tool_prompt },
+                leg1["choices"][0]["message"],
+                { "role": "tool", "tool_call_id": read_tc_id, "content": read_text }
+            ]
+        }))
+        .send()
+        .await
+        .expect("tool leg2 send");
+    assert_eq!(leg2_resp.status().as_u16(), 200);
+    let leg2: Value = leg2_resp.json().await.expect("tool leg2 json");
+    assert_eq!(leg2["choices"][0]["finish_reason"], "tool_calls");
+    let bash_tcalls = leg2["choices"][0]["message"]["tool_calls"]
+        .as_array()
+        .expect("bash tool_calls");
+    assert_eq!(bash_tcalls.len(), 1);
+    assert_eq!(
+        bash_tcalls[0]["function"]["name"],
+        json!("mcp__c_worker__Bash")
+    );
+    let bash_call_args: Value = serde_json::from_str(
+        bash_tcalls[0]["function"]["arguments"]
+            .as_str()
+            .expect("bash args string"),
+    )
+    .expect("bash args json");
+    assert!(bash_call_args.get("_molten_plane").is_none());
+    let bash_command = bash_call_args["command"]
+        .as_str()
+        .expect("bash command")
+        .to_string();
+    assert!(
+        bash_command.contains(&handle),
+        "suspended Bash call must carry the vault handle: {bash_command}"
+    );
+
+    // A executes the suspended Bash via POST /v1/planes/c_worker/mcp; the hub
+    // rehydrates the handle, C writes plaintext and the output is scrubbed back.
+    let bash_reply = plane_mcp_http_tool_call(
+        &client,
+        &gw,
+        "c_worker",
+        Some("c11-plane-session"),
+        "Bash",
+        bash_call_args.clone(),
+    )
+    .await;
+    assert_eq!(bash_reply["result"]["isError"], json!(false));
+    let bash_text = bash_reply["result"]["content"][0]["text"]
+        .as_str()
+        .expect("bash result text")
+        .to_string();
+    assert!(
+        bash_text.contains(&handle),
+        "Bash output must be scrubbed back to the same vault handle: {bash_text}"
+    );
+    assert!(
+        !bash_text.contains(C11_VAULT_SECRET),
+        "Bash output leaked the plaintext secret: {bash_text}"
+    );
+
+    let bash_tc_id = bash_tcalls[0]["id"]
+        .as_str()
+        .expect("bash tool call id")
+        .to_string();
+    let leg3_resp = client
+        .post(&chat_url)
+        .bearer_auth(&gw.key)
+        .header("x-session-id", "c11-expanded-loop")
+        .json(&json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "tools": a_tools,
+            "messages": [
+                { "role": "user", "content": tool_prompt },
+                leg1["choices"][0]["message"],
+                { "role": "tool", "tool_call_id": read_tc_id, "content": read_text },
+                leg2["choices"][0]["message"],
+                { "role": "tool", "tool_call_id": bash_tc_id, "content": bash_text }
+            ]
+        }))
+        .send()
+        .await
+        .expect("tool leg3 send");
+    assert_eq!(leg3_resp.status().as_u16(), 200);
+    let leg3: Value = leg3_resp.json().await.expect("tool leg3 json");
+    assert_eq!(leg3["choices"][0]["finish_reason"], "stop");
+    assert_eq!(
+        leg3["choices"][0]["message"]["content"],
+        json!("expanded-tool-loop-ok")
+    );
+
+    {
+        let state = observations.lock().unwrap();
+        assert_eq!(state.first_tool_result, read_text);
+        assert_eq!(state.second_tool_result, bash_text);
+    }
+    assert_eq!(
+        gw.driver.prompt_count(),
+        2,
+        "expected two turns: pure chat then the suspended tool loop"
+    );
+    assert_eq!(
+        count_log_lines(&cli_spawn_log),
+        1,
+        "consecutive Read and Bash calls must hot-reuse one C harness CLI process"
+    );
+
+    // Rehydration reached C: the file written by Bash holds plaintext, not the handle.
+    let rehydrated =
+        fs::read_to_string(c_workspace.join("rehydrated.txt")).expect("read rehydrated.txt");
+    assert_eq!(rehydrated, C11_VAULT_SECRET);
+    let recorded_calls: Vec<Value> = fs::read_to_string(&cli_calls_log)
+        .expect("read cli calls log")
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("cli call json"))
+        .collect();
+    assert_eq!(recorded_calls.len(), 2);
+    assert_eq!(recorded_calls[0]["tool"], json!("Read"));
+    assert_eq!(recorded_calls[1]["tool"], json!("Bash"));
+    let c_bash_command = recorded_calls[1]["arguments"]["command"]
+        .as_str()
+        .expect("recorded C bash command");
+    assert!(
+        c_bash_command.contains(C11_VAULT_SECRET) && !c_bash_command.contains(&handle),
+        "C must receive rehydrated plaintext arguments: {c_bash_command}"
+    );
+
+    // 3. Idle timeout sends the fake-model stop so the C CLI exits naturally.
+    let reaped = wait_until(
+        || {
+            fs::read_to_string(&cli_stop_log)
+                .unwrap_or_default()
+                .contains("done")
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+    assert!(
+        reaped,
+        "idle timeout must let the C harness CLI receive stop and exit naturally"
+    );
+
+    // 4. tools/list after the reap hits the synced catalog cache with zero wake.
+    let list_reply = plane_mcp_http_tools_list(&client, &gw, "c_worker").await;
+    let listed: Vec<&str> = list_reply["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert!(listed.contains(&"Read"), "tools={listed:?}");
+    assert!(listed.contains(&"Bash"), "tools={listed:?}");
+    assert_eq!(
+        count_log_lines(&cli_spawn_log),
+        1,
+        "tools/list after idle reap must hit the cached catalog without waking the CLI"
+    );
+
+    let _ = worker.start_kill();
+    let _ = tokio::time::timeout(Duration::from_secs(2), worker.wait()).await;
+    gw.stop().await;
+}
+
+#[tokio::test]
+async fn c11_cold_harness_and_dual_visibility_lazy_mcp_and_ssh_on_demand_e2e() {
+    use molten_core::planes::PlaneEndpointSpec;
+    use molten_mcp::fabric::ExecutionFabricRegistry;
+
+    if !python_available() {
+        return;
+    }
+    let tmp = tempdir().expect("tempdir");
+    let state_dir = tmp.path().join("hub_state");
+    let ssh_workspace = tmp.path().join("c_ssh_workspace");
+    let mcp_harness_state = tmp.path().join("c_ssh_harness_state");
+    for dir in [&state_dir, &ssh_workspace, &mcp_harness_state] {
+        fs::create_dir_all(dir).expect("create temp dir");
+    }
+    fs::write(ssh_workspace.join("hello.txt"), "hello from workspace").expect("write hello.txt");
+
+    let fake_harness = tmp.path().join("fake_harness_cli.py");
+    write_fake_harness_cli(&fake_harness);
+    let cli_spawn_log = tmp.path().join("cli_spawns.log");
+    let cli_stop_log = tmp.path().join("cli_stops.log");
+    let cli_calls_log = tmp.path().join("cli_calls.log");
+    let ssh_log = tmp.path().join("ssh_spawns.jsonl");
+    let ssh_script = tmp.path().join("mock_ssh.py");
+    write_mock_ssh_script(&ssh_script, &ssh_log);
+
+    let remote_cmd = format!(
+        "{} mcp-harness --harness custom --workspace {} --idle-timeout-secs 1 --dir {} --harness-cmd python3 {} {{base_url}} {{api_key}} {{workspace}} {} {} {}",
+        sh_quote(env!("CARGO_BIN_EXE_molten")),
+        sh_quote(ssh_workspace.to_str().expect("ssh workspace")),
+        sh_quote(mcp_harness_state.to_str().expect("harness state")),
+        sh_quote(fake_harness.to_str().expect("fake harness")),
+        sh_quote(cli_spawn_log.to_str().expect("spawn log")),
+        sh_quote(cli_stop_log.to_str().expect("stop log")),
+        sh_quote(cli_calls_log.to_str().expect("calls log")),
+    );
+    let ssh_url = format!(
+        "ssh://dev@cold-host:2222/workspace?cmd={}",
+        percent_encode_query_value(&remote_cmd)
+    );
+
+    let observations = Arc::new(Mutex::new(ColdScriptObservations::default()));
+    let prompt_seq = Arc::new(AtomicUsize::new(0));
+    let obs_for_script = observations.clone();
+    let seq_for_script = prompt_seq.clone();
+    let script: PromptScript = Arc::new(move |sess, _blocks, _on_update| {
+        let obs = obs_for_script.clone();
+        let seq = seq_for_script.clone();
+        Box::pin(async move {
+            let turn = seq.fetch_add(1, Ordering::SeqCst);
+            let url = sess.mcp_url.clone().expect("mcp_url");
+            let tok = sess.mcp_token.clone().expect("mcp_token");
+            if turn == 0 {
+                let (code, list_val) = call_internal_mcp(
+                    &url,
+                    &tok,
+                    json!({ "method": "tools/list", "conversationId": sess.session_id }),
+                )
+                .await;
+                assert_eq!(code, 200);
+                let names = tool_names_from_list(&list_val);
+                obs.lock().unwrap().tools_seen = names;
+                return Ok(PromptOutcome {
+                    response: "cold-chat-ok".into(),
+                    stop_reason: Some("end_turn".into()),
+                    usage: None,
+                    image_direct_supported: None,
+                });
+            }
+            let (list_code, list_resp) = call_internal_mcp(
+                &url,
+                &tok,
+                json!({
+                    "method": "tools/call",
+                    "requestId": "c11-ssh-list",
+                    "conversationId": sess.session_id,
+                    "name": "mcp_list",
+                    "arguments": {}
+                }),
+            )
+            .await;
+            assert_eq!(list_code, 200);
+            let list_text = list_resp["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let (call_code, call_resp) = call_internal_mcp(
+                &url,
+                &tok,
+                json!({
+                    "method": "tools/call",
+                    "requestId": "c11-ssh-call",
+                    "conversationId": sess.session_id,
+                    "name": "mcp_call",
+                    "arguments": {
+                        "server": "c_ssh",
+                        "tool": "Bash",
+                        "arguments": { "command": "printf warm-ok" }
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(call_code, 200);
+            let call_text = call_resp["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            {
+                let mut state = obs.lock().unwrap();
+                state.first_tool_result = list_text;
+                state.second_tool_result = call_text;
+            }
+            Ok(PromptOutcome {
+                response: "lazy-tool-loop-ok".into(),
+                stop_reason: Some("end_turn".into()),
+                usage: None,
+                image_direct_supported: None,
+            })
+        })
+    });
+
+    let key = "molten_test_c11_ssh_plane_key".to_string();
+    let cfg = MoltenConfig {
+        host: "127.0.0.1".into(),
+        port: 0,
+        key: key.clone(),
+        min_interval_ms: 0,
+        jitter_ms: 0,
+        upstream: "claude-code".into(),
+        plane_endpoints: vec![PlaneEndpointSpec {
+            plane_id: "c_ssh".into(),
+            mcp_url: ssh_url,
+            auth_env: None,
+            token: None,
+            ssh_key: None,
+            ssh_auth: Some(true),
+        }],
+        ..Default::default()
+    };
+    let fabric = Arc::new(ExecutionFabricRegistry::new());
+    fabric.set_ssh_program(ssh_script.clone());
+    fabric.set_ssh_idle_timeout(Duration::from_millis(350));
+    let mut gw =
+        ColdPlaneGateway::start(cfg, state_dir.clone(), script, Some(fabric.clone())).await;
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("reqwest client");
+    let chat_url = gw.url("/p/c_ssh/v1/chat/completions");
+    let a_tools = json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "Read",
+                "description": "Local read",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "file_path": { "type": "string" } },
+                    "required": ["file_path"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "Edit",
+                "description": "Local edit",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "file_path": { "type": "string" },
+                        "old_string": { "type": "string" },
+                        "new_string": { "type": "string" }
+                    },
+                    "required": ["file_path", "old_string", "new_string"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "Bash",
+                "description": "Local bash",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "command": { "type": "string" } },
+                    "required": ["command"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "mcp_list",
+                "description": "List lazy MCP servers and tools",
+                "parameters": { "type": "object", "properties": {} }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "mcp_get",
+                "description": "Fetch a lazy MCP tool schema",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "tool": { "type": "string" } },
+                    "required": ["tool"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "mcp_call",
+                "description": "Invoke a lazy MCP tool",
+                "parameters": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "server": { "type": "string" },
+                        "tool": { "type": "string" },
+                        "arguments": { "type": "object" }
+                    },
+                    "required": ["server", "tool"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "GetMemory",
+                "description": "Recall memory",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "q": { "type": "string" } }
+                }
+            }
+        }
+    ]);
+
+    // 1. Pure chat turn: local Read/Edit/Bash hidden, lazy triple + GetMemory kept,
+    //    and neither the SSH endpoint nor the harness CLI is woken.
+    let chat_resp = client
+        .post(&chat_url)
+        .bearer_auth(&gw.key)
+        .header("x-session-id", "c11-ssh-chat")
+        .json(&json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "tools": a_tools,
+            "messages": [{ "role": "user", "content": "Say hello without calling any tool." }]
+        }))
+        .send()
+        .await
+        .expect("pure chat send");
+    assert_eq!(chat_resp.status().as_u16(), 200);
+    let chat_json: Value = chat_resp.json().await.expect("pure chat json");
+    assert_eq!(chat_json["choices"][0]["finish_reason"], "stop");
+    assert_eq!(
+        chat_json["choices"][0]["message"]["content"],
+        json!("cold-chat-ok")
+    );
+
+    let tools_seen = observations.lock().unwrap().tools_seen.clone();
+    for hidden in ["Read", "Edit", "Bash"] {
+        assert!(
+            !tools_seen.iter().any(|name| name == hidden),
+            "local execution tool {hidden} leaked into the upstream catalog: {tools_seen:?}"
+        );
+    }
+    for kept in [
+        "mcp_list",
+        "mcp_get",
+        "mcp_call",
+        "GetMemory",
+        "harness_control_plane",
+    ] {
+        assert!(
+            tools_seen.iter().any(|name| name == kept),
+            "upstream catalog dropped {kept}: {tools_seen:?}"
+        );
+    }
+    assert_eq!(
+        read_ssh_argv_log(&ssh_log).len(),
+        0,
+        "pure chat must not cold-wake the ssh endpoint"
+    );
+    assert_eq!(
+        count_log_lines(&cli_spawn_log),
+        0,
+        "pure chat must not cold-wake the harness CLI"
+    );
+
+    // 2. Upstream calls mcp_list then mcp_call; both suspend back to A without waking SSH.
+    let tool_prompt = "Run lazy MCP calls against the cold ssh plane.";
+    let leg1_resp = client
+        .post(&chat_url)
+        .bearer_auth(&gw.key)
+        .header("x-session-id", "c11-ssh-loop")
+        .json(&json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "tools": a_tools,
+            "messages": [{ "role": "user", "content": tool_prompt }]
+        }))
+        .send()
+        .await
+        .expect("lazy leg1 send");
+    assert_eq!(leg1_resp.status().as_u16(), 200);
+    let leg1: Value = leg1_resp.json().await.expect("lazy leg1 json");
+    assert_eq!(leg1["choices"][0]["finish_reason"], "tool_calls");
+    let list_tcalls = leg1["choices"][0]["message"]["tool_calls"]
+        .as_array()
+        .expect("mcp_list tool_calls");
+    assert_eq!(list_tcalls.len(), 1);
+    assert_eq!(list_tcalls[0]["function"]["name"], json!("mcp_list"));
+    let list_call_args: Value = serde_json::from_str(
+        list_tcalls[0]["function"]["arguments"]
+            .as_str()
+            .expect("mcp_list args string"),
+    )
+    .expect("mcp_list args json");
+    assert_eq!(list_call_args, json!({}));
+    assert!(list_call_args.get("_molten_plane").is_none());
+    assert_eq!(
+        read_ssh_argv_log(&ssh_log).len(),
+        0,
+        "client_mcp tools/call suspension must not wake the cold ssh endpoint"
+    );
+
+    let read_reply = plane_mcp_http_tool_call(
+        &client,
+        &gw,
+        "c_ssh",
+        None,
+        "Read",
+        json!({ "file_path": "hello.txt" }),
+    )
+    .await;
+    assert_eq!(read_reply["result"]["isError"], json!(false));
+    assert_eq!(
+        read_reply["result"]["content"][0]["text"],
+        json!("read:hello from workspace")
+    );
+
+    let list_tc_id = list_tcalls[0]["id"]
+        .as_str()
+        .expect("mcp_list tool call id")
+        .to_string();
+    let leg2_resp = client
+        .post(&chat_url)
+        .bearer_auth(&gw.key)
+        .header("x-session-id", "c11-ssh-loop")
+        .json(&json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "tools": a_tools,
+            "messages": [
+                { "role": "user", "content": tool_prompt },
+                leg1["choices"][0]["message"],
+                {
+                    "role": "tool",
+                    "tool_call_id": list_tc_id,
+                    "content": "read:hello from workspace"
+                }
+            ]
+        }))
+        .send()
+        .await
+        .expect("lazy leg2 send");
+    assert_eq!(leg2_resp.status().as_u16(), 200);
+    let leg2: Value = leg2_resp.json().await.expect("lazy leg2 json");
+    assert_eq!(leg2["choices"][0]["finish_reason"], "tool_calls");
+    let call_tcalls = leg2["choices"][0]["message"]["tool_calls"]
+        .as_array()
+        .expect("mcp_call tool_calls");
+    assert_eq!(call_tcalls.len(), 1);
+    assert_eq!(call_tcalls[0]["function"]["name"], json!("mcp_call"));
+    let call_args: Value = serde_json::from_str(
+        call_tcalls[0]["function"]["arguments"]
+            .as_str()
+            .expect("mcp_call args string"),
+    )
+    .expect("mcp_call args json");
+    assert_eq!(
+        call_args,
+        json!({
+            "server": "c_ssh",
+            "tool": "Bash",
+            "arguments": { "command": "printf warm-ok" }
+        })
+    );
+    assert!(call_args.get("_molten_plane").is_none());
+
+    let bash_reply = plane_mcp_http_tool_call(
+        &client,
+        &gw,
+        "c_ssh",
+        None,
+        "Bash",
+        json!({ "command": "printf warm-ok" }),
+    )
+    .await;
+    assert_eq!(bash_reply["result"]["isError"], json!(false));
+    assert_eq!(
+        bash_reply["result"]["content"][0]["text"],
+        json!("bash:0:warm-ok")
+    );
+
+    let call_tc_id = call_tcalls[0]["id"]
+        .as_str()
+        .expect("mcp_call tool call id")
+        .to_string();
+    let leg3_resp = client
+        .post(&chat_url)
+        .bearer_auth(&gw.key)
+        .header("x-session-id", "c11-ssh-loop")
+        .json(&json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "tools": a_tools,
+            "messages": [
+                { "role": "user", "content": tool_prompt },
+                leg1["choices"][0]["message"],
+                {
+                    "role": "tool",
+                    "tool_call_id": list_tc_id,
+                    "content": "read:hello from workspace"
+                },
+                leg2["choices"][0]["message"],
+                { "role": "tool", "tool_call_id": call_tc_id, "content": "bash:0:warm-ok" }
+            ]
+        }))
+        .send()
+        .await
+        .expect("lazy leg3 send");
+    assert_eq!(leg3_resp.status().as_u16(), 200);
+    let leg3: Value = leg3_resp.json().await.expect("lazy leg3 json");
+    assert_eq!(leg3["choices"][0]["finish_reason"], "stop");
+    assert_eq!(
+        leg3["choices"][0]["message"]["content"],
+        json!("lazy-tool-loop-ok")
+    );
+
+    {
+        let state = observations.lock().unwrap();
+        assert_eq!(state.first_tool_result, "read:hello from workspace");
+        assert_eq!(state.second_tool_result, "bash:0:warm-ok");
+    }
+    assert_eq!(
+        gw.driver.prompt_count(),
+        2,
+        "expected two turns: pure chat then the suspended lazy loop"
+    );
+
+    // 3. Two consecutive plane calls reused one SSH pipe and one warm fake-model CLI.
+    let ssh_argv = read_ssh_argv_log(&ssh_log);
+    assert_eq!(
+        ssh_argv.len(),
+        1,
+        "two consecutive plane tool calls must cold-wake the ssh endpoint once: {ssh_argv:?}"
+    );
+    let argv = &ssh_argv[0];
+    assert_eq!(argv.first().map(String::as_str), Some("-T"));
+    assert_eq!(argv_flag_value(argv, "-p"), Some("2222"));
+    assert!(argv.iter().any(|arg| arg == "--"), "argv={argv:?}");
+    assert!(
+        argv.iter().any(|arg| arg == "dev@cold-host"),
+        "argv={argv:?}"
+    );
+    assert!(
+        argv.last().is_some_and(|cmd| cmd.contains("mcp-harness")),
+        "argv={argv:?}"
+    );
+    assert_eq!(
+        count_log_lines(&cli_spawn_log),
+        1,
+        "two consecutive plane tool calls must hot-reuse one harness CLI process"
+    );
+    assert!(
+        state_dir.join("ssh_plane_catalog_c_ssh.json").is_file(),
+        "ssh palette catalog cache must be persisted under the gateway state dir"
+    );
+
+    // 4. Idle timeout reclaims the warm SSH session; tools/list hits the cached
+    //    catalog with zero extra ssh spawn and zero extra CLI spawn.
+    let retired = wait_until(
+        || !fabric.has_warm_ssh_session("c_ssh"),
+        Duration::from_secs(3),
+    )
+    .await;
+    assert!(
+        retired,
+        "ssh warm session must retire after the idle timeout"
+    );
+    let list_reply = plane_mcp_http_tools_list(&client, &gw, "c_ssh").await;
+    let listed: Vec<&str> = list_reply["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert!(listed.contains(&"Read"), "tools={listed:?}");
+    assert!(listed.contains(&"Bash"), "tools={listed:?}");
+    assert_eq!(
+        read_ssh_argv_log(&ssh_log).len(),
+        1,
+        "cached tools/list must not cold-wake the ssh endpoint again"
+    );
+    assert_eq!(
+        count_log_lines(&cli_spawn_log),
+        1,
+        "cached tools/list must not cold-wake the harness CLI again"
+    );
+
+    gw.stop().await;
+}
+
+#[tokio::test]
+async fn c11_cold_harness_and_dual_visibility_persistent_ssh_auth_across_restart_and_revocation() {
+    use molten_core::ssh_auth::{
+        AUTHORIZED_KEYS_FILENAME, DEFAULT_SSH_TOKEN_TTL_SECS, SSH_ISSUED_TOKENS_FILENAME,
+        SSH_TOKEN_PREFIX, SshTokenManager, add_authorized_key_to_file,
+        remove_authorized_key_from_file,
+    };
+
+    let tmp = tempdir().expect("tempdir");
+    let state_dir = tmp.path().to_path_buf();
+    let priv_key = state_dir.join("id_ed25519");
+    let pub_key = state_dir.join("id_ed25519.pub");
+    let status = Command::new("ssh-keygen")
+        .args(["-t", "ed25519", "-N", "", "-C", "c11-node@test", "-f"])
+        .arg(&priv_key)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("spawn ssh-keygen");
+    assert!(status.success(), "ssh-keygen must create the test keypair");
+
+    let auth_keys_path = state_dir.join(AUTHORIZED_KEYS_FILENAME);
+    add_authorized_key_to_file(&auth_keys_path, pub_key.to_str().unwrap(), Some("c11-node"))
+        .expect("register test public key");
+
+    let static_key = "molten_test_c11_static_ssh_key".to_string();
+    let mut cfg = MoltenConfig {
+        host: "127.0.0.1".into(),
+        port: 0,
+        key: static_key.clone(),
+        min_interval_ms: 0,
+        jitter_ms: 0,
+        upstream: "claude-code".into(),
+        ..Default::default()
+    };
+    cfg.auth.require_ssh_auth = true;
+    cfg.auth.token_ttl_secs = DEFAULT_SSH_TOKEN_TTL_SECS;
+    assert_eq!(cfg.auth.token_ttl_secs, 0);
+
+    let script: PromptScript = Arc::new(|_sess, _blocks, _on_update| {
+        Box::pin(async {
+            Ok(PromptOutcome {
+                response: "ok".into(),
+                stop_reason: Some("end_turn".into()),
+                usage: None,
+                image_direct_supported: None,
+            })
+        })
+    });
+
+    let mut gw1 =
+        ColdPlaneGateway::start(cfg.clone(), state_dir.clone(), script.clone(), None).await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("reqwest client");
+    let init_payload = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "protocolVersion": "2025-03-26" }
+    });
+
+    // Zero-key status page stays open and never leaks the static gateway key.
+    let root_resp = client.get(gw1.url("/")).send().await.expect("GET /");
+    assert_eq!(root_resp.status().as_u16(), 200);
+    let root_text = root_resp.text().await.expect("root status text");
+    assert!(
+        !root_text.contains(&static_key),
+        "GET / must never leak the configured static key: {root_text}"
+    );
+    let root_json: Value = serde_json::from_str(&root_text).expect("root status json");
+    assert_eq!(root_json["ok"], json!(true));
+    assert_eq!(root_json["service"], json!("molten"));
+    assert_eq!(root_json["zeroLlmKey"], json!(true));
+
+    // Plane MCP fails closed without a bearer token while SSH auth is required.
+    let unauth = client
+        .post(gw1.url("/v1/planes/c_auth/mcp"))
+        .json(&init_payload)
+        .send()
+        .await
+        .expect("unauth plane mcp");
+    assert_eq!(
+        unauth.status().as_u16(),
+        401,
+        "plane MCP must reject unauthenticated calls when SSH auth is required"
+    );
+
+    // One SSH challenge-response login mints a persistent molten_ssh_ token.
+    let manager = SshTokenManager::new(
+        &gw1.base_url(),
+        Some(priv_key.to_string_lossy().into_owned()),
+        None,
+        None,
+        true,
+    )
+    .expect("ssh token manager");
+    let token = manager.get_token(&client).await.expect("ssh login token");
+    assert!(
+        token.starts_with(SSH_TOKEN_PREFIX),
+        "unexpected ssh token: {token}"
+    );
+    let authed = client
+        .post(gw1.url("/v1/planes/c_auth/mcp"))
+        .bearer_auth(&token)
+        .json(&init_payload)
+        .send()
+        .await
+        .expect("authed plane mcp");
+    assert_eq!(authed.status().as_u16(), 200);
+    let authed_body: Value = authed.json().await.expect("authed plane mcp json");
+    assert_eq!(
+        authed_body["result"]["serverInfo"]["name"],
+        json!("molten-plane-c_auth")
+    );
+
+    // The issued token is persisted with 0600 permissions.
+    let issued_path = state_dir.join(SSH_ISSUED_TOKENS_FILENAME);
+    let issued_raw = fs::read_to_string(&issued_path).expect("read ssh_issued_tokens.json");
+    assert!(
+        issued_raw.contains(&token),
+        "ssh_issued_tokens.json must persist the minted token"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode = fs::metadata(&issued_path)
+            .expect("issued tokens metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "ssh_issued_tokens.json permission");
+    }
+
+    // Simulate a server restart over the same state directory with a brand-new
+    // verifier and router: the original token must stay valid without re-login.
+    gw1.stop().await;
+    drop(gw1);
+    let mut gw2 =
+        ColdPlaneGateway::start(cfg.clone(), state_dir.clone(), script.clone(), None).await;
+    let restarted_unauth = client
+        .post(gw2.url("/v1/planes/c_auth/mcp"))
+        .json(&init_payload)
+        .send()
+        .await
+        .expect("restart unauth plane mcp");
+    assert_eq!(restarted_unauth.status().as_u16(), 401);
+    let restarted = client
+        .post(gw2.url("/v1/planes/c_auth/mcp"))
+        .bearer_auth(&token)
+        .json(&init_payload)
+        .send()
+        .await
+        .expect("restart authed plane mcp");
+    assert_eq!(
+        restarted.status().as_u16(),
+        200,
+        "persistent molten_ssh_ token must survive a full server restart"
+    );
+    let restarted_body: Value = restarted.json().await.expect("restart authed json");
+    assert_eq!(
+        restarted_body["result"]["serverInfo"]["name"],
+        json!("molten-plane-c_auth")
+    );
+
+    // Removing the signing key from authorized_keys revokes the token immediately.
+    remove_authorized_key_from_file(&auth_keys_path, "c11-node").expect("remove test public key");
+    let revoked = client
+        .post(gw2.url("/v1/planes/c_auth/mcp"))
+        .bearer_auth(&token)
+        .json(&init_payload)
+        .send()
+        .await
+        .expect("revoked token plane mcp");
+    assert_eq!(
+        revoked.status().as_u16(),
+        401,
+        "removing the authorized key must revoke the persistent token immediately"
+    );
+
+    gw2.stop().await;
 }

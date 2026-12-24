@@ -35,6 +35,58 @@ pub enum DriverError {
     },
 }
 
+fn contains_http_status(lower: &str, code: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let needle = code.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = lower[start..].find(code) {
+        let idx = start + rel;
+        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let after_idx = idx + needle.len();
+        let after_ok = after_idx == bytes.len() || !bytes[after_idx].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn is_network_or_availability_rpc(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("connect")
+        || lower.contains("unreachable")
+        || lower.contains("unavailable")
+        || lower.contains("disconnected")
+        || lower.contains("timed out")
+        || lower.contains("overloaded")
+        || lower.contains("econnrefused")
+        || lower.contains("econnreset")
+        || lower.contains("etimedout")
+        || lower.contains("ehostunreach")
+        || lower.contains("enetunreach")
+        || lower.contains("socket hang up")
+        || lower.contains("network error")
+        || lower.contains("fetch failed")
+        || contains_http_status(&lower, "408")
+        || contains_http_status(&lower, "502")
+        || contains_http_status(&lower, "503")
+        || contains_http_status(&lower, "504")
+}
+
+fn is_request_validation_rpc(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("context length")
+        || lower.contains("prompt is too long")
+        || lower.contains("too many tokens")
+        || lower.contains("token limit")
+        || lower.contains("invalid model")
+        || lower.contains("model not found")
+        || lower.contains("unknown model")
+        || lower.contains("invalid_request_error")
+        || contains_http_status(&lower, "400")
+}
+
 impl DriverError {
     pub fn kind_str(&self) -> &'static str {
         match self {
@@ -47,26 +99,92 @@ impl DriverError {
         }
     }
 
-    /// Reports whether a turn may fail over to another slot before its first upstream packet
-    /// is sent. Connection, availability, timeout and quota failures qualify; client-side
-    /// disconnects and request validation errors do not.
+    pub fn is_rate_limit(&self) -> bool {
+        match self {
+            Self::UpstreamHttp { status: 429, .. } => true,
+            Self::Rpc(msg) | Self::UpstreamHttp { message: msg, .. } => {
+                let lower = msg.to_ascii_lowercase();
+                lower.contains("quota")
+                    || contains_http_status(&lower, "429")
+                    || lower.contains("rate limit")
+                    || lower.contains("rate-limit")
+                    || lower.contains("resource exhausted")
+                    || lower.contains("usage limit")
+                    || lower.contains("credit limit")
+                    || lower.contains("insufficient credits")
+                    || lower.contains("out of credits")
+                    || lower.contains("billing limit")
+            }
+            _ => false,
+        }
+    }
+
+    pub fn is_account_forbidden(&self) -> bool {
+        match self {
+            Self::UpstreamHttp { status: 403, .. } => true,
+            Self::Rpc(msg) | Self::UpstreamHttp { message: msg, .. } => {
+                let lower = msg.to_ascii_lowercase();
+                lower.contains("disabled")
+                    || contains_http_status(&lower, "403")
+                    || lower.contains("permission denied")
+                    || lower.contains("terms of service")
+            }
+            _ => false,
+        }
+    }
+
+    pub fn is_auth_error(&self) -> bool {
+        match self {
+            Self::UpstreamHttp { status: 401, .. } => true,
+            Self::Rpc(msg) | Self::UpstreamHttp { message: msg, .. } => {
+                let lower = msg.to_ascii_lowercase();
+                lower.contains("no api key")
+                    || lower.contains("missing_credential")
+                    || lower.contains("missing api key")
+                    || lower.contains("not authenticated")
+                    || lower.contains("unauthorized")
+                    || lower.contains("invalid api key")
+                    || lower.contains("authentication failed")
+                    || contains_http_status(&lower, "401")
+            }
+            _ => false,
+        }
+    }
+
+    pub fn is_slot_fault(&self) -> bool {
+        match self {
+            Self::Spawn(_) | Self::Timeout(_) => true,
+            Self::ClientGone | Self::McpNotReady(_) => false,
+            Self::UpstreamHttp { status, .. } => {
+                *status == 401
+                    || *status == 403
+                    || *status == 408
+                    || *status == 429
+                    || *status >= 500
+                    || self.is_rate_limit()
+                    || self.is_account_forbidden()
+                    || self.is_auth_error()
+            }
+            Self::Rpc(msg) => {
+                self.is_rate_limit()
+                    || self.is_account_forbidden()
+                    || self.is_auth_error()
+                    || is_network_or_availability_rpc(msg)
+            }
+        }
+    }
+
     pub fn is_failover_eligible(&self) -> bool {
         match self {
-            Self::Spawn(_) | Self::Timeout(_) | Self::McpNotReady(_) => true,
-            Self::ClientGone => false,
-            Self::UpstreamHttp { status, .. } => *status == 408 || *status == 429 || *status >= 500,
-            Self::Rpc(msg) => {
-                let lower = msg.to_ascii_lowercase();
-                lower.contains("connect")
-                    || lower.contains("connection")
-                    || lower.contains("unreachable")
-                    || lower.contains("unavailable")
-                    || lower.contains("disconnected")
-                    || lower.contains("timed out")
-                    || lower.contains("rate limit")
-                    || lower.contains("overloaded")
-                    || lower.contains("quota")
-            }
+            Self::McpNotReady(_) => true,
+            _ => self.is_slot_fault(),
+        }
+    }
+
+    pub fn is_session_rebuild_eligible(&self) -> bool {
+        match self {
+            Self::Rpc(msg) => !self.is_slot_fault() && !is_request_validation_rpc(msg),
+            _ => false,
         }
     }
 }
@@ -220,4 +338,51 @@ pub(crate) mod proc_group {
 
     #[cfg(not(unix))]
     pub async fn terminate_process_group(_pid: u32, _grace_ms: u64) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DriverError;
+
+    #[test]
+    fn classifies_single_session_vs_slot_faults_without_uuid_false_positives() {
+        let uuid_collision = DriverError::Rpc(
+            "Error: Session ID 817159ba-401a-403b-8429-12345678502a is already in use.".into(),
+        );
+        assert!(!uuid_collision.is_rate_limit());
+        assert!(!uuid_collision.is_account_forbidden());
+        assert!(!uuid_collision.is_auth_error());
+        assert!(!uuid_collision.is_slot_fault());
+        assert!(!uuid_collision.is_failover_eligible());
+        assert!(uuid_collision.is_session_rebuild_eligible());
+
+        let exited = DriverError::Rpc("claude process exited without output".into());
+        assert!(!exited.is_slot_fault());
+        assert!(exited.is_session_rebuild_eligible());
+
+        let credit_limit = DriverError::Rpc(
+            "You've reached your credit usage limit. Please upgrade your subscription plan to get more resources."
+                .into(),
+        );
+        assert!(credit_limit.is_rate_limit());
+        assert!(credit_limit.is_slot_fault());
+        assert!(credit_limit.is_failover_eligible());
+        assert!(!credit_limit.is_session_rebuild_eligible());
+
+        let auth_err = DriverError::Rpc("HTTP 401 Unauthorized: invalid api key".into());
+        assert!(auth_err.is_auth_error());
+        assert!(auth_err.is_slot_fault());
+        assert!(auth_err.is_failover_eligible());
+        assert!(!auth_err.is_session_rebuild_eligible());
+
+        let timeout = DriverError::Timeout("claude prompt timed out".into());
+        assert!(timeout.is_slot_fault());
+        assert!(timeout.is_failover_eligible());
+        assert!(!timeout.is_session_rebuild_eligible());
+
+        let bad_req = DriverError::Rpc("HTTP 400: prompt is too long (context length)".into());
+        assert!(!bad_req.is_slot_fault());
+        assert!(!bad_req.is_failover_eligible());
+        assert!(!bad_req.is_session_rebuild_eligible());
+    }
 }

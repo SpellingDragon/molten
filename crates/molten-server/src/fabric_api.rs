@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
-use axum::extract::{ConnectInfo, Query, Request, State};
+use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::Response;
@@ -19,6 +19,7 @@ use molten_core::config::FeaturesConfig;
 use molten_core::planes::is_valid_plane_id;
 use molten_core::ssh_auth::SshAuthVerifier;
 use molten_core::translate::ModelEntry;
+use molten_core::vault::SessionVaultStore;
 use molten_drivers::ReasoningDriver;
 use molten_drivers::peer::{
     ReasoningFabricRegistry, ReasoningRpcRequest, ReasoningRpcResult, execute_local_driver_rpc,
@@ -29,7 +30,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 
-use crate::auth::authorize_request;
+use crate::auth::{MaybePeerIp, authorize_request, request_is_non_local};
 
 const MAX_FABRIC_BODY_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_WORKER_WAIT_MS: u64 = 15_000;
@@ -317,6 +318,272 @@ async fn fabric_gate_and_auth(
         );
     }
     next.run(request).await
+}
+
+struct PlaneMcpState {
+    api: Arc<FabricApiState>,
+    vault: Option<Arc<SessionVaultStore>>,
+}
+
+pub fn plane_mcp_router(
+    state: Arc<FabricApiState>,
+    vault: Option<Arc<SessionVaultStore>>,
+) -> Router {
+    let plane_state = Arc::new(PlaneMcpState { api: state, vault });
+    Router::new()
+        .route(
+            "/v1/planes/:plane_id/mcp",
+            post(handle_plane_mcp).get(handle_plane_mcp_get),
+        )
+        .with_state(plane_state)
+}
+
+async fn handle_plane_mcp_get() -> Response {
+    Response::builder()
+        .status(StatusCode::METHOD_NOT_ALLOWED)
+        .header("allow", "POST")
+        .body(Body::empty())
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+fn jsonrpc_result(id: Value, result: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
+fn jsonrpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message.into() },
+    })
+}
+
+async fn handle_plane_mcp(
+    State(state): State<Arc<PlaneMcpState>>,
+    Path(plane_id): Path<String>,
+    MaybePeerIp(peer_ip): MaybePeerIp,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let non_local = request_is_non_local(&headers, peer_ip);
+    let open_local = !non_local
+        && state
+            .api
+            .ssh_auth
+            .as_deref()
+            .is_none_or(|verifier| !verifier.enforce_ssh_always());
+    if !open_local {
+        let decision = authorize_request(
+            state.api.ssh_auth.as_deref(),
+            &state.api.key,
+            &headers,
+            peer_ip,
+        );
+        if !decision.is_ok() {
+            return json_response(
+                StatusCode::UNAUTHORIZED,
+                json!({ "error": decision.denial_reason() }),
+            );
+        }
+    }
+    let plane = plane_id.trim();
+    if !is_valid_plane_id(plane) {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            jsonrpc_error(
+                Value::Null,
+                -32602,
+                format!("invalid execution plane id: {plane}"),
+            ),
+        );
+    }
+    let bytes = match to_bytes(body, MAX_FABRIC_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return json_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                json!({ "error": "request body too large" }),
+            );
+        }
+    };
+    let request: Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(_) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                jsonrpc_error(Value::Null, -32700, "parse error"),
+            );
+        }
+    };
+    let Some(object) = request.as_object() else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            jsonrpc_error(Value::Null, -32600, "invalid request"),
+        );
+    };
+    let id = object.get("id").cloned();
+    let Some(method) = object.get("method").and_then(Value::as_str) else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            jsonrpc_error(
+                id.unwrap_or(Value::Null),
+                -32600,
+                "invalid request: missing method",
+            ),
+        );
+    };
+    if id.is_none() || method.starts_with("notifications/") {
+        return Response::builder()
+            .status(StatusCode::ACCEPTED)
+            .body(Body::empty())
+            .unwrap_or_else(|_| Response::new(Body::empty()));
+    }
+    let id = id.unwrap_or(Value::Null);
+    let params = object.get("params").cloned().unwrap_or(Value::Null);
+    let response = match method {
+        "initialize" => {
+            let version = params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or("2024-11-05");
+            jsonrpc_result(
+                id,
+                json!({
+                    "protocolVersion": version,
+                    "capabilities": { "tools": {} },
+                    "serverInfo": {
+                        "name": format!("molten-plane-{plane}"),
+                        "version": env!("CARGO_PKG_VERSION"),
+                    },
+                }),
+            )
+        }
+        "ping" => jsonrpc_result(id, json!({})),
+        "tools/list" => {
+            if !state.api.execution_fabric.has_fabric_target(plane) {
+                jsonrpc_error(
+                    id,
+                    -32602,
+                    format!("unknown or offline execution plane '{plane}'"),
+                )
+            } else {
+                let fabric = &state.api.execution_fabric;
+                if !fabric.has_live_worker(plane)
+                    && fabric.endpoint(plane).is_some()
+                    && !fabric.has_endpoint_catalog(plane)
+                    && let Err(err) = fabric.refresh_endpoint_tools(plane).await
+                {
+                    jsonrpc_error(id, -32603, err)
+                } else {
+                    let tools = fabric.plane_tools(plane);
+                    jsonrpc_result(id, json!({ "tools": tools }))
+                }
+            }
+        }
+        "tools/call" => {
+            let Some(tool_name) = params
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            else {
+                return json_response(
+                    StatusCode::OK,
+                    jsonrpc_error(id, -32602, "missing params.name"),
+                );
+            };
+            if !state.api.execution_fabric.has_fabric_target(plane) {
+                return json_response(
+                    StatusCode::OK,
+                    jsonrpc_error(
+                        id,
+                        -32602,
+                        format!("unknown or offline execution plane '{plane}'"),
+                    ),
+                );
+            }
+            let mut arguments = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let explicit_session = headers
+                .get("x-molten-session")
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    params
+                        .get("_meta")
+                        .and_then(|meta| meta.get("sessionId"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(ToOwned::to_owned)
+                });
+            let default_scope = format!("plane:{plane}");
+            let active_scope = explicit_session.as_deref().unwrap_or(&default_scope);
+            let vault_store = state
+                .vault
+                .as_deref()
+                .filter(|_| state.api.features.vault_redaction);
+            if let Some(vault_store) = vault_store {
+                if let Some(sid) = explicit_session.as_deref() {
+                    vault_store.rehydrate_outbound_json(sid, &mut arguments);
+                }
+                vault_store.rehydrate_outbound_json(&default_scope, &mut arguments);
+            }
+            let outcome = state
+                .api
+                .execution_fabric
+                .dispatch_tool_call(
+                    plane,
+                    active_scope,
+                    tool_name,
+                    arguments,
+                    Duration::from_secs(120),
+                )
+                .await;
+            let result = match outcome {
+                Some(FabricToolOutcome {
+                    mut content,
+                    is_error,
+                }) => {
+                    if let Some(vault_store) = vault_store {
+                        for block in content.iter_mut() {
+                            let Some(block_object) = block.as_object_mut() else {
+                                continue;
+                            };
+                            if block_object.get("type").and_then(Value::as_str) != Some("text") {
+                                continue;
+                            }
+                            let Some(text) = block_object.get("text").and_then(Value::as_str)
+                            else {
+                                continue;
+                            };
+                            let scrubbed =
+                                vault_store.scrub_inbound_text(active_scope, tool_name, text);
+                            block_object.insert("text".to_string(), Value::String(scrubbed));
+                        }
+                    }
+                    json!({ "content": content, "isError": is_error })
+                }
+                None => json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!(
+                            "tool '{tool_name}' is not available on execution plane '{plane}'"
+                        ),
+                    }],
+                    "isError": true,
+                }),
+            };
+            jsonrpc_result(id, result)
+        }
+        _ => jsonrpc_error(id, -32601, "method not found"),
+    };
+    json_response(StatusCode::OK, response)
 }
 
 fn json_response(status: StatusCode, value: Value) -> Response {
@@ -865,5 +1132,820 @@ async fn handle_reasoning_mcp_reply(
     ) {
         Ok(()) => json_response(StatusCode::OK, json!({ "ok": true })),
         Err(err) => plane_error(StatusCode::BAD_REQUEST, err),
+    }
+}
+
+#[cfg(test)]
+mod plane_mcp_tests {
+    use super::*;
+    use axum::http::HeaderValue;
+    use molten_core::planes::PlaneEndpointSpec;
+    use molten_core::ssh_auth::{
+        AUTHORIZED_KEYS_FILENAME, SshVerifyRequest, add_authorized_key_to_file,
+        sign_challenge_with_ssh_keygen,
+    };
+    use std::net::IpAddr;
+    use std::process::{Command, Stdio};
+
+    fn test_state(
+        key: &str,
+        ssh_auth: Option<Arc<SshAuthVerifier>>,
+        execution_fabric: Arc<ExecutionFabricRegistry>,
+        vault_redaction: bool,
+    ) -> Arc<FabricApiState> {
+        Arc::new(FabricApiState {
+            key: key.to_string(),
+            ssh_auth,
+            features: FeaturesConfig {
+                vault_redaction,
+                ..FeaturesConfig::default()
+            },
+            execution_fabric,
+            reasoning_fabric: Arc::new(ReasoningFabricRegistry::new()),
+            mcp_pool: None,
+            local_driver: None,
+            local_exe_path: None,
+            state_dir: std::env::temp_dir(),
+        })
+    }
+
+    async fn post_plane_mcp(
+        state: Arc<FabricApiState>,
+        vault: Option<Arc<SessionVaultStore>>,
+        plane: &str,
+        peer_ip: Option<IpAddr>,
+        headers: HeaderMap,
+        payload: Value,
+    ) -> (StatusCode, Value) {
+        let plane_state = Arc::new(PlaneMcpState { api: state, vault });
+        let response = handle_plane_mcp(
+            State(plane_state),
+            Path(plane.to_string()),
+            MaybePeerIp(peer_ip),
+            headers,
+            Body::from(payload.to_string()),
+        )
+        .await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("plane mcp response body");
+        let value = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        (status, value)
+    }
+
+    fn generate_test_keypair(dir: &std::path::Path) -> (PathBuf, PathBuf) {
+        let priv_path = dir.join("id_ed25519");
+        let pub_path = dir.join("id_ed25519.pub");
+        let status = Command::new("ssh-keygen")
+            .args(["-t", "ed25519", "-N", "", "-C", "plane-mcp@test", "-f"])
+            .arg(&priv_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("spawn ssh-keygen");
+        assert!(status.success(), "ssh-keygen failed");
+        (priv_path, pub_path)
+    }
+
+    fn ssh_endpoint(plane_id: &str, mcp_url: &str) -> PlaneEndpointSpec {
+        PlaneEndpointSpec {
+            plane_id: plane_id.to_string(),
+            mcp_url: mcp_url.to_string(),
+            auth_env: None,
+            token: None,
+            ssh_key: None,
+            ssh_auth: Some(true),
+        }
+    }
+
+    #[cfg(unix)]
+    const FAKE_PLANE_SSH_SCRIPT: &str = r#"#!/usr/bin/env python3
+import json
+import sys
+
+SPAWN_LOG = __SPAWN_LOG__
+CALL_LOG = __CALL_LOG__
+CATALOG_PATH = __CATALOG_PATH__
+
+with open(SPAWN_LOG, "a", encoding="utf-8") as handle:
+    handle.write(json.dumps({"argv": sys.argv[1:]}) + "\n")
+
+with open(CATALOG_PATH, "r", encoding="utf-8") as handle:
+    tools = json.load(handle)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        message = json.loads(line)
+    except Exception:
+        continue
+    message_id = message.get("id")
+    if message_id is None:
+        continue
+    method = message.get("method")
+    if method == "initialize":
+        response = {
+            "jsonrpc": "2.0",
+            "id": message_id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "fake-plane-ssh", "version": "0.1"},
+            },
+        }
+    elif method == "tools/list":
+        response = {"jsonrpc": "2.0", "id": message_id, "result": {"tools": tools}}
+    elif method == "tools/call":
+        params = message.get("params") or {}
+        name = params.get("name") or ""
+        arguments = params.get("arguments")
+        with open(CALL_LOG, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"name": name, "arguments": arguments}, sort_keys=True) + "\n")
+        if name == "LeakSecret":
+            text = "secret=sk-live-1234567890abcdef"
+        else:
+            text = "echo:" + str(name) + ":" + json.dumps(arguments, sort_keys=True)
+        response = {
+            "jsonrpc": "2.0",
+            "id": message_id,
+            "result": {"content": [{"type": "text", "text": text}], "isError": False},
+        }
+    else:
+        response = {
+            "jsonrpc": "2.0",
+            "id": message_id,
+            "error": {"code": -32601, "message": "unknown method"},
+        }
+    sys.stdout.write(json.dumps(response) + "\n")
+    sys.stdout.flush()
+"#;
+
+    #[cfg(unix)]
+    struct FakePlaneSsh {
+        _dir: tempfile::TempDir,
+        program: PathBuf,
+        spawn_log: PathBuf,
+        call_log: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl FakePlaneSsh {
+        fn new(tools: Value) -> Self {
+            let dir = tempfile::tempdir().expect("fake plane ssh tempdir");
+            let program = dir.path().join("fake-plane-ssh.py");
+            let spawn_log = dir.path().join("spawns.jsonl");
+            let call_log = dir.path().join("calls.jsonl");
+            let catalog_path = dir.path().join("catalog.json");
+            std::fs::write(
+                &catalog_path,
+                serde_json::to_vec(&tools).expect("serialize catalog"),
+            )
+            .expect("write catalog");
+            let literal = |path: &PathBuf| {
+                serde_json::to_string(&path.to_string_lossy().into_owned())
+                    .expect("path string literal")
+            };
+            let script = FAKE_PLANE_SSH_SCRIPT
+                .replace("__SPAWN_LOG__", &literal(&spawn_log))
+                .replace("__CALL_LOG__", &literal(&call_log))
+                .replace("__CATALOG_PATH__", &literal(&catalog_path));
+            std::fs::write(&program, script).expect("write fake plane ssh script");
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+                    .expect("chmod fake plane ssh");
+            }
+            Self {
+                _dir: dir,
+                program,
+                spawn_log,
+                call_log,
+            }
+        }
+
+        fn program(&self) -> PathBuf {
+            self.program.clone()
+        }
+
+        fn spawn_count(&self) -> usize {
+            std::fs::read_to_string(&self.spawn_log)
+                .map(|text| text.lines().filter(|line| !line.trim().is_empty()).count())
+                .unwrap_or(0)
+        }
+
+        fn calls(&self) -> Vec<Value> {
+            std::fs::read_to_string(&self.call_log)
+                .map(|text| {
+                    text.lines()
+                        .filter_map(|line| serde_json::from_str(line).ok())
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+    }
+
+    #[tokio::test]
+    async fn plane_mcp_auth_gate_enforces_ssh_tokens() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (priv_ed, pub_ed) = generate_test_keypair(dir.path());
+        let auth_keys_path = dir.path().join(AUTHORIZED_KEYS_FILENAME);
+        add_authorized_key_to_file(
+            &auth_keys_path,
+            pub_ed.to_str().expect("pub path"),
+            Some("plane-mcp"),
+        )
+        .expect("add authorized key");
+
+        let verifier = Arc::new(SshAuthVerifier::new(
+            dir.path().to_path_buf(),
+            None,
+            Vec::new(),
+            0,
+            true,
+            "static-secret".to_string(),
+        ));
+        let state = test_state(
+            "static-secret",
+            Some(Arc::clone(&verifier)),
+            Arc::new(ExecutionFabricRegistry::new()),
+            false,
+        );
+        let initialize = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26" },
+        });
+        let loopback = Some(IpAddr::from([127, 0, 0, 1]));
+        let (status, body) = post_plane_mcp(
+            Arc::clone(&state),
+            None,
+            "exec_c",
+            loopback,
+            HeaderMap::new(),
+            initialize.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(body.get("error").and_then(Value::as_str).is_some());
+
+        let challenge = verifier.issue_challenge();
+        let signature = sign_challenge_with_ssh_keygen(
+            &challenge.challenge,
+            Some(priv_ed.to_str().expect("priv path")),
+        )
+        .expect("sign challenge");
+        let token = verifier
+            .verify_challenge(SshVerifyRequest {
+                challenge_id: challenge.challenge_id,
+                signature,
+            })
+            .await
+            .expect("verify ssh challenge");
+        assert!(token.token.starts_with("molten_ssh_"));
+        assert!(
+            token.expires_at_ms > molten_core::store::now_ms() + 1_000_000_000_000,
+            "persistent SSH token should not expire soon"
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {}", token.token)).expect("auth header"),
+        );
+        let (status, body) = post_plane_mcp(
+            Arc::clone(&state),
+            None,
+            "exec_c",
+            loopback,
+            headers.clone(),
+            initialize,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["protocolVersion"], json!("2025-03-26"));
+        assert_eq!(
+            body["result"]["serverInfo"]["name"],
+            json!("molten-plane-exec_c")
+        );
+        assert_eq!(body["result"]["capabilities"], json!({ "tools": {} }));
+
+        let (status, body) = post_plane_mcp(
+            Arc::clone(&state),
+            None,
+            "Bad Plane",
+            loopback,
+            headers.clone(),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], json!(-32602));
+
+        let restarted = Arc::new(SshAuthVerifier::new(
+            dir.path().to_path_buf(),
+            None,
+            Vec::new(),
+            0,
+            false,
+            "static-secret".to_string(),
+        ));
+        let nonlocal_state = test_state(
+            "static-secret",
+            Some(restarted),
+            Arc::new(ExecutionFabricRegistry::new()),
+            false,
+        );
+        let nonlocal_peer = Some(IpAddr::from([203, 0, 113, 9]));
+        let initialize_again = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "initialize",
+            "params": {},
+        });
+        let (status, _) = post_plane_mcp(
+            Arc::clone(&nonlocal_state),
+            None,
+            "exec_c",
+            nonlocal_peer,
+            HeaderMap::new(),
+            initialize_again.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, body) = post_plane_mcp(
+            nonlocal_state,
+            None,
+            "exec_c",
+            nonlocal_peer,
+            headers,
+            initialize_again,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["protocolVersion"], json!("2024-11-05"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn plane_mcp_cold_wake_catalog_cache_and_idle_reap() {
+        let ssh = FakePlaneSsh::new(json!([
+            {
+                "name": "Read",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "file_path": { "type": "string" } }
+                }
+            },
+            {
+                "name": "LeakSecret",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {}
+                }
+            }
+        ]));
+        let cache = tempfile::tempdir().expect("cache dir");
+        let fabric = Arc::new(ExecutionFabricRegistry::new());
+        fabric.set_ssh_program(ssh.program());
+        fabric.set_ssh_idle_timeout(Duration::from_millis(200));
+        fabric.set_ssh_auth_defaults(None, Some(cache.path().to_path_buf()));
+        fabric.set_endpoints(vec![ssh_endpoint(
+            "cold_plane",
+            "ssh://alice@builder.example/~/work/proj?harness=qodercli",
+        )]);
+        let state = test_state("static-secret", None, fabric.clone(), false);
+        let loopback = Some(IpAddr::from([127, 0, 0, 1]));
+
+        let (status, body) = post_plane_mcp(
+            Arc::clone(&state),
+            None,
+            "missing_plane",
+            loopback,
+            HeaderMap::new(),
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["error"]["code"], json!(-32602));
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("missing_plane"))
+        );
+
+        let initialize = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "initialize",
+            "params": { "protocolVersion": "2024-11-05" },
+        });
+        let (status, body) = post_plane_mcp(
+            Arc::clone(&state),
+            None,
+            "cold_plane",
+            loopback,
+            HeaderMap::new(),
+            initialize,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body["result"]["serverInfo"]["name"],
+            json!("molten-plane-cold_plane")
+        );
+
+        let (status, _) = post_plane_mcp(
+            Arc::clone(&state),
+            None,
+            "cold_plane",
+            loopback,
+            HeaderMap::new(),
+            json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let (status, body) = post_plane_mcp(
+            Arc::clone(&state),
+            None,
+            "cold_plane",
+            loopback,
+            HeaderMap::new(),
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "ping" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"], json!({}));
+        assert_eq!(
+            ssh.spawn_count(),
+            0,
+            "initialize/notifications/ping must not wake cold ssh endpoint"
+        );
+        assert!(!fabric.has_warm_ssh_session("cold_plane"));
+        assert!(!fabric.has_endpoint_catalog("cold_plane"));
+
+        let (status, body) = post_plane_mcp(
+            Arc::clone(&state),
+            None,
+            "cold_plane",
+            loopback,
+            HeaderMap::new(),
+            json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {} }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let tools = body["result"]["tools"].as_array().expect("tools array");
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0]["name"], json!("Read"));
+        assert_eq!(ssh.spawn_count(), 1);
+        assert!(fabric.has_warm_ssh_session("cold_plane"));
+        assert!(fabric.has_endpoint_catalog("cold_plane"));
+
+        let (status, body) = post_plane_mcp(
+            Arc::clone(&state),
+            None,
+            "cold_plane",
+            loopback,
+            HeaderMap::new(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": { "name": "Read", "arguments": { "file_path": "a.rs" } },
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["isError"], json!(false));
+        let text = body["result"]["content"][0]["text"].as_str().expect("text");
+        assert!(text.starts_with("echo:Read:"), "unexpected text: {text}");
+        assert_eq!(ssh.spawn_count(), 1, "warm ssh pipe must be reused");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while fabric.has_warm_ssh_session("cold_plane") {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "warm ssh session was not reaped after idle timeout"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(fabric.has_endpoint_catalog("cold_plane"));
+        let (status, body) = post_plane_mcp(
+            Arc::clone(&state),
+            None,
+            "cold_plane",
+            loopback,
+            HeaderMap::new(),
+            json!({ "jsonrpc": "2.0", "id": 6, "method": "tools/list", "params": {} }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["tools"].as_array().map(Vec::len), Some(2));
+        assert_eq!(
+            ssh.spawn_count(),
+            1,
+            "cached catalog tools/list must not wake cold endpoint"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn plane_mcp_vault_roundtrip_scrubs_and_rehydrates() {
+        const SECRET: &str = "sk-live-1234567890abcdef";
+        let ssh = FakePlaneSsh::new(json!([
+            {
+                "name": "LeakSecret",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "Echo",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "payload": { "type": "string" } }
+                }
+            }
+        ]));
+        let cache = tempfile::tempdir().expect("cache dir");
+        let fabric = Arc::new(ExecutionFabricRegistry::new());
+        fabric.set_ssh_program(ssh.program());
+        fabric.set_ssh_idle_timeout(Duration::from_secs(30));
+        fabric.set_ssh_auth_defaults(None, Some(cache.path().to_path_buf()));
+        fabric.set_endpoints(vec![ssh_endpoint(
+            "vault_plane",
+            "ssh://alice@builder.example/~/vault",
+        )]);
+        let vault = Arc::new(SessionVaultStore::new());
+        let state = test_state("static-secret", None, fabric, true);
+        let loopback = Some(IpAddr::from([127, 0, 0, 1]));
+
+        let (status, body) = post_plane_mcp(
+            Arc::clone(&state),
+            Some(Arc::clone(&vault)),
+            "vault_plane",
+            loopback,
+            HeaderMap::new(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "LeakSecret", "arguments": {} },
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["isError"], json!(false));
+        let first_text = body["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text")
+            .to_string();
+        assert!(
+            first_text.starts_with("secret=$MOLTEN_VAULT_"),
+            "unexpected text: {first_text}"
+        );
+        assert!(!first_text.contains(SECRET), "secret leaked: {first_text}");
+        let handle = first_text.trim_start_matches("secret=").to_string();
+
+        let (status, body) = post_plane_mcp(
+            Arc::clone(&state),
+            Some(Arc::clone(&vault)),
+            "vault_plane",
+            loopback,
+            HeaderMap::new(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "Echo", "arguments": { "payload": handle } },
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["isError"], json!(false));
+        let second_text = body["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text")
+            .to_string();
+        assert!(
+            second_text.contains(&handle),
+            "scrubbed echo should keep handle: {second_text}"
+        );
+        assert!(
+            !second_text.contains(SECRET),
+            "secret leaked in echo: {second_text}"
+        );
+        let calls = ssh.calls();
+        let echo_call = calls.last().expect("echo call log");
+        assert_eq!(echo_call["name"], json!("Echo"));
+        assert_eq!(
+            echo_call["arguments"]["payload"],
+            json!(SECRET),
+            "C must receive rehydrated plaintext"
+        );
+
+        let mut session_headers = HeaderMap::new();
+        session_headers.insert("x-molten-session", HeaderValue::from_static("sess-vault-1"));
+        let (status, body) = post_plane_mcp(
+            Arc::clone(&state),
+            Some(Arc::clone(&vault)),
+            "vault_plane",
+            loopback,
+            session_headers.clone(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "LeakSecret", "arguments": {} },
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let session_text = body["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text")
+            .to_string();
+        assert!(
+            session_text.starts_with("secret=$MOLTEN_VAULT_"),
+            "unexpected text: {session_text}"
+        );
+        assert!(!session_text.contains(SECRET));
+        let session_handle = session_text.trim_start_matches("secret=").to_string();
+
+        let (status, body) = post_plane_mcp(
+            Arc::clone(&state),
+            Some(Arc::clone(&vault)),
+            "vault_plane",
+            loopback,
+            session_headers,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "Echo", "arguments": { "payload": session_handle } },
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let session_echo = body["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text")
+            .to_string();
+        assert!(
+            session_echo.contains(&session_handle),
+            "unexpected echo: {session_echo}"
+        );
+        assert!(!session_echo.contains(SECRET));
+        let calls = ssh.calls();
+        assert_eq!(
+            calls.last().expect("session echo call")["arguments"]["payload"],
+            json!(SECRET),
+            "explicit session handle must rehydrate to plaintext"
+        );
+
+        let (status, body) = post_plane_mcp(
+            Arc::clone(&state),
+            Some(Arc::clone(&vault)),
+            "vault_plane",
+            loopback,
+            HeaderMap::new(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "LeakSecret",
+                    "arguments": {},
+                    "_meta": { "sessionId": "sess-meta-1" },
+                },
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let meta_text = body["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text")
+            .to_string();
+        assert!(
+            meta_text.starts_with("secret=$MOLTEN_VAULT_"),
+            "unexpected text: {meta_text}"
+        );
+        assert!(!meta_text.contains(SECRET));
+        let meta_handle = meta_text.trim_start_matches("secret=").to_string();
+
+        let (status, body) = post_plane_mcp(
+            Arc::clone(&state),
+            Some(Arc::clone(&vault)),
+            "vault_plane",
+            loopback,
+            HeaderMap::new(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "Echo",
+                    "arguments": { "payload": meta_handle },
+                    "_meta": { "sessionId": "sess-meta-1" },
+                },
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let meta_echo = body["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text")
+            .to_string();
+        assert!(
+            meta_echo.contains(&meta_handle),
+            "unexpected meta echo: {meta_echo}"
+        );
+        assert!(!meta_echo.contains(SECRET));
+        let calls = ssh.calls();
+        assert_eq!(
+            calls.last().expect("meta echo call")["arguments"]["payload"],
+            json!(SECRET),
+            "_meta.sessionId handle must rehydrate to plaintext"
+        );
+
+        let mut cross_headers = HeaderMap::new();
+        cross_headers.insert("x-molten-session", HeaderValue::from_static("sess-cross-1"));
+        let (status, body) = post_plane_mcp(
+            Arc::clone(&state),
+            Some(Arc::clone(&vault)),
+            "vault_plane",
+            loopback,
+            cross_headers,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": { "name": "Echo", "arguments": { "payload": handle } },
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let cross_text = body["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text")
+            .to_string();
+        assert!(
+            cross_text.contains("$MOLTEN_VAULT_"),
+            "cross-scope output should be scrubbed: {cross_text}"
+        );
+        assert!(!cross_text.contains(SECRET));
+        let calls = ssh.calls();
+        assert_eq!(
+            calls.last().expect("cross echo call")["arguments"]["payload"],
+            json!(SECRET),
+            "explicit session must fall back to plane scope rehydration"
+        );
+    }
+
+    #[tokio::test]
+    async fn plane_mcp_router_exposes_path_and_rejects_get() {
+        let fabric = Arc::new(ExecutionFabricRegistry::new());
+        fabric
+            .register_worker("exec_c", "worker-1", vec![json!({ "name": "Read" })])
+            .expect("register worker");
+        let state = test_state("static-secret", None, fabric, false);
+        let app = plane_mcp_router(Arc::clone(&state), None);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/v1/planes/exec_c/mcp");
+        let get_resp = client.get(&url).send().await.expect("GET plane mcp");
+        assert_eq!(get_resp.status().as_u16(), 405);
+        let post_resp = client
+            .post(&url)
+            .header("authorization", "Bearer static-secret")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {},
+            }))
+            .send()
+            .await
+            .expect("POST plane mcp");
+        assert_eq!(post_resp.status().as_u16(), 200);
+        let body: Value = post_resp.json().await.expect("json body");
+        assert_eq!(
+            body["result"]["serverInfo"]["name"],
+            json!("molten-plane-exec_c")
+        );
+        server.abort();
     }
 }
