@@ -1,0 +1,3 @@
+# Single-hookup invisible execution gateway
+
+A Control Endpoint wires a single topology-agnostic Molten MCP entry once during initial setup, rather than registering per-plane MCP servers, inventing `molten_*` wrapper tools, or executing workspace tools silently inside the Session Hub behind the client's back. Even when Control Endpoint and Execution Plane are separated (including subagent delegation), all workspace side effects run strictly on the bound Execution Plane while the Session Hub dual-writes execution events to the authoritative Session ledger and as an observable projection to the Active Control Endpoint—preserving native client tool cards, real-time execution visibility, client-owned approval rules, and zero second setup tax.
