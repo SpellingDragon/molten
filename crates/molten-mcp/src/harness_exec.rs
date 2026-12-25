@@ -5,7 +5,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -20,12 +20,15 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
-use tokio::process::Command;
+use tokio::process::{ChildStderr, Command};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
 const DEFAULT_HARNESS_PROMPT: &str = "Execute requested workspace tools and stop.";
+const STDERR_TAIL_MAX_BYTES: usize = 4096;
+const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Provider id written into the ephemeral Qoder config for cold loopback wake.
 pub const QODER_COLD_PROVIDER_ID: &str = "qoder-custom-molten-cold";
@@ -446,6 +449,8 @@ struct FakeModelShared {
     state: Mutex<ModelState>,
     change_tx: watch::Sender<u64>,
     child_exited: AtomicBool,
+    exit_status: Mutex<Option<ExitStatus>>,
+    stderr_tail: Mutex<String>,
     next_seq: AtomicU64,
 }
 
@@ -458,9 +463,27 @@ impl FakeModelShared {
         self.change_tx.send_modify(|seq| *seq = seq.wrapping_add(1));
     }
 
-    fn mark_child_exited(&self) {
+    fn mark_child_exited(&self, status: Option<ExitStatus>) {
+        *self
+            .exit_status
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = status;
         self.child_exited.store(true, Ordering::Release);
         self.notify_change();
+    }
+
+    fn exit_status(&self) -> Option<ExitStatus> {
+        *self
+            .exit_status
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn stderr_tail(&self) -> String {
+        self.stderr_tail
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
     }
 
     fn next_call_id(&self) -> String {
@@ -589,12 +612,8 @@ impl HarnessMcpExecutor {
         let Some(session) = session else {
             return false;
         };
-        if session.closed.load(Ordering::Acquire)
-            || session.shared.child_exited.load(Ordering::Acquire)
-        {
-            return false;
-        }
-        true
+        !(session.closed.load(Ordering::Acquire)
+            || session.shared.child_exited.load(Ordering::Acquire))
     }
 
     /// Cached MCP tool schemas captured from the harness first model request.
@@ -847,12 +866,14 @@ impl HarnessMcpExecutor {
         let deadline = tokio::time::Instant::now() + timeout;
         let mut changes = session.shared.change_tx.subscribe();
         loop {
-            if session.closed.load(Ordering::Acquire)
-                || session.shared.child_exited.load(Ordering::Acquire)
-            {
-                return Err(
-                    "harness process exited before sending its first model request".to_string(),
-                );
+            if session.shared.child_exited.load(Ordering::Acquire) {
+                return Err(format_early_exit_error(
+                    &session.shared,
+                    "harness process exited before sending its first model request",
+                ));
+            }
+            if session.closed.load(Ordering::Acquire) {
+                return Err("harness session was closed before its first model request".to_string());
             }
             {
                 let state = session.shared.lock_state();
@@ -918,6 +939,8 @@ impl HarnessMcpExecutor {
             }),
             change_tx,
             child_exited: AtomicBool::new(false),
+            exit_status: Mutex::new(None),
+            stderr_tail: Mutex::new(String::new()),
             next_seq: AtomicU64::new(0),
         });
         let app = build_fake_model_router(Arc::clone(&shared));
@@ -990,7 +1013,7 @@ impl HarnessMcpExecutor {
         command.kill_on_drop(true);
         command.stdin(Stdio::null());
         command.stdout(Stdio::null());
-        command.stderr(Stdio::null());
+        command.stderr(Stdio::piped());
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(err) => {
@@ -1003,17 +1026,25 @@ impl HarnessMcpExecutor {
                 return Err(format!("failed to spawn cold harness '{program}': {err}"));
             }
         };
+        let stderr_task = child
+            .stderr
+            .take()
+            .map(|stderr| spawn_stderr_collector(stderr, Arc::clone(&shared)));
         let (kill_tx, mut kill_rx) = oneshot::channel::<()>();
         let shared_for_child = Arc::clone(&shared);
         tokio::spawn(async move {
-            let _ = tokio::select! {
-                status = child.wait() => status,
+            let status = tokio::select! {
+                status = child.wait() => status.ok(),
                 _ = &mut kill_rx => {
                     let _ = child.kill().await;
-                    child.wait().await
+                    child.wait().await.ok()
                 }
             };
-            shared_for_child.mark_child_exited();
+            if let Some(task) = stderr_task {
+                // Bound the drain wait so an escaped grandchild holding stderr cannot block exit notification.
+                let _ = tokio::time::timeout(STDERR_DRAIN_TIMEOUT, task).await;
+            }
+            shared_for_child.mark_child_exited(status);
         });
         let session = Arc::new(WarmSession {
             generation,
@@ -1183,6 +1214,68 @@ fn clear_current_if_same(inner: &ExecutorInner, generation: u64) {
         .is_some_and(|session| session.generation == generation)
     {
         *current = None;
+    }
+}
+
+fn spawn_stderr_collector(mut stderr: ChildStderr, shared: Arc<FakeModelShared>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1024];
+        let mut tail = Vec::new();
+        loop {
+            match stderr.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    tail.extend_from_slice(&buf[..n]);
+                    if tail.len() > STDERR_TAIL_MAX_BYTES {
+                        let overflow = tail.len() - STDERR_TAIL_MAX_BYTES;
+                        tail.drain(..overflow);
+                    }
+                    let summary = String::from_utf8_lossy(&tail).into_owned();
+                    *shared
+                        .stderr_tail
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner()) = summary;
+                }
+            }
+        }
+    })
+}
+
+fn format_exit_status(status: Option<ExitStatus>) -> String {
+    match status {
+        Some(status) => {
+            if let Some(code) = status.code() {
+                return format!("exit code {code}");
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                if let Some(signal) = status.signal() {
+                    return format!("signal {signal}");
+                }
+            }
+            status.to_string()
+        }
+        None => "exit status unavailable".to_string(),
+    }
+}
+
+fn format_early_exit_error(shared: &FakeModelShared, prefix: &str) -> String {
+    let exit_desc = format_exit_status(shared.exit_status());
+    let stderr_raw = shared.stderr_tail();
+    let stderr_trimmed = stderr_raw.trim();
+    let hint = if stderr_trimmed
+        .to_ascii_lowercase()
+        .contains("external provider")
+    {
+        "Hint: your Qoder account does not have External Provider enabled. Retry with `--harness dsh` or `--harness claude`, or enable External Provider in your Qoder account."
+    } else {
+        "Hint: check that the harness CLI is installed and logged in, and verify its command arguments and local environment."
+    };
+    if stderr_trimmed.is_empty() {
+        format!("{prefix} ({exit_desc}). {hint}")
+    } else {
+        format!("{prefix} ({exit_desc}). stderr: {stderr_trimmed}. {hint}")
     }
 }
 
@@ -3216,6 +3309,8 @@ sys.exit(0)
             }),
             change_tx,
             child_exited: AtomicBool::new(false),
+            exit_status: Mutex::new(None),
+            stderr_tail: Mutex::new(String::new()),
             next_seq: AtomicU64::new(0),
         };
         let mut headers = HeaderMap::new();
@@ -3540,5 +3635,279 @@ sys.exit(0)
         );
         executor.shutdown().await;
         assert!(!executor.is_warm());
+    }
+
+    #[tokio::test]
+    async fn wo_01_1_harness_early_exit_fast_fails_with_stderr_and_hint() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_probe = dir.path().join("config_dir.txt");
+        let pid_probe = dir.path().join("child.pid");
+        let config = ColdHarnessConfig::new(ColdHarnessKind::Qodercli)
+            .with_command(vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "printf '%s' \"$1\" > \"$2\"; printf '%s' \"$$\" > \"$3\"; echo 'External Provider is not enabled for the current user.' >&2; exit 1".to_string(),
+                "_".to_string(),
+                "{config_dir}".to_string(),
+                cfg_probe.to_string_lossy().into_owned(),
+                pid_probe.to_string_lossy().into_owned(),
+            ])
+            .with_idle_timeout(Duration::from_secs(5))
+            .with_boot_timeout(Duration::from_secs(15))
+            .with_call_timeout(Duration::from_secs(5));
+        let executor = HarnessMcpExecutor::new(config);
+        let started = tokio::time::Instant::now();
+        let err = executor
+            .list_tools()
+            .await
+            .expect_err("early exit must fail cold startup");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "early exit must fail fast instead of waiting 15s boot_timeout, took {elapsed:?}: {err}"
+        );
+        assert!(
+            err.contains("External Provider is not enabled"),
+            "missing stderr summary in error: {err}"
+        );
+        assert!(
+            err.contains("exit code 1"),
+            "missing exit code in error: {err}"
+        );
+        assert!(
+            err.contains("--harness dsh"),
+            "missing External Provider remediation hint in error: {err}"
+        );
+        assert!(
+            !executor.is_warm(),
+            "executor must remain cold after early exit"
+        );
+
+        let config_dir = fs::read_to_string(&cfg_probe).expect("read config_dir probe");
+        let dir_name = Path::new(&config_dir)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        assert!(
+            dir_name.starts_with("molten-qoder-cold-"),
+            "unexpected ephemeral config dir: {config_dir}"
+        );
+        assert!(
+            !Path::new(&config_dir).exists(),
+            "ephemeral config dir must be cleaned up on early exit: {config_dir}"
+        );
+
+        #[cfg(unix)]
+        {
+            let pid = fs::read_to_string(&pid_probe).expect("read pid probe");
+            let status = std::process::Command::new("kill")
+                .args(["-0", pid.trim()])
+                .stderr(Stdio::null())
+                .status()
+                .expect("run kill -0");
+            assert!(
+                !status.success(),
+                "child pid {pid} must not remain alive after early exit"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn wo_01_1_harness_generic_early_exit_fast_fails_with_stderr_and_hint() {
+        let config = ColdHarnessConfig::new(ColdHarnessKind::Custom)
+            .with_command(vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "echo 'invalid flag --bogus' >&2; exit 2".to_string(),
+            ])
+            .with_idle_timeout(Duration::from_secs(5))
+            .with_boot_timeout(Duration::from_secs(15))
+            .with_call_timeout(Duration::from_secs(5));
+        let executor = HarnessMcpExecutor::new(config);
+        let started = tokio::time::Instant::now();
+        let failed = executor.call_tool("Read", json!({"file_path": "a"})).await;
+        let elapsed = started.elapsed();
+        assert!(failed.is_error, "early exit must return is_error=true");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "generic early exit must fail fast instead of waiting 15s boot_timeout, took {elapsed:?}"
+        );
+        let text = failed.content[0]["text"].as_str().unwrap_or_default();
+        assert!(
+            text.contains("exit code 2"),
+            "missing exit code in error: {text}"
+        );
+        assert!(
+            text.contains("invalid flag --bogus"),
+            "missing stderr summary in error: {text}"
+        );
+        assert!(
+            !text.contains("External Provider"),
+            "generic error must not emit External Provider hint: {text}"
+        );
+        assert!(
+            text.contains("logged in"),
+            "missing generic troubleshooting hint in error: {text}"
+        );
+        assert!(
+            !executor.is_warm(),
+            "executor must remain cold after early exit"
+        );
+    }
+
+    #[tokio::test]
+    async fn wo_01_1_wait_for_parked_closed_session_reports_closed_error() {
+        let executor = HarnessMcpExecutor::new(ColdHarnessConfig::new(ColdHarnessKind::Custom));
+        let (change_tx, _) = watch::channel(0u64);
+        let shared = Arc::new(FakeModelShared {
+            local_key: "test-key".to_string(),
+            tools_cache: Arc::new(Mutex::new(None)),
+            state: Mutex::new(ModelState {
+                phase: SessionPhase::Booting,
+                parked: None,
+                last_activity: Instant::now(),
+            }),
+            change_tx,
+            child_exited: AtomicBool::new(false),
+            exit_status: Mutex::new(None),
+            stderr_tail: Mutex::new(String::new()),
+            next_seq: AtomicU64::new(0),
+        });
+        let session = Arc::new(WarmSession {
+            generation: 1,
+            shared,
+            closed: AtomicBool::new(true),
+            kill_tx: Mutex::new(None),
+            server_shutdown: Mutex::new(None),
+            server_task: Mutex::new(None),
+            ephemeral_config_dir: Mutex::new(None),
+        });
+        let err = executor
+            .wait_for_parked(&session, Duration::from_secs(1))
+            .await
+            .expect_err("closed session must fail wait_for_parked");
+        assert_eq!(
+            err,
+            "harness session was closed before its first model request"
+        );
+        assert!(err.contains("closed"), "expected closed error: {err}");
+        assert!(
+            !err.contains("exited"),
+            "closed session must not report exited error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wo_01_1_kill_after_boot_records_exit_status() {
+        let config = ColdHarnessConfig::new(ColdHarnessKind::Custom)
+            .with_command(vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "exec sleep 30".to_string(),
+            ])
+            .with_idle_timeout(Duration::from_secs(5))
+            .with_boot_timeout(Duration::from_secs(5))
+            .with_call_timeout(Duration::from_secs(5));
+        let executor = HarnessMcpExecutor::new(config);
+        let session = executor
+            .boot_session()
+            .await
+            .expect("boot long-lived session");
+        assert!(
+            !session.shared.child_exited.load(Ordering::Acquire),
+            "long-lived child must still be running before kill"
+        );
+        let kill_tx = session
+            .kill_tx
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take()
+            .expect("kill_tx must be present");
+        kill_tx.send(()).expect("send kill signal");
+        assert!(
+            wait_child_exit(&session.shared, Duration::from_secs(3)).await,
+            "child must exit after kill signal"
+        );
+        let status = session.shared.exit_status();
+        executor.cleanup_session(&session).await;
+        assert!(
+            status.is_some(),
+            "killed child must record exit status, got None"
+        );
+    }
+
+    #[tokio::test]
+    async fn wo_01_1_early_exit_without_stderr_has_empty_stderr_tail() {
+        let config = ColdHarnessConfig::new(ColdHarnessKind::Custom)
+            .with_command(vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "exit 2".to_string(),
+            ])
+            .with_idle_timeout(Duration::from_secs(5))
+            .with_boot_timeout(Duration::from_secs(5))
+            .with_call_timeout(Duration::from_secs(5));
+        let executor = HarnessMcpExecutor::new(config);
+        let session = executor
+            .boot_session()
+            .await
+            .expect("boot silent exiting session");
+        let err = executor
+            .wait_for_parked(&session, Duration::from_secs(3))
+            .await
+            .expect_err("silent early exit must fail");
+        executor.cleanup_session(&session).await;
+        assert!(
+            session.shared.child_exited.load(Ordering::Acquire),
+            "child_exited must be set after early exit"
+        );
+        assert_eq!(
+            session.shared.stderr_tail().trim(),
+            "",
+            "stderr_tail must be empty when child writes nothing to stderr"
+        );
+        assert!(
+            err.contains("exit code 2"),
+            "missing exit code in error: {err}"
+        );
+        assert!(
+            !err.contains("STALE_STDERR"),
+            "stderr_tail must not contain stale data: {err}"
+        );
+        assert!(
+            !err.contains("stderr:"),
+            "empty stderr must not emit stderr section: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wo_01_1_early_exit_drains_late_grandchild_stderr() {
+        let config = ColdHarnessConfig::new(ColdHarnessKind::Custom)
+            .with_command(vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "(sleep 0.08; echo LATE_STDERR_DRAIN_MARKER >&2) & exit 1".to_string(),
+            ])
+            .with_idle_timeout(Duration::from_secs(5))
+            .with_boot_timeout(Duration::from_secs(5))
+            .with_call_timeout(Duration::from_secs(5));
+        let executor = HarnessMcpExecutor::new(config);
+        let session = executor
+            .boot_session()
+            .await
+            .expect("boot session with late stderr grandchild");
+        let err = executor
+            .wait_for_parked(&session, Duration::from_secs(3))
+            .await
+            .expect_err("early exit with late stderr must fail");
+        executor.cleanup_session(&session).await;
+        assert!(
+            err.contains("exit code 1"),
+            "missing exit code in error: {err}"
+        );
+        assert!(
+            err.contains("LATE_STDERR_DRAIN_MARKER"),
+            "expected stderr drain to capture late grandchild output before exit notification: {err}"
+        );
     }
 }

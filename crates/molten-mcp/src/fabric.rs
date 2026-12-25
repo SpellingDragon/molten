@@ -30,6 +30,10 @@ pub const DEFAULT_WORKER_LEASE_MS: i64 = 60_000;
 pub const ERR_WORKER_RECONNECTED: &str =
     "execution plane worker reconnected before returning a tool result";
 
+/// Internal dispatch method used to probe a cold live plane worker's tool
+/// catalog when it registered with an empty `tools` list.
+pub const FABRIC_TOOLS_LIST_METHOD: &str = "__molten/tools_list";
+
 /// Default idle timeout after which a warm `ssh://` stdio MCP session is reaped.
 const DEFAULT_SSH_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Timeout for the line-delimited stdio MCP handshake and `tools/list` control requests.
@@ -1172,6 +1176,66 @@ impl ExecutionFabricRegistry {
         Ok(tools)
     }
 
+    pub async fn refresh_worker_tools(&self, plane_id: &str) -> Result<Vec<Value>, String> {
+        let plane = plane_id.trim();
+        let (call_id, receiver, notify) = {
+            let mut state = self.lock_state();
+            let now = now_ms();
+            let Some(worker) = state
+                .workers
+                .get(plane)
+                .filter(|worker| worker_is_live(worker, self.lease_ms, now))
+            else {
+                return Err(format!("no live execution plane worker for '{plane}'"));
+            };
+            if !worker.tools.is_empty() {
+                return Ok(worker.tools.clone());
+            }
+            enqueue_worker_call_locked(
+                &mut state,
+                plane,
+                "__fabric_tools_list__",
+                FABRIC_TOOLS_LIST_METHOD.to_string(),
+                json!({}),
+            )
+        };
+        let outcome = self
+            .await_worker_call(plane, call_id, receiver, notify, Duration::from_secs(10))
+            .await;
+        if outcome.is_error {
+            return Err(outcome_error_text(&outcome, plane));
+        }
+        if let Some(tools) = parse_worker_tools_outcome(&outcome) {
+            if !tools.is_empty() {
+                let mut state = self.lock_state();
+                let now = now_ms();
+                if let Some(worker) = state
+                    .workers
+                    .get_mut(plane)
+                    .filter(|worker| worker_is_live(worker, self.lease_ms, now))
+                {
+                    if !worker.tools.is_empty() {
+                        return Ok(worker.tools.clone());
+                    }
+                    worker.tools = tools.clone();
+                }
+                return Ok(tools);
+            }
+            let current = self.plane_tools(plane);
+            if !current.is_empty() {
+                return Ok(current);
+            }
+            return Ok(tools);
+        }
+        let current = self.plane_tools(plane);
+        if !current.is_empty() {
+            return Ok(current);
+        }
+        Err(format!(
+            "execution plane '{plane}' {FABRIC_TOOLS_LIST_METHOD} returned invalid tools payload"
+        ))
+    }
+
     pub async fn refresh_all_endpoints(&self) {
         let plane_ids: Vec<String> = {
             let state = self.lock_state();
@@ -1220,32 +1284,12 @@ impl ExecutionFabricRegistry {
                         .get(plane)
                         .is_some_and(|worker| worker_is_live(worker, self.lease_ms, now));
                     if live_worker {
-                        state.next_call_seq += 1;
-                        let call_id = format!("fcall-{}", state.next_call_seq);
-                        let (sender, receiver) = oneshot::channel();
-                        let notify = state
-                            .notifies
-                            .entry(plane.to_string())
-                            .or_insert_with(|| Arc::new(Notify::new()))
-                            .clone();
-                        let call = PendingCall {
-                            call_id: call_id.clone(),
-                            session_id: session_id.to_string(),
-                            tool_name: remote_tool_name,
-                            arguments: arguments.take().unwrap_or(Value::Null),
-                        };
-                        state
-                            .pending
-                            .entry(plane.to_string())
-                            .or_default()
-                            .push_back(call);
-                        state.inflight.insert(
-                            call_id.clone(),
-                            InflightCall {
-                                plane_id: plane.to_string(),
-                                claimed_by: None,
-                                sender: Some(sender),
-                            },
+                        let (call_id, receiver, notify) = enqueue_worker_call_locked(
+                            &mut state,
+                            plane,
+                            session_id,
+                            remote_tool_name,
+                            arguments.take().unwrap_or(Value::Null),
                         );
                         DispatchPlan::Worker {
                             call_id,
@@ -1271,16 +1315,10 @@ impl ExecutionFabricRegistry {
                 call_id,
                 receiver,
                 notify,
-            } => {
-                notify.notify_one();
-                match tokio::time::timeout(timeout, receiver).await {
-                    Ok(Ok(outcome)) => Some(outcome),
-                    Ok(Err(_)) | Err(_) => {
-                        self.cancel_inflight_call(&call_id);
-                        Some(worker_call_failed_outcome(plane))
-                    }
-                }
-            }
+            } => Some(
+                self.await_worker_call(plane, call_id, receiver, notify, timeout)
+                    .await,
+            ),
             DispatchPlan::Endpoint {
                 call_id,
                 endpoint,
@@ -1321,6 +1359,24 @@ impl ExecutionFabricRegistry {
                 )
             }
             DispatchPlan::None => None,
+        }
+    }
+
+    async fn await_worker_call(
+        &self,
+        plane: &str,
+        call_id: String,
+        receiver: oneshot::Receiver<FabricToolOutcome>,
+        notify: Arc<Notify>,
+        timeout: Duration,
+    ) -> FabricToolOutcome {
+        notify.notify_one();
+        match tokio::time::timeout(timeout, receiver).await {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(_)) | Err(_) => {
+                self.cancel_inflight_call(&call_id);
+                worker_call_failed_outcome(plane)
+            }
         }
     }
 
@@ -1416,6 +1472,90 @@ fn worker_call_failed_text(plane_id: &str) -> String {
 
 fn worker_call_failed_outcome(plane_id: &str) -> FabricToolOutcome {
     error_outcome(worker_call_failed_text(plane_id))
+}
+
+fn enqueue_worker_call_locked(
+    state: &mut FabricState,
+    plane: &str,
+    session_id: &str,
+    tool_name: String,
+    arguments: Value,
+) -> (String, oneshot::Receiver<FabricToolOutcome>, Arc<Notify>) {
+    state.next_call_seq += 1;
+    let call_id = format!("fcall-{}", state.next_call_seq);
+    let (sender, receiver) = oneshot::channel();
+    let notify = state
+        .notifies
+        .entry(plane.to_string())
+        .or_insert_with(|| Arc::new(Notify::new()))
+        .clone();
+    let call = PendingCall {
+        call_id: call_id.clone(),
+        session_id: session_id.to_string(),
+        tool_name,
+        arguments,
+    };
+    state
+        .pending
+        .entry(plane.to_string())
+        .or_default()
+        .push_back(call);
+    state.inflight.insert(
+        call_id.clone(),
+        InflightCall {
+            plane_id: plane.to_string(),
+            claimed_by: None,
+            sender: Some(sender),
+        },
+    );
+    (call_id, receiver, notify)
+}
+
+fn outcome_error_text(outcome: &FabricToolOutcome, plane_id: &str) -> String {
+    let parts: Vec<&str> = outcome
+        .content
+        .iter()
+        .filter_map(|item| {
+            let kind = item.get("type").and_then(Value::as_str);
+            if kind.is_some() && kind != Some("text") {
+                return None;
+            }
+            item.get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+        })
+        .collect();
+    if parts.is_empty() {
+        format!("execution plane '{plane_id}' {FABRIC_TOOLS_LIST_METHOD} failed")
+    } else {
+        parts.join("\n")
+    }
+}
+
+fn parse_worker_tools_outcome(outcome: &FabricToolOutcome) -> Option<Vec<Value>> {
+    for item in &outcome.content {
+        let kind = item.get("type").and_then(Value::as_str);
+        if kind.is_some() && kind != Some("text") {
+            continue;
+        }
+        let Some(text) = item.get("text").and_then(Value::as_str) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(text.trim()) else {
+            continue;
+        };
+        match parsed {
+            Value::Array(tools) => return Some(tools),
+            Value::Object(mut obj) => {
+                if let Some(Value::Array(tools)) = obj.remove("tools") {
+                    return Some(tools);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn error_outcome(message: String) -> FabricToolOutcome {
@@ -2659,5 +2799,271 @@ if __name__ == "__main__":
             fabric.classify_tool_target("cold_plane", "Read"),
             FabricToolTarget::RemotePlane { ref remote_tool_name, .. } if remote_tool_name == "Read"
         ));
+    }
+
+    #[tokio::test]
+    async fn wo_01_2_refresh_worker_tools_populates_empty_cold_catalog() {
+        let expected = vec![
+            json!({
+                "name": "Read",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "file_path": { "type": "string" } }
+                }
+            }),
+            json!({
+                "name": "Bash",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "command": { "type": "string" } }
+                }
+            }),
+        ];
+        let fabric = ExecutionFabricRegistry::new();
+        fabric
+            .register_worker("cold_probe", "worker-cold", Vec::new())
+            .expect("register cold worker");
+        assert!(fabric.plane_tools("cold_probe").is_empty());
+
+        let refresh_fabric = fabric.clone();
+        let refresh_task =
+            tokio::spawn(async move { refresh_fabric.refresh_worker_tools("cold_probe").await });
+        let claimed = poll_until_claimed(&fabric, "cold_probe", "worker-cold").await;
+        assert_eq!(FABRIC_TOOLS_LIST_METHOD, "__molten/tools_list");
+        assert_eq!(claimed.tool_name, "__molten/tools_list");
+        assert_eq!(claimed.arguments, json!({}));
+
+        fabric
+            .complete_call(
+                &claimed.call_id,
+                "worker-cold",
+                FabricToolOutcome {
+                    content: vec![json!({
+                        "type": "text",
+                        "text": json!({ "tools": expected }).to_string(),
+                    })],
+                    is_error: false,
+                },
+            )
+            .expect("complete tools_list probe");
+
+        let refreshed = refresh_task
+            .await
+            .expect("refresh task join")
+            .expect("refresh worker tools succeeds");
+        assert_eq!(refreshed, expected);
+        assert_eq!(fabric.plane_tools("cold_probe"), expected);
+
+        let cached = tokio::time::timeout(
+            Duration::from_millis(50),
+            fabric.refresh_worker_tools("cold_probe"),
+        )
+        .await
+        .expect("cached refresh returns immediately")
+        .expect("cached refresh succeeds");
+        assert_eq!(cached, expected);
+        assert!(
+            fabric
+                .lock_state()
+                .pending
+                .get("cold_probe")
+                .is_none_or(VecDeque::is_empty),
+            "second refresh must not enqueue another probe"
+        );
+
+        let array_tools = vec![json!({ "name": "Read" }), json!({ "name": "Edit" })];
+        fabric
+            .register_worker("cold_array", "worker-array", Vec::new())
+            .expect("register cold array worker");
+        let array_fabric = fabric.clone();
+        let array_task =
+            tokio::spawn(async move { array_fabric.refresh_worker_tools("cold_array").await });
+        let array_claimed = poll_until_claimed(&fabric, "cold_array", "worker-array").await;
+        assert_eq!(array_claimed.tool_name, "__molten/tools_list");
+        fabric
+            .complete_call(
+                &array_claimed.call_id,
+                "worker-array",
+                FabricToolOutcome {
+                    content: vec![json!({
+                        "type": "text",
+                        "text": serde_json::to_string(&array_tools).expect("serialize array tools"),
+                    })],
+                    is_error: false,
+                },
+            )
+            .expect("complete array tools_list probe");
+        let array_refreshed = array_task
+            .await
+            .expect("array refresh task join")
+            .expect("array refresh succeeds");
+        assert_eq!(array_refreshed, array_tools);
+        assert_eq!(fabric.plane_tools("cold_array"), array_tools);
+
+        let newer_tools = vec![json!({ "name": "Write" })];
+        fabric
+            .register_worker("cold_race", "worker-race", Vec::new())
+            .expect("register race worker");
+        let race_fabric = fabric.clone();
+        let race_task =
+            tokio::spawn(async move { race_fabric.refresh_worker_tools("cold_race").await });
+        let race_claimed = poll_until_claimed(&fabric, "cold_race", "worker-race").await;
+        fabric
+            .register_worker("cold_race", "worker-race", newer_tools.clone())
+            .expect("concurrent catalog update");
+        fabric
+            .complete_call(
+                &race_claimed.call_id,
+                "worker-race",
+                FabricToolOutcome {
+                    content: vec![json!({
+                        "type": "text",
+                        "text": json!([{ "name": "OldTool" }]).to_string(),
+                    })],
+                    is_error: false,
+                },
+            )
+            .expect("complete stale probe");
+        let race_refreshed = race_task
+            .await
+            .expect("race refresh task join")
+            .expect("race refresh returns updated catalog");
+        assert_eq!(race_refreshed, newer_tools);
+        assert_eq!(fabric.plane_tools("cold_race"), newer_tools);
+    }
+
+    #[tokio::test]
+    async fn wo_01_2_refresh_worker_tools_propagates_worker_error_and_offline() {
+        let fabric = ExecutionFabricRegistry::new();
+        let offline_err = fabric
+            .refresh_worker_tools("offline_plane")
+            .await
+            .expect_err("offline plane must fail");
+        assert!(
+            offline_err.contains("no live execution plane worker")
+                && offline_err.contains("offline_plane"),
+            "unexpected offline error: {offline_err}"
+        );
+
+        let expired_fabric = ExecutionFabricRegistry::with_worker_lease_ms(-1);
+        expired_fabric
+            .register_worker("expired_plane", "worker-old", Vec::new())
+            .expect("register expired worker");
+        let expired_err = expired_fabric
+            .refresh_worker_tools("expired_plane")
+            .await
+            .expect_err("expired worker must fail");
+        assert!(
+            expired_err.contains("no live execution plane worker")
+                && expired_err.contains("expired_plane"),
+            "unexpected expired error: {expired_err}"
+        );
+
+        fabric
+            .register_worker("err_worker_plane", "worker-err", Vec::new())
+            .expect("register error worker");
+        let err_fabric = fabric.clone();
+        let err_task =
+            tokio::spawn(async move { err_fabric.refresh_worker_tools("err_worker_plane").await });
+        let claimed = poll_until_claimed(&fabric, "err_worker_plane", "worker-err").await;
+        assert_eq!(claimed.tool_name, "__molten/tools_list");
+        fabric
+            .complete_call(
+                &claimed.call_id,
+                "worker-err",
+                FabricToolOutcome {
+                    content: vec![json!({
+                        "type": "text",
+                        "text": "harness boot failed: missing auth",
+                    })],
+                    is_error: true,
+                },
+            )
+            .expect("complete error probe");
+        let worker_err = err_task
+            .await
+            .expect("error task join")
+            .expect_err("worker is_error must propagate");
+        assert!(
+            worker_err.contains("harness boot failed: missing auth"),
+            "unexpected worker error: {worker_err}"
+        );
+        assert!(fabric.plane_tools("err_worker_plane").is_empty());
+
+        fabric
+            .register_worker("reconnect_probe", "worker-a", Vec::new())
+            .expect("register worker-a");
+        let rec_fabric = fabric.clone();
+        let rec_task =
+            tokio::spawn(async move { rec_fabric.refresh_worker_tools("reconnect_probe").await });
+        let _ = poll_until_claimed(&fabric, "reconnect_probe", "worker-a").await;
+        fabric
+            .register_worker(
+                "reconnect_probe",
+                "worker-b",
+                vec![json!({ "name": "Read" })],
+            )
+            .expect("supersede worker-a");
+        let rec_err = tokio::time::timeout(Duration::from_millis(50), rec_task)
+            .await
+            .expect("reconnect fail-fast within 50ms")
+            .expect("reconnect task join")
+            .expect_err("superseded probe must fail");
+        assert!(
+            rec_err.contains(ERR_WORKER_RECONNECTED),
+            "unexpected reconnect error: {rec_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wo_01_2_dispatch_tool_call_forwards_arguments_and_returns_worker_outcome() {
+        let fabric = ExecutionFabricRegistry::new();
+        fabric
+            .register_worker(
+                "dispatch_plane",
+                "worker-dispatch",
+                vec![json!({ "name": "echo_tool" })],
+            )
+            .expect("register dispatch worker");
+
+        let args = json!({"path": "alpha.txt", "count": 42});
+        let dispatch_fabric = fabric.clone();
+        let dispatch_args = args.clone();
+        let dispatch_task = tokio::spawn(async move {
+            dispatch_fabric
+                .dispatch_tool_call(
+                    "dispatch_plane",
+                    "sess-dispatch",
+                    "echo_tool",
+                    dispatch_args,
+                    Duration::from_secs(2),
+                )
+                .await
+        });
+
+        let claimed = poll_until_claimed(&fabric, "dispatch_plane", "worker-dispatch").await;
+        assert_eq!(claimed.tool_name, "echo_tool");
+        assert_eq!(claimed.arguments, args);
+
+        fabric
+            .complete_call(
+                &claimed.call_id,
+                "worker-dispatch",
+                FabricToolOutcome {
+                    content: vec![json!({
+                        "type": "text",
+                        "text": "worker-ok-payload",
+                    })],
+                    is_error: false,
+                },
+            )
+            .expect("complete worker call");
+
+        let outcome = dispatch_task
+            .await
+            .expect("dispatch task join")
+            .expect("dispatch returns Some outcome");
+        assert!(!outcome.is_error, "expected worker success outcome");
+        assert_eq!(outcome.content[0]["text"], json!("worker-ok-payload"));
     }
 }

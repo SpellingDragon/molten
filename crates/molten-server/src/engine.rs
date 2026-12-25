@@ -492,6 +492,15 @@ impl TurnSink {
         self.sse_tx = None;
     }
 
+    pub fn send_preempted_conflict(&mut self) {
+        self.finish_error(
+            StatusCode::CONFLICT,
+            "session_preempted",
+            "session taken over by another active control endpoint",
+            Vec::new(),
+        );
+    }
+
     fn next_keepalive_wait(
         &self,
         interval: Duration,
@@ -1696,7 +1705,11 @@ impl TurnEngine {
             if let Some(sink) = sink_opt
                 && let Ok(mut s) = sink.lock()
             {
-                s.mark_aborted();
+                if preempted_in_flight {
+                    s.send_preempted_conflict();
+                } else {
+                    s.mark_aborted();
+                }
             }
             if let Some(pool) = &self.mcp_pool {
                 for call in parked {
@@ -4342,6 +4355,8 @@ impl TurnEngine {
                                 Vec::new(),
                             );
                         }
+                    } else if sid.eq_ignore_ascii_case("latest") {
+                        (None, None)
                     } else {
                         self.release_gate(&gate_key, gate_token);
                         self.logger.record(json!({
@@ -11107,5 +11122,301 @@ mod tests {
         assert!(missing.contains("not found"), "missing={missing}");
         let inspector: &dyn SessionRuntimeInspector = &*engine;
         assert!(inspector.activate_session("missing-session").is_err());
+    }
+
+    #[tokio::test]
+    async fn wo_02_2_empty_branch_book_latest_auto_creates_session() {
+        // 1. Empty BranchBook + latest + separated execution plane c_alpha auto-creates and binds session
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg = MoltenConfig {
+            execution_planes: vec![plane_spec("c_alpha")],
+            ..Default::default()
+        };
+        let driver = MockDriver::with_session_ids(&["sess-empty-plane-1"]);
+        let (engine, _mcp) = spatiotemporal_03_4_make_engine(tmp.path(), cfg, driver);
+        assert!(engine.book.all().is_empty());
+
+        let mut missing_headers = BTreeMap::new();
+        missing_headers.insert(
+            MOLTEN_SESSION_HEADER.to_string(),
+            "missing-sid-404".to_string(),
+        );
+        let (miss_status, miss_body, _) = wo_03_2_send_chat_with_body(
+            &engine,
+            missing_headers,
+            json!({
+                "model": "mock-model",
+                "stream": false,
+                "messages": [{"role": "user", "content": "should 404"}]
+            }),
+            ClientAbort::new(),
+            "rid-wo022-miss-empty",
+        )
+        .await;
+        assert_eq!(miss_status, StatusCode::NOT_FOUND, "body={miss_body}");
+        assert!(
+            miss_body["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("unknown session id: missing-sid-404")),
+            "body={miss_body}"
+        );
+
+        let mut plane_latest_headers = BTreeMap::new();
+        plane_latest_headers.insert(MOLTEN_SESSION_HEADER.to_string(), "latest".to_string());
+        plane_latest_headers.insert(MOLTEN_PLANES_HEADER.to_string(), "c_alpha".to_string());
+        plane_latest_headers.insert(MOLTEN_CLIENT_MCP_HEADER.to_string(), "true".to_string());
+        let (status, body, resp_headers) = wo_03_2_send_chat_with_body(
+            &engine,
+            plane_latest_headers,
+            json!({
+                "model": "mock-model",
+                "stream": false,
+                "messages": [{"role": "user", "content": "first turn via plane latest"}]
+            }),
+            ClientAbort::new(),
+            "rid-wo022-plane-latest",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body={body}");
+        assert_eq!(
+            test_header(&resp_headers, MOLTEN_SESSION_HEADER),
+            Some("sess-empty-plane-1")
+        );
+        assert_eq!(
+            test_header(&resp_headers, MOLTEN_EXECUTION_PLANE_HEADER),
+            Some("c_alpha")
+        );
+        let all = engine.book.all();
+        assert_eq!(all.len(), 1, "expected persisted session, got {all:?}");
+        assert_eq!(all[0].session_id, "sess-empty-plane-1");
+        let bound = engine
+            .book
+            .plane_binding("sess-empty-plane-1")
+            .expect("persisted plane binding");
+        assert_eq!(
+            bound.execution_planes.first().map(|p| p.id.as_str()),
+            Some("c_alpha")
+        );
+        let cached_bound = engine
+            .plane_bindings()
+            .session_binding("sess-empty-plane-1")
+            .expect("cached plane binding");
+        assert_eq!(cached_bound.first().map(|p| p.id.as_str()), Some("c_alpha"));
+
+        // Non-empty BranchBook still rejects unknown explicit ID with 404
+        let mut missing_after_headers = BTreeMap::new();
+        missing_after_headers.insert(
+            MOLTEN_SESSION_HEADER.to_string(),
+            "missing-sid-404".to_string(),
+        );
+        let (miss_after_status, miss_after_body, _) = wo_03_2_send_chat_with_body(
+            &engine,
+            missing_after_headers,
+            json!({
+                "model": "mock-model",
+                "stream": false,
+                "messages": [{"role": "user", "content": "still 404"}]
+            }),
+            ClientAbort::new(),
+            "rid-wo022-miss-nonempty",
+        )
+        .await;
+        assert_eq!(
+            miss_after_status,
+            StatusCode::NOT_FOUND,
+            "body={miss_after_body}"
+        );
+        assert!(
+            miss_after_body["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("unknown session id: missing-sid-404")),
+            "body={miss_after_body}"
+        );
+
+        // 2. Empty BranchBook + plain /s/latest/v1 (case-insensitive) auto-creates session
+        let tmp_plain = TempDir::new().expect("tempdir plain");
+        let driver_plain = MockDriver::with_session_ids(&["sess-empty-plain-1"]);
+        let (engine_plain, _mcp_plain) = spatiotemporal_03_4_make_engine(
+            tmp_plain.path(),
+            MoltenConfig::default(),
+            driver_plain,
+        );
+        assert!(engine_plain.book.all().is_empty());
+        let mut plain_latest_headers = BTreeMap::new();
+        plain_latest_headers.insert(MOLTEN_SESSION_HEADER.to_string(), "LATEST".to_string());
+        let (plain_status, plain_body, plain_resp_headers) = wo_03_2_send_chat_with_body(
+            &engine_plain,
+            plain_latest_headers,
+            json!({
+                "model": "mock-model",
+                "stream": false,
+                "messages": [{"role": "user", "content": "first turn via plain latest"}]
+            }),
+            ClientAbort::new(),
+            "rid-wo022-plain-latest",
+        )
+        .await;
+        assert_eq!(plain_status, StatusCode::OK, "body={plain_body}");
+        assert_eq!(
+            test_header(&plain_resp_headers, MOLTEN_SESSION_HEADER),
+            Some("sess-empty-plain-1")
+        );
+        assert_eq!(engine_plain.book.all().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn wo_02_2_preempted_in_flight_turn_returns_409_session_preempted() {
+        let session_id = "sess-wo022-preempt";
+        let (driver, mut started_rx) = ScriptedDriver::new(&[session_id], 2, true);
+        let (_tmp, engine, _mcp_pool) = make_wo_03_2_engine(MoltenConfig::default(), driver);
+
+        let msg1 = json!({"role": "user", "content": "turn one seed"});
+        let (seed_status, seed_body, _) = wo_03_2_send_chat_with_body(
+            &engine,
+            BTreeMap::new(),
+            json!({"model": "mock-model", "stream": false, "messages": [msg1.clone()]}),
+            ClientAbort::new(),
+            "rid-wo022-seed",
+        )
+        .await;
+        assert_eq!(seed_status, StatusCode::OK, "seed_body={seed_body}");
+        assert_eq!(started_rx.recv().await, Some(1));
+        wo_03_2_seed_committed_session_state(&engine, session_id);
+
+        // Start blocking in-flight turn A
+        let run_a = {
+            let engine = engine.clone();
+            let msg1 = msg1.clone();
+            tokio::spawn(async move {
+                wo_03_2_send_chat_with_body(
+                    &engine,
+                    spatiotemporal_03_4_session_headers(session_id),
+                    json!({
+                        "model": "mock-model",
+                        "stream": false,
+                        "messages": [
+                            msg1,
+                            {"role": "assistant", "content": "reply-1"},
+                            {"role": "user", "content": "in-flight A"}
+                        ]
+                    }),
+                    ClientAbort::new(),
+                    "rid-wo022-a",
+                )
+                .await
+            })
+        };
+        assert_eq!(started_rx.recv().await, Some(2));
+        let _active_a = spatiotemporal_03_4_wait_active_turn(&engine, session_id).await;
+        assert!(
+            engine
+                .live_sessions()
+                .iter()
+                .any(|s| s.session_id == session_id && s.in_flight),
+            "expected in_flight == true before preemption"
+        );
+
+        // Preempt via x-molten-activate turn B
+        let mut headers_b = spatiotemporal_03_4_session_headers(session_id);
+        headers_b.insert(MOLTEN_ACTIVATE_HEADER.to_string(), "true".to_string());
+        let (status_b, body_b, _) = wo_03_2_send_chat_with_body(
+            &engine,
+            headers_b,
+            json!({
+                "model": "mock-model",
+                "stream": false,
+                "messages": [
+                    msg1,
+                    {"role": "assistant", "content": "reply-1"},
+                    {"role": "user", "content": "takeover B"}
+                ]
+            }),
+            ClientAbort::new(),
+            "rid-wo022-b",
+        )
+        .await;
+        assert_eq!(status_b, StatusCode::OK, "body_b={body_b}");
+        assert_eq!(
+            body_b["choices"][0]["message"]["content"].as_str(),
+            Some("reply-3")
+        );
+
+        let (status_a, body_a, _) = tokio::time::timeout(Duration::from_secs(5), run_a)
+            .await
+            .expect("turn A completion timeout")
+            .expect("turn A join");
+        assert_eq!(status_a, StatusCode::CONFLICT, "body_a={body_a}");
+        assert_eq!(
+            body_a["error"]["code"].as_str(),
+            Some("session_preempted"),
+            "body_a={body_a}"
+        );
+        assert!(
+            !body_a.to_string().contains("turn dropped"),
+            "body_a={body_a}"
+        );
+
+        assert!(!engine.active_turns.lock().unwrap().contains_key(session_id));
+        assert!(!engine.busy_sessions.lock().unwrap().contains(session_id));
+        assert!(!engine.busy_owners.lock().unwrap().contains_key(session_id));
+        assert!(
+            !engine
+                .opening_gates
+                .lock()
+                .unwrap()
+                .contains_key(&format!("attach:{session_id}"))
+        );
+        assert!(
+            !engine
+                .live_sessions()
+                .iter()
+                .any(|s| s.session_id == session_id && s.in_flight),
+            "expected in_flight == false after preemption completes"
+        );
+
+        // Streamed TurnSink before headers sent -> 409 JSON session_preempted
+        let (head_sink, head_rx) = TurnSink::new(
+            DownstreamProtocol::OpenAiChat,
+            true,
+            "rid-preempt-prehead".to_string(),
+            1,
+            "mock-model".to_string(),
+        );
+        head_sink.lock().unwrap().send_preempted_conflict();
+        match head_rx.await.expect("prehead outcome") {
+            HttpOutcome::Json { status, body, .. } => {
+                assert_eq!(status, StatusCode::CONFLICT);
+                assert_eq!(body["error"]["code"].as_str(), Some("session_preempted"));
+            }
+            HttpOutcome::Sse { .. } => panic!("expected 409 JSON before SSE headers sent"),
+        }
+
+        // Streamed TurnSink after SSE started -> protocol error frame containing session_preempted then close
+        for protocol in [
+            DownstreamProtocol::OpenAiChat,
+            DownstreamProtocol::AnthropicMessages,
+            DownstreamProtocol::OpenAiResponses,
+        ] {
+            let (sse_sink, sse_head_rx) = TurnSink::new(
+                protocol,
+                true,
+                "rid-preempt-sse".to_string(),
+                1,
+                "mock-model".to_string(),
+            );
+            sse_sink.lock().unwrap().send_text("partial");
+            let HttpOutcome::Sse { mut rx } = sse_head_rx.await.expect("sse outcome") else {
+                panic!("expected SSE stream for {protocol:?}");
+            };
+            sse_sink.lock().unwrap().send_preempted_conflict();
+            let mut combined = String::new();
+            while let Some(chunk) = rx.recv().await {
+                combined.push_str(&chunk);
+            }
+            assert!(
+                combined.contains("session_preempted"),
+                "protocol={protocol:?} combined={combined}"
+            );
+        }
     }
 }

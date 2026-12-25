@@ -488,8 +488,17 @@ async fn handle_plane_mcp(
                 )
             } else {
                 let fabric = &state.api.execution_fabric;
-                if !fabric.has_live_worker(plane)
-                    && fabric.endpoint(plane).is_some()
+                if fabric.has_live_worker(plane) {
+                    let tools = fabric.plane_tools(plane);
+                    if tools.is_empty() {
+                        match fabric.refresh_worker_tools(plane).await {
+                            Ok(tools) => jsonrpc_result(id, json!({ "tools": tools })),
+                            Err(err) => jsonrpc_error(id, -32603, err),
+                        }
+                    } else {
+                        jsonrpc_result(id, json!({ "tools": tools }))
+                    }
+                } else if fabric.endpoint(plane).is_some()
                     && !fabric.has_endpoint_catalog(plane)
                     && let Err(err) = fabric.refresh_endpoint_tools(plane).await
                 {
@@ -2187,5 +2196,218 @@ for line in sys.stdin:
             "minted handle must migrate into the latest session scope"
         );
         assert_eq!(probe["payload"], json!(SECRET));
+    }
+
+    #[tokio::test]
+    async fn wo_02_1_cold_live_worker_first_tools_list_refreshes_catalog() {
+        let expected = vec![
+            json!({
+                "name": "Read",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "file_path": { "type": "string" } }
+                }
+            }),
+            json!({
+                "name": "Bash",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "command": { "type": "string" } }
+                }
+            }),
+        ];
+        let fabric = Arc::new(ExecutionFabricRegistry::new());
+        fabric
+            .register_worker("cold_live_plane", "worker-cold-1", Vec::new())
+            .expect("register cold live worker");
+        assert!(fabric.has_live_worker("cold_live_plane"));
+        assert!(fabric.plane_tools("cold_live_plane").is_empty());
+        let state = test_state("static-secret", None, fabric.clone(), false);
+        let loopback = Some(IpAddr::from([127, 0, 0, 1]));
+
+        let (status, body) = post_plane_mcp(
+            Arc::clone(&state),
+            None,
+            "cold_live_plane",
+            loopback,
+            HeaderMap::new(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2024-11-05" },
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body["result"]["serverInfo"]["name"],
+            json!("molten-plane-cold_live_plane")
+        );
+
+        let (status, _) = post_plane_mcp(
+            Arc::clone(&state),
+            None,
+            "cold_live_plane",
+            loopback,
+            HeaderMap::new(),
+            json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+
+        let (status, body) = post_plane_mcp(
+            Arc::clone(&state),
+            None,
+            "cold_live_plane",
+            loopback,
+            HeaderMap::new(),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"], json!({}));
+
+        assert!(
+            fabric
+                .poll_next_call(
+                    "cold_live_plane",
+                    "worker-cold-1",
+                    Duration::from_millis(50),
+                )
+                .await
+                .expect("poll after handshake")
+                .is_none(),
+            "initialize/notifications/ping must not dispatch worker call"
+        );
+
+        let first_state = Arc::clone(&state);
+        let first_task = tokio::spawn(async move {
+            post_plane_mcp(
+                first_state,
+                None,
+                "cold_live_plane",
+                loopback,
+                HeaderMap::new(),
+                json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {} }),
+            )
+            .await
+        });
+
+        let claimed = fabric
+            .poll_next_call("cold_live_plane", "worker-cold-1", Duration::from_secs(2))
+            .await
+            .expect("poll tools_list")
+            .expect("tools_list call dispatched");
+        assert_eq!(
+            claimed.tool_name,
+            molten_mcp::fabric::FABRIC_TOOLS_LIST_METHOD
+        );
+        assert_eq!(claimed.arguments, json!({}));
+
+        fabric
+            .complete_call(
+                &claimed.call_id,
+                "worker-cold-1",
+                FabricToolOutcome {
+                    content: vec![json!({
+                        "type": "text",
+                        "text": json!({ "tools": expected }).to_string(),
+                    })],
+                    is_error: false,
+                },
+            )
+            .expect("complete tools_list probe");
+
+        let (status, body) = first_task.await.expect("first tools/list task join");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["tools"], json!(expected));
+        assert_eq!(fabric.plane_tools("cold_live_plane"), expected);
+
+        let (status, body) = tokio::time::timeout(
+            Duration::from_secs(1),
+            post_plane_mcp(
+                Arc::clone(&state),
+                None,
+                "cold_live_plane",
+                loopback,
+                HeaderMap::new(),
+                json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {} }),
+            ),
+        )
+        .await
+        .expect("cached tools/list returns without blocking");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["tools"], json!(expected));
+        assert!(
+            fabric
+                .poll_next_call(
+                    "cold_live_plane",
+                    "worker-cold-1",
+                    Duration::from_millis(50),
+                )
+                .await
+                .expect("poll after cached tools/list")
+                .is_none(),
+            "second tools/list must hit cache without dispatching another RPC"
+        );
+    }
+
+    #[tokio::test]
+    async fn wo_02_1_cold_live_worker_tools_list_propagates_refresh_error() {
+        const ERR_TEXT: &str = "harness exited early: stderr=missing token";
+        let fabric = Arc::new(ExecutionFabricRegistry::new());
+        fabric
+            .register_worker("cold_err_plane", "worker-cold-err", Vec::new())
+            .expect("register cold err worker");
+        let state = test_state("static-secret", None, fabric.clone(), false);
+        let loopback = Some(IpAddr::from([127, 0, 0, 1]));
+
+        let list_task = tokio::spawn(async move {
+            post_plane_mcp(
+                state,
+                None,
+                "cold_err_plane",
+                loopback,
+                HeaderMap::new(),
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+            )
+            .await
+        });
+
+        let claimed = fabric
+            .poll_next_call("cold_err_plane", "worker-cold-err", Duration::from_secs(2))
+            .await
+            .expect("poll tools_list error")
+            .expect("tools_list call dispatched");
+        assert_eq!(
+            claimed.tool_name,
+            molten_mcp::fabric::FABRIC_TOOLS_LIST_METHOD
+        );
+
+        fabric
+            .complete_call(
+                &claimed.call_id,
+                "worker-cold-err",
+                FabricToolOutcome {
+                    content: vec![json!({
+                        "type": "text",
+                        "text": ERR_TEXT,
+                    })],
+                    is_error: true,
+                },
+            )
+            .expect("complete tools_list error probe");
+
+        let (status, body) = list_task.await.expect("tools/list error task join");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["error"]["code"], json!(-32603));
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(ERR_TEXT)),
+            "unexpected error payload: {body}"
+        );
+        assert!(fabric.plane_tools("cold_err_plane").is_empty());
     }
 }
