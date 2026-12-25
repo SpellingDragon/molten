@@ -167,6 +167,8 @@ async fn handle_root_status(State(engine): State<Arc<TurnEngine>>) -> Response {
                 "anthropic": "/v1/messages",
                 "responses": "/v1/responses",
                 "separatedPlane": "/p/:plane_id/v1",
+                "planeSession": "/p/:plane_id/s/:session_id/v1",
+                "sessionPlane": "/s/:session_id/p/:plane_id/v1",
                 "planeMcp": "/v1/planes/:plane_id/mcp",
             }),
         );
@@ -260,45 +262,70 @@ async fn handle_internal_mcp(
     json_response(status, Vec::new(), out)
 }
 
+fn model_owned_by(engine: &TurnEngine, backend_id: Option<&str>, model_id: &str) -> &'static str {
+    if model_id.starts_with("claude") {
+        "anthropic"
+    } else if backend_id == Some("dsh") || model_id.starts_with("deepseek") {
+        "deepseek"
+    } else if backend_id == Some("qoder") || engine.cfg.is_qoder_upstream() {
+        "qoder"
+    } else {
+        "google"
+    }
+}
+
 fn collect_model_items(engine: &TurnEngine) -> Vec<Value> {
+    let mut seen = HashSet::new();
+    let mut base: Vec<(String, &'static str)> = Vec::new();
     if !engine.backends.is_empty() {
-        let mut seen = HashSet::new();
-        let mut items = Vec::new();
         for (backend_id, list) in engine.get_models_by_backend() {
             for m in base_models(&list) {
                 if !seen.insert(m.id.clone()) {
                     continue;
                 }
-                let owner = if m.id.starts_with("claude") {
-                    "anthropic"
-                } else if backend_id == "dsh" || m.id.starts_with("deepseek") {
-                    "deepseek"
-                } else {
-                    "google"
-                };
-                items.push(json!({
-                    "id": m.id,
-                    "object": "model",
-                    "owned_by": owner,
-                    "created": 0,
-                }));
+                let owner = model_owned_by(engine, Some(backend_id.as_str()), &m.id);
+                base.push((m.id, owner));
             }
         }
-        items
     } else {
-        engine
-            .get_models()
-            .into_iter()
-            .map(|m| {
-                json!({
-                    "id": m.id,
-                    "object": "model",
-                    "owned_by": "google",
-                    "created": 0,
-                })
-            })
-            .collect()
+        for m in engine.get_models() {
+            if !seen.insert(m.id.clone()) {
+                continue;
+            }
+            let owner = model_owned_by(engine, None, &m.id);
+            base.push((m.id, owner));
+        }
     }
+    let mut items: Vec<Value> = base
+        .iter()
+        .map(|(model_id, owner)| {
+            json!({
+                "id": model_id,
+                "object": "model",
+                "owned_by": owner,
+                "created": 0,
+            })
+        })
+        .collect();
+    let plane_ids = engine.known_execution_plane_ids();
+    for (model_id, owner) in &base {
+        if model_id.contains('@') {
+            continue;
+        }
+        for plane_id in &plane_ids {
+            let composite = format!("{model_id}@{plane_id}");
+            if !seen.insert(composite.clone()) {
+                continue;
+            }
+            items.push(json!({
+                "id": composite,
+                "object": "model",
+                "owned_by": owner,
+                "created": 0,
+            }));
+        }
+    }
+    items
 }
 
 async fn handle_models(
@@ -849,6 +876,268 @@ async fn handle_plane_models(
     handle_models(State(engine), peer, headers).await
 }
 
+fn inject_plane_session_header(
+    protocol: DownstreamProtocol,
+    session_selector: &str,
+    headers: &mut HeaderMap,
+) -> Option<Response> {
+    let trimmed = session_selector.trim();
+    if trimmed.is_empty() {
+        return Some(error_response(
+            protocol,
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "empty session selector",
+            Vec::new(),
+        ));
+    }
+    let Ok(header_value) = HeaderValue::from_str(trimmed) else {
+        return Some(error_response(
+            protocol,
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid session selector",
+            Vec::new(),
+        ));
+    };
+    let has_explicit_header = headers
+        .get(MOLTEN_SESSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| !v.trim().is_empty());
+    if !has_explicit_header {
+        headers.insert(HeaderName::from_static(MOLTEN_SESSION_HEADER), header_value);
+    }
+    None
+}
+
+async fn handle_plane_session_protocol_turn(
+    engine: Arc<TurnEngine>,
+    protocol: DownstreamProtocol,
+    plane_selector: String,
+    session_selector: String,
+    peer: MaybePeerIp,
+    method: Method,
+    uri: Uri,
+    mut headers: HeaderMap,
+    body: Body,
+) -> Response {
+    if let Some(resp) = inject_plane_session_header(protocol, &session_selector, &mut headers) {
+        return resp;
+    }
+    handle_plane_protocol_turn(
+        engine,
+        protocol,
+        plane_selector,
+        peer,
+        method,
+        uri,
+        headers,
+        body,
+    )
+    .await
+}
+
+async fn handle_plane_then_session_chat(
+    State(engine): State<Arc<TurnEngine>>,
+    AxumPath((plane_id, session_id)): AxumPath<(String, String)>,
+    peer: MaybePeerIp,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    handle_plane_session_protocol_turn(
+        engine,
+        DownstreamProtocol::OpenAiChat,
+        plane_id,
+        session_id,
+        peer,
+        method,
+        uri,
+        headers,
+        body,
+    )
+    .await
+}
+
+async fn handle_plane_then_session_responses(
+    State(engine): State<Arc<TurnEngine>>,
+    AxumPath((plane_id, session_id)): AxumPath<(String, String)>,
+    peer: MaybePeerIp,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    handle_plane_session_protocol_turn(
+        engine,
+        DownstreamProtocol::OpenAiResponses,
+        plane_id,
+        session_id,
+        peer,
+        method,
+        uri,
+        headers,
+        body,
+    )
+    .await
+}
+
+async fn handle_plane_then_session_messages(
+    State(engine): State<Arc<TurnEngine>>,
+    AxumPath((plane_id, session_id)): AxumPath<(String, String)>,
+    peer: MaybePeerIp,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    handle_plane_session_protocol_turn(
+        engine,
+        DownstreamProtocol::AnthropicMessages,
+        plane_id,
+        session_id,
+        peer,
+        method,
+        uri,
+        headers,
+        body,
+    )
+    .await
+}
+
+async fn handle_session_then_plane_chat(
+    State(engine): State<Arc<TurnEngine>>,
+    AxumPath((session_id, plane_id)): AxumPath<(String, String)>,
+    peer: MaybePeerIp,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    handle_plane_session_protocol_turn(
+        engine,
+        DownstreamProtocol::OpenAiChat,
+        plane_id,
+        session_id,
+        peer,
+        method,
+        uri,
+        headers,
+        body,
+    )
+    .await
+}
+
+async fn handle_session_then_plane_responses(
+    State(engine): State<Arc<TurnEngine>>,
+    AxumPath((session_id, plane_id)): AxumPath<(String, String)>,
+    peer: MaybePeerIp,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    handle_plane_session_protocol_turn(
+        engine,
+        DownstreamProtocol::OpenAiResponses,
+        plane_id,
+        session_id,
+        peer,
+        method,
+        uri,
+        headers,
+        body,
+    )
+    .await
+}
+
+async fn handle_session_then_plane_messages(
+    State(engine): State<Arc<TurnEngine>>,
+    AxumPath((session_id, plane_id)): AxumPath<(String, String)>,
+    peer: MaybePeerIp,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    handle_plane_session_protocol_turn(
+        engine,
+        DownstreamProtocol::AnthropicMessages,
+        plane_id,
+        session_id,
+        peer,
+        method,
+        uri,
+        headers,
+        body,
+    )
+    .await
+}
+
+async fn handle_plane_then_session_count_tokens(
+    State(engine): State<Arc<TurnEngine>>,
+    AxumPath((plane_id, session_id)): AxumPath<(String, String)>,
+    peer: MaybePeerIp,
+    mut headers: HeaderMap,
+    body: Body,
+) -> Response {
+    if let Some(resp) = inject_plane_session_header(
+        DownstreamProtocol::AnthropicMessages,
+        &session_id,
+        &mut headers,
+    ) {
+        return resp;
+    }
+    handle_plane_count_tokens(State(engine), AxumPath(plane_id), peer, headers, body).await
+}
+
+async fn handle_session_then_plane_count_tokens(
+    State(engine): State<Arc<TurnEngine>>,
+    AxumPath((session_id, plane_id)): AxumPath<(String, String)>,
+    peer: MaybePeerIp,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    handle_plane_then_session_count_tokens(
+        State(engine),
+        AxumPath((plane_id, session_id)),
+        peer,
+        headers,
+        body,
+    )
+    .await
+}
+
+async fn handle_plane_then_session_models(
+    State(engine): State<Arc<TurnEngine>>,
+    AxumPath((plane_id, session_id)): AxumPath<(String, String)>,
+    peer: MaybePeerIp,
+    mut headers: HeaderMap,
+) -> Response {
+    if let Some(resp) =
+        inject_plane_session_header(DownstreamProtocol::OpenAiChat, &session_id, &mut headers)
+    {
+        return resp;
+    }
+    handle_plane_models(State(engine), AxumPath(plane_id), peer, headers).await
+}
+
+async fn handle_session_then_plane_models(
+    State(engine): State<Arc<TurnEngine>>,
+    AxumPath((session_id, plane_id)): AxumPath<(String, String)>,
+    peer: MaybePeerIp,
+    headers: HeaderMap,
+) -> Response {
+    handle_plane_then_session_models(
+        State(engine),
+        AxumPath((plane_id, session_id)),
+        peer,
+        headers,
+    )
+    .await
+}
+
 fn assemble_router(
     engine: Arc<TurnEngine>,
     execution_fabric: Arc<ExecutionFabricRegistry>,
@@ -1246,6 +1535,78 @@ fn assemble_router(
         )
         .route("/p/:plane_id/v1/models", get(handle_plane_models))
         .route("/p/:plane_id/models", get(handle_plane_models))
+        .route(
+            "/p/:plane_id/s/:session_id/v1/chat/completions",
+            post(handle_plane_then_session_chat),
+        )
+        .route(
+            "/p/:plane_id/s/:session_id/chat/completions",
+            post(handle_plane_then_session_chat),
+        )
+        .route(
+            "/p/:plane_id/s/:session_id/v1/responses",
+            post(handle_plane_then_session_responses),
+        )
+        .route(
+            "/p/:plane_id/s/:session_id/responses",
+            post(handle_plane_then_session_responses),
+        )
+        .route(
+            "/p/:plane_id/s/:session_id/v1/messages",
+            post(handle_plane_then_session_messages),
+        )
+        .route(
+            "/p/:plane_id/s/:session_id/messages",
+            post(handle_plane_then_session_messages),
+        )
+        .route(
+            "/p/:plane_id/s/:session_id/v1/messages/count_tokens",
+            post(handle_plane_then_session_count_tokens),
+        )
+        .route(
+            "/p/:plane_id/s/:session_id/v1/models",
+            get(handle_plane_then_session_models),
+        )
+        .route(
+            "/p/:plane_id/s/:session_id/models",
+            get(handle_plane_then_session_models),
+        )
+        .route(
+            "/s/:session_id/p/:plane_id/v1/chat/completions",
+            post(handle_session_then_plane_chat),
+        )
+        .route(
+            "/s/:session_id/p/:plane_id/chat/completions",
+            post(handle_session_then_plane_chat),
+        )
+        .route(
+            "/s/:session_id/p/:plane_id/v1/responses",
+            post(handle_session_then_plane_responses),
+        )
+        .route(
+            "/s/:session_id/p/:plane_id/responses",
+            post(handle_session_then_plane_responses),
+        )
+        .route(
+            "/s/:session_id/p/:plane_id/v1/messages",
+            post(handle_session_then_plane_messages),
+        )
+        .route(
+            "/s/:session_id/p/:plane_id/messages",
+            post(handle_session_then_plane_messages),
+        )
+        .route(
+            "/s/:session_id/p/:plane_id/v1/messages/count_tokens",
+            post(handle_session_then_plane_count_tokens),
+        )
+        .route(
+            "/s/:session_id/p/:plane_id/v1/models",
+            get(handle_session_then_plane_models),
+        )
+        .route(
+            "/s/:session_id/p/:plane_id/models",
+            get(handle_session_then_plane_models),
+        )
         .layer(DefaultBodyLimit::max(limit))
         .with_state(engine);
 
@@ -1353,6 +1714,29 @@ pub fn instantiate_configured_local_driver(
     extra_driver_env: HashMap<String, String>,
     mcp_pool: &Option<Arc<McpPoolManager>>,
 ) -> anyhow::Result<Option<Arc<dyn ReasoningDriver>>> {
+    instantiate_configured_local_driver_for_upstream(
+        cfg,
+        kind,
+        &cfg.upstream,
+        state_dir,
+        port,
+        exe_path,
+        extra_driver_env,
+        mcp_pool,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn instantiate_configured_local_driver_for_upstream(
+    cfg: &MoltenConfig,
+    kind: UpstreamKind,
+    upstream_raw: &str,
+    state_dir: &Path,
+    port: u16,
+    exe_path: &Path,
+    extra_driver_env: HashMap<String, String>,
+    mcp_pool: &Option<Arc<McpPoolManager>>,
+) -> anyhow::Result<Option<Arc<dyn ReasoningDriver>>> {
     match kind {
         UpstreamKind::Acp => {
             let cwd = if cfg.acp.mcp_only {
@@ -1388,8 +1772,8 @@ pub fn instantiate_configured_local_driver(
             mcp_pool,
         )?)),
         UpstreamKind::ClaudeCode => {
-            let cwd = cfg
-                .claude
+            let stream_cfg = cfg.effective_stream_cli_config(upstream_raw);
+            let cwd = stream_cfg
                 .cwd
                 .as_deref()
                 .map(PathBuf::from)
@@ -1398,13 +1782,23 @@ pub fn instantiate_configured_local_driver(
                     let _ = ensure_dir_0700(&ws);
                     ws
                 });
-            let claude_driver = ClaudeCodeHarnessDriver::new(
-                cfg,
-                &cfg.claude,
-                state_dir.to_path_buf(),
-                cwd,
-                extra_driver_env,
-            );
+            let claude_driver = if stream_cfg.is_qoder_profile(upstream_raw) {
+                ClaudeCodeHarnessDriver::with_qoder(
+                    cfg,
+                    stream_cfg,
+                    state_dir.to_path_buf(),
+                    cwd,
+                    extra_driver_env,
+                )
+            } else {
+                ClaudeCodeHarnessDriver::new(
+                    cfg,
+                    stream_cfg,
+                    state_dir.to_path_buf(),
+                    cwd,
+                    extra_driver_env,
+                )
+            };
             Ok(Some(Arc::new(claude_driver)))
         }
         UpstreamKind::GeminiApi => Ok(None),
@@ -1527,9 +1921,10 @@ pub async fn start_server(
             let slot_driver: Arc<dyn ReasoningDriver> = match slot_spec.mode {
                 ReasoningSlotMode::Local => {
                     let kind = slot_spec.upstream_kind();
-                    let Some(local) = instantiate_configured_local_driver(
+                    let Some(local) = instantiate_configured_local_driver_for_upstream(
                         &cfg,
                         kind,
+                        &slot_spec.kind,
                         &state_dir,
                         local_addr.port(),
                         &exe_path,
@@ -1608,9 +2003,10 @@ pub async fn start_server(
     } else {
         match upstream_kind {
             UpstreamKind::Acp => {
-                legacy_driver = instantiate_configured_local_driver(
+                legacy_driver = instantiate_configured_local_driver_for_upstream(
                     &cfg,
                     UpstreamKind::Acp,
+                    &cfg.upstream,
                     &state_dir,
                     local_addr.port(),
                     &exe_path,
@@ -1619,9 +2015,10 @@ pub async fn start_server(
                 )?;
             }
             UpstreamKind::Dsh => {
-                legacy_driver = instantiate_configured_local_driver(
+                legacy_driver = instantiate_configured_local_driver_for_upstream(
                     &cfg,
                     UpstreamKind::Dsh,
+                    &cfg.upstream,
                     &state_dir,
                     local_addr.port(),
                     &exe_path,
@@ -1630,9 +2027,10 @@ pub async fn start_server(
                 )?;
             }
             UpstreamKind::ClaudeCode => {
-                legacy_driver = instantiate_configured_local_driver(
+                legacy_driver = instantiate_configured_local_driver_for_upstream(
                     &cfg,
                     UpstreamKind::ClaudeCode,
+                    &cfg.upstream,
                     &state_dir,
                     local_addr.port(),
                     &exe_path,
@@ -1666,9 +2064,10 @@ pub async fn start_server(
 
         let mut secondary_drivers: Vec<Arc<dyn ReasoningDriver>> = Vec::new();
         if cfg.has_dsh_secondary()
-            && let Some(secondary) = instantiate_configured_local_driver(
+            && let Some(secondary) = instantiate_configured_local_driver_for_upstream(
                 &cfg,
                 UpstreamKind::Dsh,
+                &cfg.upstream,
                 &state_dir,
                 local_addr.port(),
                 &exe_path,
@@ -1779,7 +2178,7 @@ pub async fn start_server(
 }
 
 #[cfg(test)]
-mod wo_03_5_tests {
+mod tests {
     use std::collections::VecDeque;
     use std::future::Future;
     use std::pin::Pin;
@@ -2033,7 +2432,7 @@ mod wo_03_5_tests {
     }
 
     struct RouterTestHarness {
-        _tmp: TempDir,
+        _tmp: Option<TempDir>,
         base_url: String,
         key: String,
         client: reqwest::Client,
@@ -2064,12 +2463,30 @@ mod wo_03_5_tests {
     }
 
     async fn spawn_router_harness_with_vault(
-        mut cfg: MoltenConfig,
+        cfg: MoltenConfig,
         session_ids: &[&str],
         vault: Option<Arc<SessionVaultStore>>,
     ) -> RouterTestHarness {
         let tmp = TempDir::new().expect("tempdir");
         let dir = tmp.path().to_path_buf();
+        spawn_router_harness_at(Some(tmp), dir, cfg, session_ids, vault).await
+    }
+
+    async fn spawn_router_harness_in_dir(
+        dir: PathBuf,
+        cfg: MoltenConfig,
+        session_ids: &[&str],
+    ) -> RouterTestHarness {
+        spawn_router_harness_at(None, dir, cfg, session_ids, None).await
+    }
+
+    async fn spawn_router_harness_at(
+        tmp: Option<TempDir>,
+        dir: PathBuf,
+        mut cfg: MoltenConfig,
+        session_ids: &[&str],
+        vault: Option<Arc<SessionVaultStore>>,
+    ) -> RouterTestHarness {
         cfg.key = "router-test-secret".to_string();
         cfg.acp.mcp_ready_wait_ms = Some(0);
         cfg.acp.mcp_ready_retries = 0;
@@ -3111,5 +3528,817 @@ mod wo_03_5_tests {
                 .any(|name| name == "Read" || name == "Bash"),
             "unregistered plane leaked local execution tools: {cold_names:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn spatiotemporal_03_5_combined_plane_session_routes_takeover_and_cold_persistence() {
+        let tmp = TempDir::new().expect("tempdir");
+        let dir = tmp.path().to_path_buf();
+        let cfg = MoltenConfig {
+            execution_planes: vec![plane_spec("c_worker")],
+            ..MoltenConfig::default()
+        };
+        let h = spawn_router_harness_in_dir(dir.clone(), cfg.clone(), &["sess-combined-1"]).await;
+
+        let opening = h
+            .client
+            .post(format!("{}/v1/chat/completions", h.base_url))
+            .bearer_auth(&h.key)
+            .json(&json!({
+                "model": "mock-model",
+                "stream": false,
+                "messages": [{ "role": "user", "content": "opening turn for combined routes" }]
+            }))
+            .send()
+            .await
+            .expect("opening turn");
+        assert_eq!(opening.status(), StatusCode::OK);
+        assert_eq!(
+            opening
+                .headers()
+                .get(MOLTEN_SESSION_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("sess-combined-1")
+        );
+
+        let plane_first_chat = h
+            .client
+            .post(format!(
+                "{}/p/c_worker/s/latest/v1/chat/completions",
+                h.base_url
+            ))
+            .bearer_auth(&h.key)
+            .json(&json!({
+                "model": "mock-model",
+                "stream": false,
+                "messages": [{ "role": "user", "content": "plane first chat zero prefix" }]
+            }))
+            .send()
+            .await
+            .expect("POST /p/c_worker/s/latest/v1/chat/completions");
+        assert_eq!(plane_first_chat.status(), StatusCode::OK);
+        assert_eq!(
+            plane_first_chat
+                .headers()
+                .get(MOLTEN_SESSION_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("sess-combined-1")
+        );
+        assert_eq!(
+            plane_first_chat
+                .headers()
+                .get("x-molten-execution-plane")
+                .and_then(|v| v.to_str().ok()),
+            Some("c_worker")
+        );
+        let chat_json: Value = plane_first_chat.json().await.expect("chat json");
+        assert_eq!(
+            chat_json["choices"][0]["message"]["content"],
+            json!("ok:sess-combined-1")
+        );
+
+        let session_first_messages = h
+            .client
+            .post(format!("{}/s/latest/p/c_worker/v1/messages", h.base_url))
+            .header("x-api-key", &h.key)
+            .json(&json!({
+                "model": "mock-model",
+                "max_tokens": 128,
+                "stream": false,
+                "messages": [{ "role": "user", "content": "session first messages zero prefix" }]
+            }))
+            .send()
+            .await
+            .expect("POST /s/latest/p/c_worker/v1/messages");
+        assert_eq!(session_first_messages.status(), StatusCode::OK);
+        assert_eq!(
+            session_first_messages
+                .headers()
+                .get(MOLTEN_SESSION_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("sess-combined-1")
+        );
+        assert_eq!(
+            session_first_messages
+                .headers()
+                .get("x-molten-execution-plane")
+                .and_then(|v| v.to_str().ok()),
+            Some("c_worker")
+        );
+        let messages_json: Value = session_first_messages.json().await.expect("messages json");
+        assert_eq!(messages_json["type"], json!("message"));
+        assert_eq!(
+            messages_json["content"][0]["text"],
+            json!("ok:sess-combined-1")
+        );
+
+        let plane_first_responses = h
+            .client
+            .post(format!("{}/p/c_worker/s/latest/v1/responses", h.base_url))
+            .bearer_auth(&h.key)
+            .json(&json!({
+                "model": "mock-model",
+                "stream": false,
+                "input": "plane first responses zero prefix"
+            }))
+            .send()
+            .await
+            .expect("POST /p/c_worker/s/latest/v1/responses");
+        assert_eq!(plane_first_responses.status(), StatusCode::OK);
+        assert_eq!(
+            plane_first_responses
+                .headers()
+                .get(MOLTEN_SESSION_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("sess-combined-1")
+        );
+        assert_eq!(
+            plane_first_responses
+                .headers()
+                .get("x-molten-execution-plane")
+                .and_then(|v| v.to_str().ok()),
+            Some("c_worker")
+        );
+        let responses_json: Value = plane_first_responses.json().await.expect("responses json");
+        assert_eq!(responses_json["output_text"], json!("ok:sess-combined-1"));
+
+        let bare_chat = h
+            .client
+            .post(format!(
+                "{}/p/c_worker/s/latest/chat/completions",
+                h.base_url
+            ))
+            .bearer_auth(&h.key)
+            .json(&json!({
+                "model": "mock-model",
+                "stream": false,
+                "messages": [{ "role": "user", "content": "bare plane first chat" }]
+            }))
+            .send()
+            .await
+            .expect("POST /p/c_worker/s/latest/chat/completions");
+        assert_eq!(bare_chat.status(), StatusCode::OK);
+        assert_eq!(
+            bare_chat
+                .headers()
+                .get("x-molten-execution-plane")
+                .and_then(|v| v.to_str().ok()),
+            Some("c_worker")
+        );
+
+        let bare_messages = h
+            .client
+            .post(format!("{}/s/latest/p/c_worker/messages", h.base_url))
+            .header("x-api-key", &h.key)
+            .json(&json!({
+                "model": "mock-model",
+                "max_tokens": 128,
+                "stream": false,
+                "messages": [{ "role": "user", "content": "bare session first messages" }]
+            }))
+            .send()
+            .await
+            .expect("POST /s/latest/p/c_worker/messages");
+        assert_eq!(bare_messages.status(), StatusCode::OK);
+        assert_eq!(
+            bare_messages
+                .headers()
+                .get(MOLTEN_SESSION_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("sess-combined-1")
+        );
+        assert_eq!(
+            bare_messages
+                .headers()
+                .get("x-molten-execution-plane")
+                .and_then(|v| v.to_str().ok()),
+            Some("c_worker")
+        );
+
+        let bare_responses = h
+            .client
+            .post(format!("{}/s/latest/p/c_worker/responses", h.base_url))
+            .bearer_auth(&h.key)
+            .json(&json!({
+                "model": "mock-model",
+                "stream": false,
+                "input": "bare session first responses"
+            }))
+            .send()
+            .await
+            .expect("POST /s/latest/p/c_worker/responses");
+        assert_eq!(bare_responses.status(), StatusCode::OK);
+        assert_eq!(
+            bare_responses
+                .headers()
+                .get("x-molten-execution-plane")
+                .and_then(|v| v.to_str().ok()),
+            Some("c_worker")
+        );
+
+        for url in [
+            format!(
+                "{}/p/c_worker/s/latest/v1/messages/count_tokens",
+                h.base_url
+            ),
+            format!(
+                "{}/s/latest/p/c_worker/v1/messages/count_tokens",
+                h.base_url
+            ),
+        ] {
+            let res = h
+                .client
+                .post(&url)
+                .header("x-api-key", &h.key)
+                .json(&json!({
+                    "model": "mock-model",
+                    "messages": [{ "role": "user", "content": "count combined tokens" }]
+                }))
+                .send()
+                .await
+                .expect("combined count_tokens");
+            assert_eq!(res.status(), StatusCode::OK, "url={url}");
+            let body: Value = res.json().await.expect("count_tokens json");
+            assert!(
+                body["input_tokens"].as_u64().unwrap_or(0) >= 1,
+                "url={url} body={body}"
+            );
+        }
+
+        let control_only = h
+            .client
+            .post(format!("{}/s/latest/v1/messages", h.base_url))
+            .header("x-api-key", &h.key)
+            .json(&json!({
+                "model": "mock-model",
+                "max_tokens": 128,
+                "stream": false,
+                "messages": [{ "role": "user", "content": "control end without plane path" }]
+            }))
+            .send()
+            .await
+            .expect("POST /s/latest/v1/messages");
+        assert_eq!(control_only.status(), StatusCode::OK);
+        assert_eq!(
+            control_only
+                .headers()
+                .get(MOLTEN_SESSION_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("sess-combined-1")
+        );
+        assert_eq!(
+            control_only
+                .headers()
+                .get("x-molten-execution-plane")
+                .and_then(|v| v.to_str().ok()),
+            Some("c_worker")
+        );
+
+        let binding = h
+            .engine
+            .book
+            .plane_binding("sess-combined-1")
+            .expect("persisted c_worker binding");
+        assert_eq!(
+            binding.execution_planes.first().map(|p| p.id.as_str()),
+            Some("c_worker")
+        );
+        assert!(
+            binding
+                .execution_planes
+                .first()
+                .is_some_and(|p| p.is_client_mcp())
+        );
+        assert_eq!(h.driver.new_session_count(), 1);
+        assert_eq!(h.driver.load_session_count(), 0);
+        assert_eq!(h.driver.prompt_sessions().len(), 8);
+        drop(h);
+
+        let cold = spawn_router_harness_in_dir(dir.clone(), cfg, &[]).await;
+        let cold_res = cold
+            .client
+            .post(format!("{}/s/latest/v1/messages", cold.base_url))
+            .header("x-api-key", &cold.key)
+            .json(&json!({
+                "model": "mock-model",
+                "max_tokens": 128,
+                "stream": false,
+                "messages": [{ "role": "user", "content": "cold restart control takeover" }]
+            }))
+            .send()
+            .await
+            .expect("cold POST /s/latest/v1/messages");
+        assert_eq!(cold_res.status(), StatusCode::OK);
+        assert_eq!(
+            cold_res
+                .headers()
+                .get(MOLTEN_SESSION_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("sess-combined-1")
+        );
+        assert_eq!(
+            cold_res
+                .headers()
+                .get("x-molten-execution-plane")
+                .and_then(|v| v.to_str().ok()),
+            Some("c_worker")
+        );
+        assert_eq!(cold.driver.new_session_count(), 0);
+        assert_eq!(cold.driver.load_session_count(), 1);
+        assert_eq!(
+            cold.driver.prompt_sessions(),
+            vec!["sess-combined-1".to_string()]
+        );
+        let cold_binding = cold
+            .engine
+            .book
+            .plane_binding("sess-combined-1")
+            .expect("cold persisted plane binding");
+        assert_eq!(
+            cold_binding.execution_planes.first().map(|p| p.id.as_str()),
+            Some("c_worker")
+        );
+        assert!(
+            cold_binding
+                .execution_planes
+                .first()
+                .is_some_and(|p| p.is_client_mcp())
+        );
+    }
+
+    #[tokio::test]
+    async fn spatiotemporal_03_5_models_projection_and_model_plane_selector() {
+        let mut cfg = MoltenConfig {
+            execution_planes: vec![plane_spec("c_gpu")],
+            ..MoltenConfig::default()
+        };
+        cfg.features.multi_plane = true;
+        let h = spawn_router_harness(cfg, &["sess-gpu-1"]).await;
+
+        let list = h
+            .client
+            .get(format!("{}/v1/models", h.base_url))
+            .bearer_auth(&h.key)
+            .send()
+            .await
+            .expect("GET /v1/models");
+        assert_eq!(list.status(), StatusCode::OK);
+        let list_body: Value = list.json().await.expect("models json");
+        let data = list_body["data"].as_array().expect("models data");
+        let ids: Vec<&str> = data.iter().filter_map(|m| m["id"].as_str()).collect();
+        assert!(ids.contains(&"mock-model"), "ids={ids:?}");
+        assert!(ids.contains(&"mock-model@c_gpu"), "ids={ids:?}");
+        let base_item = data
+            .iter()
+            .find(|m| m["id"] == "mock-model")
+            .expect("base model item");
+        assert_eq!(base_item["object"], json!("model"));
+        assert_eq!(base_item["owned_by"], json!("google"));
+        assert_eq!(base_item["created"], json!(0));
+        let composite_item = data
+            .iter()
+            .find(|m| m["id"] == "mock-model@c_gpu")
+            .expect("composite model item");
+        assert_eq!(composite_item["object"], json!("model"));
+        assert_eq!(composite_item["owned_by"], json!("google"));
+        assert_eq!(composite_item["created"], json!(0));
+
+        let fabric = h
+            .engine
+            .mcp_pool
+            .as_ref()
+            .and_then(|pool| pool.execution_fabric())
+            .expect("execution fabric attached to mcp pool");
+        fabric
+            .register_worker("c_edge", "worker-edge-1", Vec::new())
+            .expect("register execution fabric worker");
+        let list_worker = h
+            .client
+            .get(format!("{}/v1/models", h.base_url))
+            .bearer_auth(&h.key)
+            .send()
+            .await
+            .expect("GET /v1/models with worker");
+        assert_eq!(list_worker.status(), StatusCode::OK);
+        let worker_body: Value = list_worker.json().await.expect("models worker json");
+        let worker_ids: Vec<&str> = worker_body["data"]
+            .as_array()
+            .expect("models worker data")
+            .iter()
+            .filter_map(|m| m["id"].as_str())
+            .collect();
+        assert!(worker_ids.contains(&"mock-model"), "ids={worker_ids:?}");
+        assert!(
+            worker_ids.contains(&"mock-model@c_gpu"),
+            "ids={worker_ids:?}"
+        );
+        assert!(
+            worker_ids.contains(&"mock-model@c_edge"),
+            "ids={worker_ids:?}"
+        );
+
+        for url in [
+            format!("{}/p/c_gpu/s/latest/v1/models", h.base_url),
+            format!("{}/s/latest/p/c_gpu/v1/models", h.base_url),
+            format!("{}/p/c_gpu/s/latest/models", h.base_url),
+            format!("{}/s/latest/p/c_gpu/models", h.base_url),
+        ] {
+            let res = h
+                .client
+                .get(&url)
+                .bearer_auth(&h.key)
+                .send()
+                .await
+                .expect("combined models route");
+            assert_eq!(res.status(), StatusCode::OK, "url={url}");
+            let body: Value = res.json().await.expect("combined models json");
+            let ids: Vec<&str> = body["data"]
+                .as_array()
+                .expect("combined models data")
+                .iter()
+                .filter_map(|m| m["id"].as_str())
+                .collect();
+            assert!(ids.contains(&"mock-model"), "url={url} ids={ids:?}");
+            assert!(ids.contains(&"mock-model@c_gpu"), "url={url} ids={ids:?}");
+        }
+
+        let chat = h
+            .client
+            .post(format!("{}/v1/chat/completions", h.base_url))
+            .bearer_auth(&h.key)
+            .json(&json!({
+                "model": "mock-model@c_gpu",
+                "stream": false,
+                "messages": [{ "role": "user", "content": "select plane via composite model" }]
+            }))
+            .send()
+            .await
+            .expect("POST /v1/chat/completions model@plane");
+        assert_eq!(chat.status(), StatusCode::OK);
+        assert_eq!(
+            chat.headers()
+                .get(MOLTEN_SESSION_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("sess-gpu-1")
+        );
+        assert_eq!(
+            chat.headers()
+                .get("x-molten-execution-plane")
+                .and_then(|v| v.to_str().ok()),
+            Some("c_gpu")
+        );
+        let chat_body: Value = chat.json().await.expect("chat json");
+        assert_eq!(
+            chat_body["choices"][0]["message"]["content"],
+            json!("ok:sess-gpu-1")
+        );
+        let binding = h
+            .engine
+            .book
+            .plane_binding("sess-gpu-1")
+            .expect("persisted model plane binding");
+        assert_eq!(
+            binding.execution_planes.first().map(|p| p.id.as_str()),
+            Some("c_gpu")
+        );
+        assert_eq!(
+            h.engine
+                .mcp_pool
+                .as_ref()
+                .and_then(|pool| pool.session_target_plane("sess-gpu-1"))
+                .map(|plane| plane.id),
+            Some("c_gpu".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn spatiotemporal_03_5_combined_route_validation_and_explicit_headers() {
+        let cfg = MoltenConfig {
+            execution_planes: vec![plane_spec("c_gpu")],
+            ..MoltenConfig::default()
+        };
+        let h = spawn_router_harness(cfg, &["sess-valid-1"]).await;
+
+        let bad_plane_chat = h
+            .client
+            .post(format!(
+                "{}/p/BAD..PLANE/s/latest/v1/chat/completions",
+                h.base_url
+            ))
+            .bearer_auth(&h.key)
+            .json(&json!({
+                "model": "mock-model",
+                "stream": false,
+                "messages": [{ "role": "user", "content": "bad plane chat" }]
+            }))
+            .send()
+            .await
+            .expect("bad plane chat");
+        assert_eq!(bad_plane_chat.status(), StatusCode::BAD_REQUEST);
+        let bad_plane_chat_body: Value = bad_plane_chat.json().await.expect("bad plane chat json");
+        assert_eq!(
+            bad_plane_chat_body["error"]["message"],
+            json!("invalid execution plane id")
+        );
+
+        let bad_plane_messages = h
+            .client
+            .post(format!("{}/s/latest/p/BAD..PLANE/v1/messages", h.base_url))
+            .header("x-api-key", &h.key)
+            .json(&json!({
+                "model": "mock-model",
+                "max_tokens": 32,
+                "stream": false,
+                "messages": [{ "role": "user", "content": "bad plane messages" }]
+            }))
+            .send()
+            .await
+            .expect("bad plane symmetric messages");
+        assert_eq!(bad_plane_messages.status(), StatusCode::BAD_REQUEST);
+        let bad_plane_messages_body: Value = bad_plane_messages
+            .json()
+            .await
+            .expect("bad plane symmetric messages json");
+        assert_eq!(
+            bad_plane_messages_body["error"]["message"],
+            json!("invalid execution plane id")
+        );
+
+        let bad_plane_models = h
+            .client
+            .get(format!("{}/p/BAD..PLANE/s/latest/v1/models", h.base_url))
+            .bearer_auth(&h.key)
+            .send()
+            .await
+            .expect("bad plane models");
+        assert_eq!(bad_plane_models.status(), StatusCode::BAD_REQUEST);
+
+        let bad_plane_models_sym = h
+            .client
+            .get(format!("{}/s/latest/p/BAD..PLANE/v1/models", h.base_url))
+            .bearer_auth(&h.key)
+            .send()
+            .await
+            .expect("bad plane sym models");
+        assert_eq!(bad_plane_models_sym.status(), StatusCode::BAD_REQUEST);
+
+        let bad_plane_count = h
+            .client
+            .post(format!(
+                "{}/p/BAD..PLANE/s/latest/v1/messages/count_tokens",
+                h.base_url
+            ))
+            .header("x-api-key", &h.key)
+            .json(&json!({
+                "model": "mock-model",
+                "messages": [{ "role": "user", "content": "bad plane count" }]
+            }))
+            .send()
+            .await
+            .expect("bad plane count_tokens");
+        assert_eq!(bad_plane_count.status(), StatusCode::BAD_REQUEST);
+
+        let empty_session = h
+            .client
+            .post(format!(
+                "{}/p/c_gpu/s/%20%20/v1/chat/completions",
+                h.base_url
+            ))
+            .bearer_auth(&h.key)
+            .json(&json!({
+                "model": "mock-model",
+                "stream": false,
+                "messages": [{ "role": "user", "content": "empty selector" }]
+            }))
+            .send()
+            .await
+            .expect("empty session selector");
+        assert_eq!(empty_session.status(), StatusCode::BAD_REQUEST);
+        let empty_session_body: Value = empty_session.json().await.expect("empty session json");
+        assert_eq!(
+            empty_session_body["error"]["message"],
+            json!("empty session selector")
+        );
+
+        let empty_session_sym = h
+            .client
+            .post(format!("{}/s/%20%20/p/c_gpu/v1/messages", h.base_url))
+            .header("x-api-key", &h.key)
+            .json(&json!({
+                "model": "mock-model",
+                "max_tokens": 32,
+                "messages": [{ "role": "user", "content": "empty selector sym" }]
+            }))
+            .send()
+            .await
+            .expect("empty session selector symmetric");
+        assert_eq!(empty_session_sym.status(), StatusCode::BAD_REQUEST);
+        let empty_session_sym_body: Value = empty_session_sym
+            .json()
+            .await
+            .expect("empty session sym json");
+        assert_eq!(
+            empty_session_sym_body["error"]["message"],
+            json!("empty session selector")
+        );
+
+        let bad_char_session = h
+            .client
+            .post(format!("{}/p/c_gpu/s/bad%0aid/v1/messages", h.base_url))
+            .header("x-api-key", &h.key)
+            .json(&json!({
+                "model": "mock-model",
+                "max_tokens": 32,
+                "messages": [{ "role": "user", "content": "bad session selector" }]
+            }))
+            .send()
+            .await
+            .expect("bad char session selector");
+        assert_eq!(bad_char_session.status(), StatusCode::BAD_REQUEST);
+        let bad_char_body: Value = bad_char_session.json().await.expect("bad char json");
+        assert_eq!(
+            bad_char_body["error"]["message"],
+            json!("invalid session selector")
+        );
+
+        let unauthorized = h
+            .client
+            .post(format!(
+                "{}/p/c_gpu/s/latest/v1/chat/completions",
+                h.base_url
+            ))
+            .json(&json!({
+                "model": "mock-model",
+                "stream": false,
+                "messages": [{ "role": "user", "content": "no auth" }]
+            }))
+            .send()
+            .await
+            .expect("unauthorized combined route");
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+        let opening = h
+            .client
+            .post(format!("{}/v1/chat/completions", h.base_url))
+            .bearer_auth(&h.key)
+            .json(&json!({
+                "model": "mock-model",
+                "stream": false,
+                "messages": [{ "role": "user", "content": "opening for explicit header" }]
+            }))
+            .send()
+            .await
+            .expect("opening turn");
+        assert_eq!(opening.status(), StatusCode::OK);
+
+        let explicit = h
+            .client
+            .post(format!(
+                "{}/p/c_gpu/s/ignored-selector/v1/chat/completions",
+                h.base_url
+            ))
+            .bearer_auth(&h.key)
+            .header(MOLTEN_SESSION_HEADER, "sess-valid-1")
+            .json(&json!({
+                "model": "mock-model",
+                "stream": false,
+                "messages": [{ "role": "user", "content": "explicit session header wins" }]
+            }))
+            .send()
+            .await
+            .expect("explicit session header");
+        assert_eq!(explicit.status(), StatusCode::OK);
+        assert_eq!(
+            explicit
+                .headers()
+                .get(MOLTEN_SESSION_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("sess-valid-1")
+        );
+        assert_eq!(
+            explicit
+                .headers()
+                .get("x-molten-execution-plane")
+                .and_then(|v| v.to_str().ok()),
+            Some("c_gpu")
+        );
+
+        let root = h
+            .client
+            .get(format!("{}/", h.base_url))
+            .send()
+            .await
+            .expect("GET /");
+        assert_eq!(root.status(), StatusCode::OK);
+        let root_body: Value = root.json().await.expect("root status json");
+        assert_eq!(
+            root_body["endpoints"]["planeSession"],
+            json!("/p/:plane_id/s/:session_id/v1")
+        );
+        assert_eq!(
+            root_body["endpoints"]["sessionPlane"],
+            json!("/s/:session_id/p/:plane_id/v1")
+        );
+        assert_eq!(
+            root_body["endpoints"]["separatedPlane"],
+            json!("/p/:plane_id/v1")
+        );
+    }
+
+    #[tokio::test]
+    async fn spatiotemporal_03_5_driver_init_uses_qoder_profile_for_qoder_upstream_raw() {
+        let tmp = TempDir::new().expect("tempdir");
+        let exe = PathBuf::from("molten");
+        let cfg = MoltenConfig::default();
+
+        let qoder_driver = instantiate_configured_local_driver_for_upstream(
+            &cfg,
+            UpstreamKind::ClaudeCode,
+            "qoder",
+            tmp.path(),
+            0,
+            &exe,
+            HashMap::new(),
+            &None,
+        )
+        .expect("instantiate qoder slot driver")
+        .expect("qoder local driver");
+        let qoder_models: Vec<String> = qoder_driver
+            .list_models()
+            .await
+            .expect("qoder models")
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(qoder_models, vec!["ultimate", "auto", "efficient"]);
+
+        let claude_driver = instantiate_configured_local_driver_for_upstream(
+            &cfg,
+            UpstreamKind::ClaudeCode,
+            "claude-code",
+            tmp.path(),
+            0,
+            &exe,
+            HashMap::new(),
+            &None,
+        )
+        .expect("instantiate claude slot driver")
+        .expect("claude local driver");
+        let claude_models: Vec<String> = claude_driver
+            .list_models()
+            .await
+            .expect("claude models")
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(
+            claude_models,
+            vec!["claude-sonnet-4-6", "claude-opus-4-7", "claude-haiku-4-5"]
+        );
+
+        let legacy_driver = instantiate_configured_local_driver(
+            &cfg,
+            UpstreamKind::ClaudeCode,
+            tmp.path(),
+            0,
+            &exe,
+            HashMap::new(),
+            &None,
+        )
+        .expect("instantiate legacy claude driver")
+        .expect("legacy claude driver");
+        let legacy_models: Vec<String> = legacy_driver
+            .list_models()
+            .await
+            .expect("legacy claude models")
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(
+            legacy_models,
+            vec!["claude-sonnet-4-6", "claude-opus-4-7", "claude-haiku-4-5"]
+        );
+
+        let mut qoder_upstream_cfg = MoltenConfig::default();
+        qoder_upstream_cfg.upstream = "qoder".to_string();
+        let wrapper_driver = instantiate_configured_local_driver(
+            &qoder_upstream_cfg,
+            UpstreamKind::ClaudeCode,
+            tmp.path(),
+            0,
+            &exe,
+            HashMap::new(),
+            &None,
+        )
+        .expect("instantiate wrapper qoder driver")
+        .expect("wrapper qoder driver");
+        let wrapper_models: Vec<String> = wrapper_driver
+            .list_models()
+            .await
+            .expect("wrapper models")
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(wrapper_models, vec!["ultimate", "auto", "efficient"]);
     }
 }

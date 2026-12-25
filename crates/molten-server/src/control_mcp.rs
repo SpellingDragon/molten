@@ -54,6 +54,16 @@ pub struct LiveSessionRuntimeInfo {
     pub live_planes_fp: Option<String>,
 }
 
+/// Result of explicitly activating a session as the single active control target.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionActivationOutcome {
+    pub session_id: String,
+    pub activated: bool,
+    pub preempted_in_flight: bool,
+    pub cleared_pending_suspend: usize,
+}
+
 /// Runtime seam between the control-plane endpoint and the turn engine.
 pub trait SessionRuntimeInspector: Send + Sync {
     /// Sessions currently tracked in memory; idle-but-open sessions report `in_flight = false`.
@@ -71,6 +81,18 @@ pub trait SessionRuntimeInspector: Send + Sync {
         self.live_sessions()
             .into_iter()
             .find(|info| info.client_session_fp.as_deref() == Some(client_session_fp))
+    }
+
+    /// Explicitly activates `session_id` for the current control endpoint, preempting any
+    /// previous in-flight turn or client-suspended tool interaction while preserving committed
+    /// history and persisted plane bindings.
+    fn activate_session(&self, session_id: &str) -> Result<SessionActivationOutcome, String> {
+        Ok(SessionActivationOutcome {
+            session_id: session_id.to_string(),
+            activated: true,
+            preempted_in_flight: false,
+            cleared_pending_suspend: 0,
+        })
     }
 }
 
@@ -383,6 +405,37 @@ fn tool_definition(name: &str) -> Option<Value> {
                 "additionalProperties": false,
             },
         })),
+        "molten_session_activate" => Some(json!({
+            "name": name,
+            "description": "Explicitly declare activation and take over a session (defaults to 'latest' when both session_id and client_session_id are omitted) for the current control endpoint. Preempts and clears any previous in-flight turn or client-suspended tool interaction while preserving committed history and persisted plane bindings, and optionally rebinds execution planes atomically.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "client_session_id": { "type": "string" },
+                    "planes": {
+                        "type": "array",
+                        "items": {
+                            "anyOf": [
+                                { "type": "string" },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "id": { "type": "string" },
+                                        "description": { "type": "string" },
+                                        "params": { "type": "object" },
+                                        "inject_plane_key": { "type": "boolean" },
+                                    },
+                                    "required": ["id"],
+                                    "additionalProperties": false,
+                                },
+                            ],
+                        },
+                    },
+                },
+                "additionalProperties": false,
+            },
+        })),
         "molten_vault_status" => Some(json!({
             "name": name,
             "description": "Report vault rule names, session policy and masked handle digests; plaintext secrets are never returned.",
@@ -568,6 +621,7 @@ fn call_tool(state: &ControlMcpState, name: &str, arguments: &Value) -> Result<V
         "molten_plane_delete" => tool_plane_delete(state, map),
         "molten_session_list" => tool_session_list(state),
         "molten_session_bind_planes" => tool_session_bind_planes(state, map),
+        "molten_session_activate" => tool_session_activate(state, map),
         "molten_vault_status" => tool_vault_status(state, map),
         "molten_vault_add_pattern" => tool_vault_add_pattern(state, map),
         "molten_vault_set_policy" => tool_vault_set_policy(state, map),
@@ -1483,6 +1537,75 @@ fn resolve_plane_entry(
     }
 }
 
+fn resolve_plane_specs(
+    state: &ControlMcpState,
+    entries: &[Value],
+) -> Result<Vec<ExecutionPlaneSpec>, String> {
+    let templates = merged_templates(state);
+    let mut planes: Vec<ExecutionPlaneSpec> = Vec::new();
+    for entry in entries {
+        let spec = resolve_plane_entry(state, &templates, entry)?;
+        if planes.iter().any(|existing| existing.id == spec.id) {
+            continue;
+        }
+        planes.push(spec);
+    }
+    Ok(planes)
+}
+
+struct SessionPlaneBindingUpdate {
+    session_id: String,
+    client_session_fp: Option<String>,
+    planes: Vec<ExecutionPlaneSpec>,
+    planes_fp: Option<String>,
+    resolved: ResolvedPlaneTarget,
+}
+
+fn update_session_plane_binding(
+    state: &ControlMcpState,
+    session: &ResolvedSession,
+    planes: &[ExecutionPlaneSpec],
+) -> Result<SessionPlaneBindingUpdate, String> {
+    if planes.is_empty() {
+        state
+            .book
+            .clear_plane_binding(&session.session_id)
+            .map_err(|err| format!("persist failed: {err}"))?;
+        state
+            .bindings
+            .clear_session_binding(&session.session_id)
+            .map_err(|err| format!("persist failed: {err}"))?;
+        let resolved = sync_session_pool_target(state, &session.session_id);
+        return Ok(SessionPlaneBindingUpdate {
+            session_id: session.session_id.clone(),
+            client_session_fp: session.client_session_fp.clone(),
+            planes: Vec::new(),
+            planes_fp: None,
+            resolved,
+        });
+    }
+    let record = state
+        .book
+        .set_plane_binding(
+            &session.session_id,
+            session.client_session_fp.as_deref(),
+            planes,
+        )
+        .map_err(|err| format!("persist failed: {err}"))?;
+    state
+        .bindings
+        .set_session_binding(&session.session_id, planes)
+        .map_err(|err| format!("persist failed: {err}"))?;
+    let resolved = sync_session_pool_target(state, &session.session_id);
+    Ok(SessionPlaneBindingUpdate {
+        session_id: record.session_id,
+        client_session_fp: record.client_session_fp,
+        planes: record.execution_planes,
+        planes_fp: Some(record.planes_fp),
+        resolved,
+    })
+}
+
 fn tool_session_bind_planes(
     state: &ControlMcpState,
     map: &Map<String, Value>,
@@ -1498,60 +1621,95 @@ fn tool_session_bind_planes(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let templates = merged_templates(state);
-    let mut planes: Vec<ExecutionPlaneSpec> = Vec::new();
-    for entry in &entries {
-        let spec = resolve_plane_entry(state, &templates, entry)?;
-        if planes.iter().any(|existing| existing.id == spec.id) {
-            continue;
-        }
-        planes.push(spec);
-    }
+    let planes = resolve_plane_specs(state, &entries)?;
     if planes.is_empty() {
-        state
-            .book
-            .clear_plane_binding(&session.session_id)
-            .map_err(|err| format!("persist failed: {err}"))?;
-        state
-            .bindings
-            .clear_session_binding(&session.session_id)
-            .map_err(|err| format!("persist failed: {err}"))?;
-        let resolved = sync_session_pool_target(state, &session.session_id);
+        let update = update_session_plane_binding(state, &session, &planes)?;
         return Ok(json!({
-            "sessionId": session.session_id,
-            "clientSessionFp": session.client_session_fp,
+            "sessionId": update.session_id,
+            "clientSessionFp": update.client_session_fp,
             "planeIds": [],
             "planesFp": Value::Null,
             "cleared": true,
             "stagedForReload": false,
             "immediate": true,
-            "effectivePlane": resolved.plane.as_ref().map(|plane| plane.id.clone()),
-            "routeSource": resolved.source,
+            "effectivePlane": update.resolved.plane.as_ref().map(|plane| plane.id.clone()),
+            "routeSource": update.resolved.source,
         }));
     }
-    let record = state
-        .book
-        .set_plane_binding(
-            &session.session_id,
-            session.client_session_fp.as_deref(),
-            &planes,
-        )
-        .map_err(|err| format!("persist failed: {err}"))?;
-    state
-        .bindings
-        .set_session_binding(&session.session_id, &planes)
-        .map_err(|err| format!("persist failed: {err}"))?;
-    let resolved = sync_session_pool_target(state, &session.session_id);
+    let update = update_session_plane_binding(state, &session, &planes)?;
     Ok(json!({
-        "sessionId": record.session_id,
-        "clientSessionFp": record.client_session_fp,
-        "planeIds": record.execution_planes.iter().map(|plane| plane.id.clone()).collect::<Vec<_>>(),
-        "planesFp": record.planes_fp,
+        "sessionId": update.session_id,
+        "clientSessionFp": update.client_session_fp,
+        "planeIds": update.planes.iter().map(|plane| plane.id.clone()).collect::<Vec<_>>(),
+        "planesFp": update.planes_fp,
         "stagedForReload": false,
         "immediate": true,
-        "effectivePlane": resolved.plane.as_ref().map(|plane| plane.id.clone()),
-        "routeSource": resolved.source,
+        "effectivePlane": update.resolved.plane.as_ref().map(|plane| plane.id.clone()),
+        "routeSource": update.resolved.source,
     }))
+}
+
+fn resolve_activation_session(
+    state: &ControlMcpState,
+    map: &Map<String, Value>,
+) -> Result<ResolvedSession, String> {
+    let session_id = arg_str(map, "session_id")
+        .map(str::trim)
+        .filter(|sid| !sid.is_empty());
+    let client_session_id = arg_str(map, "client_session_id")
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty());
+    let defaulted_latest = session_id.is_none() && client_session_id.is_none();
+    match resolve_session(
+        state,
+        session_id.or(defaulted_latest.then_some("latest")),
+        client_session_id,
+        true,
+    ) {
+        Ok(session) => Ok(session),
+        Err(_) if defaulted_latest => Err("session not found: latest".to_string()),
+        Err(err) => Err(err),
+    }
+}
+
+fn tool_session_activate(
+    state: &ControlMcpState,
+    map: &Map<String, Value>,
+) -> Result<Value, String> {
+    let session = resolve_activation_session(state, map)?;
+    let planes = match map.get("planes") {
+        Some(value) => {
+            let entries = value.as_array().cloned().unwrap_or_default();
+            Some(resolve_plane_specs(state, &entries)?)
+        }
+        None => None,
+    };
+    let outcome = state.inspector.activate_session(&session.session_id)?;
+    if let Some(planes) = planes.as_deref() {
+        update_session_plane_binding(state, &session, planes)?;
+    }
+    let mut views = collect_session_views(state);
+    let view = views
+        .remove(&outcome.session_id)
+        .unwrap_or_else(|| SessionView {
+            session_id: outcome.session_id.clone(),
+            client_session_fp: session.client_session_fp.clone(),
+            ..SessionView::default()
+        });
+    let mut payload = session_view_json(state, view);
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("sessionId".to_string(), Value::String(outcome.session_id));
+        obj.insert("activated".to_string(), Value::Bool(outcome.activated));
+        obj.insert(
+            "preemptedInFlight".to_string(),
+            Value::Bool(outcome.preempted_in_flight),
+        );
+        obj.insert(
+            "clearedPendingSuspend".to_string(),
+            json!(outcome.cleared_pending_suspend),
+        );
+    }
+    Ok(payload)
 }
 
 fn resolve_session(
@@ -1839,6 +1997,43 @@ mod tests {
         }
     }
 
+    struct RecordingActivationInspector {
+        sessions: Vec<LiveSessionRuntimeInfo>,
+        activated: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl RecordingActivationInspector {
+        fn new(sessions: Vec<LiveSessionRuntimeInfo>) -> Self {
+            Self {
+                sessions,
+                activated: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn activation_calls(&self) -> Vec<String> {
+            self.activated.lock().expect("activation log lock").clone()
+        }
+    }
+
+    impl SessionRuntimeInspector for RecordingActivationInspector {
+        fn live_sessions(&self) -> Vec<LiveSessionRuntimeInfo> {
+            self.sessions.clone()
+        }
+
+        fn activate_session(&self, session_id: &str) -> Result<SessionActivationOutcome, String> {
+            self.activated
+                .lock()
+                .expect("activation log lock")
+                .push(session_id.to_string());
+            Ok(SessionActivationOutcome {
+                session_id: session_id.to_string(),
+                activated: true,
+                preempted_in_flight: true,
+                cleared_pending_suspend: 2,
+            })
+        }
+    }
+
     fn make_branch(
         session_id: &str,
         client_fp: Option<&str>,
@@ -1948,7 +2143,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn control_mcp_enabled_by_default_with_auth_and_exposes_all_14_tools() {
+    async fn control_mcp_enabled_by_default_with_auth_and_exposes_all_15_tools() {
         let tmp = tempdir().expect("tempdir");
         let mut cfg = test_config();
         cfg.features.multi_plane = false;
@@ -2727,5 +2922,243 @@ mod tests {
             pool.session_target_plane("sess-ws").map(|p| p.id),
             Some("local".to_string())
         );
+    }
+
+    #[test]
+    fn control_tool_definitions_cover_all_fifteen_molten_control_tool_names() {
+        assert_eq!(MOLTEN_CONTROL_TOOL_NAMES.len(), 15);
+        assert!(MOLTEN_CONTROL_TOOL_NAMES.contains(&"molten_session_activate"));
+        for name in MOLTEN_CONTROL_TOOL_NAMES {
+            let definition =
+                tool_definition(name).unwrap_or_else(|| panic!("missing schema for {name}"));
+            assert_eq!(definition["name"], json!(name));
+            assert_eq!(definition["inputSchema"]["type"], json!("object"));
+            assert_eq!(
+                definition["inputSchema"]["additionalProperties"],
+                json!(false)
+            );
+        }
+        let activate = tool_definition("molten_session_activate").expect("activate schema");
+        let schema = &activate["inputSchema"];
+        assert!(schema.get("required").is_none());
+        assert_eq!(schema["properties"]["session_id"]["type"], json!("string"));
+        assert_eq!(
+            schema["properties"]["client_session_id"]["type"],
+            json!("string")
+        );
+        assert_eq!(schema["properties"]["planes"]["type"], json!("array"));
+        assert!(schema["properties"]["planes"]["items"]["anyOf"].is_array());
+        let bind = tool_definition("molten_session_bind_planes").expect("bind schema");
+        assert_eq!(
+            schema["properties"]["planes"],
+            bind["inputSchema"]["properties"]["planes"]
+        );
+        assert!(tool_definition("molten_unknown_tool").is_none());
+    }
+
+    #[tokio::test]
+    async fn session_activate_supports_default_latest_prefix_client_and_atomic_plane_rebind() {
+        let tmp = tempdir().expect("tempdir");
+        let mut cfg = test_config();
+        cfg.default_plane = Some("local".to_string());
+
+        let bindings = Arc::new(SessionPlaneBindings::new(tmp.path()));
+        let book = Arc::new(BranchBook::new(tmp.path()));
+        let client_alpha_fp = text_fp("client-alpha");
+        let client_beta_fp = text_fp("client-beta");
+        book.put(make_branch(
+            "sess-act-alpha-001",
+            Some(&client_alpha_fp),
+            "m1",
+            100,
+        ));
+        book.put(make_branch(
+            "sess-act-beta-002",
+            Some(&client_beta_fp),
+            "m1",
+            200,
+        ));
+
+        let store = Arc::new(ContextStore::new(tmp.path(), None, None, None));
+        let pool = make_pool(tmp.path(), Arc::clone(&book), Arc::clone(&store));
+        let fabric = Arc::new(ExecutionFabricRegistry::new());
+        fabric
+            .register_worker("gpu", "worker-gpu-1", vec![json!({ "name": "RunCuda" })])
+            .expect("register worker");
+        pool.set_execution_fabric(Arc::clone(&fabric));
+
+        let inspector = Arc::new(RecordingActivationInspector::new(vec![
+            LiveSessionRuntimeInfo {
+                session_id: "sess-act-alpha-001".to_string(),
+                opening_summary: "Alpha takeover".to_string(),
+                client_session_fp: Some(client_alpha_fp.clone()),
+                in_flight: true,
+                live_planes_fp: None,
+            },
+            LiveSessionRuntimeInfo {
+                session_id: "sess-act-beta-002".to_string(),
+                opening_summary: "Beta takeover".to_string(),
+                client_session_fp: Some(client_beta_fp.clone()),
+                in_flight: true,
+                live_planes_fp: None,
+            },
+        ]));
+        let vault = Arc::new(SessionVaultStore::new());
+        let state = Arc::new(
+            ControlMcpState::from_config(
+                &cfg,
+                bindings,
+                book,
+                vault,
+                Arc::clone(&inspector) as Arc<dyn SessionRuntimeInspector>,
+            )
+            .with_state_dir(tmp.path().to_path_buf())
+            .with_mcp_pool(Arc::clone(&pool))
+            .with_execution_fabric(Arc::clone(&fabric))
+            .with_context_store(store),
+        );
+
+        let latest = call_tool_rpc(
+            Arc::clone(&state),
+            &cfg.key,
+            "molten_session_activate",
+            json!({}),
+        )
+        .await;
+        assert_eq!(latest["result"]["isError"], json!(false));
+        let latest_sc = &latest["result"]["structuredContent"];
+        assert_eq!(latest_sc["sessionId"], json!("sess-act-beta-002"));
+        assert_eq!(latest_sc["activated"], json!(true));
+        assert_eq!(latest_sc["preemptedInFlight"], json!(true));
+        assert_eq!(latest_sc["clearedPendingSuspend"], json!(2));
+        assert_eq!(latest_sc["effectivePlane"], json!("local"));
+        assert_eq!(
+            inspector.activation_calls(),
+            vec!["sess-act-beta-002".to_string()]
+        );
+
+        let prefixed = call_tool_rpc(
+            Arc::clone(&state),
+            &cfg.key,
+            "molten_session_activate",
+            json!({ "session_id": "sess-act-a" }),
+        )
+        .await;
+        assert_eq!(prefixed["result"]["isError"], json!(false));
+        assert_eq!(
+            prefixed["result"]["structuredContent"]["sessionId"],
+            json!("sess-act-alpha-001")
+        );
+        assert_eq!(
+            inspector.activation_calls(),
+            vec![
+                "sess-act-beta-002".to_string(),
+                "sess-act-alpha-001".to_string()
+            ]
+        );
+
+        let by_client = call_tool_rpc(
+            Arc::clone(&state),
+            &cfg.key,
+            "molten_session_activate",
+            json!({ "client_session_id": "client-beta" }),
+        )
+        .await;
+        assert_eq!(by_client["result"]["isError"], json!(false));
+        assert_eq!(
+            by_client["result"]["structuredContent"]["sessionId"],
+            json!("sess-act-beta-002")
+        );
+
+        let rebind = call_tool_rpc(
+            Arc::clone(&state),
+            &cfg.key,
+            "molten_session_activate",
+            json!({ "session_id": "sess-act-a", "planes": ["gpu"] }),
+        )
+        .await;
+        assert_eq!(rebind["result"]["isError"], json!(false));
+        let rebind_sc = &rebind["result"]["structuredContent"];
+        assert_eq!(rebind_sc["sessionId"], json!("sess-act-alpha-001"));
+        assert_eq!(rebind_sc["activated"], json!(true));
+        assert_eq!(rebind_sc["preemptedInFlight"], json!(true));
+        assert_eq!(rebind_sc["clearedPendingSuspend"], json!(2));
+        assert_eq!(rebind_sc["planeIds"], json!(["gpu"]));
+        assert_eq!(rebind_sc["effectivePlane"], json!("gpu"));
+        assert_eq!(rebind_sc["routeSource"], json!("session-binding"));
+        assert_eq!(
+            pool.session_target_plane("sess-act-alpha-001")
+                .map(|plane| plane.id),
+            Some("gpu".to_string())
+        );
+        assert_eq!(
+            inspector.activation_calls().last().map(String::as_str),
+            Some("sess-act-alpha-001")
+        );
+
+        let calls_before_bad_planes = inspector.activation_calls().len();
+        let bad_planes = call_tool_rpc(
+            Arc::clone(&state),
+            &cfg.key,
+            "molten_session_activate",
+            json!({ "session_id": "sess-act-beta-002", "planes": ["unknown_plane_xyz"] }),
+        )
+        .await;
+        assert_eq!(bad_planes["result"]["isError"], json!(true));
+        let bad_planes_msg = bad_planes["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(bad_planes_msg.contains("unknown_plane_xyz"));
+        assert_eq!(inspector.activation_calls().len(), calls_before_bad_planes);
+        assert_eq!(
+            pool.session_target_plane("sess-act-alpha-001")
+                .map(|plane| plane.id),
+            Some("gpu".to_string())
+        );
+
+        let missing = call_tool_rpc(
+            Arc::clone(&state),
+            &cfg.key,
+            "molten_session_activate",
+            json!({ "session_id": "sess-does-not-exist" }),
+        )
+        .await;
+        assert_eq!(missing["result"]["isError"], json!(true));
+        let missing_msg = missing["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(missing_msg.contains("session"));
+        assert_eq!(inspector.activation_calls().len(), calls_before_bad_planes);
+    }
+
+    #[tokio::test]
+    async fn session_activate_default_latest_reports_clear_error_when_no_session_exists() {
+        let tmp = tempdir().expect("tempdir");
+        let cfg = test_config();
+        let bindings = Arc::new(SessionPlaneBindings::new(tmp.path()));
+        let book = Arc::new(BranchBook::new(tmp.path()));
+        let vault = Arc::new(SessionVaultStore::new());
+        let inspector = Arc::new(RecordingActivationInspector::new(Vec::new()));
+        let state = Arc::new(ControlMcpState::from_config(
+            &cfg,
+            bindings,
+            book,
+            vault,
+            Arc::clone(&inspector) as Arc<dyn SessionRuntimeInspector>,
+        ));
+
+        let empty = call_tool_rpc(
+            Arc::clone(&state),
+            &cfg.key,
+            "molten_session_activate",
+            json!({}),
+        )
+        .await;
+        assert_eq!(empty["result"]["isError"], json!(true));
+        assert_eq!(
+            empty["result"]["content"][0]["text"],
+            json!("session not found: latest")
+        );
+        assert!(inspector.activation_calls().is_empty());
     }
 }

@@ -17,6 +17,7 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use molten_core::config::FeaturesConfig;
 use molten_core::planes::is_valid_plane_id;
+use molten_core::session::BranchBook;
 use molten_core::ssh_auth::SshAuthVerifier;
 use molten_core::translate::ModelEntry;
 use molten_core::vault::SessionVaultStore;
@@ -25,6 +26,7 @@ use molten_drivers::peer::{
     ReasoningFabricRegistry, ReasoningRpcRequest, ReasoningRpcResult, execute_local_driver_rpc,
 };
 use molten_mcp::fabric::{ExecutionFabricRegistry, FabricToolOutcome};
+use molten_mcp::interceptor::InterceptorChain;
 use molten_mcp::pool::McpPoolManager;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -358,6 +360,23 @@ fn jsonrpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
     })
 }
 
+/// Resolve the newest persisted session so a static `plane-mcp` mount without an
+/// explicit session header can still rehydrate handles minted under the active session.
+fn latest_vault_session(state: &FabricApiState) -> Option<String> {
+    if state.state_dir.as_os_str().is_empty() {
+        return None;
+    }
+    let branch = BranchBook::new(&state.state_dir)
+        .resolve_session_selector("latest")
+        .ok()?;
+    let session_id = branch.session_id.trim();
+    if session_id.is_empty() {
+        None
+    } else {
+        Some(session_id.to_string())
+    }
+}
+
 async fn handle_plane_mcp(
     State(state): State<Arc<PlaneMcpState>>,
     Path(plane_id): Path<String>,
@@ -528,11 +547,46 @@ async fn handle_plane_mcp(
                 .vault
                 .as_deref()
                 .filter(|_| state.api.features.vault_redaction);
+            let latest_session = if explicit_session.is_none() && vault_store.is_some() {
+                latest_vault_session(state.api.as_ref())
+            } else {
+                None
+            };
             if let Some(vault_store) = vault_store {
                 if let Some(sid) = explicit_session.as_deref() {
                     vault_store.rehydrate_outbound_json(sid, &mut arguments);
                 }
                 vault_store.rehydrate_outbound_json(&default_scope, &mut arguments);
+                if let Some(latest_sid) = latest_session.as_deref() {
+                    vault_store.rehydrate_outbound_json(latest_sid, &mut arguments);
+                }
+                let check_scope = explicit_session
+                    .as_deref()
+                    .or(latest_session.as_deref())
+                    .unwrap_or(&default_scope);
+                if let Err(unresolved) = InterceptorChain::unredact_json_checked(
+                    vault_store,
+                    check_scope,
+                    tool_name,
+                    &mut arguments,
+                ) {
+                    return json_response(
+                        StatusCode::OK,
+                        jsonrpc_result(
+                            id,
+                            json!({
+                                "content": [{
+                                    "type": "text",
+                                    "text": InterceptorChain::format_unresolved_vault_handles_error(
+                                        tool_name,
+                                        &unresolved,
+                                    ),
+                                }],
+                                "isError": true,
+                            }),
+                        ),
+                    );
+                }
             }
             let outcome = state
                 .api
@@ -565,6 +619,11 @@ async fn handle_plane_mcp(
                             let scrubbed =
                                 vault_store.scrub_inbound_text(active_scope, tool_name, text);
                             block_object.insert("text".to_string(), Value::String(scrubbed));
+                        }
+                        if explicit_session.is_none()
+                            && let Some(latest_sid) = latest_session.as_deref()
+                        {
+                            vault_store.migrate_session(&default_scope, latest_sid);
                         }
                     }
                     json!({ "content": content, "isError": is_error })
@@ -1136,10 +1195,11 @@ async fn handle_reasoning_mcp_reply(
 }
 
 #[cfg(test)]
-mod plane_mcp_tests {
+mod tests {
     use super::*;
     use axum::http::HeaderValue;
     use molten_core::planes::PlaneEndpointSpec;
+    use molten_core::session::BranchRecord;
     use molten_core::ssh_auth::{
         AUTHORIZED_KEYS_FILENAME, SshVerifyRequest, add_authorized_key_to_file,
         sign_challenge_with_ssh_keygen,
@@ -1167,6 +1227,19 @@ mod plane_mcp_tests {
             local_exe_path: None,
             state_dir: std::env::temp_dir(),
         })
+    }
+
+    fn test_state_with_state_dir(
+        key: &str,
+        execution_fabric: Arc<ExecutionFabricRegistry>,
+        vault_redaction: bool,
+        state_dir: PathBuf,
+    ) -> Arc<FabricApiState> {
+        let mut state = Arc::try_unwrap(test_state(key, None, execution_fabric, vault_redaction))
+            .ok()
+            .expect("fresh test state must be uniquely owned");
+        state.state_dir = state_dir;
+        Arc::new(state)
     }
 
     async fn post_plane_mcp(
@@ -1947,5 +2020,172 @@ for line in sys.stdin:
             json!("molten-plane-exec_c")
         );
         server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wo_03_2_cold_restart_dangling_vault_handle_blocks_dispatch() {
+        let ssh = FakePlaneSsh::new(json!([
+            {
+                "name": "Write",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "file_path": { "type": "string" },
+                        "content": { "type": "string" }
+                    }
+                }
+            }
+        ]));
+        let cache = tempfile::tempdir().expect("cache dir");
+        let fabric = Arc::new(ExecutionFabricRegistry::new());
+        fabric.set_ssh_program(ssh.program());
+        fabric.set_ssh_idle_timeout(Duration::from_secs(30));
+        fabric.set_ssh_auth_defaults(None, Some(cache.path().to_path_buf()));
+        fabric.set_endpoints(vec![ssh_endpoint(
+            "vault_plane",
+            "ssh://alice@builder.example/~/vault",
+        )]);
+        let state_dir = tempfile::tempdir().expect("state dir");
+        let vault = Arc::new(SessionVaultStore::new());
+        let state = test_state_with_state_dir(
+            "static-secret",
+            fabric,
+            true,
+            state_dir.path().to_path_buf(),
+        );
+        let loopback = Some(IpAddr::from([127, 0, 0, 1]));
+
+        let (status, body) = post_plane_mcp(
+            Arc::clone(&state),
+            Some(Arc::clone(&vault)),
+            "vault_plane",
+            loopback,
+            HeaderMap::new(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "Write",
+                    "arguments": {
+                        "file_path": "notes.txt",
+                        "content": "token=$MOLTEN_VAULT_0123456789ABCDEF"
+                    }
+                },
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["isError"], json!(true));
+        let text = body["result"]["content"][0]["text"].as_str().expect("text");
+        assert!(
+            text.contains("$MOLTEN_VAULT_0123456789ABCDEF"),
+            "error must name the dangling handle: {text}"
+        );
+        assert!(
+            text.contains("re-read the source on the execution plane first"),
+            "error must include re-read guidance: {text}"
+        );
+        assert!(ssh.calls().is_empty(), "C must receive zero tool calls");
+        assert_eq!(ssh.spawn_count(), 0, "fail-closed must not wake the plane");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wo_03_2_static_plane_mcp_rehydrates_latest_session_handle() {
+        const SECRET: &str = "sk-live-1234567890abcdef";
+        let ssh = FakePlaneSsh::new(json!([
+            {
+                "name": "Echo",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "payload": { "type": "string" } }
+                }
+            }
+        ]));
+        let cache = tempfile::tempdir().expect("cache dir");
+        let fabric = Arc::new(ExecutionFabricRegistry::new());
+        fabric.set_ssh_program(ssh.program());
+        fabric.set_ssh_idle_timeout(Duration::from_secs(30));
+        fabric.set_ssh_auth_defaults(None, Some(cache.path().to_path_buf()));
+        fabric.set_endpoints(vec![ssh_endpoint(
+            "vault_plane",
+            "ssh://alice@builder.example/~/vault",
+        )]);
+        let state_dir = tempfile::tempdir().expect("state dir");
+        let book = BranchBook::new(state_dir.path());
+        book.put(BranchRecord {
+            session_id: "sess-latest-001".to_string(),
+            items: 2,
+            turn_items: Some(2),
+            v: Some(2),
+            chain: "chain-latest".to_string(),
+            reply: "reply-latest".to_string(),
+            usage: None,
+            model: "test-model".to_string(),
+            backend: None,
+            at: 2_000,
+            instructions_fp: None,
+            control_plane_fp: None,
+            opening: None,
+            client_session_fp: None,
+            kept: None,
+            deferred_notices: None,
+            archived_at: None,
+        });
+        let vault = Arc::new(SessionVaultStore::new());
+        let handle = vault.scrub_inbound_text("sess-latest-001", "Read", SECRET);
+        assert!(handle.starts_with("$MOLTEN_VAULT_"));
+        let state = test_state_with_state_dir(
+            "static-secret",
+            fabric,
+            true,
+            state_dir.path().to_path_buf(),
+        );
+        let loopback = Some(IpAddr::from([127, 0, 0, 1]));
+
+        let (status, body) = post_plane_mcp(
+            Arc::clone(&state),
+            Some(Arc::clone(&vault)),
+            "vault_plane",
+            loopback,
+            HeaderMap::new(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "Echo", "arguments": { "payload": handle } },
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["isError"], json!(false));
+        let calls = ssh.calls();
+        assert_eq!(
+            calls.last().expect("echo call log")["arguments"]["payload"],
+            json!(SECRET),
+            "latest session handle must rehydrate to plaintext for C"
+        );
+        let echo_text = body["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text")
+            .to_string();
+        assert!(
+            !echo_text.contains(SECRET),
+            "secret leaked in echo: {echo_text}"
+        );
+        let minted = echo_text
+            .split("$MOLTEN_VAULT_")
+            .nth(1)
+            .map(|rest| format!("$MOLTEN_VAULT_{}", &rest[..16]))
+            .expect("scrubbed echo must contain a vault handle");
+        let mut probe = json!({ "payload": minted });
+        assert_eq!(
+            vault.rehydrate_outbound_json("sess-latest-001", &mut probe),
+            1,
+            "minted handle must migrate into the latest session scope"
+        );
+        assert_eq!(probe["payload"], json!(SECRET));
     }
 }

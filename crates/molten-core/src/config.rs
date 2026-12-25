@@ -29,6 +29,7 @@ impl UpstreamKind {
         match raw.trim().to_ascii_lowercase().as_str() {
             "dsh" | "deepseek-harness" | "deepseek_harness" | "deepseek" => Self::Dsh,
             "claude-code" | "claude_code" | "claude" => Self::ClaudeCode,
+            "qoder" | "qodercli" | "qoder-code" | "qoder_code" => Self::ClaudeCode,
             "gemini-api" | "gemini_api" | "apikey" | "gemini" => Self::GeminiApi,
             _ => Self::Acp,
         }
@@ -46,6 +47,13 @@ impl UpstreamKind {
     pub fn is_stateful_harness(self) -> bool {
         matches!(self, Self::Acp | Self::Dsh | Self::ClaudeCode)
     }
+}
+
+pub fn is_qoder_upstream_name(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "qoder" | "qodercli" | "qoder-code" | "qoder_code"
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -422,6 +430,8 @@ pub struct ClaudeDriverConfig {
     pub allowed_planes: Option<Vec<String>>,
 }
 
+pub type ClaudeCodeConfig = ClaudeDriverConfig;
+
 impl Default for ClaudeDriverConfig {
     fn default() -> Self {
         Self {
@@ -441,6 +451,41 @@ impl Default for ClaudeDriverConfig {
             default_planes: None,
             allowed_planes: None,
         }
+    }
+}
+
+impl ClaudeDriverConfig {
+    pub fn qoder_default() -> Self {
+        Self {
+            bin: "qodercli".to_string(),
+            args: Vec::new(),
+            cwd: None,
+            effort: "high".to_string(),
+            ephemeral_model: Some("efficient".to_string()),
+            strict_mcp: true,
+            disable_native_tools: true,
+            permission_mode: "bypassPermissions".to_string(),
+            models: vec![
+                "ultimate".to_string(),
+                "auto".to_string(),
+                "efficient".to_string(),
+            ],
+            default_planes: None,
+            allowed_planes: None,
+        }
+    }
+
+    pub fn is_qoder_profile(&self, upstream_raw: &str) -> bool {
+        if is_qoder_upstream_name(upstream_raw) {
+            return true;
+        }
+        let bin_name = Path::new(&self.bin)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&self.bin)
+            .to_ascii_lowercase();
+        matches!(bin_name.as_str(), "qoder" | "qodercli" | "qoder.exe")
+            || self.bin.to_ascii_lowercase().contains("qoder.app")
     }
 }
 
@@ -655,6 +700,8 @@ pub struct MoltenConfig {
     pub dsh: DshDriverConfig,
     #[serde(alias = "claude_code")]
     pub claude: ClaudeDriverConfig,
+    #[serde(default = "ClaudeDriverConfig::qoder_default")]
+    pub qoder: ClaudeDriverConfig,
     #[serde(alias = "gemini_api")]
     pub gemini_api: GeminiApiConfig,
     pub capabilities: Option<CapabilityOverrides>,
@@ -712,6 +759,7 @@ impl Default for MoltenConfig {
             acp: AcpDriverConfig::default(),
             dsh: DshDriverConfig::default(),
             claude: ClaudeDriverConfig::default(),
+            qoder: ClaudeDriverConfig::qoder_default(),
             gemini_api: GeminiApiConfig::default(),
             capabilities: None,
             auth: AuthConfig::default(),
@@ -728,6 +776,19 @@ impl Default for MoltenConfig {
 impl MoltenConfig {
     pub fn upstream_kind(&self) -> UpstreamKind {
         UpstreamKind::parse(&self.upstream)
+    }
+
+    pub fn is_qoder_upstream(&self) -> bool {
+        self.effective_stream_cli_config(&self.upstream)
+            .is_qoder_profile(&self.upstream)
+    }
+
+    pub fn effective_stream_cli_config(&self, upstream_raw: &str) -> &ClaudeDriverConfig {
+        if is_qoder_upstream_name(upstream_raw) {
+            &self.qoder
+        } else {
+            &self.claude
+        }
     }
 
     pub fn has_dsh_secondary(&self) -> bool {
@@ -865,6 +926,11 @@ impl MoltenConfig {
                 "claude",
                 &self.claude.default_planes,
                 &self.claude.allowed_planes,
+            ),
+            (
+                "qoder",
+                &self.qoder.default_planes,
+                &self.qoder.allowed_planes,
             ),
         ] {
             for (idx, id) in default_planes.iter().flatten().enumerate() {
@@ -1409,5 +1475,242 @@ default_planes = ["local", "gpu"]
             .expect("claude object");
         assert!(claude.get("defaultPlanes").is_none());
         assert!(claude.get("allowedPlanes").is_none());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn qoder_default_models() -> Vec<String> {
+        vec![
+            "ultimate".to_string(),
+            "auto".to_string(),
+            "efficient".to_string(),
+        ]
+    }
+
+    #[test]
+    fn claude_code_config_alias_is_stream_cli_driver_config() {
+        let alias: ClaudeCodeConfig = ClaudeDriverConfig::qoder_default();
+        assert_eq!(alias.bin, "qodercli");
+        let driver: ClaudeDriverConfig = alias;
+        assert_eq!(driver.models, qoder_default_models());
+    }
+
+    #[test]
+    fn qoder_default_profile_sets_stream_cli_defaults() {
+        let cfg = ClaudeDriverConfig::qoder_default();
+        assert_eq!(cfg.bin, "qodercli");
+        assert!(cfg.args.is_empty());
+        assert!(cfg.cwd.is_none());
+        assert_eq!(cfg.effort, "high");
+        assert_eq!(cfg.ephemeral_model.as_deref(), Some("efficient"));
+        assert!(cfg.strict_mcp);
+        assert!(cfg.disable_native_tools);
+        assert_eq!(cfg.permission_mode, "bypassPermissions");
+        assert_eq!(cfg.models, qoder_default_models());
+        assert!(cfg.default_planes.is_none());
+        assert!(cfg.allowed_planes.is_none());
+    }
+
+    #[test]
+    fn default_config_uses_qoder_defaults_for_qoder_section() {
+        let cfg = MoltenConfig::default();
+        assert_eq!(cfg.qoder.bin, "qodercli");
+        assert_eq!(cfg.qoder.models, qoder_default_models());
+        assert!(cfg.qoder.disable_native_tools);
+        assert!(cfg.qoder.strict_mcp);
+        assert_eq!(cfg.qoder.ephemeral_model.as_deref(), Some("efficient"));
+        assert!(cfg.qoder.default_planes.is_none());
+        assert!(cfg.qoder.allowed_planes.is_none());
+        assert_eq!(cfg.claude.bin, "claude");
+    }
+
+    #[test]
+    fn parses_toml_qoder_upstream_with_qoder_defaults() {
+        let raw = r#"
+key = "k"
+upstream = "qoder"
+"#;
+        let cfg = MoltenConfig::parse_str(raw, Some("toml")).expect("parse TOML qoder config");
+        assert_eq!(cfg.upstream_kind(), UpstreamKind::ClaudeCode);
+        assert!(cfg.upstream_kind().is_stateful_harness());
+        assert!(cfg.is_qoder_upstream());
+        assert_eq!(cfg.qoder.bin, "qodercli");
+        assert_eq!(cfg.qoder.models, qoder_default_models());
+        assert!(cfg.qoder.disable_native_tools);
+        assert!(cfg.qoder.strict_mcp);
+        assert_eq!(cfg.qoder.ephemeral_model.as_deref(), Some("efficient"));
+        assert_eq!(cfg.qoder.effort, "high");
+        assert_eq!(cfg.claude.bin, "claude");
+        assert!(std::ptr::eq(
+            cfg.effective_stream_cli_config("qoder"),
+            &cfg.qoder
+        ));
+    }
+
+    #[test]
+    fn parses_toml_qoder_section_overrides() {
+        let raw = r#"
+key = "k"
+upstream = "qoder"
+
+[qoder]
+bin = "/Applications/Qoder.app/Contents/MacOS/qoder"
+args = ["--foo"]
+ephemeral_model = "efficient"
+disable_native_tools = true
+strict_mcp = true
+models = ["ultimate", "efficient"]
+"#;
+        let cfg = MoltenConfig::parse_str(raw, Some("toml")).expect("parse TOML [qoder] section");
+        assert_eq!(
+            cfg.qoder.bin,
+            "/Applications/Qoder.app/Contents/MacOS/qoder"
+        );
+        assert_eq!(cfg.qoder.args, vec!["--foo".to_string()]);
+        assert_eq!(cfg.qoder.ephemeral_model.as_deref(), Some("efficient"));
+        assert!(cfg.qoder.disable_native_tools);
+        assert!(cfg.qoder.strict_mcp);
+        assert_eq!(
+            cfg.qoder.models,
+            vec!["ultimate".to_string(), "efficient".to_string()]
+        );
+        assert!(cfg.is_qoder_upstream());
+    }
+
+    #[test]
+    fn parses_json_qoder_upstream_and_section() {
+        let raw = r#"{
+            "key": "k",
+            "upstream": "qoder",
+            "qoder": {
+                "bin": "qodercli",
+                "ephemeralModel": "efficient",
+                "strictMcp": true,
+                "disableNativeTools": true,
+                "permissionMode": "bypassPermissions",
+                "models": ["ultimate", "auto", "efficient"]
+            }
+        }"#;
+        let cfg = MoltenConfig::parse_str(raw, Some("json")).expect("parse JSON qoder config");
+        assert_eq!(cfg.upstream, "qoder");
+        assert_eq!(cfg.upstream_kind(), UpstreamKind::ClaudeCode);
+        assert!(cfg.is_qoder_upstream());
+        assert_eq!(cfg.qoder.bin, "qodercli");
+        assert_eq!(cfg.qoder.ephemeral_model.as_deref(), Some("efficient"));
+        assert!(cfg.qoder.strict_mcp);
+        assert!(cfg.qoder.disable_native_tools);
+        assert_eq!(cfg.qoder.models, qoder_default_models());
+    }
+
+    #[test]
+    fn json_config_without_qoder_section_uses_qoder_defaults() {
+        let raw = r#"{"key": "k", "upstream": "qoder"}"#;
+        let cfg = MoltenConfig::parse_str(raw, Some("json")).expect("parse JSON without qoder");
+        assert_eq!(cfg.qoder.bin, "qodercli");
+        assert_eq!(cfg.qoder.models, qoder_default_models());
+        assert!(cfg.qoder.strict_mcp);
+        assert!(cfg.qoder.disable_native_tools);
+    }
+
+    #[test]
+    fn upstream_kind_parses_qoder_variants_as_stateful_claude_family() {
+        for raw in [
+            "qoder",
+            "qodercli",
+            "qoder-code",
+            "qoder_code",
+            " Qoder ",
+            "QoderCLI",
+        ] {
+            assert_eq!(
+                UpstreamKind::parse(raw),
+                UpstreamKind::ClaudeCode,
+                "raw={raw}"
+            );
+            assert!(UpstreamKind::parse(raw).is_stateful_harness(), "raw={raw}");
+            assert!(is_qoder_upstream_name(raw), "raw={raw}");
+        }
+        assert!(!is_qoder_upstream_name("claude-code"));
+        assert!(!is_qoder_upstream_name("acp"));
+    }
+
+    #[test]
+    fn is_qoder_profile_matches_qoder_names_bins_and_rejects_claude() {
+        let claude = ClaudeDriverConfig::default();
+        for raw in ["qoder", "qodercli", "qoder-code", "qoder_code"] {
+            assert!(claude.is_qoder_profile(raw), "raw={raw}");
+        }
+        assert!(!claude.is_qoder_profile("claude-code"));
+        assert!(!claude.is_qoder_profile("acp"));
+
+        for bin in [
+            "qoder",
+            "qodercli",
+            "/usr/local/bin/qodercli",
+            "/opt/bin/qoder",
+            "/opt/bin/qoder.exe",
+            "/Applications/Qoder.app/Contents/MacOS/QoderCLI",
+            "/Applications/Qoder.app/Contents/MacOS/helper",
+        ] {
+            let driver = ClaudeDriverConfig {
+                bin: bin.to_string(),
+                ..Default::default()
+            };
+            assert!(driver.is_qoder_profile("claude-code"), "bin={bin}");
+        }
+
+        let claude_bin = ClaudeDriverConfig {
+            bin: "/usr/local/bin/claude".to_string(),
+            ..Default::default()
+        };
+        assert!(!claude_bin.is_qoder_profile("claude-code"));
+    }
+
+    #[test]
+    fn effective_stream_cli_config_selects_qoder_config_for_qoder_upstream() {
+        let mut cfg = MoltenConfig {
+            upstream: "qoder".to_string(),
+            ..Default::default()
+        };
+        assert!(cfg.is_qoder_upstream());
+        assert_eq!(cfg.effective_stream_cli_config("qoder").bin, "qodercli");
+        assert!(std::ptr::eq(
+            cfg.effective_stream_cli_config("qoder"),
+            &cfg.qoder
+        ));
+        assert!(std::ptr::eq(
+            cfg.effective_stream_cli_config("qodercli"),
+            &cfg.qoder
+        ));
+        assert!(std::ptr::eq(
+            cfg.effective_stream_cli_config("claude-code"),
+            &cfg.claude
+        ));
+
+        cfg.upstream = "claude-code".to_string();
+        assert!(!cfg.is_qoder_upstream());
+
+        cfg.claude.bin = "/opt/bin/qodercli".to_string();
+        assert!(cfg.is_qoder_upstream());
+    }
+
+    #[test]
+    fn rejects_invalid_qoder_plane_ids() {
+        let raw = r#"
+key = "k"
+upstream = "qoder"
+
+[qoder]
+default_planes = ["Bad Plane"]
+"#;
+        let err = MoltenConfig::parse_str(raw, Some("toml"))
+            .expect_err("invalid qoder plane id must be rejected");
+        assert!(
+            err.contains("qoder.default_planes"),
+            "unexpected error: {err}"
+        );
     }
 }

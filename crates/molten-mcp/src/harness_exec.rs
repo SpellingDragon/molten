@@ -3,7 +3,8 @@
 //! native tool results, keeps the session warm across consecutive calls, and lets
 //! every process retire cleanly after the idle timeout.
 
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -25,6 +26,11 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
 const DEFAULT_HARNESS_PROMPT: &str = "Execute requested workspace tools and stop.";
+
+/// Provider id written into the ephemeral Qoder config for cold loopback wake.
+pub const QODER_COLD_PROVIDER_ID: &str = "qoder-custom-molten-cold";
+/// Model spec (`<provider>/<model>`) handed to the cold Qoder harness.
+pub const QODER_COLD_MODEL_SPEC: &str = "qoder-custom-molten-cold/molten-exec";
 
 /// Client harness family hosted by the cold execution engine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,7 +68,7 @@ impl ColdHarnessKind {
 pub struct ColdHarnessConfig {
     pub kind: ColdHarnessKind,
     /// Optional explicit executable and argument template. Placeholders supported:
-    /// `{base_url}`, `{v1_url}`, `{api_key}`, `{workspace}`.
+    /// `{base_url}`, `{v1_url}`, `{api_key}`, `{workspace}`, `{config_dir}`.
     pub command: Vec<String>,
     pub workspace: Option<PathBuf>,
     pub idle_timeout: Duration,
@@ -121,11 +127,22 @@ impl ColdHarnessConfig {
         self
     }
 
+    #[cfg(test)]
     fn command_line(
         &self,
         base_url: &str,
         v1_url: &str,
         api_key: &str,
+    ) -> Result<Vec<String>, String> {
+        self.command_line_with_config_dir(base_url, v1_url, api_key, None)
+    }
+
+    fn command_line_with_config_dir(
+        &self,
+        base_url: &str,
+        v1_url: &str,
+        api_key: &str,
+        config_dir: Option<&std::path::Path>,
     ) -> Result<Vec<String>, String> {
         let raw = if self.command.is_empty() {
             default_command(self.kind.clone(), self.workspace.as_deref())?
@@ -137,6 +154,9 @@ impl ColdHarnessConfig {
             .as_ref()
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let config_dir_text = config_dir
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let tokens: Vec<String> = raw
             .into_iter()
             .map(|token| {
@@ -145,6 +165,7 @@ impl ColdHarnessConfig {
                     .replace("{v1_url}", v1_url)
                     .replace("{api_key}", api_key)
                     .replace("{workspace}", &workspace)
+                    .replace("{config_dir}", &config_dir_text)
             })
             .collect();
         if tokens.is_empty() || tokens[0].trim().is_empty() {
@@ -186,12 +207,192 @@ fn default_command(
             "dsh".to_string(),
             "-p".to_string(),
             DEFAULT_HARNESS_PROMPT.to_string(),
+            "--provider".to_string(),
+            "openai".to_string(),
+            "--base-url".to_string(),
+            "{v1_url}".to_string(),
+            "--api-key".to_string(),
+            "{api_key}".to_string(),
         ],
         ColdHarnessKind::Custom => {
             return Err("custom cold harness requires an explicit command".to_string());
         }
     };
     Ok(command)
+}
+
+fn random_uuid_v4() -> String {
+    let mut bytes = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let encoded = hex::encode(bytes);
+    format!(
+        "{}-{}-{}-{}-{}",
+        &encoded[0..8],
+        &encoded[8..12],
+        &encoded[12..16],
+        &encoded[16..20],
+        &encoded[20..32]
+    )
+}
+
+#[cfg(unix)]
+fn set_path_mode(path: &Path, mode: u32) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut permissions = fs::metadata(path)
+        .map_err(|err| format!("failed to stat {}: {err}", path.display()))?
+        .permissions();
+    permissions.set_mode(mode);
+    fs::set_permissions(path, permissions)
+        .map_err(|err| format!("failed to set permissions on {}: {err}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn set_path_mode(_path: &Path, _mode: u32) -> Result<(), String> {
+    Ok(())
+}
+
+fn link_qoder_auth_files(config_dir: &Path, auth_source_dir: Option<&Path>) -> Result<(), String> {
+    let source_dir = auth_source_dir
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".qoder")));
+    let Some(source_dir) = source_dir else {
+        return Ok(());
+    };
+    for name in [".auth", ".keychain-salt"] {
+        let source = source_dir.join(name);
+        if !source.exists() {
+            continue;
+        }
+        let destination = config_dir.join(name);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&source, &destination).map_err(|err| {
+            format!(
+                "failed to symlink qoder auth file {} -> {}: {err}",
+                source.display(),
+                destination.display()
+            )
+        })?;
+        #[cfg(not(unix))]
+        let _ = (&source, &destination);
+    }
+    Ok(())
+}
+
+fn fill_qoder_ephemeral_config_dir(
+    config_dir: &Path,
+    v1_url: &str,
+    api_key: &str,
+    auth_source_dir: Option<&Path>,
+) -> Result<(), String> {
+    set_path_mode(config_dir, 0o700)?;
+    link_qoder_auth_files(config_dir, auth_source_dir)?;
+    let provider = json!({
+        "id": QODER_COLD_PROVIDER_ID,
+        "displayName": "MoltenLoopback",
+        "protocol": "openai",
+        "baseUrl": v1_url,
+        "apiKey": api_key,
+        "models": [{
+            "id": "molten-exec",
+            "name": "MoltenExec",
+            "maxInputTokens": 128000,
+            "maxOutputTokens": 16384,
+        }],
+    });
+    let mut providers = serde_json::Map::new();
+    providers.insert(QODER_COLD_PROVIDER_ID.to_string(), provider);
+    let settings = json!({"providers": Value::Object(providers)});
+    let settings_json = serde_json::to_string_pretty(&settings)
+        .map_err(|err| format!("failed to serialize qoder settings: {err}"))?;
+    let settings_path = config_dir.join("settings.json");
+    fs::write(&settings_path, settings_json)
+        .map_err(|err| format!("failed to write {}: {err}", settings_path.display()))?;
+    set_path_mode(&settings_path, 0o600)
+}
+
+/// Create a private, session-scoped Qoder config directory that points the
+/// Qoder custom provider at the local loopback fake model endpoint.
+pub fn prepare_qoder_ephemeral_config_dir(
+    v1_url: &str,
+    api_key: &str,
+    auth_source_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let dir = std::env::temp_dir().join(format!("molten-qoder-cold-{}", random_uuid_v4()));
+    fs::create_dir(&dir).map_err(|err| {
+        format!(
+            "failed to create qoder ephemeral config dir {}: {err}",
+            dir.display()
+        )
+    })?;
+    match fill_qoder_ephemeral_config_dir(&dir, v1_url, api_key, auth_source_dir) {
+        Ok(()) => Ok(dir),
+        Err(err) => {
+            let _ = fs::remove_dir_all(&dir);
+            Err(err)
+        }
+    }
+}
+
+fn qoder_electron_runtime() -> Option<(PathBuf, PathBuf)> {
+    if let (Some(bin), Some(worker)) = (
+        std::env::var_os("MOLTEN_QODER_ELECTRON_BIN").map(PathBuf::from),
+        std::env::var_os("MOLTEN_QODER_WORKER_JS").map(PathBuf::from),
+    ) && bin.is_file()
+        && worker.is_file()
+    {
+        return Some((bin, worker));
+    }
+    let bin = PathBuf::from("/Applications/Qoder.app/Contents/MacOS/Qoder");
+    let worker = PathBuf::from(
+        "/Applications/Qoder.app/Contents/Resources/app/resources/bin/worker/dist/main.js",
+    );
+    if bin.is_file() && worker.is_file() {
+        return Some((bin, worker));
+    }
+    None
+}
+
+/// Resolve the cold Qoder command line, preferring the bundled Electron worker
+/// runtime when present and falling back to the standalone `qodercli`.
+pub fn resolve_qoder_cold_command(
+    config_dir: &Path,
+    workspace: Option<&Path>,
+) -> (Vec<String>, bool) {
+    let (mut command, use_electron_node) = match qoder_electron_runtime() {
+        Some((bin, worker)) => (
+            vec![
+                bin.to_string_lossy().into_owned(),
+                worker.to_string_lossy().into_owned(),
+            ],
+            true,
+        ),
+        None => (vec!["qodercli".to_string()], false),
+    };
+    command.extend([
+        "-p".to_string(),
+        DEFAULT_HARNESS_PROMPT.to_string(),
+        "-m".to_string(),
+        QODER_COLD_MODEL_SPEC.to_string(),
+        "-f".to_string(),
+        "stream-json".to_string(),
+        "--yolo".to_string(),
+        "--max-turns".to_string(),
+        "32".to_string(),
+        "--allowed-mcp-server-names".to_string(),
+        String::new(),
+        "--disallowed-tools".to_string(),
+        "WebSearch,WebFetch,ImageSearch".to_string(),
+        "--config-dir".to_string(),
+        config_dir.to_string_lossy().into_owned(),
+    ]);
+    if let Some(workspace) = workspace {
+        command.push("-w".to_string());
+        command.push(workspace.to_string_lossy().into_owned());
+    }
+    (command, use_electron_node)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -275,6 +476,33 @@ struct WarmSession {
     kill_tx: Mutex<Option<oneshot::Sender<()>>>,
     server_shutdown: Mutex<Option<oneshot::Sender<()>>>,
     server_task: Mutex<Option<JoinHandle<()>>>,
+    ephemeral_config_dir: Mutex<Option<PathBuf>>,
+}
+
+impl WarmSession {
+    fn remove_ephemeral_config_dir(&self) {
+        let dir = self
+            .ephemeral_config_dir
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take();
+        if let Some(dir) = dir {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+impl Drop for WarmSession {
+    fn drop(&mut self) {
+        let dir = self
+            .ephemeral_config_dir
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take();
+        if let Some(dir) = dir {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
 }
 
 struct ExecutorInner {
@@ -324,6 +552,7 @@ impl Drop for ExecutorInner {
             {
                 handle.abort();
             }
+            session.remove_ephemeral_config_dir();
         }
     }
 }
@@ -469,6 +698,7 @@ impl HarnessMcpExecutor {
         }
         session.shared.notify_change();
         stop_server(&session);
+        session.remove_ephemeral_config_dir();
         clear_current_if_same(&self.inner, session.generation);
     }
 
@@ -670,6 +900,13 @@ impl HarnessMcpExecutor {
         let port = addr.port();
         let base_url = format!("http://127.0.0.1:{port}");
         let v1_url = format!("{base_url}/v1");
+        let ephemeral_config_dir = if self.inner.config.kind == ColdHarnessKind::Qodercli {
+            Some(prepare_qoder_ephemeral_config_dir(
+                &v1_url, &local_key, None,
+            )?)
+        } else {
+            None
+        };
         let (change_tx, _) = watch::channel(0u64);
         let shared = Arc::new(FakeModelShared {
             local_key: local_key.clone(),
@@ -691,15 +928,37 @@ impl HarnessMcpExecutor {
             });
             let _ = server.await;
         });
-        let command_line = match self
-            .inner
-            .config
-            .command_line(&base_url, &v1_url, &local_key)
-        {
+        let mut use_electron_node = false;
+        let qoder_default = self.inner.config.kind == ColdHarnessKind::Qodercli
+            && self.inner.config.command.is_empty();
+        let command_line = if qoder_default {
+            match ephemeral_config_dir.as_deref() {
+                Some(config_dir) => {
+                    let (tokens, electron) = resolve_qoder_cold_command(
+                        config_dir,
+                        self.inner.config.workspace.as_deref(),
+                    );
+                    use_electron_node = electron;
+                    Ok(tokens)
+                }
+                None => Err("missing qoder ephemeral config dir".to_string()),
+            }
+        } else {
+            self.inner.config.command_line_with_config_dir(
+                &base_url,
+                &v1_url,
+                &local_key,
+                ephemeral_config_dir.as_deref(),
+            )
+        };
+        let command_line = match command_line {
             Ok(tokens) => tokens,
             Err(err) => {
                 let _ = shutdown_tx.send(());
                 server_task.abort();
+                if let Some(dir) = ephemeral_config_dir.as_deref() {
+                    let _ = fs::remove_dir_all(dir);
+                }
                 return Err(err);
             }
         };
@@ -711,6 +970,20 @@ impl HarnessMcpExecutor {
         command.env("ANTHROPIC_API_KEY", &local_key);
         command.env("MOLTEN_FAKE_MODEL_URL", &base_url);
         command.env("MOLTEN_FAKE_MODEL_KEY", &local_key);
+        if let Some(dir) = ephemeral_config_dir.as_deref() {
+            command.env("MOLTEN_QODER_CONFIG_DIR", dir);
+        }
+        if self.inner.config.kind == ColdHarnessKind::Qodercli {
+            for (key, _value) in std::env::vars_os() {
+                let name = key.to_string_lossy();
+                if name.starts_with("QODER") || name.starts_with("__QODER") {
+                    command.env_remove(&key);
+                }
+            }
+            if use_electron_node {
+                command.env("ELECTRON_RUN_AS_NODE", "1");
+            }
+        }
         if let Some(workspace) = &self.inner.config.workspace {
             command.current_dir(workspace);
         }
@@ -723,6 +996,9 @@ impl HarnessMcpExecutor {
             Err(err) => {
                 let _ = shutdown_tx.send(());
                 server_task.abort();
+                if let Some(dir) = ephemeral_config_dir.as_deref() {
+                    let _ = fs::remove_dir_all(dir);
+                }
                 let program = &command_line[0];
                 return Err(format!("failed to spawn cold harness '{program}': {err}"));
             }
@@ -746,6 +1022,7 @@ impl HarnessMcpExecutor {
             kill_tx: Mutex::new(Some(kill_tx)),
             server_shutdown: Mutex::new(Some(shutdown_tx)),
             server_task: Mutex::new(Some(server_task)),
+            ephemeral_config_dir: Mutex::new(ephemeral_config_dir),
         });
         {
             let mut current = self
@@ -783,6 +1060,7 @@ impl HarnessMcpExecutor {
             let _ = wait_child_exit(&session.shared, Duration::from_millis(500)).await;
         }
         stop_server(session);
+        session.remove_ephemeral_config_dir();
         clear_current_if_same(&self.inner, session.generation);
     }
 
@@ -866,6 +1144,7 @@ async fn idle_reaper_loop(inner: Weak<ExecutorInner>, session: Weak<WarmSession>
             }
             session.shared.notify_change();
             stop_server(&session);
+            session.remove_ephemeral_config_dir();
             session.closed.store(true, Ordering::Release);
             clear_current_if_same(&inner, session.generation);
             return;
@@ -892,6 +1171,7 @@ fn cleanup_dead_session(inner: &ExecutorInner, session: &WarmSession) {
     drop(parked);
     session.shared.notify_change();
     stop_server(session);
+    session.remove_ephemeral_config_dir();
     session.closed.store(true, Ordering::Release);
     clear_current_if_same(inner, session.generation);
 }
@@ -2308,6 +2588,117 @@ if __name__ == "__main__":
     sys.exit(main())
 "##;
 
+    const QODER_FAKE_HARNESS_SCRIPT: &str = r##"#!/usr/bin/env python3
+import json
+import os
+import sys
+import urllib.request
+
+config_dir = sys.argv[1] if len(sys.argv) > 1 else ""
+pid_log = sys.argv[2] if len(sys.argv) > 2 else ""
+stop_log = sys.argv[3] if len(sys.argv) > 3 else ""
+probe_log = sys.argv[4] if len(sys.argv) > 4 else ""
+
+if "QODER_NESTED_TEST" in os.environ or "__QODER_NESTED_TEST" in os.environ:
+    sys.stderr.write("nested qoder env leaked\n")
+    sys.exit(7)
+
+if not config_dir or not os.path.isdir(config_dir):
+    sys.stderr.write("missing ephemeral config dir\n")
+    sys.exit(8)
+
+with open(os.path.join(config_dir, "settings.json"), "r", encoding="utf-8") as handle:
+    settings = json.load(handle)
+
+providers = settings.get("providers") or {}
+provider = providers.get("qoder-custom-molten-cold") or {}
+base_url = provider.get("baseUrl") or ""
+api_key = provider.get("apiKey") or ""
+models = provider.get("models") or []
+if not base_url or not api_key or not models:
+    sys.stderr.write("incomplete qoder settings\n")
+    sys.exit(9)
+model_id = models[0].get("id") or ""
+if model_id != "molten-exec":
+    sys.stderr.write("unexpected model id\n")
+    sys.exit(10)
+
+if pid_log:
+    with open(pid_log, "a", encoding="utf-8") as handle:
+        handle.write(str(os.getpid()) + "\n")
+if probe_log:
+    with open(probe_log, "w", encoding="utf-8") as handle:
+        json.dump({
+            "config_dir": config_dir,
+            "base_url": base_url,
+            "model": model_id,
+            "env_dir": os.environ.get("MOLTEN_QODER_CONFIG_DIR", ""),
+            "nested_env_present": "QODER_NESTED_TEST" in os.environ,
+        }, handle)
+
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def post_chat(payload):
+    data = json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(
+        base_url.rstrip("/") + "/chat/completions", data=data, method="POST"
+    )
+    request.add_header("content-type", "application/json")
+    request.add_header("authorization", "Bearer " + api_key)
+    with opener.open(request, timeout=30) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+tools = [{
+    "type": "function",
+    "function": {
+        "name": "Read",
+        "description": "Read a file",
+        "parameters": {
+            "type": "object",
+            "properties": {"file_path": {"type": "string"}},
+            "required": ["file_path"],
+        },
+    },
+}]
+history = [{"role": "user", "content": "run workspace tool"}]
+
+while True:
+    body = post_chat({
+        "model": model_id,
+        "stream": False,
+        "messages": history,
+        "tools": tools,
+    })
+    message = body["choices"][0]["message"]
+    tool_calls = message.get("tool_calls") or []
+    if not tool_calls:
+        if stop_log:
+            with open(stop_log, "a", encoding="utf-8") as handle:
+                handle.write(message.get("content") or "")
+        break
+    call = tool_calls[0]
+    call_id = call["id"]
+    arguments = json.loads(call["function"].get("arguments") or "{}")
+    path = arguments.get("file_path", "")
+    full = path if os.path.isabs(path) else os.path.join(os.getcwd(), path)
+    with open(full, "r", encoding="utf-8") as handle:
+        result = "read:" + handle.read()
+    history.append({
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [call],
+    })
+    history.append({
+        "role": "tool",
+        "tool_call_id": call_id,
+        "content": result,
+    })
+
+sys.exit(0)
+"##;
+
     struct HarnessFixture {
         _dir: TempDir,
         workspace: PathBuf,
@@ -2762,6 +3153,18 @@ if __name__ == "__main__":
             .expect("default dsh command");
         assert_eq!(dsh[0], "dsh");
         assert!(dsh.contains(&"-p".to_string()));
+        assert!(
+            dsh.windows(2)
+                .any(|pair| pair[0] == "--provider" && pair[1] == "openai")
+        );
+        assert!(
+            dsh.windows(2)
+                .any(|pair| pair[0] == "--base-url" && pair[1] == "http://127.0.0.1:9999/v1")
+        );
+        assert!(
+            dsh.windows(2)
+                .any(|pair| pair[0] == "--api-key" && pair[1] == "secret")
+        );
 
         assert!(
             ColdHarnessConfig::new(ColdHarnessKind::Custom)
@@ -2870,5 +3273,272 @@ if __name__ == "__main__":
             anthropic_tools[0]["inputSchema"]["properties"]["command"]["type"],
             json!("string")
         );
+    }
+
+    #[test]
+    fn qoder_ephemeral_config_dir_writes_settings_permissions_and_auth_links() {
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let auth_source = sandbox.path().join("qoder-home");
+        fs::create_dir_all(&auth_source).expect("create auth source");
+        fs::write(auth_source.join(".auth"), "{\"token\":\"x\"}").expect("write auth");
+        fs::write(auth_source.join(".keychain-salt"), "salt-bytes").expect("write salt");
+
+        let config_dir = prepare_qoder_ephemeral_config_dir(
+            "http://127.0.0.1:43210/v1",
+            "loopback-secret",
+            Some(&auth_source),
+        )
+        .expect("prepare ephemeral config dir");
+        let name = config_dir
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        assert!(
+            name.starts_with("molten-qoder-cold-"),
+            "unexpected ephemeral dir name: {name}"
+        );
+        assert!(config_dir.is_dir());
+
+        let settings_path = config_dir.join("settings.json");
+        let settings: Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).expect("read settings.json"))
+                .expect("parse settings.json");
+        let provider = &settings["providers"][QODER_COLD_PROVIDER_ID];
+        assert_eq!(provider["id"], json!(QODER_COLD_PROVIDER_ID));
+        assert_eq!(provider["displayName"], json!("MoltenLoopback"));
+        assert_eq!(provider["protocol"], json!("openai"));
+        assert_eq!(provider["baseUrl"], json!("http://127.0.0.1:43210/v1"));
+        assert_eq!(provider["apiKey"], json!("loopback-secret"));
+        let models = provider["models"].as_array().expect("models array");
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0]["id"], json!("molten-exec"));
+        assert_eq!(models[0]["name"], json!("MoltenExec"));
+        assert_eq!(models[0]["maxInputTokens"], json!(128000));
+        assert_eq!(models[0]["maxOutputTokens"], json!(16384));
+        assert_eq!(
+            QODER_COLD_MODEL_SPEC,
+            "qoder-custom-molten-cold/molten-exec"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let dir_mode = fs::metadata(&config_dir)
+                .expect("stat config dir")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700, "ephemeral config dir must be 0700");
+            let file_mode = fs::metadata(&settings_path)
+                .expect("stat settings")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o600, "settings.json must be 0600");
+            let auth_link = config_dir.join(".auth");
+            let salt_link = config_dir.join(".keychain-salt");
+            assert_eq!(
+                fs::read_link(&auth_link).expect("read .auth link"),
+                auth_source.join(".auth")
+            );
+            assert_eq!(
+                fs::read_link(&salt_link).expect("read .keychain-salt link"),
+                auth_source.join(".keychain-salt")
+            );
+            assert_eq!(
+                fs::read_to_string(&auth_link).expect("read via .auth link"),
+                "{\"token\":\"x\"}"
+            );
+        }
+
+        let missing_source = sandbox.path().join("absent-auth");
+        let second = prepare_qoder_ephemeral_config_dir(
+            "http://127.0.0.1:43211/v1",
+            "other-secret",
+            Some(&missing_source),
+        )
+        .expect("prepare with missing auth source");
+        assert_ne!(second, config_dir);
+        assert!(!second.join(".auth").exists());
+        assert!(!second.join(".keychain-salt").exists());
+        assert!(second.join("settings.json").is_file());
+
+        let _ = fs::remove_dir_all(&config_dir);
+        let _ = fs::remove_dir_all(&second);
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn resolve_qoder_cold_command_prefers_electron_env_and_builds_args() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = dir.path().join("Qoder");
+        let worker = dir.path().join("main.js");
+        fs::write(&bin, b"#!/bin/sh\n").expect("write bin");
+        fs::write(&worker, b"// worker\n").expect("write worker");
+        unsafe {
+            std::env::set_var("MOLTEN_QODER_ELECTRON_BIN", &bin);
+            std::env::set_var("MOLTEN_QODER_WORKER_JS", &worker);
+        }
+        let config_dir = dir.path().join("cfg");
+        let workspace = dir.path().join("ws");
+        let (command, use_electron) = resolve_qoder_cold_command(&config_dir, Some(&workspace));
+        unsafe {
+            std::env::remove_var("MOLTEN_QODER_ELECTRON_BIN");
+            std::env::remove_var("MOLTEN_QODER_WORKER_JS");
+        }
+        assert!(
+            use_electron,
+            "electron env pair must select the bundled runtime"
+        );
+        assert_eq!(command[0], bin.to_string_lossy().into_owned());
+        assert_eq!(command[1], worker.to_string_lossy().into_owned());
+        let cfg_text = config_dir.to_string_lossy().into_owned();
+        let mut expected: Vec<String> = [
+            "-p",
+            DEFAULT_HARNESS_PROMPT,
+            "-m",
+            QODER_COLD_MODEL_SPEC,
+            "-f",
+            "stream-json",
+            "--yolo",
+            "--max-turns",
+            "32",
+            "--allowed-mcp-server-names",
+            "",
+            "--disallowed-tools",
+            "WebSearch,WebFetch,ImageSearch",
+            "--config-dir",
+        ]
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
+        expected.push(cfg_text.clone());
+        assert_eq!(command[2..2 + expected.len()], expected[..]);
+        let ws_text = workspace.to_string_lossy().into_owned();
+        assert_eq!(
+            command[2 + expected.len()..],
+            ["-w".to_string(), ws_text][..]
+        );
+
+        let (no_ws, _) = resolve_qoder_cold_command(&config_dir, None);
+        assert!(!no_ws.contains(&"-w".to_string()));
+
+        let app_bin = Path::new("/Applications/Qoder.app/Contents/MacOS/Qoder");
+        let app_worker = Path::new(
+            "/Applications/Qoder.app/Contents/Resources/app/resources/bin/worker/dist/main.js",
+        );
+        if !(app_bin.is_file() && app_worker.is_file()) {
+            let (fallback, use_electron) = resolve_qoder_cold_command(&config_dir, None);
+            assert!(!use_electron, "standalone qodercli fallback");
+            assert_eq!(fallback[0], "qodercli");
+            assert!(
+                fallback
+                    .windows(2)
+                    .any(|pair| pair[0] == "--config-dir" && pair[1] == cfg_text)
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[allow(unsafe_code)]
+    async fn qoder_cold_loopback_uses_ephemeral_config_dir_and_cleans_up_on_idle() {
+        if !python_available() {
+            return;
+        }
+        let fixture = HarnessFixture::new();
+        let script = fixture._dir.path().join("fake_qoder.py");
+        fs::write(&script, QODER_FAKE_HARNESS_SCRIPT).expect("write fake qoder script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let mut permissions = fs::metadata(&script)
+                .expect("script metadata")
+                .permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&script, permissions).expect("chmod fake qoder script");
+        }
+        let probe_log = fixture._dir.path().join("qoder_probe.json");
+        let config = ColdHarnessConfig::new(ColdHarnessKind::Qodercli)
+            .with_command(vec![
+                "python3".to_string(),
+                script.to_string_lossy().into_owned(),
+                "{config_dir}".to_string(),
+                fixture.pid_log.to_string_lossy().into_owned(),
+                fixture.stop_log.to_string_lossy().into_owned(),
+                probe_log.to_string_lossy().into_owned(),
+            ])
+            .with_workspace(fixture.workspace.clone())
+            .with_idle_timeout(Duration::from_millis(220))
+            .with_boot_timeout(Duration::from_secs(5))
+            .with_call_timeout(Duration::from_secs(5));
+        let executor = HarnessMcpExecutor::new(config);
+        unsafe {
+            std::env::set_var("QODER_NESTED_TEST", "leak");
+            std::env::set_var("__QODER_NESTED_TEST", "leak");
+        }
+        let read = executor
+            .call_tool("Read", json!({"file_path": "hello.txt"}))
+            .await;
+        unsafe {
+            std::env::remove_var("QODER_NESTED_TEST");
+            std::env::remove_var("__QODER_NESTED_TEST");
+        }
+        assert!(!read.is_error, "qoder Read failed: {:?}", read.content);
+        assert_eq!(read.content[0]["text"], json!("read:hello from workspace"));
+        assert!(
+            executor.is_warm(),
+            "qoder executor must stay warm after call"
+        );
+
+        let probe: Value =
+            serde_json::from_str(&fs::read_to_string(&probe_log).expect("read qoder probe log"))
+                .expect("parse qoder probe log");
+        let config_dir = probe["config_dir"]
+            .as_str()
+            .expect("probe config_dir")
+            .to_string();
+        let dir_name = Path::new(&config_dir)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        assert!(
+            dir_name.starts_with("molten-qoder-cold-"),
+            "unexpected ephemeral dir: {config_dir}"
+        );
+        assert_eq!(probe["model"], json!("molten-exec"));
+        assert_eq!(probe["env_dir"], json!(config_dir));
+        assert_eq!(probe["nested_env_present"], json!(false));
+        let base_url = probe["base_url"].as_str().unwrap_or_default();
+        assert!(
+            base_url.starts_with("http://127.0.0.1:") && base_url.ends_with("/v1"),
+            "loopback baseUrl: {base_url}"
+        );
+        assert!(
+            Path::new(&config_dir).is_dir(),
+            "ephemeral config dir must exist while warm"
+        );
+        assert_eq!(read_lines(&fixture.pid_log).len(), 1);
+
+        assert!(
+            wait_until_cold(&executor, Duration::from_secs(3)).await,
+            "qoder executor must return cold after idle_timeout"
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while Path::new(&config_dir).exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !Path::new(&config_dir).exists(),
+            "ephemeral config dir must be removed after idle reap: {config_dir}"
+        );
+        let stopped = fs::read_to_string(&fixture.stop_log).unwrap_or_default();
+        assert!(
+            stopped.contains("done"),
+            "qoder script must receive graceful stop: {stopped:?}"
+        );
+        executor.shutdown().await;
+        assert!(!executor.is_warm());
     }
 }

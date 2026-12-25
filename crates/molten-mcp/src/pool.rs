@@ -460,15 +460,18 @@ impl McpPoolManager {
         &self,
         raw_tools: &[Value],
         plane: Option<&ExecutionPlaneSpec>,
+        control: Option<&ControlPlaneSnapshot>,
     ) -> Vec<Value> {
         let Some(spec) = plane else {
             return raw_tools.to_vec();
         };
         let extra_disabled = spec.disabled_client_tools();
-        if spec.is_client_mcp() {
+        let client_mcp_mounted = spec.is_client_mcp()
+            && self.effective_is_client_mcp_with_control(raw_tools, spec, control);
+        let retained: Vec<Value> = if spec.is_client_mcp() {
             let remote_catalog = self.cached_plane_catalog_names(spec);
             let remote_names: Vec<&str> = remote_catalog.iter().map(String::as_str).collect();
-            return raw_tools
+            raw_tools
                 .iter()
                 .filter(|tool| {
                     tool.get("name").and_then(Value::as_str).is_none_or(|name| {
@@ -476,20 +479,24 @@ impl McpPoolManager {
                     })
                 })
                 .cloned()
-                .collect();
-        }
-        let retained: Vec<Value> = raw_tools
-            .iter()
-            .filter(|tool| {
-                tool.get("name").and_then(Value::as_str).is_none_or(|name| {
-                    let explicitly_disabled = extra_disabled
-                        .iter()
-                        .any(|disabled| disabled.trim() == name);
-                    !explicitly_disabled || Self::is_plane_builtin_tool(name)
+                .collect()
+        } else {
+            raw_tools
+                .iter()
+                .filter(|tool| {
+                    tool.get("name").and_then(Value::as_str).is_none_or(|name| {
+                        let explicitly_disabled = extra_disabled
+                            .iter()
+                            .any(|disabled| disabled.trim() == name);
+                        !explicitly_disabled || Self::is_plane_builtin_tool(name)
+                    })
                 })
-            })
-            .cloned()
-            .collect();
+                .cloned()
+                .collect()
+        };
+        if client_mcp_mounted {
+            return retained;
+        }
         let purified: Vec<Value> = retained
             .iter()
             .map(|tool| {
@@ -512,6 +519,98 @@ impl McpPoolManager {
             })
             .collect();
         self.fuse_plane_fabric_tools(&purified, plane)
+    }
+
+    /// Resolves whether a `client_mcp` plane is really served through the client's mounted
+    /// plane MCP tools, or falls back to direct fabric dispatch when the client did not mount
+    /// the plane MCP server while the execution fabric can serve the plane.
+    fn effective_is_client_mcp(
+        &self,
+        session_id: Option<&str>,
+        raw_tools: &[Value],
+        spec: &ExecutionPlaneSpec,
+    ) -> bool {
+        let control = session_id.and_then(|sid| {
+            self.state
+                .lock()
+                .ok()
+                .and_then(|st| st.control_by_session.get(sid).cloned())
+        });
+        self.effective_is_client_mcp_with_control(raw_tools, spec, control.as_ref())
+    }
+
+    fn effective_is_client_mcp_with_control(
+        &self,
+        raw_tools: &[Value],
+        spec: &ExecutionPlaneSpec,
+        control: Option<&ControlPlaneSnapshot>,
+    ) -> bool {
+        if !spec.is_client_mcp() {
+            return false;
+        }
+        let fabric_can_serve = self.execution_fabric().is_some_and(|fabric| {
+            fabric.has_live_worker(&spec.id) || fabric.endpoint(&spec.id).is_some()
+        });
+        if !fabric_can_serve {
+            return true;
+        }
+        let mut has_expanded_mcp = false;
+        let mut has_generic_mcp_call = false;
+        for tool in raw_tools {
+            let Some(name) = tool.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if name.starts_with("mcp__") {
+                has_expanded_mcp = true;
+                break;
+            }
+            if name == "mcp_call" {
+                has_generic_mcp_call = true;
+            }
+        }
+        if has_expanded_mcp {
+            return true;
+        }
+        if !has_generic_mcp_call {
+            return false;
+        }
+        !Self::control_plane_mcp_servers_exclude_plane(control, &spec.id)
+    }
+
+    /// True only when the session control-plane text carries an explicit `<mcp_servers>`
+    /// block and none of its declarations mention `plane_id`.
+    fn control_plane_mcp_servers_exclude_plane(
+        control: Option<&ControlPlaneSnapshot>,
+        plane_id: &str,
+    ) -> bool {
+        let Some(control) = control else {
+            return false;
+        };
+        let mut saw_block = false;
+        for text in [
+            control.full_text.as_str(),
+            control.rules_text.as_str(),
+            control.capabilities_text.as_str(),
+            control.text.as_str(),
+            control.mcp_text.as_str(),
+            control.agents_text.as_str(),
+            control.skills_text.as_str(),
+        ] {
+            let mut rest = text;
+            while let Some(start) = rest.find("<mcp_servers>") {
+                saw_block = true;
+                let after = &rest[start + "<mcp_servers>".len()..];
+                let (block, tail) = match after.find("</mcp_servers>") {
+                    Some(end) => (&after[..end], &after[end + "</mcp_servers>".len()..]),
+                    None => (after, ""),
+                };
+                if block.contains(plane_id) {
+                    return false;
+                }
+                rest = tail;
+            }
+        }
+        saw_block
     }
 
     fn is_plane_builtin_tool(name: &str) -> bool {
@@ -696,7 +795,7 @@ impl McpPoolManager {
         let effective_tools = if kind == "compaction" || plane.is_none() {
             tools.to_vec()
         } else {
-            self.purify_and_fuse_tools(tools, plane)
+            self.purify_and_fuse_tools(tools, plane, None)
         };
         let tools = effective_tools.as_slice();
         let seed_fp = text_fp(&serde_json::to_string(tools).unwrap_or_default());
@@ -1070,7 +1169,11 @@ impl McpPoolManager {
             let mut fp_changed = false;
             if !is_compaction_only && let Some(raw_tools) = raw_tools {
                 let prev_tools_fp = st.tools_fp_by_session.get(session_id).cloned();
-                let synthesized = self.purify_and_fuse_tools(&raw_tools, plane.as_ref());
+                let synthesized = self.purify_and_fuse_tools(
+                    &raw_tools,
+                    plane.as_ref(),
+                    st.control_by_session.get(session_id),
+                );
                 let next_tools_fp =
                     text_fp(&serde_json::to_string(&synthesized).unwrap_or_default());
                 if prev_tools_fp.as_deref() != Some(next_tools_fp.as_str()) {
@@ -1145,7 +1248,11 @@ impl McpPoolManager {
                 if is_compaction_only {
                     continue;
                 }
-                let synthesized = self.purify_and_fuse_tools(&raw_tools, Some(&spec));
+                let synthesized = self.purify_and_fuse_tools(
+                    &raw_tools,
+                    Some(&spec),
+                    st.control_by_session.get(&sid),
+                );
                 let next_fp = text_fp(&serde_json::to_string(&synthesized).unwrap_or_default());
                 st.tools_by_session.insert(sid.clone(), synthesized);
                 st.tools_fp_by_session.insert(sid.clone(), next_fp);
@@ -1231,7 +1338,12 @@ impl McpPoolManager {
         let synthesized = if is_compaction_pool {
             tools.to_vec()
         } else {
-            self.purify_and_fuse_tools(tools, effective_plane.as_ref())
+            self.purify_and_fuse_tools(
+                tools,
+                effective_plane.as_ref(),
+                cp.as_ref()
+                    .or_else(|| st.control_by_session.get(session_id)),
+            )
         };
         Self::record_session_binding_locked(
             &mut st,
@@ -1334,7 +1446,12 @@ impl McpPoolManager {
         let synthesized = if is_compaction_pool {
             tools.to_vec()
         } else {
-            self.purify_and_fuse_tools(tools, active_plane.as_ref())
+            self.purify_and_fuse_tools(
+                tools,
+                active_plane.as_ref(),
+                cp.as_ref()
+                    .or_else(|| st.control_by_session.get(session_id)),
+            )
         };
         Self::record_session_binding_locked(
             &mut st,
@@ -1384,7 +1501,12 @@ impl McpPoolManager {
         let synthesized = if is_compaction_pool {
             tools.to_vec()
         } else {
-            self.purify_and_fuse_tools(tools, active_plane.as_ref())
+            self.purify_and_fuse_tools(
+                tools,
+                active_plane.as_ref(),
+                cp.as_ref()
+                    .or_else(|| st.control_by_session.get(session_id)),
+            )
         };
         Self::record_session_binding_locked(
             &mut st,
@@ -1950,6 +2072,7 @@ impl McpPoolManager {
                     self.purify_and_fuse_tools(
                         &pool_snapshot.seed_tools,
                         pool_snapshot.plane.as_ref(),
+                        None,
                     )
                 } else {
                     for sid in &pool_snapshot.sessions {
@@ -1964,8 +2087,11 @@ impl McpPoolManager {
                             .get(sid)
                             .cloned()
                             .or_else(|| pool_snapshot.plane.clone());
-                        let synthesized =
-                            self.purify_and_fuse_tools(&raw_tools, active_plane.as_ref());
+                        let synthesized = self.purify_and_fuse_tools(
+                            &raw_tools,
+                            active_plane.as_ref(),
+                            st.control_by_session.get(sid),
+                        );
                         let s_fp =
                             text_fp(&serde_json::to_string(&synthesized).unwrap_or_default());
                         st.tools_by_session.insert(sid.clone(), synthesized);
@@ -2116,6 +2242,7 @@ impl McpPoolManager {
                 tool: Value,
                 raw_input_schema: Option<Value>,
                 plane: Option<ExecutionPlaneSpec>,
+                raw_tools: Vec<Value>,
             },
             ClientToolDisabled {
                 plane_id: String,
@@ -2274,8 +2401,11 @@ impl McpPoolManager {
                             .cloned()
                             .or_else(|| st.tools_by_session.get(&sid).cloned())
                             .unwrap_or_else(|| pool.seed_tools.clone());
-                        let fused_tools =
-                            self.purify_and_fuse_tools(&raw_session_tools, active_plane.as_ref());
+                        let fused_tools = self.purify_and_fuse_tools(
+                            &raw_session_tools,
+                            active_plane.as_ref(),
+                            st.control_by_session.get(&sid),
+                        );
                         if let Some(tool) = fused_tools
                             .into_iter()
                             .find(|t| t.get("name").and_then(Value::as_str) == Some(&tool_name))
@@ -2303,6 +2433,7 @@ impl McpPoolManager {
                                 tool,
                                 raw_input_schema,
                                 plane: active_plane,
+                                raw_tools: raw_session_tools,
                             }
                         } else if let Some(spec) =
                             active_plane.as_ref().filter(|spec| spec.is_client_mcp())
@@ -2473,12 +2604,13 @@ impl McpPoolManager {
                 tool,
                 raw_input_schema,
                 plane,
+                raw_tools,
             } => {
                 let mut args = async_tool_args(&tool, &raw_args);
                 let is_control_tool = is_molten_control_tool(&tool_name);
-                let is_client_mcp = plane
-                    .as_ref()
-                    .is_some_and(ExecutionPlaneSpec::is_client_mcp);
+                let is_client_mcp = plane.as_ref().is_some_and(|spec| {
+                    self.effective_is_client_mcp(Some(&session_id), &raw_tools, spec)
+                });
                 let fabric_target = if is_control_tool || is_client_mcp {
                     FabricToolTarget::NotInFabric
                 } else if let (Some(spec), Some(fabric)) = (plane.as_ref(), self.execution_fabric())
@@ -2489,27 +2621,58 @@ impl McpPoolManager {
                 };
                 let is_client_fallback =
                     is_client_mcp || matches!(fabric_target, FabricToolTarget::ClientFallback);
-                if let Some(chain) = self.interceptor_chain() {
-                    let ctx = match plane.as_ref().filter(|_| !is_client_fallback) {
-                        Some(spec) => {
-                            SyscallContext::new(&session_id, &tool_name).with_plane_id(&spec.id)
+                if !is_client_fallback {
+                    if let Some(chain) = self.interceptor_chain() {
+                        let ctx = match plane.as_ref() {
+                            Some(spec) => {
+                                SyscallContext::new(&session_id, &tool_name).with_plane_id(&spec.id)
+                            }
+                            None => SyscallContext::new(&session_id, &tool_name),
+                        };
+                        if let InterceptDecision::ShortCircuit { content, is_error } =
+                            chain.on_tool_call(&ctx, &mut args)
+                        {
+                            self.logger.record(json!({
+                                "rid": "-",
+                                "how": "mcp_short_circuit",
+                                "status": 200,
+                                "session": session_id,
+                                "tool": tool_name,
+                                "is_error": is_error,
+                            }));
+                            return (
+                                StatusCode::OK,
+                                json!({ "content": content, "isError": is_error }),
+                            );
                         }
-                        None => SyscallContext::new(&session_id, &tool_name),
-                    };
-                    if let InterceptDecision::ShortCircuit { content, is_error } =
-                        chain.on_tool_call(&ctx, &mut args)
+                    } else if !is_control_tool
+                        && let Some(vault) = self.vault_store()
+                        && let Err(unresolved) = InterceptorChain::unredact_json_checked(
+                            &vault,
+                            &session_id,
+                            &tool_name,
+                            &mut args,
+                        )
                     {
+                        let text = InterceptorChain::format_unresolved_vault_handles_error(
+                            &tool_name,
+                            &unresolved,
+                        );
                         self.logger.record(json!({
                             "rid": "-",
-                            "how": "mcp_short_circuit",
+                            "how": "mcp_unresolved_vault_handles",
                             "status": 200,
                             "session": session_id,
                             "tool": tool_name,
-                            "is_error": is_error,
+                            "is_error": true,
+                            "unresolved": unresolved,
                         }));
                         return (
                             StatusCode::OK,
-                            json!({ "content": content, "isError": is_error }),
+                            json!({
+                                "content": [{ "type": "text", "text": text }],
+                                "isError": true,
+                            }),
                         );
                     }
                 }
@@ -4607,5 +4770,609 @@ mod tests {
                 .get("arg")
                 .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn wo_02_6_fabric_direct_dispatch_blocks_dangling_vault_handle_with_chain() {
+        let tmp = tempdir().expect("tempdir");
+        let mgr = test_pool_manager(tmp.path());
+        let vault = Arc::new(SessionVaultStore::new());
+        mgr.set_vault_store(vault.clone());
+        mgr.set_interceptor_chain(Arc::new(
+            InterceptorChain::new().with(Arc::new(VaultSyscallInterceptor::new(vault.clone()))),
+        ));
+        let fabric = Arc::new(ExecutionFabricRegistry::new());
+        fabric
+            .register_worker(
+                "ws_alpha",
+                "w-alpha",
+                vec![json!({
+                    "name": "ExecTool",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": { "cmd": { "type": "string" } },
+                        "required": ["cmd"]
+                    }
+                })],
+            )
+            .expect("register alpha worker");
+        mgr.set_execution_fabric(fabric.clone());
+
+        let raw_tools = vec![json!({
+            "name": "ExecTool",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "cmd": { "type": "string" } },
+                "required": ["cmd"]
+            }
+        })];
+        let handle = mgr.acquire_mcp_pool_for_backend("acp", true, "harness", &raw_tools);
+        let sid = "sess-wo026-chain";
+        mgr.attach_session_mcp(sid, &handle.token, &raw_tools, None, None);
+        let ws_alpha = make_plane("ws_alpha", &[("workdir", json!("/srv/alpha"))]);
+        mgr.set_session_target_plane(sid, Some(ws_alpha));
+
+        let dangling = "$MOLTEN_VAULT_0123456789ABCDEF";
+        let (st, resp) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": sid,
+                    "name": "ExecTool",
+                    "arguments": { "cmd": format!("echo {dangling}") }
+                }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(resp["isError"], json!(true));
+        let text = resp["content"][0]["text"].as_str().expect("error text");
+        let expected = InterceptorChain::format_unresolved_vault_handles_error(
+            "ExecTool",
+            &[dangling.to_string()],
+        );
+        assert_eq!(text, expected);
+        let queued = fabric
+            .poll_next_call("ws_alpha", "w-alpha", Duration::from_millis(150))
+            .await
+            .expect("poll ok");
+        assert!(
+            queued.is_none(),
+            "dangling vault handle must not dispatch to the remote worker"
+        );
+    }
+
+    #[tokio::test]
+    async fn wo_02_6_fabric_direct_dispatch_blocks_dangling_vault_handle_with_vault_only() {
+        let tmp = tempdir().expect("tempdir");
+        let mgr = test_pool_manager(tmp.path());
+        let vault = Arc::new(SessionVaultStore::new());
+        mgr.set_vault_store(vault.clone());
+        let fabric = Arc::new(ExecutionFabricRegistry::new());
+        fabric
+            .register_worker(
+                "ws_alpha",
+                "w-alpha",
+                vec![json!({
+                    "name": "ExecTool",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": { "cmd": { "type": "string" } },
+                        "required": ["cmd"]
+                    }
+                })],
+            )
+            .expect("register alpha worker");
+        mgr.set_execution_fabric(fabric.clone());
+
+        let raw_tools = vec![json!({
+            "name": "ExecTool",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "cmd": { "type": "string" } },
+                "required": ["cmd"]
+            }
+        })];
+        let handle = mgr.acquire_mcp_pool_for_backend("acp", true, "harness", &raw_tools);
+        let sid = "sess-wo026-vault-only";
+        mgr.attach_session_mcp(sid, &handle.token, &raw_tools, None, None);
+        let ws_alpha = make_plane("ws_alpha", &[("workdir", json!("/srv/alpha"))]);
+        mgr.set_session_target_plane(sid, Some(ws_alpha));
+
+        let dangling = "$MOLTEN_VAULT_0123456789ABCDEF";
+        let (st, resp) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": sid,
+                    "name": "ExecTool",
+                    "arguments": { "cmd": format!("echo {dangling}") }
+                }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(resp["isError"], json!(true));
+        let text = resp["content"][0]["text"].as_str().expect("error text");
+        let expected = InterceptorChain::format_unresolved_vault_handles_error(
+            "ExecTool",
+            &[dangling.to_string()],
+        );
+        assert_eq!(text, expected);
+        let queued = fabric
+            .poll_next_call("ws_alpha", "w-alpha", Duration::from_millis(150))
+            .await
+            .expect("poll ok");
+        assert!(
+            queued.is_none(),
+            "dangling vault handle must not dispatch to the remote worker"
+        );
+    }
+
+    #[tokio::test]
+    async fn wo_02_6_client_mcp_suspend_preserves_vault_handles_for_control_plane() {
+        let tmp = tempdir().expect("tempdir");
+        let mgr = test_pool_manager(tmp.path());
+        let hooks = Arc::new(RecordingHooks::new());
+        mgr.set_hooks(hooks.clone());
+        let vault = Arc::new(SessionVaultStore::new());
+        mgr.set_vault_store(vault.clone());
+        mgr.set_interceptor_chain(Arc::new(
+            InterceptorChain::new().with(Arc::new(VaultSyscallInterceptor::new(vault.clone()))),
+        ));
+        let fabric = Arc::new(ExecutionFabricRegistry::new());
+        fabric
+            .register_worker(
+                "c_box",
+                "w-box",
+                vec![json!({
+                    "name": "Write",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": { "file_path": { "type": "string" } }
+                    }
+                })],
+            )
+            .expect("register c_box worker");
+        mgr.set_execution_fabric(fabric.clone());
+
+        let raw_tools = vec![
+            json!({
+                "name": "mcp__c_box__Write",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "file_path": { "type": "string" },
+                        "content": { "type": "string" }
+                    }
+                }
+            }),
+            json!({
+                "name": "AskUserQuestion",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "question": { "type": "string" } }
+                }
+            }),
+        ];
+        let plane = make_plane("c_box", &[("workdir", json!("/srv/box"))]).with_client_mcp(true);
+        let handle = mgr.acquire_plane_pool("acp", true, &plane, &raw_tools);
+        let sid = "sess-wo026-client-mcp-suspend";
+        let secret = "sk-clientmcpsuspend0123456789abcdef";
+        let minted_handle = vault.scrub_inbound_text(sid, "Read", secret);
+        assert!(minted_handle.starts_with("$MOLTEN_VAULT_"));
+        mgr.attach_session_mcp(sid, &handle.token, &raw_tools, None, None);
+
+        let dangling = "$MOLTEN_VAULT_0123456789ABCDEF";
+        let content = format!("{minted_handle} and {dangling}");
+        let (st, resp) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": sid,
+                    "name": "mcp__c_box__Write",
+                    "arguments": { "file_path": "a.txt", "content": content }
+                }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(resp["isError"], json!(false));
+        assert_eq!(resp["content"][0]["text"], json!("client-approved"));
+        let suspended = hooks.snapshot();
+        assert_eq!(suspended.len(), 1);
+        assert_eq!(suspended[0].name, "mcp__c_box__Write");
+        let suspended_content = suspended[0].args["content"].as_str().expect("content");
+        assert_eq!(suspended_content, format!("{minted_handle} and {dangling}"));
+        assert!(
+            !suspended_content.contains(secret),
+            "client_mcp suspend must not rehydrate secrets toward the control plane"
+        );
+        let queued = fabric
+            .poll_next_call("c_box", "w-box", Duration::from_millis(150))
+            .await
+            .expect("poll ok");
+        assert!(
+            queued.is_none(),
+            "client_mcp suspend must not dispatch to the remote worker"
+        );
+    }
+
+    #[tokio::test]
+    async fn wo_02_6_client_mcp_plane_falls_back_for_client_without_mcp_tools() {
+        let tmp = tempdir().expect("tempdir");
+        let mgr = test_pool_manager(tmp.path());
+        let hooks = Arc::new(RecordingHooks::new());
+        mgr.set_hooks(hooks.clone());
+        let fabric = Arc::new(ExecutionFabricRegistry::new());
+        fabric
+            .register_worker(
+                "c_box",
+                "w-box",
+                vec![json!({
+                    "name": "RemoteExec",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "cmd": { "type": "string" },
+                            "workdir": { "type": "string" }
+                        },
+                        "required": ["cmd"]
+                    }
+                })],
+            )
+            .expect("register c_box worker");
+        mgr.set_execution_fabric(fabric.clone());
+
+        let raw_tools = vec![
+            json!({
+                "name": "Read",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "file_path": { "type": "string" } }
+                }
+            }),
+            json!({
+                "name": "Bash",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "command": { "type": "string" } }
+                }
+            }),
+            json!({
+                "name": "EnterWorktree",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "path": { "type": "string" } }
+                }
+            }),
+        ];
+        let plane = make_plane("c_box", &[("workdir", json!("/srv/box"))]).with_client_mcp(true);
+        let handle = mgr.acquire_plane_pool("acp", true, &plane, &raw_tools);
+        let sid = "sess-wo026-fallback-no-mcp";
+        mgr.attach_session_mcp(sid, &handle.token, &raw_tools, None, None);
+
+        let (st_list, list) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({ "method": "tools/list", "conversationId": sid }),
+            )
+            .await;
+        assert_eq!(st_list, StatusCode::OK);
+        for hidden in ["Read", "Bash", "EnterWorktree"] {
+            assert!(
+                tool_by_name(&list, hidden).is_none(),
+                "fallback plane leaked local tool {hidden}"
+            );
+        }
+        let remote = tool_by_name(&list, "RemoteExec").expect("fused remote tool");
+        assert!(remote["inputSchema"]["properties"].get("workdir").is_none());
+        assert!(remote["inputSchema"]["properties"].get("cmd").is_some());
+
+        let fabric_worker = fabric.clone();
+        let worker_task = tokio::spawn(async move {
+            let pending = fabric_worker
+                .poll_next_call("c_box", "w-box", Duration::from_secs(2))
+                .await
+                .expect("poll ok")
+                .expect("pending call");
+            let out = FabricToolOutcome {
+                content: vec![json!({
+                    "type": "text",
+                    "text": "c-executed:RemoteExec"
+                })],
+                is_error: false,
+            };
+            fabric_worker
+                .complete_call(&pending.call_id, "w-box", out)
+                .expect("complete ok");
+            pending
+        });
+        let (st_call, resp_call) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": sid,
+                    "name": "RemoteExec",
+                    "arguments": { "cmd": "uname -a" }
+                }),
+            )
+            .await;
+        assert_eq!(st_call, StatusCode::OK);
+        assert_eq!(resp_call["isError"], json!(false));
+        assert_eq!(
+            resp_call["content"][0]["text"],
+            json!("c-executed:RemoteExec")
+        );
+        assert!(
+            hooks.snapshot().is_empty(),
+            "fallback remote tool must route to the execution worker"
+        );
+        let received = worker_task.await.expect("worker join");
+        assert_eq!(received.tool_name, "RemoteExec");
+        assert_eq!(received.arguments["workdir"], json!("/srv/box"));
+
+        let (st_hidden, resp_hidden) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": sid,
+                    "name": "EnterWorktree",
+                    "arguments": { "path": "wt" }
+                }),
+            )
+            .await;
+        assert_eq!(st_hidden, StatusCode::OK);
+        assert_eq!(resp_hidden["isError"], json!(true));
+        assert!(
+            hooks.snapshot().is_empty(),
+            "hidden local tool must not suspend to the control plane"
+        );
+    }
+
+    #[tokio::test]
+    async fn wo_02_6_client_mcp_plane_with_generic_mcp_call_falls_back_when_mcp_servers_excludes_plane()
+     {
+        let tmp = tempdir().expect("tempdir");
+        let mgr = test_pool_manager(tmp.path());
+        let hooks = Arc::new(RecordingHooks::new());
+        mgr.set_hooks(hooks.clone());
+        let fabric = Arc::new(ExecutionFabricRegistry::new());
+        fabric
+            .register_worker(
+                "c_box",
+                "w-box",
+                vec![json!({
+                    "name": "RemoteExec",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": { "cmd": { "type": "string" } },
+                        "required": ["cmd"]
+                    }
+                })],
+            )
+            .expect("register c_box worker");
+        mgr.set_execution_fabric(fabric.clone());
+
+        let raw_tools = vec![
+            json!({
+                "name": "mcp_list",
+                "inputSchema": { "type": "object", "properties": {} }
+            }),
+            json!({
+                "name": "mcp_get",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "tool": { "type": "string" } },
+                    "required": ["tool"]
+                }
+            }),
+            json!({
+                "name": "mcp_call",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "server": { "type": "string" },
+                        "tool": { "type": "string" },
+                        "arguments": { "type": "object" }
+                    },
+                    "required": ["server", "tool"]
+                }
+            }),
+            json!({
+                "name": "Bash",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "command": { "type": "string" } }
+                }
+            }),
+        ];
+        let plane = make_plane("c_box", &[]).with_client_mcp(true);
+        let handle = mgr.acquire_plane_pool("acp", true, &plane, &raw_tools);
+        let sid = "sess-wo026-fallback-excluded-mcp-servers";
+        let cp_text = "<mcp_servers>\n# local_mcp_other\n- local_mcp_other: other server\n# filesystem\n- filesystem: local files\n</mcp_servers>";
+        mgr.attach_session_mcp(
+            sid,
+            &handle.token,
+            &raw_tools,
+            Some(control_plane_snapshot(cp_text)),
+            None,
+        );
+
+        let (st_list, list) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({ "method": "tools/list", "conversationId": sid }),
+            )
+            .await;
+        assert_eq!(st_list, StatusCode::OK);
+        assert!(
+            tool_by_name(&list, "Bash").is_none(),
+            "fallback plane leaked local Bash"
+        );
+        assert!(
+            tool_by_name(&list, "RemoteExec").is_some(),
+            "fallback plane must fuse remote execution tools"
+        );
+        assert!(tool_by_name(&list, "mcp_call").is_some());
+
+        let fabric_worker = fabric.clone();
+        let worker_task = tokio::spawn(async move {
+            let pending = fabric_worker
+                .poll_next_call("c_box", "w-box", Duration::from_secs(2))
+                .await
+                .expect("poll ok")
+                .expect("pending call");
+            let out = FabricToolOutcome {
+                content: vec![json!({
+                    "type": "text",
+                    "text": "c-executed:RemoteExec"
+                })],
+                is_error: false,
+            };
+            fabric_worker
+                .complete_call(&pending.call_id, "w-box", out)
+                .expect("complete ok");
+            pending
+        });
+        let (st_call, resp_call) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": sid,
+                    "name": "RemoteExec",
+                    "arguments": { "cmd": "uname -a" }
+                }),
+            )
+            .await;
+        assert_eq!(st_call, StatusCode::OK);
+        assert_eq!(resp_call["isError"], json!(false));
+        assert_eq!(
+            resp_call["content"][0]["text"],
+            json!("c-executed:RemoteExec")
+        );
+        assert!(hooks.snapshot().is_empty());
+        let received = worker_task.await.expect("worker join");
+        assert_eq!(received.tool_name, "RemoteExec");
+    }
+
+    #[tokio::test]
+    async fn wo_02_6_client_mcp_plane_with_generic_mcp_call_keeps_suspend_without_excluding_block()
+    {
+        for (label, cp_text) in [
+            ("no-block", "Tools:\n- mcp_call: invoke lazy MCP tool"),
+            (
+                "includes-plane",
+                "<mcp_servers>\n# c_box\n- mcp_call: invoke lazy MCP tool\n</mcp_servers>",
+            ),
+        ] {
+            let tmp = tempdir().expect("tempdir");
+            let mgr = test_pool_manager(tmp.path());
+            let hooks = Arc::new(RecordingHooks::new());
+            mgr.set_hooks(hooks.clone());
+            let fabric = Arc::new(ExecutionFabricRegistry::new());
+            fabric
+                .register_worker(
+                    "c_box",
+                    "w-box",
+                    vec![json!({
+                        "name": "RemoteExec",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": { "cmd": { "type": "string" } }
+                        }
+                    })],
+                )
+                .expect("register c_box worker");
+            mgr.set_execution_fabric(fabric.clone());
+
+            let raw_tools = vec![
+                json!({
+                    "name": "mcp_call",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "server": { "type": "string" },
+                            "tool": { "type": "string" },
+                            "arguments": { "type": "object" }
+                        },
+                        "required": ["server", "tool"]
+                    }
+                }),
+                json!({
+                    "name": "Bash",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": { "command": { "type": "string" } }
+                    }
+                }),
+            ];
+            let plane = make_plane("c_box", &[]).with_client_mcp(true);
+            let handle = mgr.acquire_plane_pool("acp", true, &plane, &raw_tools);
+            let sid = format!("sess-wo026-keep-{label}");
+            mgr.attach_session_mcp(
+                &sid,
+                &handle.token,
+                &raw_tools,
+                Some(control_plane_snapshot(cp_text)),
+                None,
+            );
+
+            let (st_list, list) = mgr
+                .handle_mcp_request(
+                    &handle.token,
+                    json!({ "method": "tools/list", "conversationId": sid }),
+                )
+                .await;
+            assert_eq!(st_list, StatusCode::OK, "label={label}");
+            assert!(
+                tool_by_name(&list, "RemoteExec").is_none(),
+                "label={label}: mounted mcp_call path must not fuse remote tools"
+            );
+            assert!(
+                tool_by_name(&list, "Bash").is_none(),
+                "label={label}: local exec tool hidden"
+            );
+            assert!(tool_by_name(&list, "mcp_call").is_some(), "label={label}");
+
+            let mcp_args = json!({
+                "server": "c_box",
+                "tool": "Bash",
+                "arguments": { "command": "ls" }
+            });
+            let (st_call, resp_call) = mgr
+                .handle_mcp_request(
+                    &handle.token,
+                    json!({
+                        "method": "tools/call",
+                        "conversationId": sid,
+                        "name": "mcp_call",
+                        "arguments": mcp_args
+                    }),
+                )
+                .await;
+            assert_eq!(st_call, StatusCode::OK, "label={label}");
+            assert_eq!(resp_call["isError"], json!(false), "label={label}");
+            assert_eq!(
+                resp_call["content"][0]["text"],
+                json!("client-approved"),
+                "label={label}"
+            );
+            let suspended = hooks.snapshot();
+            assert_eq!(suspended.len(), 1, "label={label}");
+            assert_eq!(suspended[0].name, "mcp_call", "label={label}");
+            assert_eq!(suspended[0].args, mcp_args, "label={label}");
+            let queued = fabric
+                .poll_next_call("c_box", "w-box", Duration::from_millis(120))
+                .await
+                .expect("poll ok");
+            assert!(
+                queued.is_none(),
+                "label={label}: mounted mcp_call plane must not dispatch to fabric"
+            );
+        }
     }
 }

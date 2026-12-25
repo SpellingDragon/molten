@@ -25,7 +25,7 @@ use molten_core::ssh_auth::{
     resolve_authorized_keys_path, ssh_keygen_available, url_is_non_local,
 };
 use molten_core::store::{
-    default_state_dir, ensure_dir_0700, is_loopback_host, write_bytes_atomic_0600,
+    default_state_dir, ensure_dir_0700, home_dir, is_loopback_host, write_bytes_atomic_0600,
 };
 use molten_core::translate::ModelEntry;
 use molten_drivers::peer::{
@@ -261,7 +261,7 @@ struct PlaneWorkerArgs {
     #[arg(
         long,
         conflicts_with_all = ["mcp_url", "mcp_stdio"],
-        help = "Cold-wake a local client harness CLI on demand (qodercli, claude, dsh, custom)"
+        help = "Cold-wake a local client harness CLI on demand (qoder, qodercli, claude, dsh, custom)"
     )]
     harness: Option<String>,
 
@@ -299,7 +299,7 @@ struct McpHarnessArgs {
     #[arg(
         long,
         default_value = "qodercli",
-        help = "Host client harness family (qodercli, claude, dsh, custom)"
+        help = "Host client harness family (qoder, qodercli, claude, dsh, custom)"
     )]
     harness: String,
 
@@ -370,7 +370,7 @@ struct ReasoningWorkerArgs {
 
     #[arg(
         long,
-        help = "Optional upstream driver kind override (acp, dsh, claude-code)"
+        help = "Optional upstream driver kind override (acp, dsh, claude-code, qoder)"
     )]
     kind: Option<String>,
 
@@ -418,7 +418,7 @@ struct McpServeArgs {
     #[arg(
         long,
         conflicts_with_all = ["mcp_url", "mcp_stdio"],
-        help = "Cold-wake a local client harness CLI on demand (qodercli, claude, dsh, custom)"
+        help = "Cold-wake a local client harness CLI on demand (qoder, qodercli, claude, dsh, custom)"
     )]
     harness: Option<String>,
 
@@ -622,6 +622,34 @@ impl ControlConnArgs {
 }
 
 #[derive(Debug, Clone, Args)]
+struct ConnectArgs {
+    #[arg(help = "Target control client family to wire (qoder, dsh, claude)")]
+    client: String,
+
+    #[command(flatten)]
+    conn: ControlConnArgs,
+
+    #[arg(
+        long,
+        help = "Override target client configuration directory (defaults to ~/.qoder, ~/.dsh, or ~/.claude)"
+    )]
+    client_dir: Option<PathBuf>,
+
+    #[arg(
+        long,
+        help = "Optional separated execution plane ID to bind and mount via plane-mcp"
+    )]
+    plane: Option<String>,
+
+    #[arg(
+        long,
+        default_value = "latest",
+        help = "Default session selector in provider URL (default: latest)"
+    )]
+    session: String,
+}
+
+#[derive(Debug, Clone, Args)]
 struct StateArgs {
     #[command(flatten)]
     conn: ControlConnArgs,
@@ -661,6 +689,27 @@ enum SessionCommands {
 
         #[arg(long, help = "Maximum byte length to return (32..=65536)")]
         limit: Option<usize>,
+    },
+    #[command(about = "Explicitly activate and take over a session on this control client")]
+    Activate {
+        #[arg(
+            default_value = "latest",
+            help = "Session ID, unique prefix, or 'latest'"
+        )]
+        selector: String,
+
+        #[arg(
+            long,
+            conflicts_with = "clear_plane",
+            help = "Optionally switch the session to a target execution plane ID"
+        )]
+        plane: Option<String>,
+
+        #[arg(
+            long,
+            help = "Optionally clear the session's explicit execution plane binding"
+        )]
+        clear_plane: bool,
     },
     #[command(about = "Bind a session to a target execution plane or clear its binding")]
     Bind {
@@ -738,6 +787,10 @@ enum Commands {
     Serve(ServeArgs),
     #[command(about = "Inspect unified sessions, workspaces, execution planes, and models")]
     State(StateArgs),
+    #[command(
+        about = "Wire a control client (qoder, dsh, claude) to this Molten hub without manual config edits"
+    )]
+    Connect(ConnectArgs),
     #[command(about = "Inspect, rebind, or delete sessions and externalized context blocks")]
     Session(SessionArgs),
     #[command(about = "Inspect or manage workspace-to-execution-plane bindings")]
@@ -1632,7 +1685,39 @@ async fn cmd_doctor(args: DoctorArgs) -> Result<ExitCode, String> {
                 check_dsh(&mut checks, "upstream_dsh", missing_upstream_status);
             }
             UpstreamKind::ClaudeCode => {
-                if let Some(found) = find_executable_in_path(&cfg.claude.bin) {
+                if cfg.is_qoder_upstream() {
+                    let stream_cfg = cfg.effective_stream_cli_config(&cfg.upstream);
+                    let (resolved_bin, extra_args, electron_mode) =
+                        molten_drivers::claude_code::resolve_qoder_reasoning_binary(
+                            &stream_cfg.bin,
+                        );
+                    let resolved_path = if electron_mode {
+                        Path::new(&resolved_bin)
+                            .is_file()
+                            .then(|| PathBuf::from(&resolved_bin))
+                    } else {
+                        find_executable_in_path(&resolved_bin)
+                    };
+                    match resolved_path {
+                        Some(found) => {
+                            let launcher = if extra_args.is_empty() {
+                                found.display().to_string()
+                            } else {
+                                format!("{} {}", found.display(), extra_args.join(" "))
+                            };
+                            checks.push(DoctorCheck {
+                                name: "upstream_qoder",
+                                status: "ok",
+                                detail: format!("resolved '{}' -> {launcher}", stream_cfg.bin),
+                            });
+                        }
+                        None => checks.push(DoctorCheck {
+                            name: "upstream_qoder",
+                            status: missing_upstream_status,
+                            detail: format!("executable '{}' not found in PATH", stream_cfg.bin),
+                        }),
+                    }
+                } else if let Some(found) = find_executable_in_path(&cfg.claude.bin) {
                     checks.push(DoctorCheck {
                         name: "upstream_claude",
                         status: "ok",
@@ -3868,10 +3953,14 @@ async fn start_reasoning_mcp_relay(
     ))
 }
 
-fn configured_models_for_kind(cfg: &MoltenConfig, kind: UpstreamKind) -> Vec<ModelEntry> {
+fn configured_models_for_kind(
+    cfg: &MoltenConfig,
+    kind: UpstreamKind,
+    upstream_raw: &str,
+) -> Vec<ModelEntry> {
     let raw_models: &[String] = match kind {
         UpstreamKind::Dsh => &cfg.dsh.models,
-        UpstreamKind::ClaudeCode => &cfg.claude.models,
+        UpstreamKind::ClaudeCode => &cfg.effective_stream_cli_config(upstream_raw).models,
         UpstreamKind::Acp | UpstreamKind::GeminiApi => &[],
     };
     raw_models
@@ -3988,11 +4077,14 @@ async fn run_reasoning_worker(args: ReasoningWorkerArgs) -> Result<ExitCode, Str
     ensure_dir_0700(&state_dir)
         .map_err(|err| format!("cannot initialize state_dir {}: {err}", state_dir.display()))?;
     let loaded = load_or_default_config(&state_dir, args.config.as_deref())?;
-    let kind = args
+    let upstream_raw = args
         .kind
         .as_deref()
-        .map(UpstreamKind::parse)
-        .unwrap_or_else(|| loaded.cfg.upstream_kind());
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .unwrap_or(&loaded.cfg.upstream)
+        .to_string();
+    let kind = UpstreamKind::parse(&upstream_raw);
     let hub_auth = build_hub_auth_manager(
         &hub_url,
         args.key.as_deref(),
@@ -4007,8 +4099,10 @@ async fn run_reasoning_worker(args: ReasoningWorkerArgs) -> Result<ExitCode, Str
     let (relay_port, relay_url, relay_handle) =
         start_reasoning_mcp_relay(hub_url.clone(), Arc::clone(&hub_auth), client.clone()).await?;
 
+    let mut driver_cfg = loaded.cfg.clone();
+    driver_cfg.upstream = upstream_raw.clone();
     let driver = match instantiate_configured_local_driver(
-        &loaded.cfg,
+        &driver_cfg,
         kind,
         &state_dir,
         relay_port,
@@ -4039,7 +4133,7 @@ async fn run_reasoning_worker(args: ReasoningWorkerArgs) -> Result<ExitCode, Str
     }
     let mut models = driver.list_models().await.unwrap_or_default();
     if models.is_empty() {
-        models = configured_models_for_kind(&loaded.cfg, kind);
+        models = configured_models_for_kind(&loaded.cfg, kind, &upstream_raw);
     }
 
     let register_url = format!("{hub_url}/v1/fabric/reasoning/register");
@@ -5395,6 +5489,47 @@ async fn execute_session(
                 }
             }
         }
+        SessionCommands::Activate {
+            selector,
+            plane,
+            clear_plane,
+        } => {
+            let requested_plane = if *clear_plane {
+                None
+            } else {
+                plane
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|raw| !raw.is_empty())
+            };
+            let mut body = Map::new();
+            body.insert("activate".to_string(), Value::Bool(true));
+            if let Some(plane_id) = requested_plane {
+                body.insert("plane".to_string(), Value::String(plane_id.to_string()));
+            } else if *clear_plane {
+                body.insert("plane".to_string(), Value::Null);
+            }
+            let path = format!("/v1/sessions/{}", encode_path_segment(selector));
+            match target
+                .request_json(reqwest::Method::PATCH, &path, Some(&Value::Object(body)))
+                .await?
+            {
+                HubCallOutcome::Online(val) => Ok(val),
+                HubCallOutcome::OfflineFallback => {
+                    let mut detail = if requested_plane.is_some() || *clear_plane {
+                        offline_session_bind(&target, selector, requested_plane)?
+                    } else {
+                        offline_session_show(&target, selector, false)?
+                    };
+                    if let Some(obj) = detail.as_object_mut() {
+                        obj.insert("activated".to_string(), Value::Bool(true));
+                        obj.insert("preemptedInFlight".to_string(), Value::Bool(false));
+                        obj.insert("clearedPendingSuspend".to_string(), json!(0));
+                    }
+                    Ok(detail)
+                }
+            }
+        }
         SessionCommands::Bind {
             selector,
             plane,
@@ -5722,6 +5857,24 @@ fn format_session_human(command: &SessionCommands, doc: &Value) -> String {
                 "session={sid} block={bid} offset={off} totalBytes={total} truncated={truncated} nextOffset={next_off}\n{content}"
             )
         }
+        SessionCommands::Activate { .. } => {
+            let sid = doc.get("sessionId").and_then(Value::as_str).unwrap_or("");
+            let preempted = doc
+                .get("preemptedInFlight")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let cleared = doc
+                .get("clearedPendingSuspend")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let effective = doc
+                .get("effectivePlane")
+                .and_then(Value::as_str)
+                .unwrap_or("client-fallback");
+            format!(
+                "session {sid} activated (preemptedInFlight={preempted}, clearedPendingSuspend={cleared}, effectivePlane={effective})"
+            )
+        }
         SessionCommands::Bind { .. } | SessionCommands::Unbind { .. } => {
             let sid = doc.get("sessionId").and_then(Value::as_str).unwrap_or("");
             let bound = doc.get("boundPlane").and_then(Value::as_str);
@@ -5751,6 +5904,415 @@ fn format_session_human(command: &SessionCommands, doc: &Value) -> String {
             format!("deleted session {sid}")
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnectClientKind {
+    Qoder,
+    Dsh,
+    Claude,
+}
+
+impl ConnectClientKind {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "qoder" | "qodercli" => Ok(Self::Qoder),
+            "dsh" | "deepseek-harness" | "deepseek_harness" => Ok(Self::Dsh),
+            "claude" | "claude-code" | "claude_code" => Ok(Self::Claude),
+            _ => Err(format!(
+                "unsupported client `{}` (expected qoder, dsh, or claude)",
+                raw.trim()
+            )),
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Qoder => "qoder",
+            Self::Dsh => "dsh",
+            Self::Claude => "claude",
+        }
+    }
+
+    fn default_dir_name(self) -> &'static str {
+        match self {
+            Self::Qoder => ".qoder",
+            Self::Dsh => ".dsh",
+            Self::Claude => ".claude",
+        }
+    }
+}
+
+const MOLTEN_ACTIVATE_COMMAND_TEMPLATE: &str = "---\ndescription: Activate this Molten session and take over from other control clients\n---\n\n<molten-activate/>\n$ARGUMENTS\n";
+
+async fn fetch_hub_model_ids(hub_url: &str, api_key: &str) -> Option<Vec<String>> {
+    let host = url_host(hub_url);
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_millis(500))
+        .timeout(Duration::from_millis(1500));
+    if is_loopback_host(Some(&host)) {
+        builder = builder.no_proxy();
+    }
+    let client = builder.build().ok()?;
+    let mut request = client.get(format!("{hub_url}/v1/models"));
+    let key = api_key.trim();
+    if !key.is_empty() {
+        request = request.header("authorization", format!("Bearer {key}"));
+    }
+    let response = request.send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let doc: Value = response.json().await.ok()?;
+    let items = doc.get("data").and_then(Value::as_array)?;
+    let mut ids: Vec<String> = Vec::new();
+    for item in items {
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if !id.is_empty() && !ids.iter().any(|seen| seen == id) {
+            ids.push(id.to_string());
+        }
+    }
+    Some(ids)
+}
+
+fn fallback_connect_models(cfg: &MoltenConfig, client: ConnectClientKind) -> Vec<String> {
+    let configured: &[String] = match client {
+        ConnectClientKind::Qoder => &cfg.qoder.models,
+        ConnectClientKind::Dsh => &cfg.dsh.models,
+        ConnectClientKind::Claude => &[],
+    };
+    let mut models: Vec<String> = Vec::new();
+    for raw in configured {
+        let id = raw.trim();
+        if !id.is_empty() && !models.iter().any(|seen| seen == id) {
+            models.push(id.to_string());
+        }
+    }
+    if !models.is_empty() {
+        return models;
+    }
+    match client {
+        ConnectClientKind::Qoder => vec![
+            "ultimate".to_string(),
+            "auto".to_string(),
+            "efficient".to_string(),
+        ],
+        ConnectClientKind::Dsh => vec!["deepseek-flash".to_string(), "deepseek-v4-pro".to_string()],
+        ConnectClientKind::Claude => vec!["molten-default".to_string()],
+    }
+}
+
+fn load_json_object_for_merge(path: &Path) -> Result<Map<String, Value>, String> {
+    if !path.exists() {
+        return Ok(Map::new());
+    }
+    let raw = fs::read_to_string(path)
+        .map_err(|err| format!("failed reading {}: {err}", path.display()))?;
+    if raw.trim().is_empty() {
+        return Ok(Map::new());
+    }
+    let value: Value = serde_json::from_str(&raw)
+        .map_err(|err| format!("failed parsing {} as JSON: {err}", path.display()))?;
+    match value {
+        Value::Object(map) => Ok(map),
+        _ => Err(format!("expected a JSON object in {}", path.display())),
+    }
+}
+
+fn nested_object_entry<'a>(
+    root: &'a mut Map<String, Value>,
+    key: &str,
+    path: &Path,
+) -> Result<&'a mut Map<String, Value>, String> {
+    let entry = root
+        .entry(key.to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    match entry {
+        Value::Object(map) => Ok(map),
+        _ => Err(format!(
+            "expected `{key}` to be a JSON object in {}",
+            path.display()
+        )),
+    }
+}
+
+fn write_json_object_0600(path: &Path, doc: &Map<String, Value>) -> Result<(), String> {
+    let mut text = serde_json::to_string_pretty(doc)
+        .map_err(|err| format!("failed serializing {}: {err}", path.display()))?;
+    text.push('\n');
+    write_bytes_atomic_0600(path, text.as_bytes())
+        .map_err(|err| format!("failed writing {}: {err}", path.display()))
+}
+
+fn connect_provider_entry(
+    id: &str,
+    display_name: &str,
+    base_url: &str,
+    api_key: &str,
+    models: &[String],
+) -> Value {
+    let model_objects: Vec<Value> = models
+        .iter()
+        .map(|model_id| {
+            json!({
+                "id": model_id,
+                "name": model_id,
+                "maxInputTokens": 128000,
+                "maxOutputTokens": 16384,
+            })
+        })
+        .collect();
+    json!({
+        "id": id,
+        "displayName": display_name,
+        "protocol": "openai",
+        "baseUrl": base_url,
+        "apiKey": api_key,
+        "models": model_objects,
+    })
+}
+
+async fn run_connect_command(args: ConnectArgs) -> Result<ExitCode, String> {
+    let client = ConnectClientKind::parse(&args.client)?;
+    let plane = args
+        .plane
+        .as_deref()
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .map(str::to_string);
+    if let Some(plane_id) = plane.as_deref()
+        && !is_valid_plane_id(plane_id)
+    {
+        return Err(format!("invalid execution plane id: {plane_id}"));
+    }
+    let session = args.session.trim().to_string();
+    if session.is_empty()
+        || session.contains('/')
+        || session
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(format!("invalid --session selector: {}", args.session));
+    }
+
+    let state_dir = resolve_dir(args.conn.dir.as_deref());
+    let loaded = load_or_default_config(&state_dir, args.conn.config.as_deref())?;
+    let hub_url = match args
+        .conn
+        .hub
+        .as_deref()
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+    {
+        Some(raw) => normalize_hub_url(raw)?,
+        None => normalize_hub_url(&format!(
+            "http://{}:{}",
+            probe_connect_host(&loaded.cfg.host),
+            loaded.cfg.port
+        ))?,
+    };
+    let api_key = args
+        .conn
+        .key
+        .as_deref()
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| loaded.cfg.key.trim().to_string());
+
+    let scoped_base = match plane.as_deref() {
+        Some(plane_id) => format!("{hub_url}/p/{plane_id}/s/{session}"),
+        None => format!("{hub_url}/s/{session}"),
+    };
+    let provider_v1_url = format!("{scoped_base}/v1");
+
+    let mut models = match fetch_hub_model_ids(&hub_url, &api_key).await {
+        Some(ids) if !ids.is_empty() => ids,
+        _ => fallback_connect_models(&loaded.cfg, client),
+    };
+    if let Some(plane_id) = plane.as_deref() {
+        let suffix = format!("@{plane_id}");
+        if !models.iter().any(|model| model.ends_with(&suffix))
+            && let Some(first) = models.first().cloned()
+        {
+            models.push(format!("{first}{suffix}"));
+        }
+    }
+
+    let exe_path =
+        env::current_exe().map_err(|err| format!("cannot resolve current_exe: {err}"))?;
+    let exe_str = exe_path.to_string_lossy().into_owned();
+    let local_loopback = !url_is_non_local(&hub_url);
+    let attach_key = local_loopback && !api_key.is_empty() && api_key != "CHANGE_ME";
+    let mut control_mcp_args: Vec<String> = vec![
+        "control-mcp".to_string(),
+        "--hub".to_string(),
+        hub_url.clone(),
+    ];
+    if attach_key {
+        control_mcp_args.push("--key".to_string());
+        control_mcp_args.push(api_key.clone());
+    }
+    let plane_mcp_args: Option<Vec<String>> = plane.as_deref().map(|plane_id| {
+        let mut out = vec![
+            "plane-mcp".to_string(),
+            "--plane".to_string(),
+            plane_id.to_string(),
+            "--hub".to_string(),
+            hub_url.clone(),
+        ];
+        if attach_key {
+            out.push("--key".to_string());
+            out.push(api_key.clone());
+        }
+        out
+    });
+
+    let target_client_dir = match args.client_dir.clone() {
+        Some(dir) => dir,
+        None => home_dir().join(client.default_dir_name()),
+    };
+    ensure_dir_0700(&target_client_dir).map_err(|err| {
+        format!(
+            "cannot initialize client dir {}: {err}",
+            target_client_dir.display()
+        )
+    })?;
+    let commands_dir = target_client_dir.join("commands");
+    ensure_dir_0700(&commands_dir).map_err(|err| {
+        format!(
+            "cannot initialize commands dir {}: {err}",
+            commands_dir.display()
+        )
+    })?;
+
+    let settings_path = target_client_dir.join("settings.json");
+    let mcp_path = target_client_dir.join("mcp.json");
+    let activate_path = commands_dir.join("activate.md");
+    let env_path = target_client_dir.join("molten.env");
+
+    let mut mcp_doc = load_json_object_for_merge(&mcp_path)?;
+    {
+        let servers = nested_object_entry(&mut mcp_doc, "mcpServers", &mcp_path)?;
+        servers.insert(
+            "molten_control".to_string(),
+            json!({ "command": exe_str, "args": control_mcp_args }),
+        );
+        if let (Some(plane_id), Some(plane_args)) = (plane.as_deref(), plane_mcp_args.as_ref()) {
+            servers.insert(
+                plane_id.to_string(),
+                json!({ "command": exe_str, "args": plane_args }),
+            );
+        }
+    }
+    write_json_object_0600(&mcp_path, &mcp_doc)?;
+
+    let settings_written = match client {
+        ConnectClientKind::Qoder => {
+            let mut doc = load_json_object_for_merge(&settings_path)?;
+            {
+                let providers = nested_object_entry(&mut doc, "providers", &settings_path)?;
+                providers.insert(
+                    "qoder-custom-molten".to_string(),
+                    connect_provider_entry(
+                        "qoder-custom-molten",
+                        "Molten",
+                        &provider_v1_url,
+                        &api_key,
+                        &models,
+                    ),
+                );
+            }
+            write_json_object_0600(&settings_path, &doc)?;
+            true
+        }
+        ConnectClientKind::Dsh => {
+            let mut doc = load_json_object_for_merge(&settings_path)?;
+            {
+                let providers = nested_object_entry(&mut doc, "providers", &settings_path)?;
+                providers.insert(
+                    "molten".to_string(),
+                    connect_provider_entry("molten", "Molten", &provider_v1_url, &api_key, &models),
+                );
+            }
+            write_json_object_0600(&settings_path, &doc)?;
+            true
+        }
+        ConnectClientKind::Claude => false,
+    };
+
+    write_bytes_atomic_0600(&activate_path, MOLTEN_ACTIVATE_COMMAND_TEMPLATE.as_bytes())
+        .map_err(|err| format!("failed writing {}: {err}", activate_path.display()))?;
+
+    let env_written = match client {
+        ConnectClientKind::Dsh => {
+            let content = format!(
+                "export OPENAI_BASE_URL={provider_v1_url}\nexport OPENAI_API_KEY={api_key}\n"
+            );
+            write_bytes_atomic_0600(&env_path, content.as_bytes())
+                .map_err(|err| format!("failed writing {}: {err}", env_path.display()))?;
+            true
+        }
+        ConnectClientKind::Claude => {
+            let content = format!(
+                "export ANTHROPIC_BASE_URL={scoped_base}\nexport ANTHROPIC_API_KEY={api_key}\n"
+            );
+            write_bytes_atomic_0600(&env_path, content.as_bytes())
+                .map_err(|err| format!("failed writing {}: {err}", env_path.display()))?;
+            true
+        }
+        ConnectClientKind::Qoder => false,
+    };
+
+    let doc = json!({
+        "client": client.id(),
+        "clientDir": target_client_dir.to_string_lossy().into_owned(),
+        "hubUrl": hub_url.clone(),
+        "providerBaseUrl": provider_v1_url.clone(),
+        "settingsPath": if settings_written {
+            Value::String(settings_path.to_string_lossy().into_owned())
+        } else {
+            Value::Null
+        },
+        "mcpConfigPath": mcp_path.to_string_lossy().into_owned(),
+        "activateCommandPath": activate_path.to_string_lossy().into_owned(),
+        "envPath": if env_written {
+            Value::String(env_path.to_string_lossy().into_owned())
+        } else {
+            Value::Null
+        },
+        "plane": plane.clone().map(Value::String).unwrap_or(Value::Null),
+        "models": models.clone(),
+    });
+
+    if args.conn.json {
+        print_control_output(true, &doc, |_| String::new());
+    } else {
+        let mut lines = vec![
+            format!("client: {}", client.id()),
+            format!("clientDir: {}", target_client_dir.display()),
+            format!("hubUrl: {hub_url}"),
+            format!("providerBaseUrl: {provider_v1_url}"),
+            format!("models: {}", models.join(", ")),
+        ];
+        if let Some(plane_id) = plane.as_deref() {
+            lines.push(format!("plane: {plane_id}"));
+        }
+        if settings_written {
+            lines.push(format!("settingsPath: {}", settings_path.display()));
+        }
+        lines.push(format!("mcpConfigPath: {}", mcp_path.display()));
+        lines.push(format!("activateCommandPath: {}", activate_path.display()));
+        if env_written {
+            lines.push(format!("envPath: {}", env_path.display()));
+        }
+        println!("{}", lines.join("\n"));
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn format_workspace_human(command: &WorkspaceCommands, doc: &Value) -> String {
@@ -6268,6 +6830,10 @@ async fn main() -> ExitCode {
         Some(Commands::State(mut args)) => {
             args.conn = args.conn.with_root_fallback(&root_opts);
             cmd_state(args).await
+        }
+        Some(Commands::Connect(mut args)) => {
+            args.conn = args.conn.with_root_fallback(&root_opts);
+            run_connect_command(args).await
         }
         Some(Commands::Session(mut args)) => {
             args.conn = args.conn.with_root_fallback(&root_opts);
@@ -8563,5 +9129,401 @@ if __name__ == "__main__":
             "mcp-serve exited with unexpected result: {serve_result:?}"
         );
         assert_eq!(harness_spawn_count(&spawn_log), 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn closed_hub_url() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().expect("local_addr").port();
+        drop(listener);
+        format!("http://127.0.0.1:{port}")
+    }
+
+    fn test_conn_args(hub: &str) -> ControlConnArgs {
+        ControlConnArgs {
+            hub: Some(hub.to_string()),
+            key: Some("test-key".to_string()),
+            json: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn spatiotemporal_04_1_clap_parses_session_activate_and_connect() {
+        let activate_default = Cli::try_parse_from(["molten", "session", "activate"])
+            .expect("parse session activate default");
+        assert!(matches!(
+            activate_default.command,
+            Some(Commands::Session(SessionArgs {
+                command: SessionCommands::Activate {
+                    ref selector,
+                    plane: None,
+                    clear_plane: false,
+                },
+                ..
+            })) if selector == "latest"
+        ));
+
+        let activate_plane = Cli::try_parse_from([
+            "molten", "session", "activate", "sess-1", "--plane", "c_gpu",
+        ])
+        .expect("parse session activate with plane");
+        assert!(matches!(
+            activate_plane.command,
+            Some(Commands::Session(SessionArgs {
+                command: SessionCommands::Activate {
+                    ref selector,
+                    plane: Some(ref plane),
+                    clear_plane: false,
+                },
+                ..
+            })) if selector == "sess-1" && plane == "c_gpu"
+        ));
+
+        let activate_clear =
+            Cli::try_parse_from(["molten", "session", "activate", "sess-1", "--clear-plane"])
+                .expect("parse session activate clear plane");
+        assert!(matches!(
+            activate_clear.command,
+            Some(Commands::Session(SessionArgs {
+                command: SessionCommands::Activate {
+                    ref selector,
+                    plane: None,
+                    clear_plane: true,
+                },
+                ..
+            })) if selector == "sess-1"
+        ));
+
+        assert!(
+            Cli::try_parse_from([
+                "molten",
+                "session",
+                "activate",
+                "sess-1",
+                "--plane",
+                "c_gpu",
+                "--clear-plane",
+            ])
+            .is_err(),
+            "--plane and --clear-plane must conflict"
+        );
+
+        let connect_qoder = Cli::try_parse_from([
+            "molten",
+            "connect",
+            "qoder",
+            "--client-dir",
+            "/tmp/qoder-client-dir",
+            "--plane",
+            "c_gpu",
+        ])
+        .expect("parse connect qoder");
+        match connect_qoder.command {
+            Some(Commands::Connect(args)) => {
+                assert_eq!(args.client, "qoder");
+                assert_eq!(
+                    args.client_dir.as_deref(),
+                    Some(Path::new("/tmp/qoder-client-dir"))
+                );
+                assert_eq!(args.plane.as_deref(), Some("c_gpu"));
+                assert_eq!(args.session, "latest");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let connect_dsh = Cli::try_parse_from([
+            "molten",
+            "connect",
+            "dsh",
+            "--client-dir",
+            "/tmp/dsh-client-dir",
+            "--session",
+            "sess-9",
+            "--json",
+        ])
+        .expect("parse connect dsh");
+        match connect_dsh.command {
+            Some(Commands::Connect(args)) => {
+                assert_eq!(args.client, "dsh");
+                assert_eq!(
+                    args.client_dir.as_deref(),
+                    Some(Path::new("/tmp/dsh-client-dir"))
+                );
+                assert_eq!(args.plane, None);
+                assert_eq!(args.session, "sess-9");
+                assert!(args.conn.json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn spatiotemporal_04_1_connect_merges_provider_mcp_and_activate_template() {
+        let tmp = TempDir::new().expect("tempdir");
+        let hub = closed_hub_url();
+
+        // Qoder with a plane: lossless merge onto existing third-party config.
+        let qoder_dir = tmp.path().join("qoder");
+        fs::create_dir_all(&qoder_dir).expect("create qoder dir");
+        fs::write(
+            qoder_dir.join("settings.json"),
+            serde_json::to_string_pretty(&json!({
+                "theme": "dark",
+                "providers": {
+                    "third-party": {
+                        "id": "third-party",
+                        "baseUrl": "https://example.invalid/v1"
+                    }
+                }
+            }))
+            .expect("serialize preseeded settings"),
+        )
+        .expect("write preseeded settings");
+        fs::write(
+            qoder_dir.join("mcp.json"),
+            serde_json::to_string_pretty(&json!({
+                "mcpServers": {
+                    "existing_server": { "command": "echo", "args": ["hi"] }
+                },
+                "other": true
+            }))
+            .expect("serialize preseeded mcp"),
+        )
+        .expect("write preseeded mcp");
+
+        run_connect_command(ConnectArgs {
+            client: "qoder".to_string(),
+            conn: test_conn_args(&hub),
+            client_dir: Some(qoder_dir.clone()),
+            plane: Some("c_gpu".to_string()),
+            session: "latest".to_string(),
+        })
+        .await
+        .expect("run connect qoder");
+        // Idempotent second run must not clobber the merged config either.
+        run_connect_command(ConnectArgs {
+            client: "qoder".to_string(),
+            conn: test_conn_args(&hub),
+            client_dir: Some(qoder_dir.clone()),
+            plane: Some("c_gpu".to_string()),
+            session: "latest".to_string(),
+        })
+        .await
+        .expect("rerun connect qoder");
+
+        let qoder_settings: Value = serde_json::from_str(
+            &fs::read_to_string(qoder_dir.join("settings.json")).expect("read qoder settings"),
+        )
+        .expect("parse qoder settings");
+        assert_eq!(qoder_settings["theme"], json!("dark"));
+        assert_eq!(
+            qoder_settings["providers"]["third-party"]["baseUrl"],
+            json!("https://example.invalid/v1")
+        );
+        let qoder_provider = &qoder_settings["providers"]["qoder-custom-molten"];
+        assert_eq!(qoder_provider["protocol"], json!("openai"));
+        assert_eq!(
+            qoder_provider["baseUrl"],
+            json!(format!("{hub}/p/c_gpu/s/latest/v1"))
+        );
+        let qoder_models = qoder_provider["models"]
+            .as_array()
+            .expect("qoder model objects");
+        assert!(!qoder_models.is_empty());
+        assert!(
+            qoder_models.iter().all(|model| {
+                model.get("maxInputTokens").and_then(Value::as_u64) == Some(128000)
+                    && model.get("maxOutputTokens").and_then(Value::as_u64) == Some(16384)
+            }),
+            "qoder model objects must carry token limits"
+        );
+        assert!(
+            qoder_models
+                .iter()
+                .any(|model| model["id"].as_str() == Some("ultimate@c_gpu")),
+            "plane model alias must be exposed for the dropdown"
+        );
+
+        let qoder_mcp: Value = serde_json::from_str(
+            &fs::read_to_string(qoder_dir.join("mcp.json")).expect("read qoder mcp"),
+        )
+        .expect("parse qoder mcp");
+        assert_eq!(qoder_mcp["other"], json!(true));
+        assert!(qoder_mcp["mcpServers"]["existing_server"].is_object());
+        assert_eq!(
+            qoder_mcp["mcpServers"]["molten_control"]["args"][0],
+            json!("control-mcp")
+        );
+        let qoder_plane_mcp = &qoder_mcp["mcpServers"]["c_gpu"];
+        assert_eq!(qoder_plane_mcp["args"][0], json!("plane-mcp"));
+        assert!(
+            qoder_plane_mcp["args"]
+                .as_array()
+                .expect("plane args")
+                .iter()
+                .any(|arg| arg.as_str() == Some("c_gpu"))
+        );
+        let qoder_activate = fs::read_to_string(qoder_dir.join("commands/activate.md"))
+            .expect("read qoder activate command");
+        assert!(qoder_activate.contains("<molten-activate/>"));
+        assert!(qoder_activate.contains("$ARGUMENTS"));
+        assert!(!qoder_dir.join("molten.env").exists());
+
+        // DSH without plane: <hub>/s/latest/v1 plus OPENAI env export file.
+        let dsh_dir = tmp.path().join("dsh");
+        fs::create_dir_all(&dsh_dir).expect("create dsh dir");
+        fs::write(
+            dsh_dir.join("settings.json"),
+            serde_json::to_string_pretty(&json!({
+                "providers": {
+                    "keep": { "id": "keep", "baseUrl": "https://keep.invalid/v1" }
+                }
+            }))
+            .expect("serialize dsh settings"),
+        )
+        .expect("write dsh settings");
+        fs::write(
+            dsh_dir.join("mcp.json"),
+            serde_json::to_string_pretty(&json!({
+                "mcpServers": {
+                    "keep_server": { "command": "true", "args": [] }
+                }
+            }))
+            .expect("serialize dsh mcp"),
+        )
+        .expect("write dsh mcp");
+
+        run_connect_command(ConnectArgs {
+            client: "DSH".to_string(),
+            conn: test_conn_args(&hub),
+            client_dir: Some(dsh_dir.clone()),
+            plane: None,
+            session: "latest".to_string(),
+        })
+        .await
+        .expect("run connect dsh");
+
+        let dsh_settings: Value = serde_json::from_str(
+            &fs::read_to_string(dsh_dir.join("settings.json")).expect("read dsh settings"),
+        )
+        .expect("parse dsh settings");
+        assert_eq!(dsh_settings["providers"]["keep"]["id"], json!("keep"));
+        let dsh_provider = &dsh_settings["providers"]["molten"];
+        assert_eq!(dsh_provider["protocol"], json!("openai"));
+        assert_eq!(dsh_provider["baseUrl"], json!(format!("{hub}/s/latest/v1")));
+        let dsh_mcp: Value = serde_json::from_str(
+            &fs::read_to_string(dsh_dir.join("mcp.json")).expect("read dsh mcp"),
+        )
+        .expect("parse dsh mcp");
+        assert!(dsh_mcp["mcpServers"]["keep_server"].is_object());
+        assert_eq!(
+            dsh_mcp["mcpServers"]["molten_control"]["args"][0],
+            json!("control-mcp")
+        );
+        assert!(dsh_mcp["mcpServers"].get("c_gpu").is_none());
+        let dsh_activate = fs::read_to_string(dsh_dir.join("commands/activate.md"))
+            .expect("read dsh activate command");
+        assert!(dsh_activate.contains("<molten-activate/>"));
+        let dsh_env = fs::read_to_string(dsh_dir.join("molten.env")).expect("read dsh molten.env");
+        assert!(dsh_env.contains(&format!("OPENAI_BASE_URL={hub}/s/latest/v1")));
+        assert!(dsh_env.contains("OPENAI_API_KEY=test-key"));
+
+        // Claude with plane: mcp + activate + ANTHROPIC env, no provider settings file.
+        let claude_dir = tmp.path().join("claude");
+        run_connect_command(ConnectArgs {
+            client: "claude-code".to_string(),
+            conn: test_conn_args(&hub),
+            client_dir: Some(claude_dir.clone()),
+            plane: Some("c_gpu".to_string()),
+            session: "latest".to_string(),
+        })
+        .await
+        .expect("run connect claude");
+
+        assert!(!claude_dir.join("settings.json").exists());
+        let claude_mcp: Value = serde_json::from_str(
+            &fs::read_to_string(claude_dir.join("mcp.json")).expect("read claude mcp"),
+        )
+        .expect("parse claude mcp");
+        assert_eq!(
+            claude_mcp["mcpServers"]["molten_control"]["args"][0],
+            json!("control-mcp")
+        );
+        assert_eq!(
+            claude_mcp["mcpServers"]["c_gpu"]["args"][0],
+            json!("plane-mcp")
+        );
+        let claude_activate = fs::read_to_string(claude_dir.join("commands/activate.md"))
+            .expect("read claude activate command");
+        assert!(claude_activate.contains("<molten-activate/>"));
+        let claude_env =
+            fs::read_to_string(claude_dir.join("molten.env")).expect("read claude molten.env");
+        assert!(claude_env.contains(&format!("ANTHROPIC_BASE_URL={hub}/p/c_gpu/s/latest")));
+        assert!(claude_env.contains("ANTHROPIC_API_KEY=test-key"));
+    }
+
+    #[tokio::test]
+    async fn spatiotemporal_04_1_connect_rejects_invalid_plane_without_touching_disk() {
+        let tmp = TempDir::new().expect("tempdir");
+        let hub = closed_hub_url();
+        let qoder_dir = tmp.path().join("qoder");
+        fs::create_dir_all(&qoder_dir).expect("create qoder dir");
+        let original_settings = "{\"providers\":{\"keep\":{\"id\":\"keep\"}}}\n";
+        fs::write(qoder_dir.join("settings.json"), original_settings)
+            .expect("write original settings");
+
+        let err = run_connect_command(ConnectArgs {
+            client: "qoder".to_string(),
+            conn: test_conn_args(&hub),
+            client_dir: Some(qoder_dir.clone()),
+            plane: Some("BAD..ID".to_string()),
+            session: "latest".to_string(),
+        })
+        .await
+        .expect_err("invalid plane must be rejected");
+        assert!(err.contains("invalid execution plane id"), "err: {err}");
+        assert_eq!(
+            fs::read_to_string(qoder_dir.join("settings.json")).expect("read settings"),
+            original_settings
+        );
+        assert!(!qoder_dir.join("mcp.json").exists());
+        assert!(!qoder_dir.join("commands").exists());
+        assert!(!qoder_dir.join("molten.env").exists());
+
+        let err = run_connect_command(ConnectArgs {
+            client: "qoder".to_string(),
+            conn: test_conn_args(&hub),
+            client_dir: Some(qoder_dir.clone()),
+            plane: None,
+            session: "bad/sess".to_string(),
+        })
+        .await
+        .expect_err("invalid session must be rejected");
+        assert!(err.contains("invalid --session"), "err: {err}");
+
+        let err = run_connect_command(ConnectArgs {
+            client: "vscode".to_string(),
+            conn: test_conn_args(&hub),
+            client_dir: Some(qoder_dir.clone()),
+            plane: None,
+            session: "latest".to_string(),
+        })
+        .await
+        .expect_err("unknown client must be rejected");
+        assert!(err.contains("unsupported client"), "err: {err}");
+        assert_eq!(
+            fs::read_to_string(qoder_dir.join("settings.json")).expect("read settings"),
+            original_settings
+        );
+        assert!(!qoder_dir.join("mcp.json").exists());
     }
 }

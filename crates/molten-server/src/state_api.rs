@@ -770,6 +770,47 @@ enum PlanePatch {
     Bind(ExecutionPlaneSpec),
 }
 
+fn parse_plane_patch_string(
+    ctx: &StateApiContext,
+    templates: &[ExecutionPlaneSpec],
+    raw: &str,
+) -> Result<PlanePatch, Response> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        Ok(PlanePatch::Clear)
+    } else if !is_valid_plane_id(trimmed) {
+        Err(json_response(
+            StatusCode::BAD_REQUEST,
+            json!({
+                "error": "invalid_plane_id",
+                "plane": trimmed,
+                "message": format!("invalid execution plane id: {trimmed}"),
+            }),
+        ))
+    } else if !is_known_plane(ctx, templates, trimmed) {
+        Err(json_response(
+            StatusCode::BAD_REQUEST,
+            json!({
+                "error": "unknown_plane",
+                "plane": trimmed,
+                "message": format!("unknown execution plane: {trimmed}"),
+            }),
+        ))
+    } else {
+        Ok(PlanePatch::Bind(plane_spec_for(trimmed, templates)))
+    }
+}
+
+fn invalid_plane_response(message: &str) -> Response {
+    json_response(
+        StatusCode::BAD_REQUEST,
+        json!({
+            "error": "invalid_plane",
+            "message": message,
+        }),
+    )
+}
+
 async fn handle_session_patch(
     State(ctx): State<Arc<StateApiContext>>,
     Path(id): Path<String>,
@@ -785,6 +826,19 @@ async fn handle_session_patch(
     };
 
     let (templates, _) = merged_templates(&ctx);
+    let activate_patch = match map.get("activate") {
+        None => None,
+        Some(Value::Bool(flag)) => Some(*flag),
+        Some(_) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "error": "invalid_activate",
+                    "message": "activate must be a boolean",
+                }),
+            );
+        }
+    };
     let plane_key = if map.contains_key("plane") {
         Some("plane")
     } else if map.contains_key("planeId") {
@@ -796,39 +850,30 @@ async fn handle_session_patch(
     let plane_patch = if let Some(key) = plane_key {
         match map.get(key) {
             Some(Value::Null) => Some(PlanePatch::Clear),
-            Some(Value::String(raw)) => {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    Some(PlanePatch::Clear)
-                } else if !is_valid_plane_id(trimmed) {
-                    return json_response(
-                        StatusCode::BAD_REQUEST,
-                        json!({
-                            "error": "invalid_plane_id",
-                            "plane": trimmed,
-                            "message": format!("invalid execution plane id: {trimmed}"),
-                        }),
-                    );
-                } else if !is_known_plane(&ctx, &templates, trimmed) {
-                    return json_response(
-                        StatusCode::BAD_REQUEST,
-                        json!({
-                            "error": "unknown_plane",
-                            "plane": trimmed,
-                            "message": format!("unknown execution plane: {trimmed}"),
-                        }),
-                    );
-                } else {
-                    Some(PlanePatch::Bind(plane_spec_for(trimmed, &templates)))
-                }
+            Some(Value::String(raw)) => match parse_plane_patch_string(&ctx, &templates, raw) {
+                Ok(patch) => Some(patch),
+                Err(resp) => return resp,
+            },
+            _ => return invalid_plane_response("plane must be a string or null"),
+        }
+    } else if let Some(planes_val) = map.get("planes") {
+        let entries = match planes_val.as_array() {
+            Some(entries) => entries,
+            None => {
+                return invalid_plane_response(
+                    "planes must be an array containing at most one plane id string",
+                );
             }
+        };
+        match entries.as_slice() {
+            [] => Some(PlanePatch::Clear),
+            [Value::String(raw)] => match parse_plane_patch_string(&ctx, &templates, raw) {
+                Ok(patch) => Some(patch),
+                Err(resp) => return resp,
+            },
             _ => {
-                return json_response(
-                    StatusCode::BAD_REQUEST,
-                    json!({
-                        "error": "invalid_plane",
-                        "message": "plane must be a string or null",
-                    }),
+                return invalid_plane_response(
+                    "planes must be an array containing at most one plane id string",
                 );
             }
         }
@@ -853,15 +898,34 @@ async fn handle_session_patch(
         None
     };
 
-    if plane_patch.is_none() && workspace_patch.is_none() {
+    if plane_patch.is_none() && workspace_patch.is_none() && activate_patch != Some(true) {
         return json_response(
             StatusCode::BAD_REQUEST,
             json!({
                 "error": "missing_patch_field",
-                "message": "request body must contain 'plane' or 'workspace'",
+                "message": "request body must contain 'activate', 'plane', or 'workspace'",
             }),
         );
     }
+
+    let activation_outcome = if activate_patch == Some(true) {
+        match ctx.inspector.activate_session(&sid) {
+            Ok(outcome) => Some(outcome),
+            Err(err) => {
+                let status = if err.contains("not found") {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                };
+                return json_response(
+                    status,
+                    json!({ "error": "activation_failed", "message": err }),
+                );
+            }
+        }
+    } else {
+        None
+    };
 
     if let Some(norm_ws) = &workspace_patch {
         ctx.book.set_session_workspace(&sid, norm_ws);
@@ -944,6 +1008,17 @@ async fn handle_session_patch(
     if let Some(obj) = detail.as_object_mut() {
         obj.insert("rebound".to_string(), Value::Bool(true));
         obj.insert("immediate".to_string(), Value::Bool(true));
+        if let Some(outcome) = &activation_outcome {
+            obj.insert("activated".to_string(), Value::Bool(outcome.activated));
+            obj.insert(
+                "preemptedInFlight".to_string(),
+                Value::Bool(outcome.preempted_in_flight),
+            );
+            obj.insert(
+                "clearedPendingSuspend".to_string(),
+                json!(outcome.cleared_pending_suspend),
+            );
+        }
     }
     json_response(StatusCode::OK, detail)
 }
@@ -1420,7 +1495,7 @@ async fn handle_workspace_delete(
 }
 
 #[cfg(test)]
-mod wo_03_1_tests {
+mod tests {
     use std::fs;
     use std::net::SocketAddr;
     use std::sync::Mutex;
@@ -1435,15 +1510,33 @@ mod wo_03_1_tests {
     use tokio::sync::oneshot;
 
     use super::*;
+    use crate::control_mcp::SessionActivationOutcome;
 
     struct TestInspector {
         live: Mutex<Vec<LiveSessionRuntimeInfo>>,
+        activation_calls: Mutex<Vec<String>>,
+        activation_error: Mutex<Option<String>>,
     }
 
     impl TestInspector {
         fn new(items: Vec<LiveSessionRuntimeInfo>) -> Self {
             Self {
                 live: Mutex::new(items),
+                activation_calls: Mutex::new(Vec::new()),
+                activation_error: Mutex::new(None),
+            }
+        }
+
+        fn activation_calls(&self) -> Vec<String> {
+            self.activation_calls
+                .lock()
+                .map(|guard| guard.clone())
+                .unwrap_or_default()
+        }
+
+        fn fail_activation(&self, message: &str) {
+            if let Ok(mut guard) = self.activation_error.lock() {
+                *guard = Some(message.to_string());
             }
         }
     }
@@ -1451,6 +1544,23 @@ mod wo_03_1_tests {
     impl SessionRuntimeInspector for TestInspector {
         fn live_sessions(&self) -> Vec<LiveSessionRuntimeInfo> {
             self.live.lock().map(|g| g.clone()).unwrap_or_default()
+        }
+
+        fn activate_session(&self, session_id: &str) -> Result<SessionActivationOutcome, String> {
+            if let Ok(mut calls) = self.activation_calls.lock() {
+                calls.push(session_id.to_string());
+            }
+            if let Ok(guard) = self.activation_error.lock()
+                && let Some(message) = guard.as_deref()
+            {
+                return Err(message.to_string());
+            }
+            Ok(SessionActivationOutcome {
+                session_id: session_id.to_string(),
+                activated: true,
+                preempted_in_flight: true,
+                cleared_pending_suspend: 2,
+            })
         }
     }
 
@@ -1460,6 +1570,7 @@ mod wo_03_1_tests {
         client: reqwest::Client,
         ctx: Arc<StateApiContext>,
         pool: Arc<McpPoolManager>,
+        inspector: Arc<TestInspector>,
         deleted_callbacks: Arc<Mutex<Vec<String>>>,
         shutdown_tx: Option<oneshot::Sender<()>>,
     }
@@ -1545,6 +1656,7 @@ mod wo_03_1_tests {
         pool.set_execution_fabric(Arc::clone(&execution_fabric));
         let deleted_callbacks = Arc::new(Mutex::new(Vec::<String>::new()));
         let deleted_hook = Arc::clone(&deleted_callbacks);
+        let inspector = Arc::new(TestInspector::new(live));
 
         let ctx = Arc::new(StateApiContext {
             key: key.to_string(),
@@ -1561,7 +1673,7 @@ mod wo_03_1_tests {
             context_store,
             execution_fabric,
             mcp_pool: Some(Arc::clone(&pool)),
-            inspector: Arc::new(TestInspector::new(live)),
+            inspector: Arc::clone(&inspector) as Arc<dyn SessionRuntimeInspector>,
             models_provider: Arc::new(|| {
                 vec![json!({ "id": "gemini-2.5-pro", "object": "model" })]
             }),
@@ -1595,6 +1707,7 @@ mod wo_03_1_tests {
             client,
             ctx,
             pool,
+            inspector,
             deleted_callbacks,
             shutdown_tx: Some(shutdown_tx),
         }
@@ -2416,5 +2529,243 @@ mod wo_03_1_tests {
             .expect("delete ws body json");
         assert_eq!(del_body["workspace"], json!("/proj/body-del"));
         assert_eq!(del_body["deleted"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn wo_03_3_patch_activate_latest_returns_activation_outcome() {
+        let h = spawn_harness("k-act", vec![], BTreeMap::new(), None).await;
+        let sid = "sess-act-latest-001";
+        h.ctx.book.put(sample_branch(
+            sid,
+            1000,
+            2,
+            "gemini-2.5-pro",
+            "Activate latest",
+        ));
+
+        let res = h
+            .client
+            .patch(format!("{}/v1/sessions/latest", h.base_url))
+            .header("x-api-key", "k-act")
+            .json(&json!({ "activate": true }))
+            .send()
+            .await
+            .expect("activate latest");
+        assert_eq!(res.status(), StatusCode::OK);
+        let doc: Value = res.json().await.expect("activate latest json");
+        assert_eq!(doc["sessionId"], json!(sid));
+        assert_eq!(doc["activated"], json!(true));
+        assert_eq!(doc["preemptedInFlight"], json!(true));
+        assert_eq!(doc["clearedPendingSuspend"], json!(2));
+        assert_eq!(doc["rebound"], json!(true));
+        assert_eq!(doc["immediate"], json!(true));
+        assert_eq!(h.inspector.activation_calls(), vec![sid.to_string()]);
+
+        let plain_patch: Value = h
+            .client
+            .patch(format!("{}/v1/sessions/{sid}", h.base_url))
+            .header("x-api-key", "k-act")
+            .json(&json!({ "plane": "gpu_beta" }))
+            .send()
+            .await
+            .expect("plane only patch")
+            .json()
+            .await
+            .expect("plane only json");
+        assert_eq!(plain_patch["boundPlane"], json!("gpu_beta"));
+        assert!(plain_patch.get("activated").is_none());
+        assert_eq!(h.inspector.activation_calls(), vec![sid.to_string()]);
+    }
+
+    #[tokio::test]
+    async fn wo_03_3_patch_activate_with_plane_binding_is_atomic() {
+        let h = spawn_harness("k-act2", vec![], BTreeMap::new(), None).await;
+        let sid = "sess-act-rebind-001";
+        h.ctx.book.put(sample_branch(
+            sid,
+            2000,
+            3,
+            "gemini-2.5-pro",
+            "Activate rebind",
+        ));
+
+        let plane_doc: Value = h
+            .client
+            .patch(format!("{}/v1/sessions/{sid}", h.base_url))
+            .header("x-api-key", "k-act2")
+            .json(&json!({ "activate": true, "plane": "gpu_beta" }))
+            .send()
+            .await
+            .expect("activate plane")
+            .json()
+            .await
+            .expect("activate plane json");
+        assert_eq!(plane_doc["activated"], json!(true));
+        assert_eq!(plane_doc["preemptedInFlight"], json!(true));
+        assert_eq!(plane_doc["clearedPendingSuspend"], json!(2));
+        assert_eq!(plane_doc["boundPlane"], json!("gpu_beta"));
+        assert_eq!(plane_doc["effectivePlane"], json!("gpu_beta"));
+        assert_eq!(plane_doc["routeSource"], json!("session-binding"));
+        assert_eq!(
+            h.pool.session_target_plane(sid).map(|p| p.id),
+            Some("gpu_beta".to_string())
+        );
+
+        let planes_doc: Value = h
+            .client
+            .patch(format!("{}/v1/sessions/{sid}", h.base_url))
+            .header("x-api-key", "k-act2")
+            .json(&json!({ "activate": true, "planes": ["ws_alpha"] }))
+            .send()
+            .await
+            .expect("activate planes")
+            .json()
+            .await
+            .expect("activate planes json");
+        assert_eq!(planes_doc["activated"], json!(true));
+        assert_eq!(planes_doc["boundPlane"], json!("ws_alpha"));
+        assert_eq!(planes_doc["effectivePlane"], json!("ws_alpha"));
+        assert_eq!(
+            h.pool.session_target_plane(sid).map(|p| p.id),
+            Some("ws_alpha".to_string())
+        );
+
+        let clear_doc: Value = h
+            .client
+            .patch(format!("{}/v1/sessions/{sid}", h.base_url))
+            .header("x-api-key", "k-act2")
+            .json(&json!({ "activate": true, "planes": [] }))
+            .send()
+            .await
+            .expect("activate clear planes")
+            .json()
+            .await
+            .expect("activate clear planes json");
+        assert_eq!(clear_doc["activated"], json!(true));
+        assert_eq!(clear_doc["boundPlane"], Value::Null);
+        assert_eq!(
+            h.inspector.activation_calls(),
+            vec![sid.to_string(), sid.to_string(), sid.to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn wo_03_3_patch_activate_validation_rejects_before_activation() {
+        let h = spawn_harness("k-act3", vec![], BTreeMap::new(), None).await;
+        let sid = "sess-act-validate-001";
+        h.ctx
+            .book
+            .put(sample_branch(sid, 3000, 1, "gemini-2.5-pro", "Validate"));
+
+        for bad_body in [json!({ "activate": "yes" }), json!({ "activate": 1 })] {
+            let res = h
+                .client
+                .patch(format!("{}/v1/sessions/{sid}", h.base_url))
+                .header("x-api-key", "k-act3")
+                .json(&bad_body)
+                .send()
+                .await
+                .expect("invalid activate type");
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+            let doc: Value = res.json().await.expect("invalid activate json");
+            assert_eq!(doc["error"], json!("invalid_activate"));
+            assert_eq!(doc["message"], json!("activate must be a boolean"));
+        }
+
+        let unknown = h
+            .client
+            .patch(format!("{}/v1/sessions/{sid}", h.base_url))
+            .header("x-api-key", "k-act3")
+            .json(&json!({ "activate": true, "plane": "unknown_plane" }))
+            .send()
+            .await
+            .expect("activate unknown plane");
+        assert_eq!(unknown.status(), StatusCode::BAD_REQUEST);
+        let unknown_doc: Value = unknown.json().await.expect("unknown plane json");
+        assert_eq!(unknown_doc["error"], json!("unknown_plane"));
+
+        let unknown_planes = h
+            .client
+            .patch(format!("{}/v1/sessions/{sid}", h.base_url))
+            .header("x-api-key", "k-act3")
+            .json(&json!({ "activate": true, "planes": ["unknown_plane"] }))
+            .send()
+            .await
+            .expect("activate unknown planes");
+        assert_eq!(unknown_planes.status(), StatusCode::BAD_REQUEST);
+        let unknown_planes_doc: Value = unknown_planes.json().await.expect("unknown planes json");
+        assert_eq!(unknown_planes_doc["error"], json!("unknown_plane"));
+
+        for bad_planes in [
+            json!({ "activate": true, "planes": ["ws_alpha", "gpu_beta"] }),
+            json!({ "activate": true, "planes": [42] }),
+            json!({ "activate": true, "planes": "ws_alpha" }),
+        ] {
+            let res = h
+                .client
+                .patch(format!("{}/v1/sessions/{sid}", h.base_url))
+                .header("x-api-key", "k-act3")
+                .json(&bad_planes)
+                .send()
+                .await
+                .expect("invalid planes");
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+            let doc: Value = res.json().await.expect("invalid planes json");
+            assert_eq!(doc["error"], json!("invalid_plane"));
+        }
+
+        let bad_workspace = h
+            .client
+            .patch(format!("{}/v1/sessions/{sid}", h.base_url))
+            .header("x-api-key", "k-act3")
+            .json(&json!({ "activate": true, "workspace": "" }))
+            .send()
+            .await
+            .expect("bad workspace with activate");
+        assert_eq!(bad_workspace.status(), StatusCode::BAD_REQUEST);
+
+        let missing = h
+            .client
+            .patch(format!("{}/v1/sessions/{sid}", h.base_url))
+            .header("x-api-key", "k-act3")
+            .json(&json!({ "activate": false }))
+            .send()
+            .await
+            .expect("activate false only");
+        assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+        let missing_doc: Value = missing.json().await.expect("missing patch json");
+        assert_eq!(missing_doc["error"], json!("missing_patch_field"));
+        assert_eq!(
+            missing_doc["message"],
+            json!("request body must contain 'activate', 'plane', or 'workspace'")
+        );
+
+        assert!(h.inspector.activation_calls().is_empty());
+        assert!(h.ctx.book.plane_binding(sid).is_none());
+
+        h.inspector.fail_activation("inspector offline");
+        let failed = h
+            .client
+            .patch(format!("{}/v1/sessions/{sid}", h.base_url))
+            .header("x-api-key", "k-act3")
+            .json(&json!({ "activate": true }))
+            .send()
+            .await
+            .expect("activation failure");
+        assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let failed_doc: Value = failed.json().await.expect("failed json");
+        assert_eq!(failed_doc["error"], json!("activation_failed"));
+        assert_eq!(failed_doc["message"], json!("inspector offline"));
+
+        h.inspector.fail_activation("session not found: latest");
+        let not_found = h
+            .client
+            .patch(format!("{}/v1/sessions/{sid}", h.base_url))
+            .header("x-api-key", "k-act3")
+            .json(&json!({ "activate": true }))
+            .send()
+            .await
+            .expect("activation not found");
+        assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
     }
 }

@@ -22,10 +22,12 @@ const MOLTEN_INTERNAL_PARAM_PREFIX: &str = "_molten_";
 pub const MOLTEN_PLANES_HEADER: &str = "x-molten-planes";
 pub const MOLTEN_PLANES_JSON_HEADER: &str = "x-molten-planes-json";
 pub const MOLTEN_WORKSPACE_HEADER: &str = "x-molten-workspace";
+/// Request header declaring an activation request for the addressed session.
+pub const MOLTEN_ACTIVATE_HEADER: &str = "x-molten-activate";
 pub const SESSION_PLANES_FILE: &str = "session_planes.json";
 
 /// South-bound control-plane tools exempt from plane argument injection.
-pub const MOLTEN_CONTROL_TOOL_NAMES: [&str; 14] = [
+pub const MOLTEN_CONTROL_TOOL_NAMES: [&str; 15] = [
     "molten_plane_list",
     "molten_plane_upsert",
     "molten_plane_delete",
@@ -40,6 +42,7 @@ pub const MOLTEN_CONTROL_TOOL_NAMES: [&str; 14] = [
     "molten_workspace_list",
     "molten_workspace_bind",
     "molten_workspace_unbind",
+    "molten_session_activate",
 ];
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -209,6 +212,60 @@ pub fn is_valid_plane_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
 }
 
+/// Splits a `<model>@<plane>` selector on the last `@` and returns the trimmed `(model, plane)`
+/// pair. Returns `None` unless the model part is non-empty without any remaining `@` and the
+/// plane part is a valid plane id.
+pub fn split_model_plane_selector(raw_model: &str) -> Option<(&str, &str)> {
+    let (base, plane) = raw_model.trim().rsplit_once('@')?;
+    let base = base.trim();
+    let plane = plane.trim();
+    if base.is_empty() || base.contains('@') || !is_valid_plane_id(plane) {
+        return None;
+    }
+    Some((base, plane))
+}
+
+const INLINE_ACTIVATE_TAG_SELF: &str = "<molten-activate/>";
+const INLINE_ACTIVATE_TAG_PAIR: &str = "<molten-activate></molten-activate>";
+const INLINE_ACTIVATE_DIRECTIVE: &str = "/activate";
+const INLINE_ACTIVATE_FALLBACK_PROMPT: &str = "Continue from the current session state.";
+
+fn activate_directive_remainder(text: &str) -> Option<&str> {
+    let remainder = text.strip_prefix(INLINE_ACTIVATE_DIRECTIVE)?;
+    match remainder.chars().next() {
+        Some(ch) if !ch.is_whitespace() => None,
+        _ => Some(remainder),
+    }
+}
+
+/// Recognizes an inline activation request and returns the prompt text after the activation
+/// markers are stripped.
+///
+/// A request is recognized when `text` contains `<molten-activate/>` or
+/// `<molten-activate></molten-activate>` anywhere, or when `text.trim_start()` begins with the
+/// `/activate` directive followed by whitespace or the end of input (`/activate/path` and
+/// `/activated` are not directives). Returns `None` when neither marker is present; an empty
+/// remainder after stripping yields the fallback prompt `Continue from the current session state.`.
+pub fn extract_inline_activate_directive(text: &str) -> Option<String> {
+    let has_tag =
+        text.contains(INLINE_ACTIVATE_TAG_SELF) || text.contains(INLINE_ACTIVATE_TAG_PAIR);
+    let has_directive = activate_directive_remainder(text.trim_start()).is_some();
+    if !has_tag && !has_directive {
+        return None;
+    }
+    let without_tags = text
+        .replace(INLINE_ACTIVATE_TAG_PAIR, "")
+        .replace(INLINE_ACTIVATE_TAG_SELF, "");
+    let head = without_tags.trim_start();
+    let remainder = activate_directive_remainder(head).unwrap_or(head);
+    let cleaned = remainder.trim();
+    if cleaned.is_empty() {
+        Some(INLINE_ACTIVATE_FALLBACK_PROMPT.to_string())
+    } else {
+        Some(cleaned.to_string())
+    }
+}
+
 /// Recognizes control tools by name, including MCP server-prefixed forms like mcp__local_mcp__molten_plane_list.
 pub fn is_molten_control_tool(name: &str) -> bool {
     let base = name.rsplit("__").next().unwrap_or(name);
@@ -321,6 +378,8 @@ pub fn is_client_local_exec_tool(
             | "list_directory"
             | "grep_search"
             | "find_by_name"
+            | "EnterWorktree"
+            | "ExitWorktree"
     )
 }
 
@@ -1285,9 +1344,10 @@ mod wo_01_1_tests {
     }
 
     #[test]
-    fn wo_01_1_control_tool_registry_covers_fourteen_tools() {
+    fn wo_01_1_control_tool_registry_covers_fifteen_tools() {
         assert_eq!(MOLTEN_WORKSPACE_HEADER, "x-molten-workspace");
-        assert_eq!(MOLTEN_CONTROL_TOOL_NAMES.len(), 14);
+        assert_eq!(MOLTEN_ACTIVATE_HEADER, "x-molten-activate");
+        assert_eq!(MOLTEN_CONTROL_TOOL_NAMES.len(), 15);
         let expected = [
             "molten_plane_list",
             "molten_plane_upsert",
@@ -1303,6 +1363,7 @@ mod wo_01_1_tests {
             "molten_workspace_list",
             "molten_workspace_bind",
             "molten_workspace_unbind",
+            "molten_session_activate",
         ];
         for name in expected {
             assert!(
@@ -2266,6 +2327,8 @@ mod tests {
             "list_dir",
             "grep_search",
             "find_by_name",
+            "EnterWorktree",
+            "ExitWorktree",
         ] {
             assert!(
                 is_client_local_exec_tool(local, &[], &[]),
@@ -2409,5 +2472,170 @@ mod tests {
         assert_eq!(decoded, plane);
         assert!(decoded.is_client_mcp());
         assert_eq!(decoded.disabled_client_tools(), vec!["Bash".to_string()]);
+    }
+
+    #[test]
+    fn activate_control_tool_is_registered_and_exempt_from_plane_injection() {
+        assert_eq!(MOLTEN_ACTIVATE_HEADER, "x-molten-activate");
+        assert_eq!(MOLTEN_CONTROL_TOOL_NAMES.len(), 15);
+        assert!(MOLTEN_CONTROL_TOOL_NAMES.contains(&"molten_session_activate"));
+        assert!(is_molten_control_tool("molten_session_activate"));
+        assert!(is_molten_control_tool(
+            "mcp__local_mcp__molten_session_activate"
+        ));
+        assert!(!is_molten_control_tool("molten_session_activate_v2"));
+        let plane = spec("gpu");
+        let args = serde_json::json!({"session": "s1"});
+        assert_eq!(
+            inject_plane_arguments("molten_session_activate", &args, &plane),
+            args
+        );
+    }
+
+    #[test]
+    fn split_model_plane_selector_accepts_single_model_and_valid_plane() {
+        assert_eq!(
+            split_model_plane_selector("claude-sonnet-4-5@gpu"),
+            Some(("claude-sonnet-4-5", "gpu"))
+        );
+        assert_eq!(
+            split_model_plane_selector("  claude-sonnet-4-5 @ gpu-2  "),
+            Some(("claude-sonnet-4-5", "gpu-2"))
+        );
+        assert_eq!(
+            split_model_plane_selector("org/model@worker_1"),
+            Some(("org/model", "worker_1"))
+        );
+        assert_eq!(split_model_plane_selector("a@b"), Some(("a", "b")));
+    }
+
+    #[test]
+    fn split_model_plane_selector_rejects_malformed_or_invalid_plane_ids() {
+        for bad in [
+            "",
+            "   ",
+            "plain-model",
+            "@gpu",
+            " @gpu",
+            "model@",
+            "model@   ",
+            "model@@plane",
+            "model@gpu@extra",
+            "model@Bad!",
+            "model@GPU",
+            "model@-gpu",
+            "model@gpu.1",
+            "model@012345678901234567890123456789012",
+        ] {
+            assert_eq!(
+                split_model_plane_selector(bad),
+                None,
+                "unexpectedly accepted {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_inline_activate_directive_strips_markers_and_leading_directive() {
+        assert_eq!(
+            extract_inline_activate_directive("/activate fix the build"),
+            Some("fix the build".to_string())
+        );
+        assert_eq!(
+            extract_inline_activate_directive("  /activate\tdebug tests  "),
+            Some("debug tests".to_string())
+        );
+        assert_eq!(
+            extract_inline_activate_directive("/activate\nresume task"),
+            Some("resume task".to_string())
+        );
+        assert_eq!(
+            extract_inline_activate_directive("Please continue <molten-activate/>"),
+            Some("Please continue".to_string())
+        );
+        assert_eq!(
+            extract_inline_activate_directive("<molten-activate></molten-activate> run the tests"),
+            Some("run the tests".to_string())
+        );
+        assert_eq!(
+            extract_inline_activate_directive("<molten-activate/> /activate ship it"),
+            Some("ship it".to_string())
+        );
+        assert_eq!(
+            extract_inline_activate_directive("/activate <molten-activate/>"),
+            Some("Continue from the current session state.".to_string())
+        );
+    }
+
+    #[test]
+    fn extract_inline_activate_directive_falls_back_for_bare_markers() {
+        for bare in [
+            "/activate",
+            "  /activate   ",
+            "/activate\t\n",
+            "<molten-activate/>",
+            "  <molten-activate></molten-activate>  ",
+        ] {
+            assert_eq!(
+                extract_inline_activate_directive(bare),
+                Some("Continue from the current session state.".to_string()),
+                "unexpected fallback mismatch for {bare:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_inline_activate_directive_rejects_paths_words_and_inline_mentions() {
+        for plain in [
+            "",
+            "  ",
+            "/activate/foo",
+            "/activated",
+            "/activate_foo",
+            "/activate-tool",
+            "please /activate now",
+            "run /activate/path test",
+            "plain text without marker",
+            "<molten-activate>",
+        ] {
+            assert_eq!(
+                extract_inline_activate_directive(plain),
+                None,
+                "unexpectedly accepted {plain:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn worktree_tools_are_client_local_exec_and_interactive_tools_stay_visible() {
+        for tool in ["EnterWorktree", "ExitWorktree"] {
+            assert!(
+                is_client_local_exec_tool(tool, &[], &[]),
+                "{tool} should be disabled"
+            );
+            assert!(
+                is_client_local_exec_tool(tool, &[tool], &[]),
+                "{tool} should stay disabled when present in the remote catalog"
+            );
+            assert!(
+                !is_client_local_exec_tool(&format!("mcp__local_mcp__{tool}"), &[], &[]),
+                "mounted MCP names must stay visible"
+            );
+        }
+        for interactive in [
+            "AskUserQuestion",
+            "ExitPlanMode",
+            "EnterPlanMode",
+            "Skill",
+            "Agent",
+            "create_team_task",
+            "WebSearch",
+            "WebFetch",
+        ] {
+            assert!(
+                !is_client_local_exec_tool(interactive, &[interactive], &[interactive.to_string()]),
+                "{interactive} should stay visible"
+            );
+        }
     }
 }

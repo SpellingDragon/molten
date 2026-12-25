@@ -523,22 +523,69 @@ impl ReasoningFabricRegistry {
             return Err("worker_id must not be empty".to_string());
         }
         let now = now_ms();
-        let mut state = self.lock_state();
-        let registered_at = state
-            .workers
-            .get(slot)
-            .filter(|existing| existing.worker_id == worker)
-            .map(|existing| existing.registered_at_ms)
-            .unwrap_or(now);
-        let registration = ReasoningWorkerRegistration {
-            slot_id: slot.to_string(),
-            worker_id: worker.to_string(),
-            kind: kind.trim().to_string(),
-            models,
-            registered_at_ms: registered_at,
-            last_seen_ms: now,
+        let mut orphaned_replies: Vec<oneshot::Sender<Result<ReasoningRpcResult, DriverError>>> =
+            Vec::new();
+        let mut superseded_error: Option<String> = None;
+        let (registration, notify) = {
+            let mut state = self.lock_state();
+            let previous_worker = state
+                .workers
+                .get(slot)
+                .map(|existing| existing.worker_id.clone());
+            let registered_at = state
+                .workers
+                .get(slot)
+                .filter(|existing| existing.worker_id == worker)
+                .map(|existing| existing.registered_at_ms)
+                .unwrap_or(now);
+            let registration = ReasoningWorkerRegistration {
+                slot_id: slot.to_string(),
+                worker_id: worker.to_string(),
+                kind: kind.trim().to_string(),
+                models,
+                registered_at_ms: registered_at,
+                last_seen_ms: now,
+            };
+            if let Some(superseded_worker) = previous_worker
+                && superseded_worker != worker
+            {
+                let orphan_ids: Vec<String> = state
+                    .tasks
+                    .iter()
+                    .filter(|(_, entry)| {
+                        entry.slot_id == slot
+                            && entry.claimed_by.as_deref() == Some(superseded_worker.as_str())
+                    })
+                    .map(|(task_id, _)| task_id.clone())
+                    .collect();
+                for task_id in &orphan_ids {
+                    if let Some(entry) = state.tasks.remove(task_id) {
+                        orphaned_replies.push(entry.reply);
+                    }
+                }
+                let mut queue_empty = false;
+                if let Some(queue) = state.pending.get_mut(slot) {
+                    queue.retain(|task_id| !orphan_ids.contains(task_id));
+                    queue_empty = queue.is_empty();
+                }
+                if queue_empty {
+                    state.pending.remove(slot);
+                }
+                superseded_error = Some(format!(
+                    "reasoning worker on slot '{slot}' reconnected as '{worker}' (superseded '{superseded_worker}')"
+                ));
+            }
+            state.workers.insert(slot.to_string(), registration.clone());
+            (registration, state.notifies.get(slot).cloned())
         };
-        state.workers.insert(slot.to_string(), registration.clone());
+        if let Some(message) = superseded_error {
+            for sender in orphaned_replies {
+                let _ = sender.send(Err(DriverError::Rpc(message.clone())));
+            }
+        }
+        if let Some(notify) = notify {
+            notify.notify_waiters();
+        }
         Ok(registration)
     }
 
@@ -1631,4 +1678,181 @@ fn unexpected_result(slot_id: &str, operation: &str, result: &ReasoningRpcResult
         "reasoning peer slot '{slot_id}' returned unexpected {operation} result: {}",
         result_kind_name(result)
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn quota_result() -> ReasoningRpcResult {
+        ReasoningRpcResult::Quota {
+            quota: json!({ "used": 1 }),
+        }
+    }
+
+    async fn wait_until_task_queued(registry: &ReasoningFabricRegistry, slot: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let queued = registry
+                .lock_state()
+                .tasks
+                .values()
+                .any(|entry| entry.slot_id == slot && entry.claimed_by.is_none());
+            if queued {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for task to be queued"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn reconnect_worker_fails_superseded_inflight_task_immediately() {
+        let registry = ReasoningFabricRegistry::with_lease_ms(60_000);
+        registry
+            .register_worker("slot-a", "w1", "acp", Vec::new())
+            .expect("w1 registers");
+        let dispatch = {
+            let registry = registry.clone();
+            tokio::spawn(async move {
+                registry
+                    .dispatch_registered_rpc(
+                        "slot-a",
+                        ReasoningRpcRequest::QueryQuota,
+                        Duration::from_secs(30),
+                    )
+                    .await
+            })
+        };
+        let claimed = registry
+            .poll_next_task("slot-a", "w1", Duration::from_millis(500))
+            .await
+            .expect("w1 poll succeeds")
+            .expect("w1 claims inflight task");
+        assert_eq!(claimed.slot_id, "slot-a");
+
+        let started = Instant::now();
+        registry
+            .register_worker("slot-a", "w2", "acp", Vec::new())
+            .expect("w2 registers");
+        let outcome = tokio::time::timeout(Duration::from_millis(500), dispatch)
+            .await
+            .expect("superseded inflight task must fail fast")
+            .expect("dispatch task joins");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "superseded task failure must be immediate"
+        );
+        match outcome {
+            Err(DriverError::Rpc(message)) => {
+                assert!(
+                    message.contains("reconnected"),
+                    "expected reconnect message, got: {message}"
+                );
+                assert!(
+                    message.contains("'w1'") && message.contains("'w2'"),
+                    "expected both worker ids in message, got: {message}"
+                );
+            }
+            other => panic!("expected DriverError::Rpc reconnect failure, got: {other:?}"),
+        }
+        assert!(registry.lock_state().tasks.is_empty());
+        assert!(
+            registry
+                .poll_next_task("slot-a", "w1", Duration::from_millis(50))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn same_worker_reregister_keeps_inflight_task_alive() {
+        let registry = ReasoningFabricRegistry::with_lease_ms(60_000);
+        let first = registry
+            .register_worker("slot-a", "w1", "acp", Vec::new())
+            .expect("w1 registers");
+        let mut dispatch = {
+            let registry = registry.clone();
+            tokio::spawn(async move {
+                registry
+                    .dispatch_registered_rpc(
+                        "slot-a",
+                        ReasoningRpcRequest::QueryQuota,
+                        Duration::from_secs(30),
+                    )
+                    .await
+            })
+        };
+        let claimed = registry
+            .poll_next_task("slot-a", "w1", Duration::from_millis(500))
+            .await
+            .expect("w1 poll succeeds")
+            .expect("w1 claims inflight task");
+
+        let renewed = registry
+            .register_worker("slot-a", "w1", "acp", Vec::new())
+            .expect("w1 heartbeats");
+        assert_eq!(renewed.registered_at_ms, first.registered_at_ms);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut dispatch)
+                .await
+                .is_err(),
+            "same-worker heartbeat must not fail the inflight task"
+        );
+        registry
+            .complete_task(&claimed.task_id, "w1", quota_result())
+            .expect("w1 completes task");
+        let outcome = dispatch.await.expect("dispatch task joins");
+        match outcome {
+            Ok(ReasoningRpcResult::Quota { quota }) => assert_eq!(quota["used"], json!(1)),
+            other => panic!("expected quota result, got: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn reconnected_worker_claims_tasks_queued_before_reconnect() {
+        let registry = ReasoningFabricRegistry::with_lease_ms(60_000);
+        registry
+            .register_worker("slot-a", "w1", "acp", Vec::new())
+            .expect("w1 registers");
+        let dispatch = {
+            let registry = registry.clone();
+            tokio::spawn(async move {
+                registry
+                    .dispatch_registered_rpc(
+                        "slot-a",
+                        ReasoningRpcRequest::QueryQuota,
+                        Duration::from_secs(30),
+                    )
+                    .await
+            })
+        };
+        wait_until_task_queued(&registry, "slot-a").await;
+        registry
+            .register_worker("slot-a", "w2", "acp", Vec::new())
+            .expect("w2 registers");
+        {
+            let state = registry.lock_state();
+            assert_eq!(state.tasks.len(), 1);
+            assert!(state.tasks.values().all(|entry| entry.claimed_by.is_none()));
+        }
+        let claimed = registry
+            .poll_next_task("slot-a", "w2", Duration::from_millis(500))
+            .await
+            .expect("w2 poll succeeds")
+            .expect("w2 claims queued task");
+        assert_eq!(claimed.slot_id, "slot-a");
+        registry
+            .complete_task(&claimed.task_id, "w2", quota_result())
+            .expect("w2 completes task");
+        let outcome = dispatch.await.expect("dispatch task joins");
+        match outcome {
+            Ok(ReasoningRpcResult::Quota { quota }) => assert_eq!(quota["used"], json!(1)),
+            other => panic!("expected quota result, got: {other:?}"),
+        }
+    }
 }
