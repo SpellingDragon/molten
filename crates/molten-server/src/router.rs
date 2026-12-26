@@ -32,6 +32,7 @@ use molten_core::vault::SessionVaultStore;
 use molten_drivers::ReasoningDriver;
 use molten_drivers::acp::{AcpHarnessDriver, write_dsh_patch_file};
 use molten_drivers::claude_code::ClaudeCodeHarnessDriver;
+use molten_drivers::codex::CodexHarnessDriver;
 use molten_drivers::gemini_api::GeminiApiClient;
 use molten_drivers::peer::{PeerMcpBridgeCallback, PeerReasoningDriver, ReasoningFabricRegistry};
 use molten_mcp::fabric::ExecutionFabricRegistry;
@@ -267,6 +268,11 @@ fn model_owned_by(engine: &TurnEngine, backend_id: Option<&str>, model_id: &str)
         "anthropic"
     } else if backend_id == Some("dsh") || model_id.starts_with("deepseek") {
         "deepseek"
+    } else if backend_id == Some("codex")
+        || model_id.starts_with("gpt")
+        || model_id.starts_with("codex")
+    {
+        "openai"
     } else if backend_id == Some("qoder") || engine.cfg.is_qoder_upstream() {
         "qoder"
     } else {
@@ -1801,6 +1807,26 @@ fn instantiate_configured_local_driver_for_upstream(
             };
             Ok(Some(Arc::new(claude_driver)))
         }
+        UpstreamKind::Codex => {
+            let cwd = cfg
+                .codex
+                .cwd
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    let ws = state_dir.join("workspace");
+                    let _ = ensure_dir_0700(&ws);
+                    ws
+                });
+            let codex_driver = CodexHarnessDriver::new(
+                cfg,
+                &cfg.codex,
+                state_dir.to_path_buf(),
+                cwd,
+                extra_driver_env,
+            );
+            Ok(Some(Arc::new(codex_driver)))
+        }
         UpstreamKind::GeminiApi => Ok(None),
     }
 }
@@ -2030,6 +2056,18 @@ pub async fn start_server(
                 legacy_driver = instantiate_configured_local_driver_for_upstream(
                     &cfg,
                     UpstreamKind::ClaudeCode,
+                    &cfg.upstream,
+                    &state_dir,
+                    local_addr.port(),
+                    &exe_path,
+                    extra_driver_env.clone(),
+                    &mcp_pool,
+                )?;
+            }
+            UpstreamKind::Codex => {
+                legacy_driver = instantiate_configured_local_driver_for_upstream(
+                    &cfg,
+                    UpstreamKind::Codex,
                     &cfg.upstream,
                     &state_dir,
                     local_addr.port(),

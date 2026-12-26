@@ -10,6 +10,7 @@
   - `acp` 驱动默认开启 `mcp_only = true`，写入 `<state-dir>/workspace/.agents/hooks.json`，由 `molten hook-gate` 拦截 `PreToolUse` 并回连 `POST /internal/hook`（仅放行 `call_mcp_tool`、`mcp_*` 与路径反穿越校验通过的 `/antigravity-cli/mcp/<server>/<file>` schema 读取）。
   - `dsh` 驱动（`dsh --profile acp`）默认开启 `mcp_only = true`，启动前自动生成 `<state-dir>/dsh-molten.patch.yml` 禁用全部 15 个内置 `tool-*` 原生插件并写入 `<state-dir>/workspace/hooks.json`，同时为不携带每次调用 `_meta` 的 MCP 客户端提供按会话 1:1 绑定的回环令牌池。
   - `claude-code` 驱动默认强制 `--tools ""` 与 `--strict-mcp-config --mcp-config <loopback.json>` 关闭全部原生工具。
+  - `codex` 驱动默认强制 `--ignore-user-config` 与 `--strict-config`，注入 `approval_policy="never"`、`sandbox_mode="read-only"`、`web_search="disabled"` 及 `features.shell_tool=false` 等原生能力封锁覆盖，仅通过 `-c mcp_servers.*` 挂载 `molten mcp-stdio` 回环。
   - 所有宿主工具调用一律经 `molten mcp-stdio`（`POST /internal/mcp` + `x-molten-mcp-token`）挂起并交还下游客户端执行。
 - **单进程多后端隔离与防环**：当主后端（如 `acp`）与副后端（`[dsh] enabled = true`）同进程并存时，每个后端运行在独立的 `BackendSlot` 中，各自维护模型目录、冷却状态（`cooldown-<id>.json`）与 MCP 会话池；同一会话跨后端切模必须触发 `why = "backend-switch"` 全量历史迁移，禁止把增量轮次误发给未持有前序上下文的另一后端；模型发现层必须剔除 `exclude_providers` 前缀族（`magpie`、`magpie-*`、`magpie_*`）与 `molten/*` 自引用模型以阻断网关路由环路；上游缺失凭据或账号拒绝统一快速失败为 HTTP `424 Failed Dependency`。
 - **模块化 5-crate 单向依赖**：严格保持 `molten-core`（纯协议/状态/策略内核）-> `molten-mcp`（回环 MCP 与控制面）-> `molten-drivers`（上游驱动适配器）-> `molten-server`（HTTP/SSE 传输与 `TurnEngine` 调度）-> `molten-cli`（CLI 与自举入口）的单向依赖拓扑，禁止将 HTTP 监听或子进程管理回流进 `molten-core`。
@@ -103,14 +104,14 @@ PR 描述应包含：
 | 守护测试 | 覆盖范围 | 强制保障 |
 |---|---|---|
 | `crates/molten-cli/tests/ci_guards.rs` | 全部 `UpstreamKind` 推理驱动、分布式工具路由与 5-crate 架构 | 对新 `UpstreamKind` 枚举值编译期穷举报错；逐一验证规范名/别名解析、`docs/DRIVERS.md` / `docs/OPERATIONS.md` / `README*.md` / `AGENTS.md` 文档、`config.example.{toml,json}` 默认原生工具封锁、`doctor` 自检项、`router.rs` 注册、`dsh-molten.patch.yml` 15 插件禁用、单向依赖拓扑、禁止 `harnesses` 客户端路由层、远端执行面 `FabricToolTarget::ClientFallback` 精确目录匹配与参数零污染锚点，以及 CI workflow 必须保留全部守护命令 |
-| `crates/molten-cli/tests/driver_contracts.rs` | `claude-code` 与 `gemini-api` 离线伪上游契约 | `claude-code` 验证 `--tools ""` / `--strict-mcp-config` / `--mcp-config` 封锁、首轮 `--session-id` 与续轮 `--resume`、流式思考/文本增量与 usage 解析、会话 MCP 配置清理；`gemini-api` 验证 `generateContent` / `streamGenerateContent?alt=sse`、模型过滤、`429 retryDelay` 映射、schema 清洗与 `thinkingBudget` |
+| `crates/molten-cli/tests/driver_contracts.rs` | `claude-code`、`gemini-api` 与 `codex` 离线伪上游契约 | `claude-code` 验证 `--tools ""` / `--strict-mcp-config` / `--mcp-config` 封锁、首轮 `--session-id` 与续轮 `--resume`、流式思考/文本增量与 usage 解析、会话 MCP 配置清理；`gemini-api` 验证 `generateContent` / `streamGenerateContent?alt=sse`、模型过滤、`429 retryDelay` 映射、schema 清洗与 `thinkingBudget`；`codex` 验证 `exec --json` 参数排布、`--strict-config` 原生封锁覆盖、`mcp_servers` `-c` 注入与 `--session-id` 补齐、`resume <thread_id>` 续接与缺失 rollout 自愈、`usage` 净输入换算、`429` 限流映射及超时/取消 |
 | `crates/molten-cli/tests/harness_contracts.rs` | 全部下游客户端接入（当前 `qoder` / `dsh`）及分布式 `A -> B -> C` 共存契约 | `HARNESS_CONTRACTS` 与 `docs/harnesses/*.md`、`docs/harnesses/README.md` 严格 1:1；逐 harness 校验 6 节 + Mermaid 文档、显式会话头、旁路样本与引用反例、纯 `<system-reminder>` 剥离、长耗时工具钳制/后台化、`read_image` 合成追问与纯文本反例，以及 `plane-worker` / `mcp-serve` 双模式下同构工作区工具直派 `C` 与客户端本地交互工具（如 `AskUserQuestion`、`ExitPlanMode`、`TodoWrite`）零参数污染自动回落 `A` |
 
 新增或调整推理端实现或客户端接入时，必须同步更新 `ci_guards.rs`（`DRIVER_SPECS` 与 `exhaustive_driver_probe`）及 `harness_contracts.rs`（`HARNESS_CONTRACTS` 夹具），否则 CI 直接红灯。
 
 ## 4. 在 `crates/molten-drivers` 实现新 `ReasoningDriver`
 
-新增上游推理运行时（非下游编码客户端）时，按以下契约在 `crates/molten-drivers` 扩展（当前内置驱动规范名：`acp`、`dsh`、`claude-code`、`gemini-api`）：
+新增上游推理运行时（非下游编码客户端）时，按以下契约在 `crates/molten-drivers` 扩展（当前内置驱动规范名：`acp`、`dsh`、`claude-code`、`gemini-api`、`codex`）：
 
 1. **配置定义**：在 `crates/molten-core/src/config.rs` 的 `UpstreamKind` 枚举与 `MoltenConfig` 中增加驱动标识、别名与配置结构（提供 `Default`、`snake_case` / `camelCase` serde alias 与 fail-closed `validate` 校验）。
 2. **驱动实现**：在 `crates/molten-drivers` 实现 `ReasoningDriver` 异步 trait（遵守工作区 `unsafe_code = "deny"`；仅允许Unix进程组 `proc_group` 受控封装）：

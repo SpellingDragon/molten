@@ -146,6 +146,7 @@ Looking for a specific multi-machine or multi-client workflow? Jump straight to 
 | **`dsh`** | `dsh --profile acp` (primary or co-hosted alongside `acp`) | `dsh` desktop login or `DEEPSEEK_API_KEY` | Auto-generated `dsh-molten.patch.yml` disabling all 15 built-in `tool-*` plugins + `hooks.json` |
 | **`claude-code`** | `claude` CLI (`stream-json` mode) | Existing `claude` CLI login or key | Launched with `--tools ""` and `--strict-mcp-config` pointing exclusively to `molten` loopback MCP |
 | **`gemini-api`** | Google Gemini `v1beta` HTTPS / SSE | `GEMINI_API_KEY` or `<state-dir>/api_key` | Direct stateless HTTPS API (no local CLI tools) |
+| **`codex`** | `codex exec --json` subprocess (`resume` continuation) | Existing `codex login` ChatGPT subscription (`CODEX_HOME/auth.json`) | `--ignore-user-config` + `--strict-config` with 14 `-c` lockdown overrides; loopback MCP only via `-c mcp_servers.*` |
 
 ---
 
@@ -156,7 +157,7 @@ sequenceDiagram
     autonumber
     participant Client as Control Client<br/>Claude Code / Codex / Qoder / dsh
     participant Molten as molten Runtime Kernel (:8318)<br/>Session Memory + Interceptor & Multi-Env Bus
-    participant Backend as Native Reasoning Runtime<br/>agy acp / dsh / claude-code (Host Tools Locked)
+    participant Backend as Native Reasoning Runtime<br/>agy acp / dsh / claude-code / codex (Host Tools Locked)
 
     Client->>Molten: Standard OpenAI or Anthropic turn (full chat history)
     Molten->>Backend: Only the ~200 B new delta + clean per-environment local_mcp servers
@@ -285,7 +286,7 @@ Full reports & data: **[Benchmark Overview](docs/BENCHMARK_OVERVIEW.md)** ([中�
 | **[docs/USER_GUIDE.md](docs/USER_GUIDE.md)** | **Start here**: 30-second scenario chooser, 5 copy-paste recipes (local drop-in, remote zero-key `--harness`, 4-end `/p/<plane>/v1`, `tmux`-style `/s/latest/v1` handoff, failover & `$MOLTEN_VAULT`), competitor decision guide, and FAQ |
 | **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Four-end free topology, bidirectional MCP & reasoning fabric, 5-crate Rust DAG, local MCP bus lifecycle, and 5-horizon roadmap |
 | **[docs/OPERATIONS.md](docs/OPERATIONS.md)** | CLI commands (`serve`, `auth`, `mcp-serve`, `plane-mcp`, `mcp-harness`, `state`/`session`/`workspace`/`plane`, `status`, `doctor`, `set-key`, `control-mcp`, `plane-worker`, `reasoning-worker`), `[auth]` & `config.toml`, `/v1/auth/ssh/*` & `/v1/fabric/*` reference, `/health`, and structured logs |
-| **[docs/DRIVERS.md](docs/DRIVERS.md)** | Setup and host-tool lockdowns for `acp` (`agy`), `dsh`, `claude-code`, and `gemini-api`, plus multi-backend co-hosting |
+| **[docs/DRIVERS.md](docs/DRIVERS.md)** | Setup and host-tool lockdowns for `acp` (`agy`), `dsh`, `claude-code`, `gemini-api`, and `codex`, plus multi-backend co-hosting |
 | **[docs/harnesses/README.md](docs/harnesses/README.md)** | Client integration profiles and structural anchors ([Qoder](docs/harnesses/qoder.md) · [`dsh`](docs/harnesses/dsh.md)) |
 | **[docs/PROTOCOLS.md](docs/PROTOCOLS.md)** | OpenAI Chat / Responses & Anthropic Messages normalization, `BranchBook` prefix matching, and HTTP status contracts |
 | **[AGENTS.md](AGENTS.md) · [SECURITY.md](SECURITY.md)** | Contributor guide, offline CI contract suites (`cargo test --workspace`), and zero-trust security model |

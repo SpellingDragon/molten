@@ -59,6 +59,16 @@ const DRIVER_SPECS: &[DriverSpec] = &[
         driver_module_marker: "pub mod gemini_api;",
         offline_test_marker: "driver_contract_gemini_api",
     },
+    DriverSpec {
+        kind: UpstreamKind::Codex,
+        canonical: "codex",
+        variant_ident: "Codex",
+        aliases: &["openai-codex", "codex-cli"],
+        stateful: true,
+        doctor_check: "upstream_codex",
+        driver_module_marker: "pub mod codex;",
+        offline_test_marker: "driver_contract_codex",
+    },
 ];
 
 fn exhaustive_driver_probe(kind: UpstreamKind) -> (&'static str, &'static str) {
@@ -67,6 +77,7 @@ fn exhaustive_driver_probe(kind: UpstreamKind) -> (&'static str, &'static str) {
         UpstreamKind::Dsh => ("dsh", "Dsh"),
         UpstreamKind::ClaudeCode => ("claude-code", "ClaudeCode"),
         UpstreamKind::GeminiApi => ("gemini-api", "GeminiApi"),
+        UpstreamKind::Codex => ("codex", "Codex"),
     }
 }
 
@@ -139,6 +150,14 @@ fn ci_all_upstream_drivers_are_registered_documented_and_native_tool_locked_down
             !cfg.gemini_api.api_base.trim().is_empty()
                 && !cfg.gemini_api.api_key_env.trim().is_empty(),
             "gemini-api must declare a non-empty api_base and api_key_env"
+        );
+        assert!(
+            cfg.codex.disable_native_tools && cfg.codex.strict_mcp,
+            "codex must disable native tools and enforce strict MCP"
+        );
+        assert!(
+            cfg.codex.mcp_tool_timeout_sec >= 120,
+            "codex.mcp_tool_timeout_sec must cover long-running downstream tool execution"
         );
     }
 
@@ -245,8 +264,8 @@ fn ci_all_upstream_drivers_are_registered_documented_and_native_tool_locked_down
     }
     assert_eq!(
         seen_kinds.len(),
-        4,
-        "all four UpstreamKind variants must be guarded"
+        5,
+        "all five UpstreamKind variants must be guarded"
     );
 
     let tmp = tempdir().expect("tempdir");

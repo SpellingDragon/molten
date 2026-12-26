@@ -1,7 +1,8 @@
-//! Pluggable upstream ReasoningDriver trait and built-in adapters (acp, dsh, claude-code, gemini-api).
+//! Pluggable upstream ReasoningDriver trait and built-in adapters (acp, dsh, claude-code, gemini-api, codex).
 
 pub mod acp;
 pub mod claude_code;
+pub mod codex;
 pub mod gemini_api;
 pub mod peer;
 

@@ -48,7 +48,7 @@ molten mcp-harness [--harness <qodercli|claude|dsh|custom>] [--harness-cmd <cmd.
 molten plane-worker --hub <url> --plane <id> (--mcp-stdio <cmd...> | --mcp-url <url> | --harness <qodercli|claude|dsh|custom> [--harness-cmd <cmd...>] [--workspace <dir>] [--idle-timeout-secs <secs>]) [--key <key>] [--ssh-key <path>] [--worker-id <id>] [--config <path>] [--dir <dir>]
 
 # 算力主机出站向第四端中枢注册有状态推理槽位（非本地 --hub 自动 SSH 鉴权）
-molten reasoning-worker --hub <url> --slot <id> [--kind <acp|dsh|claude-code>] [--key <key>] [--ssh-key <path>] [--worker-id <id>] [--config <path>] [--dir <dir>]
+molten reasoning-worker --hub <url> --slot <id> [--kind <acp|dsh|claude-code|codex>] [--key <key>] [--ssh-key <path>] [--worker-id <id>] [--config <path>] [--dir <dir>]
 ```
 
 内部自举子命令（由 `molten` 主进程按需派生，运维无需手动执行）：
@@ -64,6 +64,7 @@ molten reasoning-worker --hub <url> --slot <id> [--kind <acp|dsh|claude-code>] [
 | `MOLTEN_LOG` | `BRIDGE_LOG` | `<state-dir>/molten.log` | 主进程结构化 JSON 日志路径 |
 | `MOLTEN_TRACE_DIR` | `BRIDGE_TRACE_DIR` | `<state-dir>/traces` | 设置为非空路径时启用三阶段 trace 快照落盘 |
 | `GEMINI_API_KEY` | - | 无 | `gemini-api` 驱动默认读取的 API Key 环境变量（可经 `gemini_api.api_key_env` 自定义） |
+| `CODEX_HOME` | - | `~/.codex` | `codex` 驱动查找 `auth.json` 登录态与 `models_cache.json` 的目录（优先级低于 `codex.codex_home`） |
 | `MOLTEN_FEATURE_MULTI_PLANE` | - | `false` | 覆盖 `features.multi_plane`（`1/true/yes/on` 开启北向多 `local_mcp_{plane}` 与南向执行面/会话控制工具） |
 | `MOLTEN_FEATURE_SYSCALL_INTERCEPTORS` | - | `false` | 覆盖 `features.syscall_interceptors`（开启跨执行面 `InterceptorChain` 双向钩子） |
 | `MOLTEN_FEATURE_VAULT_REDACTION` | - | `false` | 覆盖 `features.vault_redaction`（开启写 `spill/` 前 `$MOLTEN_VAULT_<16-hex>` 盲化还原与南向 Vault 控制工具） |
@@ -102,13 +103,13 @@ molten reasoning-worker --hub <url> --slot <id> [--kind <acp|dsh|claude-code>] [
 | `max_latest_images` | `4` | 单轮保留最新图片数量上限 |
 | `max_image_bytes` | `8388608`（8 MiB） | 单张图片字节上限 |
 | `max_turn_media_bytes` | `12582912`（12 MiB） | 单轮媒体总字节上限 |
-| `upstream`（alias `driver`） | `"acp"` | 默认主推理驱动：`acp`（`agy`）、`dsh`（`deepseek-harness` / `deepseek`）、`claude-code`（`claude`）、`gemini-api`（`apikey` / `gemini`）；配置非空 `reasoning_slots` 时由槽位表优先接管 |
+| `upstream`（alias `driver`） | `"acp"` | 默认主推理驱动：`acp`（`agy`）、`dsh`（`deepseek-harness` / `deepseek`）、`claude-code`（`claude`）、`gemini-api`（`apikey` / `gemini`）、`codex`（`openai-codex` / `codex-cli`）；配置非空 `reasoning_slots` 时由槽位表优先接管 |
 | `capabilities` | `null` | 顶层能力覆写（`image_direct`、`safe_shutdown`），优先级低于各驱动段内的 `capabilities` |
 | `auth` | 默认见下节 | GitHub 风格 SSH 公钥认证配置段（`require_ssh_auth`、`authorized_keys_file`、`authorized_keys`、`ssh_key`、`token_ttl_secs`） |
 | `features` | 全 `false` | 按需特性开关段：`multi_plane`、`syscall_interceptors`、`vault_redaction`、`distributed_fabric`（默认全部 `false` 零行为扰动） |
 | `default_plane` | `null` | 全局默认执行面 ID（如 `"local"`；路由优先级：请求头覆盖 -> 会话显式绑定 -> `workspace_planes` 最长目录前缀 -> `default_plane` -> 控制端回退） |
 | `workspace_planes` | `{}` | 静态工作区目录前缀到执行面 ID 的映射表（可在运行时通过 `molten workspace bind/unbind` 动态增删） |
-| `execution_planes` | `[]` | 静态执行面模板列表（支持 `[[execution_planes]]` 数组或 `{ <id> = { ... } }` 映射表；含 `id`、`description`、`params`、`inject_plane_key`；声明了 `additionalProperties: false` 且未列 `_molten_plane` 的严格工具 Schema 会自动省略 `_molten_plane` 注入）；`[acp]`、`[dsh]`、`[claude]` 及各 `reasoning_slots` 均支持可选 `default_planes` 与 `allowed_planes` 白名单 |
+| `execution_planes` | `[]` | 静态执行面模板列表（支持 `[[execution_planes]]` 数组或 `{ <id> = { ... } }` 映射表；含 `id`、`description`、`params`、`inject_plane_key`；声明了 `additionalProperties: false` 且未列 `_molten_plane` 的严格工具 Schema 会自动省略 `_molten_plane` 注入）；`[acp]`、`[dsh]`、`[claude]`、`[codex]` 及各 `reasoning_slots` 均支持可选 `default_planes` 与 `allowed_planes` 白名单 |
 | `plane_endpoints` | `[]` | 执行面直连远程标准 HTTP(S) MCP 绑定列表（`[[plane_endpoints]]`：`plane_id`、`mcp_url`、可选 `ssh_key`、`ssh_auth`、`auth_env` 或 `token`；非本地 `mcp_url` 未显式配静态 `token`/`auth_env` 时自动启用 SSH 公钥认证，且兼容标准 JSON 与 SSE 响应），与 `ExecutionPlaneSpec.params` 物理隔离以防传输层 URL 注入工具参数 |
 | `reasoning_slots` | `[]` | 四端分布式推理槽位列表（`[[reasoning_slots]]`：`id`、`mode` 为 `local` / `remote-peer` / `registered-peer`、`kind`、`peer_url`、`ssh_key`、`peer_key` / `peer_key_env`、`models`、`fallback_slots`、`default_planes`、`allowed_planes`；非本地 `peer_url` 自动走 SSH 公钥认证）；当全部槽位均为远端/注册节点时，`molten` 可作为零本地 CLI 依赖的纯第四端中枢运行 |
 
@@ -203,6 +204,42 @@ molten reasoning-worker --hub <url> --slot <id> [--kind <acp|dsh|claude-code>] [
 | `api_key_env` | `"GEMINI_API_KEY"` | 读取 API Key 的环境变量名 |
 | `timeout_ms` | `300000` | 单次 HTTP/SSE 请求超时（ms） |
 
+### `[codex]` 段（alias `[codex_cli]`）
+
+前提：本机已安装 Codex CLI（`npm install -g @openai/codex`）并执行 `codex login` 完成 ChatGPT 订阅登录。`molten doctor` 中的 `upstream_codex` 自检项验证 `codex.bin` 可在 `PATH` 中找到且目标 `CODEX_HOME` 下存在 `auth.json`（不读取文件内容）。
+
+| 字段 | 默认值 | 说明 |
+|---|---|---|
+| `bin` | `"codex"` | Codex CLI 可执行文件路径或命令名 |
+| `args` | `[]` | 附加 CLI 参数（插入于 `exec --ignore-user-config --skip-git-repo-check --json` 与内置 `-c` 覆盖之间） |
+| `cwd` | `null` | 子进程工作目录（默认 `<state-dir>/workspace`；因固定传入 `--ignore-user-config --skip-git-repo-check`，非 git 目录亦可运行） |
+| `env` | `{}` | 额外注入 `codex exec` 子进程的环境变量键值表（在继承环境之后合并） |
+| `codex_home` | `null` | 显式指定子进程 `CODEX_HOME`（默认沿用环境变量 `CODEX_HOME` 或 `~/.codex`，复用 `auth.json` 登录态） |
+| `effort` | `"medium"` | 默认思考档位（`none`、`minimal`、`low`、`medium`、`high`、`xhigh`；`off` 表示不传档位覆盖） |
+| `strict_mcp` | `true` | 用于 `BackendSlot` 控制面提示开关（对应槽位 `mcp_only` 标记） |
+| `disable_native_tools` | `true` | 是否开启 `--strict-config` 与 14 项原生工具/沙箱/联网封锁覆盖（详见 [DRIVERS.md](DRIVERS.md)） |
+| `mcp_tool_timeout_sec` | `3600` | 注入 `mcp_servers.<name>.tool_timeout_sec` 的秒数（须覆盖下游客户端执行工具的最大耗时，避免 Codex 侧提前中断挂起调用） |
+| `models` | `["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"]` | 暴露给 `/v1/models` 与路由匹配的模型清单 |
+| `capabilities` | `null` | 针对 `codex` 后端的能力覆写（`image_direct` 默认 `false`、`safe_shutdown` 默认 `true`） |
+| `default_planes` / `allowed_planes` | `null` | 多执行面默认平面与允许平面白名单 |
+
+与 `acp` 或 `dsh` 并存或挂入分布式槽位的示例（`reasoning_slots` 中 `mode = "local"`、`kind = "codex"` 同样受支持；远端推理节点可用 `molten reasoning-worker --kind codex` 出站注册）：
+
+```toml
+upstream = "codex"
+
+[codex]
+effort = "high"
+models = ["gpt-6.3-astra", "gpt-6.2-sol"]
+
+# 或作为独立本地槽位加入 reasoning_slots（非空 reasoning_slots 优先于顶层 upstream）：
+# [[reasoning_slots]]
+# id = "codex_local"
+# mode = "local"
+# kind = "codex"
+# models = ["gpt-6.3-astra"]
+```
+
 ### `[auth]` 段
 
 `molten` 与 `molten mcp-serve` 共用统一的 GitHub 风格 SSH 公钥认证边界：SSH 仅用于经普通 HTTP/HTTPS 的挑战-签名认证（直接封装系统 `ssh-keygen -Y`，无需 SSH 隧道或自研密码学）。本机回环（`127.0.0.1` / `::1` / `localhost` 且未设 `require_ssh_auth = true`）接受本地 `key` 或 SSH 签发的 `Bearer` 令牌；一旦监听非回环地址、开启 `require_ssh_auth = true`、对端 IP 非回环或请求携带非回环 `X-Forwarded-For` / `Forwarded` / `X-Real-IP` 代理头，静态 `key` 一律拒绝（`401`），强制要求已登记的 SSH 公钥认证。
@@ -231,8 +268,8 @@ molten reasoning-worker --hub <url> --slot <id> [--kind <acp|dsh|claude-code>] [
 | `POST /s/:session_id/v1/{chat/completions,responses,messages}`（及无 `/v1` 短路径） | 统一鉴权边界 | 免自定义请求头的 URL 路径热会话接管（支持 `latest` 或会话 UUID 前缀，等效于 `x-molten-session-id`） |
 | `POST /p/:plane_id/v1/{chat/completions,responses,messages}` & `GET /p/:plane_id/v1/models` | 统一鉴权边界 | 执行面直绑推理路由：自动启用该执行面的分离目录工具路由（工作区目录工具派往 `:plane_id`，客户端专属交互 UI 工具自动回落控制端） |
 | `POST /v1/planes/:plane_id/mcp` | 统一鉴权边界（`Bearer` 或 `x-api-key`） | 供 `molten plane-mcp --plane <id>` 桥接的执行面标准 MCP JSON-RPC 2.0 端点（自动完成 `$MOLTEN_VAULT` 脱敏与参数还原） |
-| `GET /v1/models`（`/models`） | 统一鉴权边界 | 聚合基础模型清单（`owned_by` 按模型/后端标记 `google`、`deepseek` 或 `anthropic`） |
-| `GET /v1/quota` | 统一鉴权边界 | 主有状态驱动订阅额度快照（`gemini-api` 返回 `404`） |
+| `GET /v1/models`（`/models`） | 统一鉴权边界 | 聚合基础模型清单（`owned_by` 按模型/后端标记 `google`、`deepseek`、`anthropic` 或 `openai`） |
+| `GET /v1/quota` | 统一鉴权边界 | 主有状态驱动订阅额度快照（`gemini-api` 返回 `404`；`codex` 等未实现 `query_quota` 的驱动返回 `502`） |
 | `GET /v1/state`、`/v1/sessions*`、`GET /v1/planes`、`/v1/workspaces` | 统一鉴权边界 | 统一控制面 REST API：全局状态总览、会话列表/详情/转录/上下文分页/执行面改绑/删除，以及工作区与执行面映射管理（对应 `molten state/session/workspace/plane`） |
 | `POST /v1/mcp/control` | 统一鉴权边界（`Bearer` 或 `x-api-key`） | 南向统一控制面 MCP JSON-RPC 2.0 端点（仅在启用 `features.multi_plane` 或 `features.vault_redaction` 时激活，否则返回 `404`） |
 | `POST /v1/fabric/planes/{register,unregister,poll,result}` | 统一鉴权边界（`Bearer` 或 `x-api-key`） | 执行面 `molten plane-worker` 出站注册、注销、长轮询领单与 MCP 结果回传（需 `features.distributed_fabric = true`，否则返回 `404`） |

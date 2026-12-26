@@ -77,7 +77,7 @@ mkdir -p ~/.config/molten
 cat > ~/.config/molten/config.toml <<'EOF'
 host = "127.0.0.1"
 port = 8318
-upstream = "acp"       # 可选: "acp" (agy), "dsh", "claude-code", "gemini-api"
+upstream = "acp"       # 可选: "acp" (agy), "dsh", "claude-code", "gemini-api", "codex"
 
 [dsh]
 enabled = true         # 同端口同时挂载 dsh 模型与 acp 模型
@@ -372,6 +372,6 @@ molten auth whoami --hub https://...   # 验证当前机器对远端中枢的 SS
 ## 进阶参考手册
 
 - **[docs/OPERATIONS.md](OPERATIONS.md)** — 全量 CLI 参数、`config.toml` 字段默认值、HTTP 接口与结构化日志字典。
-- **[docs/DRIVERS.md](DRIVERS.md)** — `acp`、`dsh`、`claude-code`、`gemini-api` 四大驱动与原生工具封锁细节。
+- **[docs/DRIVERS.md](DRIVERS.md)** — `acp`、`dsh`、`claude-code`、`gemini-api`、`codex` 五大驱动与原生工具封锁细节。
 - **[docs/ARCHITECTURE.md](ARCHITECTURE.md)** — 5-crate Rust 内核架构、`BranchBook` 状态机与设计取舍。
 - **[docs/BENCHMARK_OVERVIEW.zh-CN.md](BENCHMARK_OVERVIEW.zh-CN.md)** — 564 场 SWE-bench Verified 与多语言真机实测报告。

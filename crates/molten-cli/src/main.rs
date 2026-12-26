@@ -371,7 +371,7 @@ struct ReasoningWorkerArgs {
 
     #[arg(
         long,
-        help = "Optional upstream driver kind override (acp, dsh, claude-code, qoder)"
+        help = "Optional upstream driver kind override (acp, dsh, claude-code, codex, qoder)"
     )]
     kind: Option<String>,
 
@@ -1829,6 +1829,50 @@ async fn cmd_doctor(args: DoctorArgs) -> Result<ExitCode, String> {
                         status: missing_upstream_status,
                         detail: format!("executable '{}' not found in PATH", cfg.claude.bin),
                     });
+                }
+            }
+            UpstreamKind::Codex => {
+                let bin_found = find_executable_in_path(&cfg.codex.bin);
+                let codex_home = cfg
+                    .codex
+                    .codex_home
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .or_else(|| {
+                        env::var("CODEX_HOME")
+                            .ok()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .map(PathBuf::from)
+                    })
+                    .unwrap_or_else(|| home_dir().join(".codex"));
+                let auth_path = codex_home.join("auth.json");
+                match (bin_found, auth_path.is_file()) {
+                    (Some(found), true) => checks.push(DoctorCheck {
+                        name: "upstream_codex",
+                        status: "ok",
+                        detail: format!(
+                            "resolved '{}' -> {}; auth.json present at {}",
+                            cfg.codex.bin,
+                            found.display(),
+                            auth_path.display()
+                        ),
+                    }),
+                    (Some(_), false) => checks.push(DoctorCheck {
+                        name: "upstream_codex",
+                        status: missing_upstream_status,
+                        detail: format!(
+                            "Codex auth.json not found at {} (run: codex login)",
+                            auth_path.display()
+                        ),
+                    }),
+                    (None, _) => checks.push(DoctorCheck {
+                        name: "upstream_codex",
+                        status: missing_upstream_status,
+                        detail: format!("executable '{}' not found in PATH", cfg.codex.bin),
+                    }),
                 }
             }
             UpstreamKind::GeminiApi => {
@@ -4173,6 +4217,7 @@ fn configured_models_for_kind(
     let raw_models: &[String] = match kind {
         UpstreamKind::Dsh => &cfg.dsh.models,
         UpstreamKind::ClaudeCode => &cfg.effective_stream_cli_config(upstream_raw).models,
+        UpstreamKind::Codex => &cfg.codex.models,
         UpstreamKind::Acp | UpstreamKind::GeminiApi => &[],
     };
     raw_models

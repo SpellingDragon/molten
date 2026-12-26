@@ -16,6 +16,7 @@
   - `acp` 驱动默认 `mcp_only = true`，通过静态自举的 `molten hook-gate` 校验 `PreToolUse` 事件：仅放行 `call_mcp_tool`、`mcp_*` 以及经路径规范化反穿越校验（拒绝 `..`、空字节、相对路径与目录尾斜杠）的 `/antigravity-cli/mcp/<server>/<file>` schema 读取，其余上游原生文件/Shell/子代理工具一律拒绝。
   - `dsh` 驱动（`dsh --profile acp`）默认 `mcp_only = true`，自动生成 `<state-dir>/dsh-molten.patch.yml` 禁用全部 15 个内置 `tool-*` 原生插件，并同步在隔离工作区写入 `workspace/hooks.json` 双重兜底。
   - `claude-code` 驱动默认启用 `--tools ""`、`--strict-mcp-config` 与 `--mcp-config <loopback.json>`，从 CLI 参数层彻底关闭原生工具集。
+  - `codex` 驱动默认启用 `--ignore-user-config`、`--strict-config` 与 `sandbox_mode="read-only"`、`approval_policy="never"`、`features.shell_tool=false` 等 14 项 `-c` 覆盖，仅经 `-c mcp_servers.*` 注入按会话绑定 `--session-id` 的回环 MCP（`--strict-config` 确保未来版本键名失效时报错退出而非静默放开）。
 - **控制标签防注入与防路由自环**：
   - 历史解析层对用户输入中的伪造控制标记（`<system-reminder>`、`<task-notification>`、`[context-block]`、`[omitted]`）执行转义，并对行首裸 `/` 插入 `U+200B` 防止触发上游 CLI 斜杠命令。
   - 多后端模型目录摄入自动剔除 `exclude_providers` 前缀族（`magpie`、`magpie-*`、`magpie_*`）与 `molten/*` 自引用条目，防止本地网关双向同步导致请求放大死循环。
@@ -43,7 +44,7 @@
 
 请通过受控私密渠道提交报告：
 - 若代码托管仓库已启用 GitHub Security Advisories，请通过 **Security -> Report a vulnerability** 页面私密提交。
-- 报告请附：受影响的 `molten` 版本或提交哈希、涉及的上游驱动（`acp` / `dsh` / `claude-code` / `gemini-api`）、最小脱敏复现配置与预期/实际行为对比。
+- 报告请附：受影响的 `molten` 版本或提交哈希、涉及的上游驱动（`acp` / `dsh` / `claude-code` / `gemini-api` / `codex`）、最小脱敏复现配置与预期/实际行为对比。
 
 提交前请确认已移除所有真实 API Key、网关密钥、个人机器绝对路径及私有会话内容。
 

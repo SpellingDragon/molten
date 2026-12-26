@@ -2,7 +2,7 @@
 
 `molten` 是面向 AI Agent 的**轻量级有状态会话与工具调用总线运行时内核**（单一 `< 10 MB` Rust 静态二进制，`unsafe_code = "deny"`）。它永久驻留在**“有状态会话记忆（`BranchBook` + `ContextStore`）”与“每一次工具系统调用（`local_mcp_<env>` + `SyscallInterceptor`）”的唯一闭环交汇点**上，将传统单机编码工具中 1:1 焊死在同一进程里的**控制端界面**、**原生推理运行时**与**工作区工具执行**彻底拆开：
 
-- **单机共驻模式（60 秒接入）**：将任意 OpenAI / Anthropic 控制客户端（Claude Code、Codex、Qoder Desktop、`dsh`、SDK）接入本机已登录的官方有状态推理运行时（`agy acp`、`dsh --profile acp`、`claude` 以及 `gemini-api`）。每个模型都运行在它出厂原生的有状态推理循环内，而文件读写、多环境路由与权限确认弹窗 **100% 留在你的客户端**，登录凭据 **100% 留在官方 CLI**。
+- **单机共驻模式（60 秒接入）**：将任意 OpenAI / Anthropic 控制客户端（Claude Code、Codex、Qoder Desktop、`dsh`、SDK）接入本机已登录的官方有状态推理运行时（`agy acp`、`dsh --profile acp`、`claude`、`codex` 以及 `gemini-api`）。每个模型都运行在它出厂原生的有状态推理循环内，而文件读写、多环境路由与权限确认弹窗 **100% 留在你的客户端**，登录凭据 **100% 留在官方 CLI**。
 - **四端自由拓扑 · 双向自由互联（同一 `< 10 MB` 二进制）**：`molten` 既可与控制端、执行端或推理端任一节点同机共驻，也可作为独立的 **第四端会话中枢（Session Hub）** 部署——任意异构控制端可凭 `x-molten-session-id` 零历史前缀跨协议热接管同一会话；执行端首选运行 `molten mcp-serve` 发布标准 HTTP(S) MCP 供中枢经 `plane_endpoints` 直连（兼容标准 JSON 与 SSE 响应），NAT/内网零大模型密钥主机亦可运行 `molten plane-worker` 出站注册（未挂载平面自动回退控制客户端，**绝不内置远程命令执行器**）；推理端支持 `reasoning_slots` 混合编排 `local`、`remote-peer` 与内网出站 `molten reasoning-worker` 节点，并在首包发出前按 `fallback_slots` 自动重放容灾。所有跨机非本地流量统一采用 **GitHub 风格 SSH 公钥认证**（封装系统 `ssh-keygen -Y`，经普通 HTTP/HTTPS 换取短期 `Bearer` 令牌，无需 SSH 隧道）。
 
 `molten` 完全基于**官方公开的 ACP、stdio MCP 与 `PreToolUse` Hooks 接口**，衔接会话增量续接与本地工具挂起恢复（`tool_suspend` <-> `tool_resume`）。协议逐字段映射见 [PROTOCOLS.md](PROTOCOLS.md)，后端驱动细节见 [DRIVERS.md](DRIVERS.md)，运维配置见 [OPERATIONS.md](OPERATIONS.md)，564 场实测基准见 [BENCHMARK_OVERVIEW.zh-CN.md](BENCHMARK_OVERVIEW.zh-CN.md)。
@@ -54,6 +54,7 @@ sequenceDiagram
   - `acp` 驱动在 `mcp_only = true` 下写入 `<state-dir>/workspace/.agents/hooks.json`，由 `molten hook-gate` 拦截 `PreToolUse` 并回连 `POST /internal/hook`，仅放行 `call_mcp_tool`、`mcp_*` 与路径反穿越校验通过的 `/antigravity-cli/mcp/<server>/<file>` schema 读取。
   - `dsh` 驱动（`dsh --profile acp`）在 `mcp_only = true` 下自动生成 `<state-dir>/dsh-molten.patch.yml` 禁用全部 15 个内置 `tool-*` 插件并写入 `<state-dir>/workspace/hooks.json`，同时启用按会话 1:1 绑定的回环 MCP 令牌池以兼容不携带每次调用 `_meta` 的 `tools/call`。
   - `claude-code` 驱动在命令行参数中强制注入 `--tools ""`、`--strict-mcp-config` 与 `--mcp-config <loopback.json>`，从进程启动层关闭全部原生工具。
+  - `codex` 驱动在命令行参数中强制注入 `--ignore-user-config`、`--strict-config` 与 14 项 `-c` 原生能力封锁覆盖，仅通过 `-c mcp_servers.*` 挂载 `molten mcp-stdio` 回环 MCP。
 - **MCP 就绪门禁与 LRU 子进程回收**：`mcp_only = true` 下发送首轮 `session/prompt` 前等待 `local_mcp` 完成 `tools/list` 就绪（超时可重试，耗尽返回 `503 Retry-After: 2`）；当活跃带 MCP 子进程的会话数超出 `max_live_mcp_sessions`（默认 `16`）时，按 LRU 主动关闭最久未用且非忙的 `local_mcp` 子进程，同时保留 `BranchBook` 与 `context/` 目录供后续 `session/load` 或 `session/resume` 热恢复。
 
 ## 3. 多后端隔离、分布式推理互联与首包前容灾（`BackendSlot` / `ReasoningSlotSpec`）
@@ -88,7 +89,7 @@ flowchart TD
 ```mermaid
 flowchart TD
   CLI["molten-cli (serve / status / doctor / control-mcp / plane-worker / reasoning-worker)"] --> SRV["molten-server (axum HTTP+SSE / TurnEngine / BackendSlot / control_mcp / fabric_api)"]
-  CLI --> DRV["molten-drivers (ReasoningDriver: acp / dsh / claude-code / gemini-api / peer)"]
+  CLI --> DRV["molten-drivers (ReasoningDriver: acp / dsh / claude-code / gemini-api / codex / peer)"]
   CLI --> MCP["molten-mcp (local_mcp_{plane} stdio / ExecutionFabricRegistry / SyscallInterceptor)"]
   SRV --> DRV
   SRV --> MCP
@@ -101,7 +102,7 @@ flowchart TD
 |---|---|---|
 | `molten-core` | `config`（含 `FeaturesConfig`、`ReasoningSlotSpec` 及跨表引用完整性校验）、`protocol`、`history`、`anchors`、`session`（`BranchBook` + `x-molten-session-id` 零前缀解析 + `session_transcripts.json` 侧车账本）、`planes`（`ExecutionPlaneSpec` / `PlaneEndpointSpec` / `SessionPlaneBindings`）、`vault`（`SessionVaultStore`）、`context_store`、`spill`、`tasks`、`hook_gate`、`store`、`trace`、`translate` | 纯协议、策略与持久化内核；零 HTTP 监听与上游子进程耦合 |
 | `molten-mcp` | `local_mcp` / `local_mcp_{plane}` 与只读 `local_mcp_ro` stdio JSON-RPC 2.0 服务、`fabric`（`ExecutionFabricRegistry` 直连 HTTP MCP 与出站 `plane-worker` 队列分发、锁定参数剥离与注入）、`50ms/25ms` 聚合窗、4 内建按需读取工具、`interceptor`（`SyscallInterceptor` / `VaultSyscallInterceptor`）、共享池与 1:1 会话令牌池 | 单次工具返回严格 `<= 8,192 B`；不内置任何自定义 Shell 命令执行器，仅桥接标准 MCP JSON-RPC 2.0 |
-| `molten-drivers` | `ReasoningDriver` 异步 trait、`acp`（含 `agy` / `generic` 与 `dsh --profile acp`）、`claude-code`、`gemini-api` 四类内置驱动、`peer`（`PeerReasoningDriver` / `ReasoningFabricRegistry` / `is_failover_eligible`）、能力探测与 Unix `setsid` 进程组监管 | 工作区 `unsafe_code = "deny"`（仅 `proc_group` 受控封装信号调用）；绝不直接读写下游工作区 |
+| `molten-drivers` | `ReasoningDriver` 异步 trait、`acp`（含 `agy` / `generic` 与 `dsh --profile acp`）、`claude-code`、`gemini-api`、`codex` 五类内置驱动、`peer`（`PeerReasoningDriver` / `ReasoningFabricRegistry` / `is_failover_eligible`）、能力探测与 Unix `setsid` 进程组监管 | 工作区 `unsafe_code = "deny"`（仅 `proc_group` 受控封装信号调用）；绝不直接读写下游工作区 |
 | `molten-server` | `axum` 多协议路由、鉴权、请求节流、`TurnEngine` 挂起/重放/恢复与首包前 `fallback_slots` 容灾状态机、`x-molten-session-id` 零前缀跨协议热接管、`control_mcp`（`POST /v1/mcp/control`）、`fabric_api`（12 个鉴权 `/v1/fabric/*` 互联端点）、`/internal/mcp` 与 `/internal/hook` 回环守卫 | 不包含按客户端品牌名硬编码的分发逻辑；绝不在网关内部静默自执行模型发起的控制面工具调用 |
 | `molten-cli` | `serve`、`status`、`set-key`、`doctor`、`control-mcp`、`plane-worker`（出站纯 MCP 执行面桥接）、`reasoning-worker`（出站有状态推理槽位承载）运维入口，以及内部自举子命令 `mcp-stdio` 与 `hook-gate` | 单一二进制自举，零外部脚本解释器依赖 |
 

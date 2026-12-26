@@ -75,6 +75,24 @@
     "apiKeyEnv": "GEMINI_API_KEY",
     "timeoutMs": 300000
   },
+  "codex": {
+    "bin": "codex",
+    "args": [],
+    "effort": "medium",
+    "strictMcp": true,
+    "disableNativeTools": true,
+    "mcpToolTimeoutSec": 3600,
+    "models": [
+      "gpt-6.3-astra",
+      "gpt-6.2-astra",
+      "gpt-6.2-sol",
+      "gpt-6.1-terra",
+      "gpt-6.1-sol",
+      "gpt-6-astra",
+      "gpt-6-sol",
+      "gpt-6-luna"
+    ]
+  },
   "auth": {
     "requireSshAuth": false,
     "tokenTtlSecs": 3600

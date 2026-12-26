@@ -22,6 +22,7 @@ pub enum UpstreamKind {
     Dsh,
     ClaudeCode,
     GeminiApi,
+    Codex,
 }
 
 impl UpstreamKind {
@@ -31,6 +32,7 @@ impl UpstreamKind {
             "claude-code" | "claude_code" | "claude" => Self::ClaudeCode,
             "qoder" | "qodercli" | "qoder-code" | "qoder_code" => Self::ClaudeCode,
             "gemini-api" | "gemini_api" | "apikey" | "gemini" => Self::GeminiApi,
+            "codex" | "openai-codex" | "openai_codex" | "codex-cli" | "codex_cli" => Self::Codex,
             _ => Self::Acp,
         }
     }
@@ -41,11 +43,12 @@ impl UpstreamKind {
             Self::Dsh => "dsh",
             Self::ClaudeCode => "claude-code",
             Self::GeminiApi => "gemini-api",
+            Self::Codex => "codex",
         }
     }
 
     pub fn is_stateful_harness(self) -> bool {
-        matches!(self, Self::Acp | Self::Dsh | Self::ClaudeCode)
+        matches!(self, Self::Acp | Self::Dsh | Self::ClaudeCode | Self::Codex)
     }
 }
 
@@ -491,6 +494,67 @@ impl ClaudeDriverConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+pub struct CodexDriverConfig {
+    pub bin: String,
+    pub args: Vec<String>,
+    pub cwd: Option<String>,
+    pub env: BTreeMap<String, String>,
+    #[serde(alias = "codex_home")]
+    pub codex_home: Option<String>,
+    pub effort: String,
+    #[serde(alias = "strict_mcp")]
+    pub strict_mcp: bool,
+    #[serde(alias = "disable_native_tools")]
+    pub disable_native_tools: bool,
+    #[serde(alias = "mcp_tool_timeout_sec")]
+    pub mcp_tool_timeout_sec: u64,
+    pub models: Vec<String>,
+    pub capabilities: Option<CapabilityOverrides>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "default_planes"
+    )]
+    pub default_planes: Option<Vec<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "allowed_planes"
+    )]
+    pub allowed_planes: Option<Vec<String>>,
+}
+
+impl Default for CodexDriverConfig {
+    fn default() -> Self {
+        Self {
+            bin: "codex".to_string(),
+            args: Vec::new(),
+            cwd: None,
+            env: BTreeMap::new(),
+            codex_home: None,
+            effort: "medium".to_string(),
+            strict_mcp: true,
+            disable_native_tools: true,
+            mcp_tool_timeout_sec: 3600,
+            models: vec![
+                "gpt-6.3-astra".to_string(),
+                "gpt-6.2-astra".to_string(),
+                "gpt-6.2-sol".to_string(),
+                "gpt-6.1-terra".to_string(),
+                "gpt-6.1-sol".to_string(),
+                "gpt-6-astra".to_string(),
+                "gpt-6-sol".to_string(),
+                "gpt-6-luna".to_string(),
+            ],
+            capabilities: None,
+            default_planes: None,
+            allowed_planes: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct GeminiApiConfig {
     #[serde(alias = "api_base")]
     pub api_base: String,
@@ -704,6 +768,8 @@ pub struct MoltenConfig {
     pub qoder: ClaudeDriverConfig,
     #[serde(alias = "gemini_api")]
     pub gemini_api: GeminiApiConfig,
+    #[serde(alias = "codex_cli")]
+    pub codex: CodexDriverConfig,
     pub capabilities: Option<CapabilityOverrides>,
     #[serde(default)]
     pub auth: AuthConfig,
@@ -761,6 +827,7 @@ impl Default for MoltenConfig {
             claude: ClaudeDriverConfig::default(),
             qoder: ClaudeDriverConfig::qoder_default(),
             gemini_api: GeminiApiConfig::default(),
+            codex: CodexDriverConfig::default(),
             capabilities: None,
             auth: AuthConfig::default(),
             features: FeaturesConfig::default(),
@@ -825,6 +892,13 @@ impl MoltenConfig {
     pub fn dsh_capabilities(&self) -> CapabilitySnapshot {
         CapabilitySnapshot::from_overrides(&[
             self.dsh.capabilities.as_ref(),
+            self.capabilities.as_ref(),
+        ])
+    }
+
+    pub fn codex_capabilities(&self) -> CapabilitySnapshot {
+        CapabilitySnapshot::from_overrides(&[
+            self.codex.capabilities.as_ref(),
             self.capabilities.as_ref(),
         ])
     }
@@ -931,6 +1005,11 @@ impl MoltenConfig {
                 "qoder",
                 &self.qoder.default_planes,
                 &self.qoder.allowed_planes,
+            ),
+            (
+                "codex",
+                &self.codex.default_planes,
+                &self.codex.allowed_planes,
             ),
         ] {
             for (idx, id) in default_planes.iter().flatten().enumerate() {

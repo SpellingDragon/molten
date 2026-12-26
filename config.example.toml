@@ -151,6 +151,27 @@ api_base = "https://generativelanguage.googleapis.com/v1beta"
 api_key_env = "GEMINI_API_KEY"
 timeout_ms = 300000
 
+[codex]
+bin = "codex"
+args = []
+# cwd = "/path/to/workspace"
+# Optional isolated CODEX_HOME; defaults to $CODEX_HOME or ~/.codex (reuses `codex login` auth.json).
+# codex_home = "/path/to/codex-home"
+effort = "medium"
+strict_mcp = true
+disable_native_tools = true
+mcp_tool_timeout_sec = 3600
+models = [
+  "gpt-6.3-astra",
+  "gpt-6.2-astra",
+  "gpt-6.2-sol",
+  "gpt-6.1-terra",
+  "gpt-6.1-sol",
+  "gpt-6-astra",
+  "gpt-6-sol",
+  "gpt-6-luna",
+]
+
 # SSH public-key authentication (GitHub-style authorized_keys over standard HTTP/HTTPS).
 # Local loopback accepts the local `key` or an SSH-issued Bearer token; non-local access
 # (non-loopback bind host, `require_ssh_auth = true`, or non-loopback peer/forwarded IP)

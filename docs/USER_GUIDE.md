@@ -77,7 +77,7 @@ mkdir -p ~/.config/molten
 cat > ~/.config/molten/config.toml <<'EOF'
 host = "127.0.0.1"
 port = 8318
-upstream = "acp"       # Options: "acp" (agy), "dsh", "claude-code", "gemini-api"
+upstream = "acp"       # Options: "acp" (agy), "dsh", "claude-code", "gemini-api", "codex"
 
 [dsh]
 enabled = true         # Co-host dsh models on the same port alongside acp
@@ -374,6 +374,6 @@ molten auth whoami --hub https://...   # Verify your SSH public-key identity aga
 ## Further Reference
 
 - **[docs/OPERATIONS.md](OPERATIONS.md)** — Full `config.toml` schema, environment variables, HTTP endpoints, and log dictionary.
-- **[docs/DRIVERS.md](DRIVERS.md)** — Per-driver host-tool lockdown details (`acp`, `dsh`, `claude-code`, `gemini-api`).
+- **[docs/DRIVERS.md](DRIVERS.md)** — Per-driver host-tool lockdown details (`acp`, `dsh`, `claude-code`, `gemini-api`, `codex`).
 - **[docs/ARCHITECTURE.md](ARCHITECTURE.md)** — Internal 5-crate Rust architecture, `BranchBook` state machine, and design trade-offs.
 - **[docs/BENCHMARK_OVERVIEW.md](BENCHMARK_OVERVIEW.md)** — 564-run SWE-bench Verified & multi-language ablation data.

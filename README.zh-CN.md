@@ -146,6 +146,7 @@ providers:
 | **`dsh`** | `dsh --profile acp`（可独立运行或与 `acp` 同端口并存） | 复用 `dsh` 桌面账号登录态或 `DEEPSEEK_API_KEY` | 自动生成 `dsh-molten.patch.yml` 禁用全部 15 个内置 `tool-*` 插件并配合 `hooks.json` 双重锁定 |
 | **`claude-code`** | `claude` CLI（`stream-json` 模式） | 复用本机 `claude` 登录态或密钥 | 启动参数强制注入 `--tools ""` 与 `--strict-mcp-config`，仅挂载 `molten` 本地 MCP |
 | **`gemini-api`** | Google Gemini `v1beta` HTTPS / SSE | `GEMINI_API_KEY` 或 `<state-dir>/api_key` | 纯无状态 HTTPS 直连（无本地宿主工具） |
+| **`codex`** | `codex exec --json` 子进程（`resume` 续接） | 复用 `codex login` ChatGPT 订阅登录态（`CODEX_HOME/auth.json`） | `--ignore-user-config` + `--strict-config` 配合 14 项 `-c` 原生能力封锁覆盖，仅经 `-c mcp_servers.*` 挂载回环 MCP |
 
 ---
 
@@ -156,7 +157,7 @@ sequenceDiagram
     autonumber
     participant Client as 控制客户端<br/>Claude Code / Codex / Qoder / dsh
     participant Molten as molten 运行时内核 (:8318)<br/>会话记忆 + 工具拦截与多环境总线
-    participant Backend as 原生推理运行时<br/>agy acp / dsh / claude-code (内置工具已锁死)
+    participant Backend as 原生推理运行时<br/>agy acp / dsh / claude-code / codex (内置工具已锁死)
 
     Client->>Molten: 发送标准 OpenAI 或 Anthropic 请求（带完整历史消息）
     Molten->>Backend: 仅投递本轮新增增量（~200 B）+ 按环境挂载纯净 local_mcp 服务
@@ -285,7 +286,7 @@ params = { target = "gpu-dev-01", workdir = "/workspace/repo" }
 | **[docs/USER_GUIDE.zh-CN.md](docs/USER_GUIDE.zh-CN.md)** | **推荐先读**：30 秒场景选型表、5 个复制即用食谱（单机即插即用、远端零密钥 `--harness`、四端 `/p/<plane>/v1` 分离、`tmux` 式 `/s/latest/v1` 接力、容灾与 `$MOLTEN_VAULT`）、同类项目选型矩阵与常见问题 FAQ |
 | **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | 四端自由拓扑设计、执行面与推理面双向互联、5-crate Rust 模块拓扑、MCP 总线生命周期与五大演进图景 |
 | **[docs/OPERATIONS.md](docs/OPERATIONS.md)** | CLI 命令（`serve`、`auth`、`mcp-serve`、`plane-mcp`、`mcp-harness`、`state`/`session`/`workspace`/`plane`、`status`、`doctor`、`set-key`、`control-mcp`、`plane-worker`、`reasoning-worker`）、`[auth]` 与 `config.toml`、`/v1/auth/ssh/*` 与 `/v1/fabric/*` 参考、`/health` 及结构化日志 |
-| **[docs/DRIVERS.md](docs/DRIVERS.md)** | `acp`（`agy`）、`dsh`、`claude-code`、`gemini-api` 四大后端驱动机制、原生工具物理封锁与同端口多后端共驻 |
+| **[docs/DRIVERS.md](docs/DRIVERS.md)** | `acp`（`agy`）、`dsh`、`claude-code`、`gemini-api`、`codex` 五大后端驱动机制、原生工具物理封锁与同端口多后端共驻 |
 | **[docs/harnesses/README.md](docs/harnesses/README.md)** | 客户端协议锚点校准档案（[Qoder](docs/harnesses/qoder.md) · [`dsh`](docs/harnesses/dsh.md)） |
 | **[docs/PROTOCOLS.md](docs/PROTOCOLS.md)** | OpenAI Chat / Responses 与 Anthropic Messages 归一化映射、会话前缀匹配状态机与 HTTP 状态码契约 |
 | **[AGENTS.md](AGENTS.md) · [SECURITY.md](SECURITY.md)** | 贡献者开发流程、离线契约门禁（`cargo test --workspace`）与零信任安全边界 |

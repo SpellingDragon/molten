@@ -1147,6 +1147,7 @@ impl BackendSlot {
                 let stream_cfg = cfg.effective_stream_cli_config(&cfg.upstream);
                 (stream_cfg.effort.clone(), stream_cfg.strict_mcp, 0, 0)
             }
+            UpstreamKind::Codex => (cfg.codex.effort.clone(), cfg.codex.strict_mcp, 0, 0),
             UpstreamKind::Acp | UpstreamKind::GeminiApi => (
                 cfg.acp.effort.clone(),
                 cfg.acp.mcp_only,

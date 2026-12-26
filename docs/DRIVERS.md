@@ -10,6 +10,7 @@
 | `dsh` | `deepseek-harness`、`deepseek` | `dsh --profile acp` stdio JSON-RPC | 支持（`session/resume` + 按会话 1:1 令牌池） | `mcp_only = true` + `dsh-molten.patch.yml` 禁用 15 个 `tool-*` 插件 + `workspace/hooks.json` | 不支持 |
 | `claude-code` | `claude` | CLI `stream-json` | 支持（`--session-id` / `--resume` + 1:1 令牌池） | `--tools ""` + `--strict-mcp-config --mcp-config <loopback.json>` | 不支持 |
 | `gemini-api` | `apikey`、`gemini` | HTTPS `v1beta` REST / SSE | 不支持（无状态直连） | 无上游原生工具 | 返回 `404` |
+| `codex` | `openai-codex`、`codex-cli` | `codex exec --json` 子进程 JSONL（`resume` 续接） | 支持（持久化 `thread_id` + 按会话 `mcp-stdio` 令牌池） | `--ignore-user-config` + `--strict-config` + 14 项 `-c` 原生能力封锁覆盖 | 不支持（返回 `502`） |
 
 ## 2. `acp` 驱动（别名 `agy`）
 
@@ -98,7 +99,76 @@ claude -p \
 - Schema 清洗与思考预算：将下游 `tools[].function` 转换为 `functionDeclarations`（递归剥离 `$schema`、`additionalProperties`、`strict`）；将 `reasoning_effort` 在 `gemini-2.5` / `gemini-3` 系列上映射为 `thinkingConfig.thinkingBudget`（`low = 1024`、`medium = 8192`、`high = 24576`、`xhigh = 32768`）。
 - 停止原因映射：`STOP -> stop`、`MAX_TOKENS -> length`、`SAFETY` / `RECITATION` / `BLOCKLIST` / `PROHIBITED_CONTENT -> content_filter`。
 
-## 6. 单进程双后端并存与跨后端迁移
+## 6. `codex` 驱动（别名 `openai-codex` / `codex-cli`）
+
+面向本机已通过 `codex login` 登录 ChatGPT 订阅（Plus / Pro 等）的 OpenAI Codex CLI，以无头 `codex exec --json` 子进程承载推理，复用 Codex 原生有状态 thread 与订阅额度，同时把全部宿主执行交还下游客户端：
+
+```sh
+codex exec --ignore-user-config --skip-git-repo-check --json [--strict-config] \
+  [<codex.args> ...] [-c <lockdown_or_mcp_override> ...] [-m <model>] [-c model_reasoning_effort="<effort>"] \
+  [resume <codex_thread_id> --all] -- -
+```
+
+- **参数顺序与 stdin 投递**：所有 `-c`、`-m` 与 `--strict-config` 一律置于 `resume` 之前（Codex CLI 的全局 config 层只解析 `resume` 子命令之前的覆盖参数；`resume` 子命令本身不接受 `-s/--sandbox`，因此沙箱模式经 `-c sandbox_mode="read-only"` 注入）。末尾固定以 `-- -` 结尾，将本轮增量 prompt 从 stdin 写入并关闭管道。子进程默认工作目录取 `codex.cwd`，未配置时为 `<state-dir>/workspace`。
+
+### 原生工具封锁与 `CODEX_HOME` 隔离
+
+- **默认配置隔离**：固定传入 `--ignore-user-config` 跳过用户级 `config.toml`（例如 ChatGPT 桌面版托管生成的 `config.toml`）。由于 `--ignore-user-config` 同时使项目 trust 列表为空，项目目录下的 `.codex/config.toml` 默认处于 untrusted 状态不会被加载，从而阻断项目级 MCP 注入；驱动从不传入 `--trust` 或 `--worktree`。`auth.json` 登录态与 `models_cache.json` 仍从 `CODEX_HOME` 正常读取。
+- **`CODEX_HOME` 选择**：优先级为 `codex.codex_home` 配置项 > 环境变量 `CODEX_HOME` > 默认 `~/.codex`。默认复用用户 `codex login` 写入的 `auth.json`，不要求额外 API Key；若显式指定独立的 `codex_home`，需先在该目录下完成登录。
+- **14 项原生能力封锁（`disable_native_tools = true` 默认开启）**：同时注入 `--strict-config` 与以下 `-c` 覆盖（值为 TOML 字面量）：
+  - `approval_policy="never"`、`sandbox_mode="read-only"`、`web_search="disabled"`（`web_search` 为顶层字符串枚举）；
+  - 功能开关关闭：`features.shell_tool=false`、`features.unified_exec=false`、`features.view_image=false`、`features.code_mode=false`、`features.multi_agent=false`、`features.multi_agent_v2=false`、`features.goals=false`、`features.default_mode_request_user_input=false`、`features.apply_patch_freeform=false`；
+  - 工具表内结构体开关（仅允许覆盖布尔子字段 `.enabled`）：`tools.update_plan.enabled=false`、`tools.experimental_request_user_input.enabled=false`。
+- **为什么配合 `--strict-config`**：若未来 Codex 版本废弃、改名或更改上述任一配置键的类型，`--strict-config` 会使进程在配置加载阶段立即报错退出（fail-closed），而不是静默忽略未知键并重新放开原生 Shell 或写盘能力。
+- **剩余只读 MCP 内建项**：上述封锁后，Codex 工具表中仍保留 `list_mcp_resources`、`list_mcp_resource_templates`、`read_mcp_resource` 三个只读 MCP resource 查询入口；它们经回环 `mcp-stdio` 调用时命中未知方法错误（`-32601`）返回给模型，不会读取宿主文件或执行命令。文件读写、补丁、Shell、联网搜索、多代理与计划工具均已关闭。设为 `disable_native_tools = false` 时不传 `--strict-config` 与上述 14 项封锁（用于显式放开场景）。
+
+### 回环 MCP 注入、工具挂起与恢复
+
+- **`-c mcp_servers` 注入**：驱动把 `SessionOpenOptions.mcp_servers` 中的每个 stdio 服务转为 `mcp_servers.<name>.command`、`args`、`env`（内联表）、`.enabled=true`、`.default_tools_approval_mode="approve"` 与 `.tool_timeout_sec=<mcp_tool_timeout_sec>` 覆盖项；服务器名含 `.` 等非字母数字字符时使用 TOML 双引号键段转义（如 `mcp_servers."foo.bar".command=...`）。
+  - **自动补齐 `--session-id`**：当服务 `args` 未含 `--session-id` 时自动追加 `--session-id <molten_session_id>`，保证 `molten mcp-stdio` 上报的会话标识与 `engine` 在 `attach_session_mcp` 中绑定的 molten 会话 ID 一致，不会错配窗口。
+  - **免审批与长超时**：`default_tools_approval_mode="approve"` 使 Codex 调用回环 MCP 时不弹交互审批；`mcp_tool_timeout_sec`（默认 `3600` 秒）覆盖 Codex 默认 MCP 超时，保证下游客户端执行工具耗时较长时挂起中的 MCP 调用不会提前超时断开。`mcp_ready_wait_ms` 固定为 `0`（Codex 在 `prompt` 阶段才拉起 `mcp-stdio`，不在 `new_session` 阶段预连 MCP）。
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant C as Downstream Client
+  participant E as molten TurnEngine
+  participant X as codex exec Child
+  participant S as molten mcp-stdio
+  C->>E: Turn 1 (user prompt + tools)
+  E->>X: spawn codex exec --json (stdin prompt)
+  X-->>E: thread.started (persist thread_id)
+  X->>S: MCP tools/call (function_call)
+  S->>E: POST /internal/mcp (blocks on oneshot)
+  E-->>C: tool_suspend (tool_calls, SSE ends)
+  C->>E: Turn with tool result
+  E->>S: answer_call wakes oneshot
+  S-->>X: MCP tools/call response (same child alive)
+  X-->>E: item.completed agent_message + turn.completed
+  E-->>C: Final text and settled usage
+```
+
+### 有状态会话、`resume` 自愈与热恢复
+
+- **线程映射持久化**：`new_session` 生成新的 molten `session_id`（UUID），不在本地伪造上游状态；首次 `prompt` 收到 `thread.started` 事件时立即将 `molten_session_id -> codex_thread_id` 原子写入 `<state-dir>/codex-known-sessions.json`（目录 `0700`、文件 `0600`）。首轮中途挂起工具或 molten 进程重启后映射均已落盘。
+- **续轮与重放**：后续 `prompt` 检测到该会话已有 `thread_id` 时追加 `resume <codex_thread_id> --all`，仅发送规范化后的本轮增量文本。
+- **`load_session` 与跨实例恢复**：`load_session(sid)` 要求持久化映射中存在 `sid` 的 `thread_id`，命中则恢复内存会话态并返回同一个 `session_id`；未命中返回 `DriverError::Rpc`。`TurnEngine` 在会话非 live 时先尝试 `load_session`，失败后自动回退 `new_session` 并基于 `BranchBook` 全量重放历史。
+- **缺失 rollout 自愈**：续轮若上游报错包含 `no rollout found` / `rollout not found` / `thread not found` 等（Codex 本地 rollout 文件已被清理），驱动先调用 `forget_thread_id` 删除并落盘该映射，再返回非槽位故障的 `DriverError::Rpc`（满足 `is_session_rebuild_eligible`），由 `TurnEngine` 在首包前自动改用 `new_session` 全量重建一次，避免卡死在失效 thread 上。
+- **关闭语义**：`close_session` 只清理内存会话态与临时池引用，保留 `thread_ids` 持久化映射以供后续恢复；`clean_saved_session` 同时删除持久化映射；`cancel` 记录取消标记并对子进程组发送 `SIGTERM -> 宽限 -> SIGKILL`，`prompt` 检测到本次调用被取消时返回 `Ok(PromptOutcome { stop_reason: Some("cancelled"), ... })`（对应 Codex `TurnStatus::Interrupted` 直接关闭进程、不发 `turn.completed`/`turn.failed` 的行为）。
+
+### 模型、思考档位与 `usage` 对账
+
+- **模型目录**：`codex.models`（默认 `gpt-6.3-astra`、`gpt-6.2-astra`、`gpt-6.2-sol`、`gpt-6.1-terra`、`gpt-6.1-sol`、`gpt-6-astra`、`gpt-6-sol`、`gpt-6-luna`）作为静态目录经 `list_models` 与 `molten status` 暴露；`/v1/models` 中归属 `codex` 后端的模型（`owned_by = "openai"`）与 `gpt`/`codex` 前缀裸模型名、`codex/<model>` 显式前缀均路由到该后端。
+- **模型与档位解析**：`resolve_model_and_effort` 对传入模型串依次处理：剥离 `<backend>/` 前缀取尾段；优先解析 `@<effort>`；若尾段不在 `codex.models` 精确列表内则用 `strip_effort_suffix` 拆出 `-(none|minimal|low|medium|high|xhigh|max)` 后缀作为档位，否则保留完整尾段作为 `-m` 模型 slug 并使用 `codex.effort`（默认 `"medium"`）。档位白名单归一化：`off` 或空字符串表示不传 `model_reasoning_effort`，`max` 归一为 `xhigh`，其他未知档位字符串一律忽略并回退默认（Codex `--strict-config` 不会拦截未知字符串档位，需在驱动侧清洗）。
+- **JSONL 事件口径**：
+  - 仅消费 `item.completed`：`item.type = "agent_message"` 的正文追加到最终 `response`（同轮多条消息以 `\n\n` 连接）并以 `agent_message_chunk` 回调；`item.type = "reasoning"` 的文本以 `agent_thought_chunk` 回调。Codex 一手实现对 `AgentMessage` 与 `Reasoning` 仅在 `item.completed` 发出一次，不会与流式增量重复。
+  - `item.completed` 内 `item.type = "error"` 是非致命条目警告（如模型元数据回退提示），直接忽略。
+  - 顶层 `type = "error"` 来自上游 `ServerNotification::Error`（如 `Reconnecting... 2/5` 可恢复重连通知），仅记录为最近流错误而不立即判死；终局判失败的条件为收到 `turn.failed`、stdout 结束仍未见 `turn.completed`、或进程退出码非 0。
+  - 错误分类：匹配到 `401` / 未登录（`Not logged in`）映射为 `UpstreamHttp { status: 401 }`，`403` 映射为 `403`，`429` / `rate limit` / `usage limit` / `quota` 映射为 `429`（触发 `is_rate_limit` 与首包前 `fallback_slots` 容灾），其余错误返回 `DriverError::Rpc`。
+- **`usage` 换算与双账本口径**：Codex `turn.completed.usage` 中 `input_tokens` 已包含 `cached_input_tokens`，驱动换算为 molten 净输入口径：`input_tokens = input_tokens - cached_input_tokens`、`cached_read_tokens = cached_input_tokens`、`output_tokens = output_tokens`、`thought_tokens = reasoning_output_tokens`、`total_tokens = Some(原始 input_tokens + output_tokens)`，供上游真实用量账本使用；下发给下游客户端的 `usage.prompt_tokens` 由 `window_usage` 按客户端单窗估算给出（满足 C9 单窗口径），并按上游缓存比例投影 `cached_tokens`。
+- **输出与多模态边界**：`codex exec --json` 按完成消息粒度输出（非逐 token 流式），下游流式请求收到的是按消息到达的 SSE chunk；Codex 内部与模型服务之间的传输协议对 `--json` 输出透明。当前驱动将输入中的 `PromptBlock::Image` 降级为文本占位 `[attached inline image: <mime_type>]`，`image_direct` 默认 `false`；非压缩旁路由 `TurnEngine` 通用旁路管线隔离处理。
+
+## 7. 单进程双后端并存与跨后端迁移
 
 当 `upstream = "acp"` 且 `[dsh] enabled = true` 时，`molten` 同时挂载 `acp`（主后端）与 `dsh`（副后端）两个 `BackendSlot`：
 
@@ -122,7 +192,7 @@ flowchart LR
 2. **跨后端平滑迁移（`why = "backend-switch"`）**：若当前会话此前在 `acp` 建立了活跃分支，下一轮用户将模型切换为 `deepseek-flash`，`TurnEngine` 会主动销毁旧 `acp` 分支句柄，在 `dsh` 槽位开启新会话并注入完整规范化历史，新生成的 `BranchRecord` 更新 `backend = Some("dsh")`。
 3. **凭据缺失快速失败与冷却隔离**：若某后端缺少上游 API Key（如 `dsh` 未配置 `DEEPSEEK_API_KEY` 返回 `No API key` / `not authenticated`）或账号被上游 `401`/`403` 拒绝，`TurnEngine` 立即向客户端或前置网关返回 HTTP `424 Failed Dependency`（避免无意义重试等待），且冷却状态仅作用于故障后端槽位。
 
-## 7. 扩展新 `ReasoningDriver`
+## 8. 扩展新 `ReasoningDriver`
 
 1. 在 `crates/molten-core/src/config.rs` 的 `UpstreamKind` 与 `MoltenConfig` 中增加驱动枚举值、别名解析、配置结构体及 `validate` 校验。
 2. 在 `crates/molten-drivers` 新建模块实现 `ReasoningDriver` trait：
