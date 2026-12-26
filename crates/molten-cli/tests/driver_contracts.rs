@@ -603,6 +603,59 @@ import json, os, sys, time
 
 log_path = os.environ["FAKE_CODEX_LOG"]
 argv = sys.argv[1:]
+if argv and argv[0] == "app-server":
+    mode = os.environ.get("FAKE_CODEX_QUOTA_MODE", "ok")
+    methods = []
+    while True:
+        raw = sys.stdin.readline()
+        if not raw:
+            break
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except Exception:
+            continue
+        methods.append(msg.get("method"))
+        rid = msg.get("id")
+        method = msg.get("method")
+        if method == "initialize":
+            if mode == "noisy_stderr":
+                for i in range(400):
+                    sys.stderr.write("stderr flood line %04d padding padding padding\n" % i)
+                sys.stderr.flush()
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"userAgent": "fake-codex"}}) + "\n")
+            sys.stdout.flush()
+        elif method == "account/rateLimits/read":
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"argv": argv, "app_server": True, "methods": methods, "codex_home": os.environ.get("CODEX_HOME")}) + "\n")
+            if mode == "rpc_error":
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "rateLimits unavailable"}}) + "\n")
+            elif mode == "eof":
+                sys.stderr.write("fatal: app-server crashed during quota read\n")
+                sys.stderr.flush()
+                sys.exit(3)
+            else:
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "account/rateLimits/updated", "params": {}}) + "\n")
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {
+                    "ordinaryUsageAllowed": True,
+                    "rateLimits": {
+                        "limitId": "codex",
+                        "planType": "plus",
+                        "primary": {"usedPercent": 6, "windowDurationMins": 300, "resetsAt": 1798303736},
+                        "secondary": {"usedPercent": 1, "windowDurationMins": 10080, "resetsAt": 1798890536},
+                    },
+                    "rateLimitsByLimitId": {"codex": {
+                        "limitId": "codex",
+                        "planType": "plus",
+                        "primary": {"usedPercent": 6, "windowDurationMins": 300, "resetsAt": 1798303736},
+                        "secondary": {"usedPercent": 1, "windowDurationMins": 10080, "resetsAt": 1798890536},
+                    }},
+                }}) + "\n")
+            sys.stdout.flush()
+    sys.exit(0)
+
 prompt = sys.stdin.read()
 expect_lockdown = os.environ.get("FAKE_CODEX_EXPECT_LOCKDOWN", "1") == "1"
 with open(log_path, "a", encoding="utf-8") as f:
@@ -1046,6 +1099,69 @@ emit({"type": "turn.completed", "usage": {"input_tokens": 1200, "cached_input_to
         .await
         .expect("unlocked prompt");
     assert_eq!(u_out.response, "Hello from codex");
+
+    let quota = driver.query_quota().await.expect("query_quota");
+    assert_eq!(quota["rateLimits"]["primary"]["usedPercent"], 6);
+    assert_eq!(
+        quota["rateLimits"]["secondary"]["windowDurationMins"],
+        10080
+    );
+    let calls = read_calls();
+    let last = calls.last().expect("app-server call log");
+    assert_eq!(last["app_server"], true);
+    assert_eq!(
+        last["methods"],
+        json!(["initialize", "initialized", "account/rateLimits/read"])
+    );
+    assert_eq!(
+        last["codex_home"],
+        cfg.codex.codex_home.clone().unwrap_or_default()
+    );
+
+    let make_driver_with_mode = |mode: &str| {
+        let mut cfg_mode = cfg.clone();
+        cfg_mode
+            .codex
+            .env
+            .insert("FAKE_CODEX_QUOTA_MODE".to_string(), mode.to_string());
+        let mut env_mode = extra_env.clone();
+        env_mode.insert("FAKE_CODEX_QUOTA_MODE".to_string(), mode.to_string());
+        CodexHarnessDriver::new(
+            &cfg_mode,
+            &cfg_mode.codex,
+            state_dir.clone(),
+            cwd.clone(),
+            env_mode,
+        )
+    };
+
+    let noisy = make_driver_with_mode("noisy_stderr");
+    let noisy_quota = noisy
+        .query_quota()
+        .await
+        .expect("query_quota must not deadlock on noisy stderr");
+    assert_eq!(noisy_quota["rateLimits"]["primary"]["usedPercent"], 6);
+    noisy.shutdown().await;
+
+    let rpc_err = make_driver_with_mode("rpc_error");
+    let err = rpc_err
+        .query_quota()
+        .await
+        .expect_err("rpc_error must fail");
+    assert!(
+        err.to_string().contains("rateLimits unavailable"),
+        "err={err}"
+    );
+    rpc_err.shutdown().await;
+
+    let eof_err = make_driver_with_mode("eof");
+    let err = eof_err.query_quota().await.expect_err("eof must fail");
+    assert!(
+        err.to_string()
+            .contains("app-server crashed during quota read"),
+        "err={err}"
+    );
+    eof_err.shutdown().await;
 
     driver.clean_saved_session(&opened.session_id).await;
     assert!(

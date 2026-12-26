@@ -952,7 +952,90 @@ pub fn quota_windows(usage: &Value) -> Value {
             }
         }
     }
+    append_codex_quota_windows(usage, &mut out);
     Value::Object(out)
+}
+
+fn append_codex_quota_windows(usage: &Value, out: &mut Map<String, Value>) {
+    let mut buckets: Vec<(String, &Map<String, Value>)> = Vec::new();
+    if let Some(by_id) = usage.get("rateLimitsByLimitId").and_then(Value::as_object)
+        && !by_id.is_empty()
+    {
+        for (k, v) in by_id {
+            if let Some(obj) = v.as_object() {
+                buckets.push((k.clone(), obj));
+            }
+        }
+    } else if let Some(single) = usage.get("rateLimits").and_then(Value::as_object) {
+        let limit_id = single
+            .get("limitId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("codex")
+            .to_string();
+        buckets.push((limit_id, single));
+    }
+    for (limit_key, bucket) in buckets {
+        let raw_id = bucket
+            .get("limitId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(limit_key.as_str());
+        let cleaned: String = raw_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        let family = if cleaned.is_empty() || cleaned == "codex" {
+            "codex"
+        } else {
+            cleaned.as_str()
+        };
+        for slot_name in ["primary", "secondary"] {
+            let Some(w) = bucket.get(slot_name).and_then(Value::as_object) else {
+                continue;
+            };
+            let Some(used_pct) = w.get("usedPercent").and_then(Value::as_f64) else {
+                continue;
+            };
+            if !used_pct.is_finite() {
+                continue;
+            }
+            let suffix = match w
+                .get("windowDurationMins")
+                .and_then(Value::as_f64)
+                .filter(|m| m.is_finite() && *m > 0.0)
+            {
+                Some(m) => {
+                    let mins = m.round() as u64;
+                    if mins == 10_080 {
+                        "Weekly".to_string()
+                    } else if mins == 1_440 {
+                        "Daily".to_string()
+                    } else if mins % 1_440 == 0 {
+                        format!("{}d", mins / 1_440)
+                    } else if mins % 60 == 0 {
+                        format!("{}h", mins / 60)
+                    } else {
+                        format!("{mins}m")
+                    }
+                }
+                None if slot_name == "primary" => "Primary".to_string(),
+                None => "Secondary".to_string(),
+            };
+            let used = ((used_pct / 100.0).clamp(0.0, 1.0) * 10_000.0).round() / 10_000.0;
+            let mut entry = Map::new();
+            entry.insert("used".into(), json!(used));
+            if let Some(rt) = w.get("resetsAt")
+                && (rt.is_number() || rt.as_str().is_some_and(|s| !s.trim().is_empty()))
+            {
+                entry.insert("reset".into(), rt.clone());
+            }
+            out.insert(format!("{family}{suffix}"), Value::Object(entry));
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -11419,5 +11502,85 @@ mod tests {
                 "protocol={protocol:?} combined={combined}"
             );
         }
+    }
+
+    #[test]
+    fn quota_windows_projects_agy_and_codex_shapes() {
+        let agy = json!({
+            "command": {
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini models",
+                            "buckets": [
+                                { "window": "5h", "remaining_fraction": 0.75, "reset_time": "2026-12-26T10:00:00Z" },
+                                { "window": "weekly", "remaining_fraction": 0.5 }
+                            ]
+                        },
+                        {
+                            "name": "Claude models",
+                            "buckets": [
+                                { "window": "5h", "remaining_fraction": 1.0 },
+                                { "window": "weekly", "remaining_fraction": 0.9, "reset_time": "2026-12-30T00:00:00Z" }
+                            ]
+                        }
+                    ]
+                }
+            }
+        });
+        let agy_win = quota_windows(&agy);
+        let obj = agy_win.as_object().unwrap();
+        assert_eq!(obj.len(), 4);
+        assert_eq!(obj["gemini5h"]["used"], json!(0.25));
+        assert_eq!(obj["gemini5h"]["reset"], json!("2026-12-26T10:00:00Z"));
+        assert_eq!(obj["geminiWeekly"]["used"], json!(0.5));
+        assert!(obj["geminiWeekly"].get("reset").is_none());
+        assert_eq!(obj["claude5h"]["used"], json!(0.0));
+        assert_eq!(obj["claudeWeekly"]["used"], json!(0.1));
+
+        let codex = json!({
+            "rateLimits": {
+                "limitId": "codex",
+                "primary": { "usedPercent": 6, "windowDurationMins": 300, "resetsAt": 1798303736_u64 },
+                "secondary": { "usedPercent": 1, "windowDurationMins": 10080, "resetsAt": 1798890536_u64 },
+                "planType": "plus"
+            },
+            "rateLimitsByLimitId": {
+                "codex": {
+                    "limitId": "codex",
+                    "primary": { "usedPercent": 6, "windowDurationMins": 300, "resetsAt": 1798303736_u64 },
+                    "secondary": { "usedPercent": 1, "windowDurationMins": 10080, "resetsAt": 1798890536_u64 }
+                },
+                "codex-spark": {
+                    "limitId": "codex-spark",
+                    "primary": { "usedPercent": 120, "windowDurationMins": 60 },
+                    "secondary": { "windowDurationMins": 10080 }
+                }
+            }
+        });
+        let codex_win = quota_windows(&codex);
+        let obj = codex_win.as_object().unwrap();
+        assert_eq!(obj.len(), 3);
+        assert_eq!(obj["codex5h"]["used"], json!(0.06));
+        assert_eq!(obj["codex5h"]["reset"], json!(1798303736_u64));
+        assert_eq!(obj["codexWeekly"]["used"], json!(0.01));
+        assert_eq!(obj["codexWeekly"]["reset"], json!(1798890536_u64));
+        assert_eq!(obj["codexspark1h"]["used"], json!(1.0));
+        assert!(obj["codexspark1h"].get("reset").is_none());
+
+        let single_fallback = quota_windows(&json!({
+            "rateLimits": {
+                "limitId": "codex",
+                "primary": { "usedPercent": 0, "windowDurationMins": 1440 },
+                "secondary": { "usedPercent": -5, "windowDurationMins": null }
+            }
+        }));
+        let obj = single_fallback.as_object().unwrap();
+        assert_eq!(obj.len(), 2);
+        assert_eq!(obj["codexDaily"]["used"], json!(0.0));
+        assert_eq!(obj["codexSecondary"]["used"], json!(0.0));
+
+        let empty = quota_windows(&json!({ "rateLimitsByLimitId": {} }));
+        assert_eq!(empty.as_object().unwrap().len(), 0);
     }
 }

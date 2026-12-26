@@ -269,7 +269,7 @@ models = ["gpt-6.3-astra", "gpt-6.2-sol"]
 | `POST /p/:plane_id/v1/{chat/completions,responses,messages}` & `GET /p/:plane_id/v1/models` | 统一鉴权边界 | 执行面直绑推理路由：自动启用该执行面的分离目录工具路由（工作区目录工具派往 `:plane_id`，客户端专属交互 UI 工具自动回落控制端） |
 | `POST /v1/planes/:plane_id/mcp` | 统一鉴权边界（`Bearer` 或 `x-api-key`） | 供 `molten plane-mcp --plane <id>` 桥接的执行面标准 MCP JSON-RPC 2.0 端点（自动完成 `$MOLTEN_VAULT` 脱敏与参数还原） |
 | `GET /v1/models`（`/models`） | 统一鉴权边界 | 聚合基础模型清单（`owned_by` 按模型/后端标记 `google`、`deepseek`、`anthropic` 或 `openai`） |
-| `GET /v1/quota` | 统一鉴权边界 | 主有状态驱动订阅额度快照（`gemini-api` 返回 `404`；`codex` 等未实现 `query_quota` 的驱动返回 `502`） |
+| `GET /v1/quota` | 统一鉴权边界 | 自适应聚合全部已挂载后端槽位的订阅额度窗口（`used` 为 0..1 小数比例）；`?backend=<slot>` 精确选定槽位、`?model=<model>` 按推理路由解析槽位并在响应头 `x-molten-models` 返回该槽位模型 id 列表；单后端查询失败不拖垮其它后端，全部失败返回 `502`，无匹配槽位或无状态 `gemini-api` 模式返回 `404` |
 | `GET /v1/state`、`/v1/sessions*`、`GET /v1/planes`、`/v1/workspaces` | 统一鉴权边界 | 统一控制面 REST API：全局状态总览、会话列表/详情/转录/上下文分页/执行面改绑/删除，以及工作区与执行面映射管理（对应 `molten state/session/workspace/plane`） |
 | `POST /v1/mcp/control` | 统一鉴权边界（`Bearer` 或 `x-api-key`） | 南向统一控制面 MCP JSON-RPC 2.0 端点（仅在启用 `features.multi_plane` 或 `features.vault_redaction` 时激活，否则返回 `404`） |
 | `POST /v1/fabric/planes/{register,unregister,poll,result}` | 统一鉴权边界（`Bearer` 或 `x-api-key`） | 执行面 `molten plane-worker` 出站注册、注销、长轮询领单与 MCP 结果回传（需 `features.distributed_fabric = true`，否则返回 `404`） |

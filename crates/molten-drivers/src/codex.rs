@@ -26,6 +26,7 @@ const KNOWN_THREADS_FILE_NAME: &str = "codex-known-sessions.json";
 const KNOWN_THREADS_VERSION: u32 = 1;
 const DEFAULT_MCP_TOOL_TIMEOUT_SEC: u64 = 3600;
 const STDERR_TAIL_MAX_CHARS: usize = 4000;
+const QUOTA_RPC_TIMEOUT_SECS: u64 = 30;
 
 // Values are TOML literals. Struct-valued tables (update_plan, experimental_request_user_input)
 // only accept overrides on their boolean `.enabled` field, and web_search is a top-level enum.
@@ -411,6 +412,105 @@ impl CodexHarnessDriver {
     }
 }
 
+async fn write_rpc_line(
+    stdin: &mut tokio::process::ChildStdin,
+    msg: &Value,
+) -> Result<(), DriverError> {
+    let mut bytes = serde_json::to_vec(msg)
+        .map_err(|e| DriverError::Rpc(format!("encode app-server request failed: {e}")))?;
+    bytes.push(b'\n');
+    stdin
+        .write_all(&bytes)
+        .await
+        .map_err(|e| DriverError::Rpc(format!("write codex app-server stdin failed: {e}")))?;
+    stdin
+        .flush()
+        .await
+        .map_err(|e| DriverError::Rpc(format!("flush codex app-server stdin failed: {e}")))
+}
+
+async fn read_rpc_response(
+    lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    id: u64,
+    stderr_tail: &Mutex<String>,
+) -> Result<Value, DriverError> {
+    while let Some(line) = lines
+        .next_line()
+        .await
+        .map_err(|e| DriverError::Rpc(format!("read codex app-server stdout failed: {e}")))?
+    {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if v.get("id").and_then(Value::as_u64) != Some(id) {
+            continue;
+        }
+        if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+            let msg = err
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| err.to_string());
+            return Err(DriverError::Rpc(format!(
+                "codex app-server rpc error: {msg}"
+            )));
+        }
+        return Ok(v);
+    }
+    let tail = stderr_tail
+        .lock()
+        .map(|g| tail_chars(g.trim(), STDERR_TAIL_MAX_CHARS))
+        .unwrap_or_default();
+    Err(DriverError::Rpc(if tail.is_empty() {
+        format!("codex app-server closed stdout before id {id} response")
+    } else {
+        format!("codex app-server closed stdout before id {id} response: {tail}")
+    }))
+}
+
+async fn run_quota_rpc(
+    mut stdin: tokio::process::ChildStdin,
+    stdout: tokio::process::ChildStdout,
+    stderr_tail: &Mutex<String>,
+) -> Result<Value, DriverError> {
+    let mut lines = BufReader::new(stdout).lines();
+    write_rpc_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "clientInfo": { "name": "molten", "version": env!("CARGO_PKG_VERSION") }
+            }
+        }),
+    )
+    .await?;
+    read_rpc_response(&mut lines, 1, stderr_tail).await?;
+    write_rpc_line(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+    )
+    .await?;
+    write_rpc_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "account/rateLimits/read",
+            "params": {}
+        }),
+    )
+    .await?;
+    let resp = read_rpc_response(&mut lines, 2, stderr_tail).await?;
+    resp.get("result")
+        .cloned()
+        .ok_or_else(|| DriverError::Rpc("account/rateLimits/read returned no result".to_string()))
+}
+
 #[async_trait]
 impl ReasoningDriver for Arc<CodexHarnessDriver> {
     fn kind(&self) -> UpstreamKind {
@@ -433,6 +533,99 @@ impl ReasoningDriver for Arc<CodexHarnessDriver> {
 
     async fn list_models(&self) -> Result<Vec<ModelEntry>, DriverError> {
         Ok(self.default_models())
+    }
+
+    async fn query_quota(&self) -> Result<Value, DriverError> {
+        let mut cmd = Command::new(&self.cfg.bin);
+        cmd.arg("app-server")
+            .current_dir(&self.cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for &(k, v) in NON_INTERACTIVE_ENV {
+            cmd.env(k, v);
+        }
+        for (k, v) in &self.cfg.env {
+            cmd.env(k, v);
+        }
+        for (k, v) in &self.extra_env {
+            cmd.env(k, v);
+        }
+        if let Some(home) = self
+            .cfg
+            .codex_home
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cmd.env("CODEX_HOME", home);
+        }
+        configure_process_group(&mut cmd);
+
+        let mut child = cmd.spawn().map_err(|e| {
+            DriverError::Spawn(format!("failed to spawn {} app-server: {e}", self.cfg.bin))
+        })?;
+        let pid = child.id().unwrap_or(0);
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| DriverError::Spawn("missing codex app-server stdin".to_string()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| DriverError::Spawn("missing codex app-server stdout".to_string()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| DriverError::Spawn("missing codex app-server stderr".to_string()))?;
+
+        let stderr_tail = Arc::new(Mutex::new(String::new()));
+        let stderr_task = {
+            let tail = stderr_tail.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stderr);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if let Ok(mut g) = tail.lock() {
+                                g.push_str(&line);
+                                if g.chars().count() > STDERR_TAIL_MAX_CHARS {
+                                    *g = tail_chars(&g, STDERR_TAIL_MAX_CHARS);
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+        };
+
+        let timed = tokio::time::timeout(
+            Duration::from_secs(QUOTA_RPC_TIMEOUT_SECS),
+            run_quota_rpc(stdin, stdout, &stderr_tail),
+        )
+        .await;
+
+        terminate_process_group(pid, 100).await;
+        let _ = child.wait().await;
+        let _ = stderr_task.await;
+
+        match timed {
+            Ok(res) => res,
+            Err(_) => {
+                let tail = stderr_tail
+                    .lock()
+                    .map(|g| tail_chars(g.trim(), STDERR_TAIL_MAX_CHARS))
+                    .unwrap_or_default();
+                Err(DriverError::Timeout(if tail.is_empty() {
+                    "codex app-server quota query timed out".to_string()
+                } else {
+                    format!("codex app-server quota query timed out: {tail}")
+                }))
+            }
+        }
     }
 
     async fn new_session(&self, opts: SessionOpenOptions) -> Result<OpenedSession, DriverError> {

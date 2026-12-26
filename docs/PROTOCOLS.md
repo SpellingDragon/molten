@@ -171,7 +171,7 @@ stateDiagram-v2
 | `400 Bad Request` | 非法 JSON、缺少必填协议字段、请求 `n > 1` 或 `x-molten-planes*` 引用未知/越界执行面 | 客户端修正请求参数，不可原样重试 |
 | `401 Unauthorized` | 缺失或错误的鉴权凭据（本机回环接受网关 `key` 或 SSH 令牌；非本地访问若使用静态 `key`、令牌过期或对应 SSH 公钥已被 `molten auth remove-key` 吊销则一律拒绝） | 本机检查网关 `key`；非本地请执行 `molten auth add-key` 登记公钥并通过 `POST /v1/auth/ssh/{challenge,verify}`（或 `molten auth login`）换取短期 SSH `Bearer` 令牌 |
 | `403 Forbidden` | 非回环 IP 访问 `/internal/mcp` 或 `/internal/hook` | 内部端点仅限本机回环子进程调用 |
-| `404 Not Found` | 在无状态 `gemini-api` 模式下请求 `GET /v1/quota`，或在未启用 `multi_plane` / `vault_redaction` 时请求 `POST /v1/mcp/control` | 当前驱动或特性开关未开启对应端点 |
+| `404 Not Found` | 在无状态 `gemini-api` 模式下请求 `GET /v1/quota`，`GET /v1/quota?backend=` 或 `?model=` 未命中任何已挂载后端槽位，或在未启用 `multi_plane` / `vault_redaction` 时请求 `POST /v1/mcp/control` | 当前驱动、槽位或特性开关未开启对应端点 |
 | `413 Payload Too Large` | 入站请求体超过 `max_inbound_bytes`（默认 `256 MiB`） | 缩减单次请求历史或媒体体积 |
 | `424 Failed Dependency` | 上游运行时缺失 API Key / 未登录（`no api key`、`missing_credential`、`not authenticated`）或上游返回 `401`/`403` 账号拒绝 | **快速失败不盲目重试**；对 `401`/`403` 对该后端槽位冷却 `600s`，前置网关应立即告警或切流至其他提供方 |
 | `429 Too Many Requests` | 同会话并发门禁冲突、节流排队超过 `queue_timeout_ms` 或上游触发速率/配额限制（附 `Retry-After` 头） | 按 `Retry-After` 秒数退避重试或切换模型/后端 |

@@ -10,7 +10,7 @@
 | `dsh` | `deepseek-harness`、`deepseek` | `dsh --profile acp` stdio JSON-RPC | 支持（`session/resume` + 按会话 1:1 令牌池） | `mcp_only = true` + `dsh-molten.patch.yml` 禁用 15 个 `tool-*` 插件 + `workspace/hooks.json` | 不支持 |
 | `claude-code` | `claude` | CLI `stream-json` | 支持（`--session-id` / `--resume` + 1:1 令牌池） | `--tools ""` + `--strict-mcp-config --mcp-config <loopback.json>` | 不支持 |
 | `gemini-api` | `apikey`、`gemini` | HTTPS `v1beta` REST / SSE | 不支持（无状态直连） | 无上游原生工具 | 返回 `404` |
-| `codex` | `openai-codex`、`codex-cli` | `codex exec --json` 子进程 JSONL（`resume` 续接） | 支持（持久化 `thread_id` + 按会话 `mcp-stdio` 令牌池） | `--ignore-user-config` + `--strict-config` + 14 项 `-c` 原生能力封锁覆盖 | 不支持（返回 `502`） |
+| `codex` | `openai-codex`、`codex-cli` | `codex exec --json` 子进程 JSONL（`resume` 续接） | 支持（持久化 `thread_id` + 按会话 `mcp-stdio` 令牌池） | `--ignore-user-config` + `--strict-config` + 14 项 `-c` 原生能力封锁覆盖 | 支持（`codex app-server` `account/rateLimits/read`） |
 
 ## 2. `acp` 驱动（别名 `agy`）
 
@@ -167,6 +167,7 @@ sequenceDiagram
   - 错误分类：匹配到 `401` / 未登录（`Not logged in`）映射为 `UpstreamHttp { status: 401 }`，`403` 映射为 `403`，`429` / `rate limit` / `usage limit` / `quota` 映射为 `429`（触发 `is_rate_limit` 与首包前 `fallback_slots` 容灾），其余错误返回 `DriverError::Rpc`。
 - **`usage` 换算与双账本口径**：Codex `turn.completed.usage` 中 `input_tokens` 已包含 `cached_input_tokens`，驱动换算为 molten 净输入口径：`input_tokens = input_tokens - cached_input_tokens`、`cached_read_tokens = cached_input_tokens`、`output_tokens = output_tokens`、`thought_tokens = reasoning_output_tokens`、`total_tokens = Some(原始 input_tokens + output_tokens)`，供上游真实用量账本使用；下发给下游客户端的 `usage.prompt_tokens` 由 `window_usage` 按客户端单窗估算给出（满足 C9 单窗口径），并按上游缓存比例投影 `cached_tokens`。
 - **输出与多模态边界**：`codex exec --json` 按完成消息粒度输出（非逐 token 流式），下游流式请求收到的是按消息到达的 SSE chunk；Codex 内部与模型服务之间的传输协议对 `--json` 输出透明。当前驱动将输入中的 `PromptBlock::Image` 降级为文本占位 `[attached inline image: <mime_type>]`，`image_direct` 默认 `false`；非压缩旁路由 `TurnEngine` 通用旁路管线隔离处理。
+- **额度查询**：`query_quota` 启动官方 `codex app-server` 子进程（独立进程组，30 秒超时，并发读取并截尾 stderr 防管道阻塞），经纯换行分隔的 stdio JSON-RPC 依次发送 `initialize`、`initialized` 通知与 `account/rateLimits/read`，跳过 `account/rateLimits/updated` 等通知帧并解析 `id` 对应响应；由 Codex 自行刷新登录令牌与账号头，驱动不读取 `auth.json`。`quota_windows` 将 `rateLimitsByLimitId`（缺失时回退单桶 `rateLimits`）的 `primary`/`secondary` 投影为 `codex5h`、`codexWeekly` 等扁平原语窗口（`used` 为 `usedPercent / 100` 的 0..1 小数，`resetsAt` epoch 秒原样保留为 `reset`），双空或读取失败返回网关错误。
 
 ## 7. 单进程双后端并存与跨后端迁移
 

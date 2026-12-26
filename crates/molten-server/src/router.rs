@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, Bytes, to_bytes};
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::response::Response;
 use axum::routing::{get, post};
@@ -406,6 +406,7 @@ async fn handle_quota(
     State(engine): State<Arc<TurnEngine>>,
     MaybePeerIp(peer_ip): MaybePeerIp,
     headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     if let Err(msg) = check_engine_auth(&engine, &headers, peer_ip) {
         return error_response(
@@ -416,45 +417,112 @@ async fn handle_quota(
             Vec::new(),
         );
     }
-    let Some(driver) = &engine.driver else {
+    let backend_filter = params
+        .get("backend")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let model_filter = params
+        .get("model")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let mut targets: Vec<Arc<BackendSlot>> = Vec::new();
+    if let Some(bid) = backend_filter {
+        targets.extend(engine.backends.iter().filter(|b| b.id == bid).cloned());
+    } else if let Some(m) = model_filter {
+        if let Some((slot, _)) = engine.resolve_backend_model(m, None) {
+            targets.push(slot);
+        }
+    } else {
+        targets.extend(engine.backends.iter().cloned());
+    }
+    if targets.is_empty() {
         return error_response(
             DownstreamProtocol::OpenAiChat,
             StatusCode::NOT_FOUND,
             "invalid_request_error",
-            "no stateful harness subscription behind this server",
+            "no matching stateful harness subscription backend behind this server",
             Vec::new(),
         );
-    };
+    }
+
+    let target_ids: Vec<String> = targets.iter().map(|s| s.id.clone()).collect();
     let t0 = now_ms();
-    match driver.query_quota().await {
-        Ok(raw) => {
-            let win = quota_windows(&raw);
-            engine.logger.record(json!({
-                "rid": "-",
-                "how": "quota",
-                "status": 200,
-                "ms": now_ms() - t0,
-            }));
-            json_response(StatusCode::OK, Vec::new(), win)
+    let results = futures_util::future::join_all(targets.iter().map(|slot| {
+        let slot = slot.clone();
+        async move {
+            let res = slot.driver.query_quota().await;
+            (slot, res)
         }
-        Err(e) => {
-            let why = e.to_string().lines().next().unwrap_or("failed").to_string();
-            engine.logger.record(json!({
-                "rid": "-",
-                "how": "quota",
-                "status": 502,
-                "ms": now_ms() - t0,
-                "err": why,
-            }));
-            error_response(
-                DownstreamProtocol::OpenAiChat,
-                StatusCode::BAD_GATEWAY,
-                "api_error",
-                &format!("quota query failed: {why}"),
-                Vec::new(),
-            )
+    }))
+    .await;
+    let mut merged = serde_json::Map::new();
+    let mut errors: Vec<String> = Vec::new();
+    for (slot, res) in results {
+        match res {
+            Ok(raw) => {
+                let win = quota_windows(&raw);
+                if let Some(obj) = win.as_object() {
+                    for (k, v) in obj {
+                        let key = if merged.contains_key(k) {
+                            format!("{}_{}", slot.id, k)
+                        } else {
+                            k.clone()
+                        };
+                        merged.insert(key, v.clone());
+                    }
+                }
+            }
+            Err(e) => {
+                let why = e.to_string().lines().next().unwrap_or("failed").to_string();
+                errors.push(format!("{}: {why}", slot.id));
+            }
         }
     }
+
+    let resp_headers = if targets.len() == 1 {
+        let models = targets[0].get_models();
+        let mut ids: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
+        for m in base_models(&models) {
+            ids.push(m.id);
+        }
+        ids.sort();
+        ids.dedup();
+        vec![("x-molten-models".to_string(), ids.join(","))]
+    } else {
+        Vec::new()
+    };
+
+    if merged.is_empty() && !errors.is_empty() {
+        let detail = errors.join("; ");
+        engine.logger.record(json!({
+            "rid": "-",
+            "how": "quota",
+            "status": 502,
+            "ms": now_ms() - t0,
+            "backends": target_ids,
+            "err": detail,
+        }));
+        return error_response(
+            DownstreamProtocol::OpenAiChat,
+            StatusCode::BAD_GATEWAY,
+            "api_error",
+            &format!("quota query failed: {detail}"),
+            Vec::new(),
+        );
+    }
+
+    let mut log_obj = json!({
+        "rid": "-",
+        "how": "quota",
+        "status": 200,
+        "ms": now_ms() - t0,
+        "backends": target_ids,
+    });
+    if !errors.is_empty() {
+        log_obj["partial_errors"] = json!(errors);
+    }
+    engine.logger.record(log_obj);
+    json_response(StatusCode::OK, resp_headers, Value::Object(merged))
 }
 
 async fn handle_count_tokens(
@@ -2243,6 +2311,7 @@ mod tests {
         mcp_servers: Mutex<Vec<Vec<Value>>>,
         probe_pool: Mutex<Option<Arc<McpPoolManager>>>,
         probe_tool_names: Mutex<Vec<String>>,
+        quota: Mutex<Option<Result<Value, String>>>,
     }
 
     impl MockDriver {
@@ -2256,7 +2325,12 @@ mod tests {
                 mcp_servers: Mutex::new(Vec::new()),
                 probe_pool: Mutex::new(None),
                 probe_tool_names: Mutex::new(Vec::new()),
+                quota: Mutex::new(None),
             })
+        }
+
+        fn set_quota(&self, res: Result<Value, String>) {
+            *self.quota.lock().unwrap() = Some(res);
         }
 
         fn set_mcp_probe(&self, pool: Arc<McpPoolManager>) {
@@ -2315,6 +2389,25 @@ mod tests {
                     id: "mock-model".to_string(),
                     name: "Mock Model".to_string(),
                 }])
+            })
+        }
+
+        fn query_quota<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                let q = self.quota.lock().unwrap().clone();
+                match q {
+                    Some(Ok(v)) => Ok(v),
+                    Some(Err(msg)) => Err(DriverError::Rpc(msg)),
+                    None => Err(DriverError::Rpc(
+                        "quota query is not supported by this driver".to_string(),
+                    )),
+                }
             })
         }
 
@@ -4378,5 +4471,249 @@ mod tests {
             .map(|m| m.id)
             .collect();
         assert_eq!(wrapper_models, vec!["ultimate", "auto", "efficient"]);
+    }
+
+    async fn serve_quota_slots(
+        cfg: MoltenConfig,
+        dir: PathBuf,
+        slots: Vec<Arc<BackendSlot>>,
+    ) -> (String, reqwest::Client, oneshot::Sender<()>) {
+        let cfg = MoltenConfig {
+            key: "router-test-secret".to_string(),
+            min_interval_ms: 0,
+            jitter_ms: 0,
+            ..cfg
+        };
+        let logger = Arc::new(RequestLogger::new(&dir));
+        let book = Arc::new(BranchBook::new(&dir));
+        let task_ledger = Arc::new(TaskLedger::new(&dir));
+        let context_store = Arc::new(ContextStore::new(&dir, None, None, None));
+        let trace_recorder = Arc::new(TraceRecorder::from_acp_config(&cfg.acp, &dir));
+        let engine = TurnEngine::new_with_slots(
+            cfg,
+            dir,
+            slots,
+            None,
+            book,
+            task_ledger,
+            context_store,
+            None,
+            trace_recorder,
+            logger,
+        );
+        let router = build_router(engine);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("reqwest client");
+        (format!("http://{addr}"), client, shutdown_tx)
+    }
+
+    #[tokio::test]
+    async fn quota_endpoint_aggregates_and_isolates_backend_faults() {
+        let tmp = TempDir::new().expect("tempdir");
+        let dir = tmp.path().to_path_buf();
+        let cfg = MoltenConfig::default();
+
+        let agy_driver = MockDriver::with_session_ids(&[]);
+        agy_driver.set_quota(Ok(json!({
+            "command": {
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini models",
+                            "buckets": [
+                                { "window": "5h", "remaining_fraction": 0.5, "reset_time": "2026-12-26T12:00:00Z" },
+                                { "window": "weekly", "remaining_fraction": 0.8 }
+                            ]
+                        }
+                    ]
+                }
+            }
+        })));
+        let agy_slot = BackendSlot::from_named_driver(
+            "agy",
+            &cfg,
+            &dir,
+            agy_driver.clone(),
+            true,
+            Vec::new(),
+            None,
+            None,
+        );
+        agy_slot.set_models(vec![ModelEntry {
+            id: "gemini-4-neon".to_string(),
+            name: "Gemini 4 Neon".to_string(),
+        }]);
+
+        let codex_driver = MockDriver::with_session_ids(&[]);
+        codex_driver.set_quota(Ok(json!({
+            "rateLimits": {
+                "limitId": "codex",
+                "planType": "plus",
+                "primary": { "usedPercent": 6, "windowDurationMins": 300, "resetsAt": 1798303736_u64 },
+                "secondary": { "usedPercent": 1, "windowDurationMins": 10080, "resetsAt": 1798890536_u64 }
+            }
+        })));
+        let codex_slot = BackendSlot::from_named_driver(
+            "codex",
+            &cfg,
+            &dir,
+            codex_driver.clone(),
+            false,
+            Vec::new(),
+            None,
+            None,
+        );
+        codex_slot.set_models(vec![
+            ModelEntry {
+                id: "gpt-6-luna".to_string(),
+                name: "GPT 6 Luna".to_string(),
+            },
+            ModelEntry {
+                id: "gpt-6-luna-low".to_string(),
+                name: "GPT 6 Luna Low".to_string(),
+            },
+        ]);
+
+        let broken_driver = MockDriver::with_session_ids(&[]);
+        broken_driver.set_quota(Err("quota unsupported".to_string()));
+        let broken_slot = BackendSlot::from_named_driver(
+            "broken",
+            &cfg,
+            &dir,
+            broken_driver.clone(),
+            false,
+            Vec::new(),
+            None,
+            None,
+        );
+
+        let (base, client, _shutdown) = serve_quota_slots(
+            cfg.clone(),
+            dir.clone(),
+            vec![agy_slot, codex_slot, broken_slot],
+        )
+        .await;
+        let auth = "router-test-secret";
+
+        let unauth = client.get(format!("{base}/v1/quota")).send().await.unwrap();
+        assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let resp = client
+            .get(format!("{base}/v1/quota"))
+            .bearer_auth("router-test-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let v: Value = resp.json().await.unwrap();
+        assert_eq!(v["gemini5h"]["used"], json!(0.5));
+        assert_eq!(v["codex5h"]["used"], json!(0.06));
+        assert_eq!(v["codexWeekly"]["used"], json!(0.01));
+        assert_eq!(v["codex5h"]["reset"], json!(1798303736_u64));
+        assert!(v.get("error").is_none());
+
+        let resp = client
+            .get(format!("{base}/v1/quota?backend=codex"))
+            .bearer_auth("router-test-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let models_hdr = resp
+            .headers()
+            .get("x-molten-models")
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        assert!(models_hdr.split(',').any(|m| m == "gpt-6-luna"));
+        assert!(models_hdr.split(',').any(|m| m == "gpt-6-luna-low"));
+        let v: Value = resp.json().await.unwrap();
+        let obj = v.as_object().unwrap();
+        assert_eq!(obj.len(), 2);
+        assert!(obj.contains_key("codex5h") && obj.contains_key("codexWeekly"));
+        assert!(!obj.contains_key("gemini5h"));
+
+        for m in ["gpt-6-luna", "gpt-6-luna-low", "codex/gpt-6-luna"] {
+            let resp = client
+                .get(format!("{base}/v1/quota?model={m}"))
+                .bearer_auth("router-test-secret")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::OK, "model={m}");
+            let v: Value = resp.json().await.unwrap();
+            assert!(v.get("codex5h").is_some(), "model={m} body={v}");
+            assert!(v.get("gemini5h").is_none(), "model={m} body={v}");
+        }
+
+        for url in [
+            format!("{base}/v1/quota?backend=unknown"),
+            format!("{base}/v1/quota?model=nonexistent-model-xyz"),
+        ] {
+            let resp = client.get(&url).bearer_auth(auth).send().await.unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND, "url={url}");
+        }
+
+        let resp = client
+            .get(format!("{base}/v1/quota?backend=broken"))
+            .bearer_auth(auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_GATEWAY);
+
+        codex_driver.set_quota(Err("codex app-server offline".to_string()));
+        let resp = client
+            .get(format!("{base}/v1/quota?backend=codex"))
+            .bearer_auth(auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_GATEWAY);
+
+        let resp = client
+            .get(format!("{base}/v1/quota"))
+            .bearer_auth(auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let v: Value = resp.json().await.unwrap();
+        assert_eq!(v["gemini5h"]["used"], json!(0.5));
+        assert!(v.get("codex5h").is_none());
+
+        agy_driver.set_quota(Err("agy down".to_string()));
+        let resp = client
+            .get(format!("{base}/v1/quota"))
+            .bearer_auth(auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_GATEWAY);
+
+        let (base_empty, client_empty, _shutdown_empty) =
+            serve_quota_slots(cfg, dir, Vec::new()).await;
+        let resp = client_empty
+            .get(format!("{base_empty}/v1/quota"))
+            .bearer_auth(auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
     }
 }
