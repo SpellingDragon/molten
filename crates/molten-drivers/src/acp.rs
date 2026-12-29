@@ -335,7 +335,7 @@ impl AcpHarnessDriver {
 
         let stderr_buf = Arc::new(Mutex::new(String::new()));
         let stderr_clone = stderr_buf.clone();
-        tokio::spawn(async move {
+        let stderr_task = tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 if let Ok(mut b) = stderr_clone.lock() {
@@ -477,20 +477,30 @@ impl AcpHarnessDriver {
 
         let weak_self = Arc::downgrade(self);
         let conn_watch = conn.clone();
+        let driver_label = format!("{} ({})", self.display, self.bin);
         tokio::spawn(async move {
-            let _ = child.wait().await;
-            let why = stderr_buf
-                .lock()
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| {
+            let status = child.wait().await;
+            // Bound the drain in case a surviving grandchild keeps stderr open.
+            let _ = tokio::time::timeout(Duration::from_millis(500), stderr_task).await;
+            let status_desc = match &status {
+                Ok(s) => s.to_string(),
+                Err(e) => format!("wait failed: {e}"),
+            };
+            let tail = stderr_buf.lock().ok().and_then(|s| {
+                if s.trim().is_empty() {
+                    None
+                } else {
                     let start = s.len().saturating_sub(1500);
                     let boundary = (start..=s.len())
                         .find(|&i| s.is_char_boundary(i))
                         .unwrap_or(0);
-                    s[boundary..].to_string()
-                })
-                .unwrap_or_else(|| "acp process exited".to_string());
+                    Some(s[boundary..].to_string())
+                }
+            });
+            let why = match tail {
+                Some(t) => format!("{driver_label} {status_desc}: {t}"),
+                None => format!("{driver_label} {status_desc} (no stderr)"),
+            };
 
             if let Ok(mut pending) = conn_watch.pending.lock() {
                 for (_, tx) in pending.drain() {
@@ -1513,5 +1523,60 @@ mod tests {
         assert!(!state.uses_config_options);
         assert!(state.model_config_id.is_none());
         assert!(state.effort_config_id.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ensure_ready_error_reports_exit_code_and_drained_stderr() {
+        let cfg = MoltenConfig {
+            upstream: "custom".to_string(),
+            ..Default::default()
+        };
+        let acp_cfg = AcpDriverConfig {
+            bin: "/bin/sh".to_string(),
+            subcommand: Some(String::new()),
+            args: vec![
+                "-c".to_string(),
+                "echo 'simulated dynamic linker failure' >&2; exit 7".to_string(),
+            ],
+            ..Default::default()
+        };
+        let driver =
+            AcpHarnessDriver::new(&cfg, &acp_cfg, std::env::temp_dir(), HashMap::new(), None);
+        let err = driver
+            .ensure_ready()
+            .await
+            .expect_err("failing child must not become ready");
+        let msg = err.to_string();
+        assert!(msg.contains("exit status: 7"), "unexpected error: {msg}");
+        assert!(
+            msg.contains("simulated dynamic linker failure"),
+            "stderr tail missing from error: {msg}"
+        );
+        assert!(msg.contains("acp (/bin/sh)"), "driver label missing: {msg}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ensure_ready_error_without_stderr_still_reports_exit_status() {
+        let cfg = MoltenConfig {
+            upstream: "custom".to_string(),
+            ..Default::default()
+        };
+        let acp_cfg = AcpDriverConfig {
+            bin: "/bin/sh".to_string(),
+            subcommand: Some(String::new()),
+            args: vec!["-c".to_string(), "exit 3".to_string()],
+            ..Default::default()
+        };
+        let driver =
+            AcpHarnessDriver::new(&cfg, &acp_cfg, std::env::temp_dir(), HashMap::new(), None);
+        let err = driver
+            .ensure_ready()
+            .await
+            .expect_err("silent exit must fail readiness");
+        let msg = err.to_string();
+        assert!(msg.contains("exit status: 3"), "unexpected error: {msg}");
+        assert!(msg.contains("(no stderr)"), "unexpected error: {msg}");
     }
 }

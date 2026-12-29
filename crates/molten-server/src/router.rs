@@ -2106,8 +2106,10 @@ pub async fn start_server(
     let mut fabric_local_driver: Option<Arc<dyn ReasoningDriver>> = None;
 
     let engine = if use_explicit_slots {
+        const STARTUP_FAILURE_COOLDOWN_MS: i64 = 60_000;
         let mut slots: Vec<Arc<BackendSlot>> = Vec::with_capacity(cfg.reasoning_slots.len());
         for (idx, slot_spec) in cfg.reasoning_slots.iter().enumerate() {
+            let mut startup_failure: Option<String> = None;
             let slot_driver: Arc<dyn ReasoningDriver> = match slot_spec.mode {
                 ReasoningSlotMode::Local => {
                     let kind = slot_spec.upstream_kind();
@@ -2129,9 +2131,22 @@ pub async fn start_server(
                             slot_spec.kind
                         );
                     };
-                    local.ensure_ready().await?;
-                    if fabric_local_driver.is_none() {
-                        fabric_local_driver = Some(local.clone());
+                    match local.ensure_ready().await {
+                        Ok(()) => {
+                            if fabric_local_driver.is_none() {
+                                fabric_local_driver = Some(local.clone());
+                            }
+                        }
+                        Err(err) if idx == 0 => {
+                            return Err(anyhow::anyhow!(
+                                "primary reasoning slot '{}' ({}) failed startup readiness: {err}",
+                                slot_spec.id,
+                                slot_spec.kind
+                            ));
+                        }
+                        Err(err) => {
+                            startup_failure = Some(err.to_string());
+                        }
                     }
                     local
                 }
@@ -2160,6 +2175,20 @@ pub async fn start_server(
                 slot_spec.default_planes.clone(),
                 slot_spec.allowed_planes.clone(),
             );
+            if let Some(err) = startup_failure {
+                backend_slot.cool_down(
+                    &state_dir,
+                    STARTUP_FAILURE_COOLDOWN_MS,
+                    "startup_not_ready",
+                );
+                // Keep the detailed error (which may contain local paths) in server warnings only.
+                warnings.push(format!(
+                    "non-primary reasoning slot '{}' ({}) failed startup readiness and is cooling down for {}s: {err}",
+                    slot_spec.id,
+                    slot_spec.kind,
+                    STARTUP_FAILURE_COOLDOWN_MS / 1000
+                ));
+            }
             if !slot_spec.models.is_empty() {
                 let seeded: Vec<ModelEntry> = slot_spec
                     .models
@@ -7427,5 +7456,94 @@ done
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn non_primary_local_slot_startup_failure_cools_down_without_stopping_server() {
+        let tmp = TempDir::new().expect("tempdir");
+        let state_dir = tmp.path().join("state");
+        let mut cfg = test_claude_server_config();
+        cfg.dsh.bin = "/nonexistent/molten-test-missing-node".to_string();
+        cfg.dsh.mcp_only = false;
+        cfg.reasoning_slots = vec![
+            molten_core::config::ReasoningSlotSpec {
+                id: "primary-peer".to_string(),
+                mode: ReasoningSlotMode::RegisteredPeer,
+                kind: "acp".to_string(),
+                ..Default::default()
+            },
+            molten_core::config::ReasoningSlotSpec {
+                id: "broken-dsh".to_string(),
+                mode: ReasoningSlotMode::Local,
+                kind: "dsh".to_string(),
+                models: vec!["deepseek-flash".to_string()],
+                fallback_slots: vec!["primary-peer".to_string()],
+                ..Default::default()
+            },
+        ];
+        let client = test_http_client();
+        let (mut server, warnings) = start_server(
+            cfg.clone(),
+            state_dir,
+            PathBuf::from("molten"),
+            HashMap::new(),
+        )
+        .await
+        .expect("server must start despite non-primary local slot failure");
+
+        assert!(
+            warnings.iter().any(|w| w.contains("broken-dsh")),
+            "expected startup warning naming broken-dsh, got: {warnings:?}"
+        );
+
+        let base = format!("http://127.0.0.1:{}", server.addr.port());
+        let health: Value = client
+            .get(format!("{base}/health"))
+            .bearer_auth(&cfg.key)
+            .send()
+            .await
+            .expect("GET /health")
+            .json()
+            .await
+            .expect("health json");
+        let backends = health["backends"].as_array().expect("backends array");
+        let broken = backends
+            .iter()
+            .find(|b| b["id"] == "broken-dsh")
+            .expect("broken-dsh backend listed");
+        assert_eq!(broken["cooling"], json!(true));
+        let primary = backends
+            .iter()
+            .find(|b| b["id"] == "primary-peer")
+            .expect("primary-peer backend listed");
+        assert_eq!(primary["cooling"], json!(false));
+
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn primary_local_slot_startup_failure_fails_fast_with_slot_id() {
+        let tmp = TempDir::new().expect("tempdir");
+        let state_dir = tmp.path().join("state");
+        let mut cfg = test_claude_server_config();
+        cfg.dsh.bin = "/nonexistent/molten-test-missing-node".to_string();
+        cfg.dsh.mcp_only = false;
+        cfg.reasoning_slots = vec![molten_core::config::ReasoningSlotSpec {
+            id: "primary-dsh".to_string(),
+            mode: ReasoningSlotMode::Local,
+            kind: "dsh".to_string(),
+            ..Default::default()
+        }];
+
+        let err = match start_server(cfg, state_dir, PathBuf::from("molten"), HashMap::new()).await
+        {
+            Ok((mut server, _)) => {
+                server.stop().await;
+                panic!("primary local slot failure must abort startup");
+            }
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(err.contains("primary-dsh"), "error must name slot: {err}");
+        assert!(err.contains("dsh"), "error must name upstream kind: {err}");
     }
 }

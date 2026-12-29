@@ -3064,6 +3064,9 @@ impl TurnEngine {
         if !self.backends.is_empty() {
             let mut errors = Vec::new();
             for slot in &self.backends {
+                if slot.is_cooling_down().is_some() {
+                    continue;
+                }
                 match slot.driver.list_models().await {
                     Ok(fresh) if !fresh.is_empty() => {
                         slot.set_models(fresh);

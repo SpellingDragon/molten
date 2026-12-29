@@ -86,6 +86,8 @@ molten reasoning-worker --hub <url> --slot <id> [--kind <acp|dsh|claude-code|cod
 - `dsh` 驱动作为主后端或启用 `[dsh] enabled = true` 且 `mcp_only = true` 时，`<state-dir>/dsh-molten.patch.yml` 或 `<state-dir>/workspace/hooks.json` 写入失败。
 - `plane_endpoints`、`execution_planes`、`reasoning_slots` 或 `fallback_slots` 违反跨表引用完整性（如 `plane_id` 非法或未在已声明的 `execution_planes` 中定义、`reasoning_slots` ID 重复、`remote-peer` 缺少合法的 `http(s)://` `peer_url`、`fallback_slots` 自引用或指向不存在的槽位、`allowed_planes`/`default_planes` 引用未知平面）。
 
+显式配置 `reasoning_slots` 时，本地（`local`）槽位的子进程就绪检查（`ensure_ready`）按槽位角色区分处理：首个槽位（主槽位）就绪失败仍会拒绝启动，错误消息附带槽位 `id`、`kind` 与 ACP 子进程退出状态/已排干的 stderr 尾部；非主槽位就绪失败不会阻断服务启动，而是将该槽位标记为 60 秒冷却（`/health` 中 `backends[*].cooling` 为 `true`，路由该槽位且无可用备用时的 429 冷却原因为 `startup_not_ready`），并在服务端 stderr 输出包含槽位 `id` 与详细原因的 `warning`。冷却期间路由与模型列表刷新会跳过该槽位（配置了 `fallback_slots` 的请求自动走备用槽位），冷却到期后下一次请求自动重试恢复。
+
 ### 顶层配置字段
 
 | 字段 | 默认值 | 说明 |
