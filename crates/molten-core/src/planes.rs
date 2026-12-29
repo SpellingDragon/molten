@@ -1,15 +1,14 @@
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
 
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use url::Url;
 
 /// Argument key carrying the target plane id.
 pub const MOLTEN_PLANE_ARG_KEY: &str = "_molten_plane";
@@ -24,10 +23,10 @@ pub const MOLTEN_PLANES_JSON_HEADER: &str = "x-molten-planes-json";
 pub const MOLTEN_WORKSPACE_HEADER: &str = "x-molten-workspace";
 /// Request header declaring an activation request for the addressed session.
 pub const MOLTEN_ACTIVATE_HEADER: &str = "x-molten-activate";
-pub const SESSION_PLANES_FILE: &str = "session_planes.json";
+pub const SESSION_PLANES_FILE: &str = crate::store::STATE_DB_FILENAME;
 
 /// South-bound control-plane tools exempt from plane argument injection.
-pub const MOLTEN_CONTROL_TOOL_NAMES: [&str; 15] = [
+pub const MOLTEN_CONTROL_TOOL_NAMES: [&str; 17] = [
     "molten_plane_list",
     "molten_plane_upsert",
     "molten_plane_delete",
@@ -43,9 +42,9 @@ pub const MOLTEN_CONTROL_TOOL_NAMES: [&str; 15] = [
     "molten_workspace_bind",
     "molten_workspace_unbind",
     "molten_session_activate",
+    "molten_session_sync",
+    "molten_call",
 ];
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn default_inject_plane_key() -> bool {
     true
@@ -266,10 +265,118 @@ pub fn extract_inline_activate_directive(text: &str) -> Option<String> {
     }
 }
 
-/// Recognizes control tools by name, including MCP server-prefixed forms like mcp__local_mcp__molten_plane_list.
+const BUILTIN_SINGLE_UNDERSCORE_SERVERS: [&str; 2] = ["molten_control", "local_mcp"];
+
+fn match_single_underscore_server<'a>(
+    rest: &'a str,
+    server: &str,
+) -> Option<(usize, Option<(&'a str, &'a str)>)> {
+    let server = server.trim();
+    if server.is_empty() {
+        return None;
+    }
+    if !server.is_ascii() {
+        let after = rest.strip_prefix(server)?;
+        if after.is_empty() {
+            return Some((server.len(), None));
+        }
+        let tool = after.strip_prefix('_')?;
+        return Some((
+            server.len(),
+            (!tool.is_empty()).then_some((&rest[..server.len()], tool)),
+        ));
+    }
+    let rest_bytes = rest.as_bytes();
+    let server_bytes = server.as_bytes();
+    if rest_bytes.len() < server_bytes.len() {
+        return None;
+    }
+    let prefix_matches = rest_bytes[..server_bytes.len()]
+        .iter()
+        .zip(server_bytes.iter())
+        .all(|(&a, &b)| a == b || (matches!(a, b'_' | b'-') && matches!(b, b'_' | b'-')));
+    if !prefix_matches {
+        return None;
+    }
+    if rest_bytes.len() == server_bytes.len() {
+        return Some((server_bytes.len(), None));
+    }
+    if rest_bytes[server_bytes.len()] != b'_' {
+        return None;
+    }
+    let tool = &rest[server_bytes.len() + 1..];
+    Some((
+        server_bytes.len(),
+        (!tool.is_empty()).then_some((&rest[..server_bytes.len()], tool)),
+    ))
+}
+
+/// Parses a mounted MCP tool name into `(server, tool)` for double-underscore
+/// (`mcp__<server>__<tool>`) and single-underscore (`mcp_<server>_<tool>`) layouts using an
+/// explicit list of known server names (longest match wins, preserving underscores inside both
+/// server and tool names, and normalizing `-`/`_` across single-underscore server prefixes).
+/// Generic client MCP meta-tools (`mcp_list`, `mcp_get`, `mcp_call`) return `None`.
+pub fn parse_mcp_tool_namespace_with_servers<'a>(
+    tool_name: &'a str,
+    known_servers: &[&str],
+) -> Option<(&'a str, &'a str)> {
+    if let Some(rest) = tool_name.strip_prefix("mcp__") {
+        let (server, tool) = rest.split_once("__")?;
+        if server.is_empty() || tool.is_empty() {
+            return None;
+        }
+        return Some((server, tool));
+    }
+    if matches!(tool_name, "mcp_list" | "mcp_get" | "mcp_call") {
+        return None;
+    }
+    let rest = tool_name.strip_prefix("mcp_")?;
+    let mut best_match: Option<(usize, Option<(&'a str, &'a str)>)> = None;
+    for server in BUILTIN_SINGLE_UNDERSCORE_SERVERS
+        .iter()
+        .copied()
+        .chain(known_servers.iter().copied())
+    {
+        if let Some((len, parsed)) = match_single_underscore_server(rest, server)
+            && best_match.is_none_or(|(best_len, _)| len > best_len)
+        {
+            best_match = Some((len, parsed));
+        }
+    }
+    if let Some((_, parsed)) = best_match {
+        return parsed;
+    }
+    let (server, tool) = rest.split_once('_')?;
+    if server.is_empty() || tool.is_empty() {
+        return None;
+    }
+    Some((server, tool))
+}
+
+/// Parses a mounted MCP tool name into `(server, tool)` for double-underscore
+/// (`mcp__<server>__<tool>`) and single-underscore (`mcp_<server>_<tool>`) layouts, excluding
+/// generic client MCP meta-tools (`mcp_list`, `mcp_get`, `mcp_call`).
+pub fn parse_mcp_tool_namespace(tool_name: &str) -> Option<(&str, &str)> {
+    parse_mcp_tool_namespace_with_servers(tool_name, &[])
+}
+
+/// Returns true for subagent orchestration container tool names.
+pub fn is_subagent_orchestration_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "Agent" | "Task" | "create_team_task" | "subagent" | "spawn_agent" | "dispatch_agent"
+    )
+}
+
+/// Recognizes control tools by name, including double- and single-underscore MCP prefixed forms
+/// such as `mcp__local_mcp__molten_plane_list` and `mcp_molten_molten_session_sync`.
 pub fn is_molten_control_tool(name: &str) -> bool {
     let base = name.rsplit("__").next().unwrap_or(name);
-    MOLTEN_CONTROL_TOOL_NAMES.contains(&base)
+    if MOLTEN_CONTROL_TOOL_NAMES.contains(&base) {
+        return true;
+    }
+    parse_mcp_tool_namespace(name)
+        .is_some_and(|(_, tool)| MOLTEN_CONTROL_TOOL_NAMES.contains(&tool))
 }
 
 /// Loopback MCP server name for a plane: local_mcp_{id}.
@@ -323,7 +430,9 @@ pub fn is_client_local_exec_tool(
             "harness_control_plane" | "get_runtime_context" | "get_context_block" | "task_result"
         )
         || tool_name.starts_with("mcp__")
+        || parse_mcp_tool_namespace(tool_name).is_some()
         || matches!(tool_name, "mcp_list" | "mcp_get" | "mcp_call")
+        || is_subagent_orchestration_tool(tool_name)
         || matches!(
             tool_name,
             "AskUserQuestion"
@@ -338,8 +447,6 @@ pub fn is_client_local_exec_tool(
                 | "GetGoal"
                 | "UpdateGoal"
                 | "Skill"
-                | "Agent"
-                | "create_team_task"
                 | "WebSearch"
                 | "WebFetch"
         )
@@ -525,38 +632,48 @@ pub struct SshPlaneTarget {
     pub remote_cmd: Option<String>,
 }
 
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn percent_decode_component(raw: &str) -> Result<String, String> {
+fn decode_percent_encoded_utf8(raw: &str, label: &str) -> Result<String, String> {
     let bytes = raw.as_bytes();
+    if !bytes.contains(&b'%') {
+        if raw.chars().any(char::is_control) {
+            return Err(format!("{label} contains control characters"));
+        }
+        return Ok(raw.to_string());
+    }
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] == b'%' {
-            if index + 2 >= bytes.len() {
-                return Err(format!("invalid percent-encoding in {raw:?}"));
-            }
-            let Some(high) = hex_nibble(bytes[index + 1]) else {
-                return Err(format!("invalid percent-encoding in {raw:?}"));
+            let Some(pair) = bytes.get(index + 1..index + 3) else {
+                return Err(format!("invalid percent-encoding in {label}: {raw:?}"));
             };
-            let Some(low) = hex_nibble(bytes[index + 2]) else {
-                return Err(format!("invalid percent-encoding in {raw:?}"));
-            };
-            out.push((high << 4) | low);
+            let decoded = hex::decode(pair)
+                .map_err(|_| format!("invalid percent-encoding in {label}: {raw:?}"))?;
+            out.extend_from_slice(&decoded);
             index += 3;
         } else {
             out.push(bytes[index]);
             index += 1;
         }
     }
-    String::from_utf8(out).map_err(|_| format!("percent-decoded value is not valid UTF-8: {raw:?}"))
+    let text = String::from_utf8(out)
+        .map_err(|_| format!("percent-decoded {label} is not valid UTF-8: {raw:?}"))?;
+    if text.chars().any(char::is_control) {
+        return Err(format!("{label} contains control characters"));
+    }
+    Ok(text)
+}
+
+fn validate_query_percent_and_utf8(query: &str, label: &str) -> Result<(), String> {
+    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+        let (raw_key, raw_value) = match pair.split_once('=') {
+            Some((key, value)) => (key, value),
+            None => (pair, ""),
+        };
+        let _ = decode_percent_encoded_utf8(raw_key, label)?;
+        let _ = decode_percent_encoded_utf8(raw_value, label)?;
+    }
+    Ok(())
 }
 
 fn is_valid_ssh_destination_part(part: &str) -> bool {
@@ -567,12 +684,14 @@ fn is_valid_ssh_destination_part(part: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
-/// Parses `ssh://[user@]host[:port][/workspace_path][?harness=...&bin=...&cmd=...]` into an
-/// [`SshPlaneTarget`], decoding `%XX` escapes in the path and query values.
+/// Parses `ssh://[user@]host[:port][/workspace_path][?harness=...&bin=...&cmd=...]` via
+/// `url::Url` (RFC-3986) into an [`SshPlaneTarget`], decoding `%XX` escapes in the path and query
+/// values.
 ///
-/// Rejects empty hosts, whitespace or control characters, destinations starting with `-`
-/// (ssh option injection), malformed hosts, and ports that are zero or non-numeric. A path of
-/// `/` yields no workspace; paths beginning with `~/` stay relative to the remote home directory.
+/// Rejects empty hosts, whitespace or control characters, passwords, fragments, destinations
+/// starting with `-` (ssh option injection), malformed hosts, invalid `%XX` sequences, non-UTF-8
+/// escapes, and ports that are empty, zero, or non-numeric. A path of `/` yields no workspace;
+/// paths beginning with `~/` stay relative to the remote home directory.
 pub fn parse_ssh_plane_url(url: &str) -> Result<SshPlaneTarget, String> {
     let trimmed = url.trim();
     let Some(rest) = trimmed.strip_prefix("ssh://") else {
@@ -585,49 +704,44 @@ pub fn parse_ssh_plane_url(url: &str) -> Result<SshPlaneTarget, String> {
             "ssh plane url contains whitespace or control characters: {trimmed:?}"
         ));
     }
-    let (before_query, query) = match rest.split_once('?') {
-        Some((left, right)) => (left, Some(right)),
-        None => (rest, None),
-    };
-    let (authority, raw_path) = match before_query.split_once('/') {
-        Some((left, right)) => (left, Some(right)),
-        None => (before_query, None),
-    };
-    if authority.is_empty() {
+    let raw_authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if raw_authority.is_empty() {
         return Err("ssh plane url is missing a destination host".to_string());
     }
-
-    let (user, host_port) = match authority.split_once('@') {
-        Some((user, host_port)) => {
-            if host_port.contains('@') {
-                return Err(format!(
-                    "ssh plane url destination is malformed: {authority:?}"
-                ));
-            }
-            (Some(user), host_port)
+    if raw_authority.ends_with(':') {
+        return Err("ssh plane url has an invalid port: \"\"".to_string());
+    }
+    if let Some((raw_user, raw_host_port)) = raw_authority.split_once('@') {
+        if raw_user.is_empty() {
+            return Err("invalid ssh user in plane url: \"\"".to_string());
         }
-        None => (None, authority),
+        if raw_host_port.contains('@') {
+            return Err(format!(
+                "ssh plane url destination is malformed: {raw_authority:?}"
+            ));
+        }
+        if raw_user.contains(':') {
+            return Err("ssh plane url must not contain a password".to_string());
+        }
+    }
+
+    let parsed =
+        Url::parse(trimmed).map_err(|err| format!("invalid ssh plane url {trimmed:?}: {err}"))?;
+    if parsed.fragment().is_some() {
+        return Err("ssh plane url must not contain a fragment".to_string());
+    }
+    let port = match parsed.port() {
+        Some(0) => return Err("ssh plane url port must not be zero".to_string()),
+        other => other,
     };
+    let user = (!parsed.username().is_empty()).then_some(parsed.username());
     if let Some(user) = user
         && !is_valid_ssh_destination_part(user)
     {
         return Err(format!("invalid ssh user in plane url: {user:?}"));
     }
-
-    let (host, port) = match host_port.rsplit_once(':') {
-        Some((host, raw_port)) => {
-            if raw_port.is_empty() || !raw_port.bytes().all(|byte| byte.is_ascii_digit()) {
-                return Err(format!("ssh plane url has an invalid port: {raw_port:?}"));
-            }
-            let port: u16 = raw_port
-                .parse()
-                .map_err(|_| format!("ssh plane url port is out of range: {raw_port:?}"))?;
-            if port == 0 {
-                return Err("ssh plane url port must not be zero".to_string());
-            }
-            (host, Some(port))
-        }
-        None => (host_port, None),
+    let Some(host) = parsed.host_str() else {
+        return Err("ssh plane url is missing a destination host".to_string());
     };
     if !is_valid_ssh_destination_part(host) {
         return Err(format!("invalid ssh destination host: {host:?}"));
@@ -636,34 +750,27 @@ pub fn parse_ssh_plane_url(url: &str) -> Result<SshPlaneTarget, String> {
         Some(user) => format!("{user}@{host}"),
         None => host.to_string(),
     };
-    if destination.starts_with('-') {
-        return Err(format!(
-            "ssh plane url destination must not start with '-': {destination:?}"
-        ));
-    }
 
-    let workspace = match raw_path {
-        None => None,
-        Some(raw) => {
-            let decoded = percent_decode_component(raw)?;
-            if decoded.chars().any(char::is_control) {
-                return Err("ssh plane url workspace path contains control characters".to_string());
-            }
-            let candidate = if decoded == "~" || decoded.starts_with("~/") {
-                decoded
+    let workspace = if parsed.path().is_empty() {
+        None
+    } else {
+        let decoded = decode_percent_encoded_utf8(parsed.path(), "ssh plane url workspace path")?;
+        let candidate = if decoded == "/~" {
+            "~".to_string()
+        } else if let Some(home_rel) = decoded.strip_prefix("/~/") {
+            format!("~/{home_rel}")
+        } else {
+            let trimmed_slashes = decoded.trim_start_matches('/');
+            if trimmed_slashes.is_empty() {
+                String::new()
             } else {
-                let trimmed_slashes = decoded.trim_start_matches('/');
-                if trimmed_slashes.is_empty() {
-                    String::new()
-                } else {
-                    format!("/{trimmed_slashes}")
-                }
-            };
-            if candidate.is_empty() {
-                None
-            } else {
-                Some(candidate)
+                format!("/{trimmed_slashes}")
             }
+        };
+        if candidate.is_empty() {
+            None
+        } else {
+            Some(candidate)
         }
     };
 
@@ -675,24 +782,12 @@ pub fn parse_ssh_plane_url(url: &str) -> Result<SshPlaneTarget, String> {
         molten_bin: None,
         remote_cmd: None,
     };
-    if let Some(query) = query {
-        for pair in query.split('&').filter(|pair| !pair.is_empty()) {
-            let (raw_key, raw_value) = match pair.split_once('=') {
-                Some((key, value)) => (key, value),
-                None => (pair, ""),
-            };
-            let key = percent_decode_component(raw_key)?;
-            let value = percent_decode_component(raw_value)?;
-            if key.chars().any(char::is_control) || value.chars().any(char::is_control) {
-                return Err("ssh plane url query parameters contain control characters".to_string());
-            }
+    if let Some(raw_query) = parsed.query() {
+        validate_query_percent_and_utf8(raw_query, "ssh plane url query parameters")?;
+        for (key, value) in parsed.query_pairs() {
             let trimmed = value.trim();
-            let value = if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            };
-            match key.as_str() {
+            let value = (!trimmed.is_empty()).then(|| trimmed.to_string());
+            match key.as_ref() {
                 "harness" => target.harness = value,
                 "bin" => target.molten_bin = value,
                 "cmd" => target.remote_cmd = value,
@@ -703,10 +798,250 @@ pub fn parse_ssh_plane_url(url: &str) -> Result<SshPlaneTarget, String> {
     Ok(target)
 }
 
-/// Returns true when `url` is a valid execution-plane MCP endpoint: an `http(s)://` URL or a
-/// valid `ssh://` cold-wake target.
+/// Parsed target of a `harness://` local cold execution plane endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalColdHarnessTarget {
+    pub harness_kind: String,
+    pub workspace_dir: Option<PathBuf>,
+}
+
+/// Self-describing deployment blueprint explaining how a harness family serves as control
+/// endpoint, reasoning slot, and execution plane behind the unified Molten MCP bus.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoleAdapterBlueprint {
+    pub harness_family: String,
+    pub control_endpoint_setup: Vec<String>,
+    pub reasoning_slot_disable_flags: Vec<String>,
+    pub execution_plane_url_template: String,
+    pub unified_mcp_bus_entry: String,
+}
+
+fn is_supported_local_harness_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "qoder" | "qodercli" | "claude" | "claude-code" | "dsh" | "deepseek-harness"
+    )
+}
+
+fn normalize_local_harness_workspace(raw: &str) -> Result<Option<PathBuf>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let candidate = if trimmed == "~" || trimmed.starts_with("~/") {
+        trimmed.to_string()
+    } else if trimmed.starts_with('/') {
+        let trimmed_slashes = trimmed.trim_start_matches('/');
+        if trimmed_slashes.is_empty() {
+            return Ok(None);
+        }
+        format!("/{trimmed_slashes}")
+    } else {
+        return Err(format!(
+            "local harness plane url workspace path must be absolute or home-relative: {raw:?}"
+        ));
+    };
+    Ok(normalize_workspace_path(&candidate).map(PathBuf::from))
+}
+
+/// Parses `harness://<kind>[/<workspace>][?cwd=<path>|workspace=<path>]` via `url::Url`
+/// (RFC-3986) into a local cold harness target. Returns `Ok(None)` when `endpoint_url` (trimmed)
+/// does not start with `harness://`.
+///
+/// Rejects whitespace or control characters, fragments, userinfo, ports, unsupported harness
+/// kinds, invalid `%XX` sequences, non-UTF-8 escapes, and relative workspace paths (only `/`
+/// absolute paths and `~` / `~/...` home-relative paths are accepted). Precedence is
+/// `cwd` > `workspace` > URL `path()`.
+pub fn parse_local_harness_plane_url(
+    endpoint_url: &str,
+) -> Result<Option<LocalColdHarnessTarget>, String> {
+    let trimmed = endpoint_url.trim();
+    let Some(rest) = trimmed.strip_prefix("harness://") else {
+        return Ok(None);
+    };
+    if trimmed.chars().any(char::is_whitespace) || trimmed.chars().any(char::is_control) {
+        return Err(format!(
+            "local harness plane url contains whitespace or control characters: {trimmed:?}"
+        ));
+    }
+    let raw_authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if raw_authority.contains('@') {
+        return Err("local harness plane url must not contain userinfo".to_string());
+    }
+    if raw_authority.contains(':') {
+        return Err("local harness plane url must not contain a port".to_string());
+    }
+    let parsed = Url::parse(trimmed)
+        .map_err(|err| format!("invalid local harness plane url {trimmed:?}: {err}"))?;
+    if parsed.fragment().is_some() {
+        return Err("local harness plane url must not contain a fragment".to_string());
+    }
+    let Some(raw_kind) = parsed.host_str() else {
+        return Err("local harness plane url is missing a harness kind".to_string());
+    };
+    let harness_kind = raw_kind.to_ascii_lowercase();
+    if !is_supported_local_harness_kind(&harness_kind) {
+        return Err(format!(
+            "unsupported local harness kind in plane url: {raw_kind:?}"
+        ));
+    }
+
+    let path_workspace = if parsed.path().is_empty() {
+        None
+    } else {
+        let decoded =
+            decode_percent_encoded_utf8(parsed.path(), "local harness plane url workspace path")?;
+        let candidate = if decoded == "/~" {
+            "~".to_string()
+        } else if let Some(home_rel) = decoded.strip_prefix("/~/") {
+            format!("~/{home_rel}")
+        } else {
+            decoded
+        };
+        normalize_local_harness_workspace(&candidate)?
+    };
+
+    let mut query_cwd: Option<PathBuf> = None;
+    let mut query_workspace: Option<PathBuf> = None;
+    if let Some(raw_query) = parsed.query() {
+        validate_query_percent_and_utf8(raw_query, "local harness plane url query parameters")?;
+        for (key, value) in parsed.query_pairs() {
+            match key.as_ref() {
+                "cwd" => {
+                    if let Some(path) = normalize_local_harness_workspace(&value)? {
+                        query_cwd = Some(path);
+                    }
+                }
+                "workspace" => {
+                    if let Some(path) = normalize_local_harness_workspace(&value)? {
+                        query_workspace = Some(path);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(Some(LocalColdHarnessTarget {
+        harness_kind,
+        workspace_dir: query_cwd.or(query_workspace).or(path_workspace),
+    }))
+}
+
+fn url_query_workspace_hint(parsed: &Url) -> Option<String> {
+    let mut cwd: Option<String> = None;
+    let mut workspace: Option<String> = None;
+    for (key, value) in parsed.query_pairs() {
+        if key != "cwd" && key != "workspace" {
+            continue;
+        }
+        let trimmed = value.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+            continue;
+        }
+        if key == "cwd" {
+            cwd = Some(trimmed.to_string());
+        } else {
+            workspace = Some(trimmed.to_string());
+        }
+    }
+    cwd.or(workspace)
+}
+
+/// Extracts the target workspace path hint from an execution plane endpoint URL.
+///
+/// Prefers `?cwd=` over `?workspace=`, normalizes `harness://<kind>/<path>` through
+/// [`parse_local_harness_plane_url`], validates `ssh://` endpoints through
+/// [`parse_ssh_plane_url`] before falling back to their remote path, parses HTTP(S) query strings
+/// via `url::Url`, and returns `None` for plain HTTP(S) endpoints without a workspace query
+/// parameter or unsupported schemes.
+pub fn endpoint_workspace_hint(endpoint_url: &str) -> Option<String> {
+    let trimmed = endpoint_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_fragment = trimmed.split_once('#').map_or(trimmed, |(left, _)| left);
+    if without_fragment.starts_with("harness://") {
+        return parse_local_harness_plane_url(without_fragment)
+            .ok()
+            .flatten()
+            .and_then(|target| target.workspace_dir)
+            .map(|path| path.to_string_lossy().into_owned());
+    }
+    if without_fragment.starts_with("ssh://") {
+        let target = parse_ssh_plane_url(without_fragment).ok()?;
+        let parsed = Url::parse(without_fragment).ok()?;
+        return url_query_workspace_hint(&parsed).or(target.workspace);
+    }
+    let parsed = Url::parse(without_fragment).ok()?;
+    if matches!(parsed.scheme(), "http" | "https") {
+        if let Some(raw_query) = parsed.query() {
+            validate_query_percent_and_utf8(raw_query, "endpoint url query parameters").ok()?;
+        }
+        return url_query_workspace_hint(&parsed);
+    }
+    None
+}
+
+/// Returns self-describing role-adapter deployment blueprints for the `qoder`, `dsh`, and
+/// `claude-code` harness families.
+pub fn role_adapter_blueprints() -> Vec<RoleAdapterBlueprint> {
+    const UNIFIED_BUS_ENTRY: &str = "molten mcp (POST /v1/mcp)";
+    vec![
+        RoleAdapterBlueprint {
+            harness_family: "qoder".to_string(),
+            control_endpoint_setup: vec![
+                "molten connect qoder".to_string(),
+                "Mount the unified MCP bus once via stdio command `molten mcp` or HTTP `POST /v1/mcp`.".to_string(),
+                "Attach local or remote execution planes dynamically via `molten_plane_upsert` using `harness://qoder/<abs_workdir>` or `ssh://<user@host>/<abs_workdir>`.".to_string(),
+            ],
+            reasoning_slot_disable_flags: vec![
+                "mcp_only = true".to_string(),
+                ".agents/hooks.json".to_string(),
+                "molten hook-gate".to_string(),
+            ],
+            execution_plane_url_template: "harness://qoder/<abs_workdir>".to_string(),
+            unified_mcp_bus_entry: UNIFIED_BUS_ENTRY.to_string(),
+        },
+        RoleAdapterBlueprint {
+            harness_family: "dsh".to_string(),
+            control_endpoint_setup: vec![
+                "molten connect dsh".to_string(),
+                "Mount the unified MCP bus once via stdio command `molten mcp` or HTTP `POST /v1/mcp`.".to_string(),
+                "Attach local or remote execution planes dynamically via `molten_plane_upsert` using `harness://dsh/<abs_workdir>` or `ssh://<user@host>/<abs_workdir>`.".to_string(),
+            ],
+            reasoning_slot_disable_flags: vec![
+                "--profile acp".to_string(),
+                "--patch <state-dir>/dsh-molten.patch.yml".to_string(),
+                "mcp_only = true".to_string(),
+            ],
+            execution_plane_url_template: "harness://dsh/<abs_workdir>".to_string(),
+            unified_mcp_bus_entry: UNIFIED_BUS_ENTRY.to_string(),
+        },
+        RoleAdapterBlueprint {
+            harness_family: "claude-code".to_string(),
+            control_endpoint_setup: vec![
+                "molten connect claude-code".to_string(),
+                "Mount the unified MCP bus once via stdio command `molten mcp` or HTTP `POST /v1/mcp`.".to_string(),
+                "Attach local or remote execution planes dynamically via `molten_plane_upsert` using `harness://claude-code/<abs_workdir>` or `ssh://<user@host>/<abs_workdir>`.".to_string(),
+            ],
+            reasoning_slot_disable_flags: vec![
+                "--tools \"\"".to_string(),
+                "--strict-mcp-config".to_string(),
+                "--mcp-config <loopback.json>".to_string(),
+            ],
+            execution_plane_url_template: "harness://claude-code/<abs_workdir>".to_string(),
+            unified_mcp_bus_entry: UNIFIED_BUS_ENTRY.to_string(),
+        },
+    ]
+}
+
+/// Returns true when `url` is a valid execution-plane MCP endpoint: an `http(s)://` URL, a valid
+/// `ssh://` cold-wake target, or a valid `harness://` local cold harness target.
 pub fn is_valid_plane_mcp_url(url: &str) -> bool {
-    is_valid_http_mcp_url(url) || parse_ssh_plane_url(url).is_ok()
+    is_valid_http_mcp_url(url)
+        || parse_ssh_plane_url(url).is_ok()
+        || matches!(parse_local_harness_plane_url(url), Ok(Some(_)))
 }
 
 fn trimmed_non_empty(value: Option<&str>) -> Option<String> {
@@ -1057,23 +1392,54 @@ struct PlaneBindingsFile {
     default_plane: Option<String>,
 }
 
+const PLANE_ROUTER_SCHEMA_SQL: &str = "
+CREATE TABLE IF NOT EXISTS plane_router_ledger (
+    singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+    state_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+";
+
 /// Persistent ledger of dynamic plane templates and per-session plane bindings,
-/// stored as session_planes.json in the supplied state directory.
+/// stored in the `plane_router_ledger` table inside `state.db`.
 #[derive(Debug)]
 pub struct SessionPlaneBindings {
-    path: PathBuf,
+    db: Result<Arc<crate::store::StateDb>, String>,
     state: Mutex<PlaneBindingsFile>,
 }
 
 impl SessionPlaneBindings {
     pub fn new(dir: impl AsRef<Path>) -> Self {
-        let path = dir.as_ref().join(SESSION_PLANES_FILE);
-        let state = fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<PlaneBindingsFile>(&bytes).ok())
-            .unwrap_or_default();
+        let (db, state) = match crate::store::StateDb::open(dir.as_ref()) {
+            Ok(db) => {
+                let loaded = db.with_conn(|conn| {
+                    conn.execute_batch(PLANE_ROUTER_SCHEMA_SQL)?;
+                    conn.query_row(
+                        "SELECT state_json FROM plane_router_ledger WHERE singleton_id = 1",
+                        [],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()
+                });
+                match loaded {
+                    Ok(None) => (Ok(db), PlaneBindingsFile::default()),
+                    Ok(Some(raw)) => match serde_json::from_str::<PlaneBindingsFile>(&raw) {
+                        Ok(parsed) => (Ok(db), parsed),
+                        Err(err) => (
+                            Err(format!("corrupted plane_router_ledger state_json: {err}")),
+                            PlaneBindingsFile::default(),
+                        ),
+                    },
+                    Err(err) => (
+                        Err(format!("failed to load plane_router_ledger: {err}")),
+                        PlaneBindingsFile::default(),
+                    ),
+                }
+            }
+            Err(err) => (Err(err.to_string()), PlaneBindingsFile::default()),
+        };
         Self {
-            path,
+            db,
             state: Mutex::new(state),
         }
     }
@@ -1257,58 +1623,24 @@ impl SessionPlaneBindings {
     }
 
     fn persist(&self, next: &PlaneBindingsFile) -> io::Result<()> {
-        let bytes = serde_json::to_vec_pretty(next)
+        let db = self
+            .db
+            .as_ref()
+            .map_err(|msg| io::Error::other(msg.clone()))?;
+        let state_json = serde_json::to_string(next)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-        write_private_atomic(&self.path, &bytes)
-    }
-}
-
-fn write_private_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(SESSION_PLANES_FILE);
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = path.with_file_name(format!("{name}.{}.{stamp}.{seq}.tmp", std::process::id()));
-    let write_res = (|| -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp_path)?;
-        restrict_private(&tmp_path);
-        file.write_all(data)?;
-        file.flush()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    Ok(())
-}
-
-fn restrict_private(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
+        db.with_tx(|tx| {
+            tx.execute_batch(PLANE_ROUTER_SCHEMA_SQL)?;
+            tx.execute(
+                "INSERT INTO plane_router_ledger (singleton_id, state_json, updated_at)
+                 VALUES (1, ?1, ?2)
+                 ON CONFLICT(singleton_id) DO UPDATE SET
+                     state_json = excluded.state_json,
+                     updated_at = excluded.updated_at",
+                rusqlite::params![state_json, crate::store::now_ms()],
+            )?;
+            Ok(())
+        })
     }
 }
 
@@ -1347,7 +1679,7 @@ mod wo_01_1_tests {
     fn wo_01_1_control_tool_registry_covers_fifteen_tools() {
         assert_eq!(MOLTEN_WORKSPACE_HEADER, "x-molten-workspace");
         assert_eq!(MOLTEN_ACTIVATE_HEADER, "x-molten-activate");
-        assert_eq!(MOLTEN_CONTROL_TOOL_NAMES.len(), 15);
+        assert_eq!(MOLTEN_CONTROL_TOOL_NAMES.len(), 17);
         let expected = [
             "molten_plane_list",
             "molten_plane_upsert",
@@ -1364,6 +1696,8 @@ mod wo_01_1_tests {
             "molten_workspace_bind",
             "molten_workspace_unbind",
             "molten_session_activate",
+            "molten_session_sync",
+            "molten_call",
         ];
         for name in expected {
             assert!(
@@ -1606,12 +1940,17 @@ mod wo_01_1_tests {
         );
         assert_eq!(ledger.default_plane(), Some("alpha".to_string()));
 
-        let file = dir.path().join(SESSION_PLANES_FILE);
+        assert_eq!(SESSION_PLANES_FILE, crate::store::STATE_DB_FILENAME);
+        assert!(!dir.path().join("session_planes.json").exists());
+        let file = dir.path().join(crate::store::STATE_DB_FILENAME);
         assert!(file.is_file());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&file).expect("metadata").permissions().mode();
+            let mode = std::fs::metadata(&file)
+                .expect("metadata")
+                .permissions()
+                .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
 
@@ -1701,11 +2040,22 @@ mod wo_01_1_tests {
         assert_eq!(fresh.default_plane(), None);
 
         let legacy_dir = tempfile::tempdir().expect("legacy tempdir");
-        fs::write(
-            legacy_dir.path().join(SESSION_PLANES_FILE),
-            r#"{"templates": [], "sessions": {"sess-1": []}}"#,
-        )
-        .expect("write legacy json");
+        let legacy_db =
+            crate::store::StateDb::open(legacy_dir.path()).expect("open legacy state.db");
+        legacy_db
+            .with_tx(|tx| {
+                tx.execute_batch(PLANE_ROUTER_SCHEMA_SQL)?;
+                tx.execute(
+                    "INSERT INTO plane_router_ledger (singleton_id, state_json, updated_at)
+                     VALUES (1, ?1, ?2)",
+                    rusqlite::params![
+                        r#"{"templates": [], "sessions": {"sess-1": []}}"#,
+                        crate::store::now_ms()
+                    ],
+                )?;
+                Ok(())
+            })
+            .expect("seed legacy state_json row");
         let legacy = SessionPlaneBindings::new(legacy_dir.path());
         assert!(legacy.workspace_bindings().is_empty());
         assert_eq!(legacy.default_plane(), None);
@@ -1713,10 +2063,18 @@ mod wo_01_1_tests {
         legacy
             .set_default_plane(Some("alpha"))
             .expect("legacy set default");
-        let after_default = fs::read_to_string(legacy_dir.path().join(SESSION_PLANES_FILE))
-            .expect("read persisted json");
-        assert!(after_default.contains("\"default_plane\": \"alpha\""));
+        let after_default: String = legacy_db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT state_json FROM plane_router_ledger WHERE singleton_id = 1",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .expect("read persisted state_json");
+        assert!(after_default.contains("\"default_plane\":\"alpha\""));
         assert!(!after_default.contains("\"workspaces\""));
+        assert!(!legacy_dir.path().join("session_planes.json").exists());
         legacy
             .set_workspace_binding("/proj/alpha", "alpha")
             .expect("legacy set workspace");
@@ -1726,6 +2084,162 @@ mod wo_01_1_tests {
             binding_map(&[("/proj/alpha", "alpha")])
         );
         assert_eq!(reopened_legacy.default_plane(), Some("alpha".to_string()));
+        assert!(!legacy_dir.path().join("session_planes.json").exists());
+    }
+
+    #[test]
+    fn wo_01_1_session_plane_bindings_db_write_failure_keeps_memory_clean() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = SessionPlaneBindings::new(dir.path());
+        let db = crate::store::StateDb::open(dir.path()).expect("open state.db");
+
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER fail_plane_router_insert
+                 BEFORE INSERT ON plane_router_ledger
+                 BEGIN
+                     SELECT RAISE(ABORT, 'inject insert failure');
+                 END;",
+            )
+        })
+        .expect("install insert trigger");
+        assert!(
+            ledger
+                .set_workspace_binding("/proj/alpha", "alpha")
+                .is_err()
+        );
+        assert!(ledger.workspace_bindings().is_empty());
+        assert!(
+            SessionPlaneBindings::new(dir.path())
+                .workspace_bindings()
+                .is_empty()
+        );
+
+        db.with_conn(|conn| conn.execute_batch("DROP TRIGGER fail_plane_router_insert;"))
+            .expect("drop insert trigger");
+        ledger
+            .set_workspace_binding("/proj/alpha", "alpha")
+            .expect("insert after trigger dropped");
+
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER fail_plane_router_update
+                 BEFORE UPDATE ON plane_router_ledger
+                 BEGIN
+                     SELECT RAISE(ABORT, 'inject update failure');
+                 END;",
+            )
+        })
+        .expect("install update trigger");
+        assert!(ledger.set_default_plane(Some("beta")).is_err());
+        assert!(ledger.set_workspace_binding("/proj/beta", "beta").is_err());
+        assert_eq!(ledger.default_plane(), None);
+        assert_eq!(
+            ledger.workspace_bindings(),
+            binding_map(&[("/proj/alpha", "alpha")])
+        );
+        let reopened = SessionPlaneBindings::new(dir.path());
+        assert_eq!(reopened.default_plane(), None);
+        assert_eq!(
+            reopened.workspace_bindings(),
+            binding_map(&[("/proj/alpha", "alpha")])
+        );
+        assert!(!dir.path().join("session_planes.json").exists());
+
+        let file_as_dir = dir.path().join("not-a-directory");
+        std::fs::write(&file_as_dir, b"blocked").expect("write blocking file");
+        let broken = SessionPlaneBindings::new(&file_as_dir);
+        assert!(broken.set_default_plane(Some("alpha")).is_err());
+        assert!(
+            broken
+                .set_workspace_binding("/proj/gamma", "gamma")
+                .is_err()
+        );
+        assert!(broken.upsert_template(&spec("tmpl-blocked")).is_err());
+        assert!(
+            broken
+                .set_session_binding("sess-blocked", &[spec("alpha")])
+                .is_err()
+        );
+        assert_eq!(broken.default_plane(), None);
+        assert!(broken.workspace_bindings().is_empty());
+        assert!(broken.templates().is_empty());
+        assert!(broken.session_bindings().is_empty());
+        assert_eq!(
+            std::fs::read(&file_as_dir).expect("read blocking file"),
+            b"blocked"
+        );
+
+        let corrupt_dir = tempfile::tempdir().expect("corrupt tempdir");
+        let corrupt_db = crate::store::StateDb::open(corrupt_dir.path()).expect("open corrupt db");
+        corrupt_db
+            .with_tx(|tx| {
+                tx.execute_batch(PLANE_ROUTER_SCHEMA_SQL)?;
+                tx.execute(
+                    "INSERT INTO plane_router_ledger (singleton_id, state_json, updated_at)
+                     VALUES (1, ?1, ?2)",
+                    rusqlite::params!["{not-valid-json", crate::store::now_ms()],
+                )?;
+                Ok(())
+            })
+            .expect("seed corrupt json");
+        let corrupt = SessionPlaneBindings::new(corrupt_dir.path());
+        assert!(corrupt.workspace_bindings().is_empty());
+        assert!(corrupt.templates().is_empty());
+        assert_eq!(corrupt.default_plane(), None);
+        let corrupt_err = corrupt
+            .set_default_plane(Some("alpha"))
+            .expect_err("corrupt ledger rejects default plane update")
+            .to_string();
+        assert!(
+            corrupt_err.starts_with("corrupted plane_router_ledger state_json:"),
+            "unexpected error: {corrupt_err}"
+        );
+        assert!(
+            corrupt
+                .set_workspace_binding("/proj/alpha", "alpha")
+                .is_err()
+        );
+        assert!(corrupt.upsert_template(&spec("tmpl-a")).is_err());
+        assert!(
+            corrupt
+                .set_session_binding("sess-a", &[spec("alpha")])
+                .is_err()
+        );
+        let preserved_json: String = corrupt_db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT state_json FROM plane_router_ledger WHERE singleton_id = 1",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .expect("read preserved corrupt json");
+        assert_eq!(preserved_json, "{not-valid-json");
+
+        let read_err_dir = tempfile::tempdir().expect("read err tempdir");
+        let read_err_db =
+            crate::store::StateDb::open(read_err_dir.path()).expect("open read err db");
+        read_err_db
+            .with_conn(|conn| {
+                conn.execute_batch("CREATE TABLE plane_router_ledger (wrong_col TEXT);")
+            })
+            .expect("create bad plane_router_ledger schema");
+        let read_broken = SessionPlaneBindings::new(read_err_dir.path());
+        assert!(read_broken.default_plane().is_none());
+        let read_err = read_broken
+            .set_default_plane(Some("alpha"))
+            .expect_err("unreadable ledger rejects default plane update")
+            .to_string();
+        assert!(
+            read_err.starts_with("failed to load plane_router_ledger:"),
+            "unexpected error: {read_err}"
+        );
+        assert!(
+            read_broken
+                .set_workspace_binding("/proj/alpha", "alpha")
+                .is_err()
+        );
     }
 
     #[test]
@@ -2477,7 +2991,7 @@ mod tests {
     #[test]
     fn activate_control_tool_is_registered_and_exempt_from_plane_injection() {
         assert_eq!(MOLTEN_ACTIVATE_HEADER, "x-molten-activate");
-        assert_eq!(MOLTEN_CONTROL_TOOL_NAMES.len(), 15);
+        assert_eq!(MOLTEN_CONTROL_TOOL_NAMES.len(), 17);
         assert!(MOLTEN_CONTROL_TOOL_NAMES.contains(&"molten_session_activate"));
         assert!(is_molten_control_tool("molten_session_activate"));
         assert!(is_molten_control_tool(
@@ -2637,5 +3151,689 @@ mod tests {
                 "{interactive} should stay visible"
             );
         }
+    }
+
+    #[test]
+    fn parse_mcp_tool_namespace_handles_double_single_and_control_layouts() {
+        assert_eq!(
+            parse_mcp_tool_namespace("mcp__molten__Read"),
+            Some(("molten", "Read"))
+        );
+        assert_eq!(
+            parse_mcp_tool_namespace("mcp__c-alpha__Bash"),
+            Some(("c-alpha", "Bash"))
+        );
+        assert_eq!(
+            parse_mcp_tool_namespace("mcp__srv__ns__tool"),
+            Some(("srv", "ns__tool"))
+        );
+        assert_eq!(parse_mcp_tool_namespace("mcp__a__b"), Some(("a", "b")));
+        assert_eq!(
+            parse_mcp_tool_namespace("mcp_molten_Bash"),
+            Some(("molten", "Bash"))
+        );
+        assert_eq!(
+            parse_mcp_tool_namespace("mcp_molten_molten_session_sync"),
+            Some(("molten", "molten_session_sync"))
+        );
+        assert_eq!(
+            parse_mcp_tool_namespace("mcp_alpha_read_file"),
+            Some(("alpha", "read_file"))
+        );
+        assert_eq!(
+            parse_mcp_tool_namespace("mcp_molten_control_molten_plane_list"),
+            Some(("molten_control", "molten_plane_list"))
+        );
+        assert_eq!(
+            parse_mcp_tool_namespace("mcp_molten_control_molten_call"),
+            Some(("molten_control", "molten_call"))
+        );
+        for invalid in [
+            "",
+            "Read",
+            "mcp_list",
+            "mcp_get",
+            "mcp_call",
+            "mcp_",
+            "mcp__",
+            "mcp__molten",
+            "mcp__molten__",
+            "mcp____Read",
+            "mcp__foo_bar",
+            "mcp__a_b",
+            "mcp_foo",
+            "mcp_molten_",
+            "mcp_molten_control_",
+            "mcp__Read",
+            "MCP__molten__Read",
+            "MCP_molten_Read",
+        ] {
+            assert_eq!(
+                parse_mcp_tool_namespace(invalid),
+                None,
+                "unexpectedly parsed {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn session_sync_and_call_control_tools_are_registered_and_exempt() {
+        assert_eq!(MOLTEN_CONTROL_TOOL_NAMES.len(), 17);
+        let plane = ExecutionPlaneSpec {
+            id: "gpu".to_string(),
+            description: String::new(),
+            params: {
+                let mut map = Map::new();
+                map.insert("workdir".to_string(), Value::String("/srv/app".to_string()));
+                map
+            },
+            inject_plane_key: true,
+        };
+        let args = serde_json::json!({"session": "s1"});
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "_molten_plane": {"type": "string"},
+                "workdir": {"type": "string"},
+                "session": {"type": "string"}
+            },
+            "required": ["workdir", "session"]
+        });
+        for name in ["molten_session_sync", "molten_call"] {
+            assert!(MOLTEN_CONTROL_TOOL_NAMES.contains(&name));
+            for form in [
+                name.to_string(),
+                format!("mcp__local_mcp__{name}"),
+                format!("mcp__outer__inner__{name}"),
+                format!("mcp_molten_{name}"),
+                format!("mcp_molten_control_{name}"),
+            ] {
+                assert!(is_molten_control_tool(&form), "expected control: {form}");
+                assert_eq!(inject_plane_arguments(&form, &args, &plane), args);
+                assert_eq!(strip_plane_keys_from_schema(&form, &schema, &plane), schema);
+            }
+        }
+        for non_control in [
+            "molten_session_sync_v2",
+            "molten_call_extra",
+            "mcp_molten_control_other",
+            "mcp_molten_Read",
+            "mcp_list",
+            "mcp_get",
+            "mcp_call",
+        ] {
+            assert!(
+                !is_molten_control_tool(non_control),
+                "unexpected control: {non_control}"
+            );
+        }
+    }
+
+    #[test]
+    fn subagent_orchestration_and_single_underscore_mcp_stay_visible() {
+        for tool in [
+            "Agent",
+            "Task",
+            "create_team_task",
+            "subagent",
+            "spawn_agent",
+            "dispatch_agent",
+        ] {
+            assert!(
+                is_subagent_orchestration_tool(tool),
+                "expected subagent tool: {tool}"
+            );
+        }
+        for other in [
+            "",
+            "Read",
+            "Bash",
+            "TaskStop",
+            "agent",
+            "task",
+            "mcp__molten__Agent",
+        ] {
+            assert!(
+                !is_subagent_orchestration_tool(other),
+                "unexpected subagent tool: {other}"
+            );
+        }
+        for container in [
+            "Agent",
+            "Task",
+            "create_team_task",
+            "subagent",
+            "spawn_agent",
+            "dispatch_agent",
+        ] {
+            assert!(
+                !is_client_local_exec_tool(container, &[container], &[container.to_string()]),
+                "native container must stay visible: {container}"
+            );
+        }
+        for mounted in [
+            "mcp_molten_Read",
+            "mcp_molten_Bash",
+            "mcp_molten_control_molten_plane_list",
+            "mcp_local_mcp_molten_plane_list",
+            "mcp_c_box_read_file",
+            "mcp_local_mcp_c_box_read_file",
+            "mcp__c-alpha__Bash",
+        ] {
+            assert!(
+                !is_client_local_exec_tool(mounted, &[mounted], &[mounted.to_string()]),
+                "mounted MCP tool must stay visible: {mounted}"
+            );
+        }
+        assert!(is_client_local_exec_tool(
+            "mcp_molten_",
+            &[],
+            &["mcp_molten_".to_string()]
+        ));
+        assert!(is_client_local_exec_tool("mcp_foo", &["mcp_foo"], &[]));
+    }
+
+    #[test]
+    fn parse_mcp_tool_namespace_with_servers_preserves_underscore_servers_and_tools() {
+        let known = ["c", "c_box", "local_mcp_c_box", "c_box_read", "molten_bus"];
+        assert_eq!(
+            parse_mcp_tool_namespace_with_servers("mcp_c_box_run_cmd", &known),
+            Some(("c_box", "run_cmd"))
+        );
+        assert_eq!(
+            parse_mcp_tool_namespace_with_servers("mcp_c_box_read_file_text", &known),
+            Some(("c_box_read", "file_text"))
+        );
+        assert_eq!(
+            parse_mcp_tool_namespace_with_servers("mcp_c_box_read_file_text", &["c_box"]),
+            Some(("c_box", "read_file_text"))
+        );
+        assert_eq!(
+            parse_mcp_tool_namespace_with_servers("mcp_local_mcp_c_box_read_file", &known),
+            Some(("local_mcp_c_box", "read_file"))
+        );
+        assert_eq!(
+            parse_mcp_tool_namespace_with_servers("mcp_c_box_read_file", &["c-box"]),
+            Some(("c_box", "read_file"))
+        );
+        assert_eq!(
+            parse_mcp_tool_namespace_with_servers("mcp_c-box_read_file", &["c_box"]),
+            Some(("c-box", "read_file"))
+        );
+        assert_eq!(
+            parse_mcp_tool_namespace_with_servers("mcp_molten_bus_Read", &known),
+            Some(("molten_bus", "Read"))
+        );
+        assert_eq!(
+            parse_mcp_tool_namespace_with_servers("mcp__c_box__read_file_text", &known),
+            Some(("c_box", "read_file_text"))
+        );
+        assert_eq!(
+            parse_mcp_tool_namespace_with_servers(
+                "mcp_molten_control_molten_plane_list",
+                &["molten"]
+            ),
+            Some(("molten_control", "molten_plane_list"))
+        );
+        assert_eq!(
+            parse_mcp_tool_namespace("mcp_local_mcp_molten_session_sync"),
+            Some(("local_mcp", "molten_session_sync"))
+        );
+        assert!(is_molten_control_tool("mcp_local_mcp_molten_plane_list"));
+        assert!(!is_molten_control_tool("mcp_molten_control"));
+        assert!(!is_molten_control_tool("mcp_local_mcp"));
+        for invalid in [
+            "mcp_c_box",
+            "mcp_c_box_",
+            "mcp_local_mcp_c_box",
+            "mcp_local_mcp_c_box_",
+            "mcp_molten_control",
+            "mcp_molten_control_",
+            "mcp_local_mcp",
+            "mcp_local_mcp_",
+            "mcp_list",
+            "mcp_get",
+            "mcp_call",
+            "Read",
+            "use mcp server c_box for work",
+        ] {
+            assert_eq!(
+                parse_mcp_tool_namespace_with_servers(invalid, &known),
+                None,
+                "unexpectedly parsed {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_ssh_plane_url_url_crate_edge_cases() {
+        let home_dir = parse_ssh_plane_url("ssh://dev@box/~/work/repo").expect("home repo");
+        assert_eq!(home_dir.workspace.as_deref(), Some("~/work/repo"));
+
+        let home_root = parse_ssh_plane_url("ssh://dev@box/~").expect("home root");
+        assert_eq!(home_root.workspace.as_deref(), Some("~"));
+
+        let encoded_home = parse_ssh_plane_url("ssh://dev@box/%7E/proj").expect("encoded tilde");
+        assert_eq!(encoded_home.workspace.as_deref(), Some("~/proj"));
+
+        let plus_path = parse_ssh_plane_url("ssh://dev@box/srv/c++").expect("literal plus path");
+        assert_eq!(plus_path.workspace.as_deref(), Some("/srv/c++"));
+
+        let explicit_port = parse_ssh_plane_url("ssh://dev@box:22/srv/repo").expect("port 22");
+        assert_eq!(explicit_port.port, Some(22));
+
+        let query_only = parse_ssh_plane_url("ssh://dev@box?harness=dsh").expect("query only");
+        assert_eq!(query_only.workspace, None);
+        assert_eq!(query_only.harness.as_deref(), Some("dsh"));
+
+        for bad in [
+            "ssh://dev:secret@gpu/srv",
+            "ssh://dev:@gpu/srv",
+            "ssh://dev@gpu/srv#frag",
+            "ssh://dev@gpu/srv#",
+            "ssh://dev@gpu:00/srv",
+            "ssh://dev@gpu:22@other/srv",
+            "ssh://dev@gpu/bad%zz",
+            "ssh://dev@gpu/bad%",
+            "ssh://dev@gpu/%ff",
+            "ssh://dev@gpu/%0d/bad",
+            "ssh://dev@gpu/srv%00",
+            "ssh://dev@gpu/srv?cmd=%ff",
+            "ssh://dev@gpu/srv?cmd=%c3",
+            "ssh://dev@gpu/srv?a=%c3&b=%a9",
+            "ssh://dev@gpu/srv?cmd=ok#frag",
+        ] {
+            assert!(
+                parse_ssh_plane_url(bad).is_err(),
+                "unexpectedly accepted {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_local_harness_plane_url_parses_kinds_paths_and_query_overrides() {
+        for non_harness in [
+            "",
+            "http://127.0.0.1:9000/mcp",
+            "https://example.test/mcp",
+            "ssh://dev@gpu:22/srv/repo",
+            "file:///tmp/app",
+        ] {
+            assert_eq!(parse_local_harness_plane_url(non_harness), Ok(None));
+        }
+
+        for kind in [
+            "qoder",
+            "qodercli",
+            "claude",
+            "claude-code",
+            "dsh",
+            "deepseek-harness",
+        ] {
+            let url = format!("harness://{kind}/srv/app");
+            assert_eq!(
+                parse_local_harness_plane_url(&url),
+                Ok(Some(LocalColdHarnessTarget {
+                    harness_kind: kind.to_string(),
+                    workspace_dir: Some(PathBuf::from("/srv/app")),
+                }))
+            );
+            assert!(is_valid_plane_mcp_url(&url));
+        }
+
+        assert_eq!(
+            parse_local_harness_plane_url("harness://qoder"),
+            Ok(Some(LocalColdHarnessTarget {
+                harness_kind: "qoder".to_string(),
+                workspace_dir: None,
+            }))
+        );
+        assert_eq!(
+            parse_local_harness_plane_url("harness://qoder/"),
+            Ok(Some(LocalColdHarnessTarget {
+                harness_kind: "qoder".to_string(),
+                workspace_dir: None,
+            }))
+        );
+        assert_eq!(
+            parse_local_harness_plane_url("harness://qoder///"),
+            Ok(Some(LocalColdHarnessTarget {
+                harness_kind: "qoder".to_string(),
+                workspace_dir: None,
+            }))
+        );
+        assert_eq!(
+            parse_local_harness_plane_url("  harness://Qoder//tmp/alice//app/  "),
+            Ok(Some(LocalColdHarnessTarget {
+                harness_kind: "qoder".to_string(),
+                workspace_dir: Some(PathBuf::from("/tmp/alice/app")),
+            }))
+        );
+        assert_eq!(
+            parse_local_harness_plane_url("harness://CLAUDE-CODE/tmp/alice/my%20app"),
+            Ok(Some(LocalColdHarnessTarget {
+                harness_kind: "claude-code".to_string(),
+                workspace_dir: Some(PathBuf::from("/tmp/alice/my app")),
+            }))
+        );
+        assert_eq!(
+            parse_local_harness_plane_url("harness://qoder/~"),
+            Ok(Some(LocalColdHarnessTarget {
+                harness_kind: "qoder".to_string(),
+                workspace_dir: Some(PathBuf::from("~")),
+            }))
+        );
+        assert_eq!(
+            parse_local_harness_plane_url("harness://qoder/~/proj"),
+            Ok(Some(LocalColdHarnessTarget {
+                harness_kind: "qoder".to_string(),
+                workspace_dir: Some(PathBuf::from("~/proj")),
+            }))
+        );
+        assert_eq!(
+            parse_local_harness_plane_url("harness://qoder/tmp/alice/app?cwd=/tmp/bob/repo"),
+            Ok(Some(LocalColdHarnessTarget {
+                harness_kind: "qoder".to_string(),
+                workspace_dir: Some(PathBuf::from("/tmp/bob/repo")),
+            }))
+        );
+        assert_eq!(
+            parse_local_harness_plane_url(
+                "harness://qoder/tmp/alice/app?workspace=/tmp/carol/repo"
+            ),
+            Ok(Some(LocalColdHarnessTarget {
+                harness_kind: "qoder".to_string(),
+                workspace_dir: Some(PathBuf::from("/tmp/carol/repo")),
+            }))
+        );
+        assert_eq!(
+            parse_local_harness_plane_url(
+                "harness://qoder/tmp/alice/app?workspace=%2Ftmp%2Fcarol%2Frepo&cwd=/tmp/bob/repo&cwd=&flag&note=ok"
+            ),
+            Ok(Some(LocalColdHarnessTarget {
+                harness_kind: "qoder".to_string(),
+                workspace_dir: Some(PathBuf::from("/tmp/bob/repo")),
+            }))
+        );
+        assert_eq!(
+            parse_local_harness_plane_url("harness://qoder/srv/app?cwd=~/work"),
+            Ok(Some(LocalColdHarnessTarget {
+                harness_kind: "qoder".to_string(),
+                workspace_dir: Some(PathBuf::from("~/work")),
+            }))
+        );
+        assert_eq!(
+            parse_local_harness_plane_url("harness://qoder/srv/app?cwd=/srv/c%2B%2B"),
+            Ok(Some(LocalColdHarnessTarget {
+                harness_kind: "qoder".to_string(),
+                workspace_dir: Some(PathBuf::from("/srv/c++")),
+            }))
+        );
+
+        let target = parse_local_harness_plane_url("harness://qoder//tmp/alice/app")
+            .expect("parse target")
+            .expect("some target");
+        let encoded = serde_json::to_string(&target).expect("serialize local harness target");
+        let decoded: LocalColdHarnessTarget =
+            serde_json::from_str(&encoded).expect("deserialize local harness target");
+        assert_eq!(decoded, target);
+
+        let endpoints = validate_plane_endpoints(vec![PlaneEndpointSpec {
+            plane_id: "local-qoder".to_string(),
+            mcp_url: "harness://qoder//tmp/alice/app".to_string(),
+            ..PlaneEndpointSpec::default()
+        }])
+        .expect("validate harness endpoint");
+        assert_eq!(endpoints[0].mcp_url, "harness://qoder//tmp/alice/app");
+    }
+
+    #[test]
+    fn parse_local_harness_plane_url_rejects_invalid_inputs() {
+        for bad in [
+            "harness://",
+            "harness:///tmp/alice/app",
+            "harness://unknown/tmp/alice/app",
+            "harness://bad kind/tmp",
+            "  harness:// Qoder //tmp/alice//app/  ",
+            "harness://dev@qoder/tmp/alice/app",
+            "harness://@qoder/tmp/alice/app",
+            "harness://dev:secret@qoder/tmp/alice/app",
+            "harness://qoder:9000/tmp/alice/app",
+            "harness://qoder:/tmp/alice/app",
+            "harness://qoder/tmp/alice/app#frag",
+            "harness://qoder/tmp/alice/app#",
+            "harness://qoder/bad\0path",
+            "harness://qoder/bad\npath",
+            "harness://qoder/bad%00path",
+            "harness://qoder/bad%zz",
+            "harness://qoder/bad%",
+            "harness://qoder/%ff",
+            "harness://qoder/tmp/alice/app?cwd=tmp/bob/repo",
+            "harness://qoder/tmp/alice/app?workspace=../bob/repo",
+            "harness://qoder/tmp/alice/app?cwd=bad%00dir",
+            "harness://qoder/tmp/alice/app?workspace=bad%0Adir",
+            "harness://qoder/tmp/alice/app?bad%0Akey=val",
+            "harness://qoder/tmp/alice/app?other=bad%00val",
+            "harness://qoder/tmp/alice/app?cwd=trailing%",
+            "harness://qoder/tmp/alice/app?cwd=%zz",
+            "harness://qoder/tmp/alice/app?cwd=%ff",
+        ] {
+            assert!(
+                parse_local_harness_plane_url(bad).is_err(),
+                "unexpectedly accepted {bad:?}"
+            );
+            assert!(
+                !is_valid_plane_mcp_url(bad),
+                "is_valid_plane_mcp_url unexpectedly accepted {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn endpoint_workspace_hint_extracts_from_query_harness_and_ssh() {
+        assert_eq!(
+            endpoint_workspace_hint("http://127.0.0.1:9000/mcp?cwd=/srv/app"),
+            Some("/srv/app".to_string())
+        );
+        assert_eq!(
+            endpoint_workspace_hint("http://127.0.0.1:9000/mcp?workspace=/srv/my%20app"),
+            Some("/srv/my app".to_string())
+        );
+        assert_eq!(
+            endpoint_workspace_hint(
+                "http://127.0.0.1:9000/mcp?workspace=/a&cwd=%2Ftmp%2Falice%2Fapp#frag"
+            ),
+            Some("/tmp/alice/app".to_string())
+        );
+        assert_eq!(
+            endpoint_workspace_hint("http://127.0.0.1:9000/mcp?cwd=&flag&workspace=/fallback"),
+            Some("/fallback".to_string())
+        );
+        assert_eq!(
+            endpoint_workspace_hint("http://127.0.0.1:9000/mcp?cwd=bad%00dir"),
+            None
+        );
+        assert_eq!(
+            endpoint_workspace_hint("http://127.0.0.1:9000/mcp?cwd=bad%zz"),
+            None
+        );
+        assert_eq!(
+            endpoint_workspace_hint("http://127.0.0.1:9000/mcp?cwd=%20%20"),
+            None
+        );
+        assert_eq!(
+            endpoint_workspace_hint("http://127.0.0.1:9000/mcp?other=/skip"),
+            None
+        );
+        assert_eq!(
+            endpoint_workspace_hint("harness://qoder//tmp/alice/app"),
+            Some("/tmp/alice/app".to_string())
+        );
+        assert_eq!(
+            endpoint_workspace_hint("harness://qoder/tmp/alice/app"),
+            Some("/tmp/alice/app".to_string())
+        );
+        assert_eq!(
+            endpoint_workspace_hint("harness://qoder/tmp/alice/app?cwd=/tmp/bob/app#frag"),
+            Some("/tmp/bob/app".to_string())
+        );
+        assert_eq!(
+            endpoint_workspace_hint("harness://qoder/tmp/alice/app?cwd=tmp/bob/app#frag"),
+            None
+        );
+        assert_eq!(endpoint_workspace_hint("harness://qoder"), None);
+        assert_eq!(
+            endpoint_workspace_hint("harness://unknown/tmp/alice/app"),
+            None
+        );
+        assert_eq!(
+            endpoint_workspace_hint("harness://qoder/tmp/alice/app?bad%00=1"),
+            None
+        );
+        assert_eq!(
+            endpoint_workspace_hint("ssh://dev@gpu:22/srv/repo"),
+            Some("/srv/repo".to_string())
+        );
+        assert_eq!(
+            endpoint_workspace_hint("ssh://dev@gpu/~/repo"),
+            Some("~/repo".to_string())
+        );
+        assert_eq!(
+            endpoint_workspace_hint("ssh://dev@gpu:22/srv/repo?cwd=/override"),
+            Some("/override".to_string())
+        );
+        assert_eq!(
+            endpoint_workspace_hint("ssh://-oEvil/srv/repo?cwd=/override"),
+            None
+        );
+        assert_eq!(endpoint_workspace_hint("ssh://dev@gpu"), None);
+        assert_eq!(endpoint_workspace_hint("ssh://dev@gpu/"), None);
+        assert_eq!(endpoint_workspace_hint("http://127.0.0.1:9000/mcp"), None);
+        assert_eq!(endpoint_workspace_hint("https://example.test/mcp"), None);
+        assert_eq!(
+            endpoint_workspace_hint("file:///tmp/app?cwd=/srv/app"),
+            None
+        );
+        assert_eq!(endpoint_workspace_hint(""), None);
+        assert_eq!(endpoint_workspace_hint("   "), None);
+        assert_eq!(endpoint_workspace_hint("not-a-url"), None);
+    }
+
+    #[test]
+    fn role_adapter_blueprints_describe_all_three_harness_families() {
+        let blueprints = role_adapter_blueprints();
+        let expected = vec![
+            RoleAdapterBlueprint {
+                harness_family: "qoder".to_string(),
+                control_endpoint_setup: vec![
+                    "molten connect qoder".to_string(),
+                    "Mount the unified MCP bus once via stdio command `molten mcp` or HTTP `POST /v1/mcp`.".to_string(),
+                    "Attach local or remote execution planes dynamically via `molten_plane_upsert` using `harness://qoder/<abs_workdir>` or `ssh://<user@host>/<abs_workdir>`.".to_string(),
+                ],
+                reasoning_slot_disable_flags: vec![
+                    "mcp_only = true".to_string(),
+                    ".agents/hooks.json".to_string(),
+                    "molten hook-gate".to_string(),
+                ],
+                execution_plane_url_template: "harness://qoder/<abs_workdir>".to_string(),
+                unified_mcp_bus_entry: "molten mcp (POST /v1/mcp)".to_string(),
+            },
+            RoleAdapterBlueprint {
+                harness_family: "dsh".to_string(),
+                control_endpoint_setup: vec![
+                    "molten connect dsh".to_string(),
+                    "Mount the unified MCP bus once via stdio command `molten mcp` or HTTP `POST /v1/mcp`.".to_string(),
+                    "Attach local or remote execution planes dynamically via `molten_plane_upsert` using `harness://dsh/<abs_workdir>` or `ssh://<user@host>/<abs_workdir>`.".to_string(),
+                ],
+                reasoning_slot_disable_flags: vec![
+                    "--profile acp".to_string(),
+                    "--patch <state-dir>/dsh-molten.patch.yml".to_string(),
+                    "mcp_only = true".to_string(),
+                ],
+                execution_plane_url_template: "harness://dsh/<abs_workdir>".to_string(),
+                unified_mcp_bus_entry: "molten mcp (POST /v1/mcp)".to_string(),
+            },
+            RoleAdapterBlueprint {
+                harness_family: "claude-code".to_string(),
+                control_endpoint_setup: vec![
+                    "molten connect claude-code".to_string(),
+                    "Mount the unified MCP bus once via stdio command `molten mcp` or HTTP `POST /v1/mcp`.".to_string(),
+                    "Attach local or remote execution planes dynamically via `molten_plane_upsert` using `harness://claude-code/<abs_workdir>` or `ssh://<user@host>/<abs_workdir>`.".to_string(),
+                ],
+                reasoning_slot_disable_flags: vec![
+                    "--tools \"\"".to_string(),
+                    "--strict-mcp-config".to_string(),
+                    "--mcp-config <loopback.json>".to_string(),
+                ],
+                execution_plane_url_template: "harness://claude-code/<abs_workdir>".to_string(),
+                unified_mcp_bus_entry: "molten mcp (POST /v1/mcp)".to_string(),
+            },
+        ];
+        assert_eq!(blueprints, expected);
+        for bp in &blueprints {
+            let json = serde_json::to_value(bp).expect("serialize blueprint");
+            assert_eq!(json["harnessFamily"], bp.harness_family);
+            assert_eq!(
+                json["executionPlaneUrlTemplate"],
+                bp.execution_plane_url_template
+            );
+            assert_eq!(json["unifiedMcpBusEntry"], "molten mcp (POST /v1/mcp)");
+            assert!(json.get("controlEndpointSetup").is_some());
+            assert!(json.get("reasoningSlotDisableFlags").is_some());
+            let decoded: RoleAdapterBlueprint =
+                serde_json::from_value(json).expect("deserialize blueprint");
+            assert_eq!(&decoded, bp);
+        }
+    }
+
+    #[test]
+    fn match_single_underscore_server_non_ascii_and_bare_query_keys() {
+        let non_ascii = ["甲", "甲_乙", "αβ"];
+        assert_eq!(
+            parse_mcp_tool_namespace_with_servers("mcp_甲_乙_读", &non_ascii),
+            Some(("甲_乙", "读"))
+        );
+        assert_eq!(
+            parse_mcp_tool_namespace_with_servers("mcp_αβ_tool", &non_ascii),
+            Some(("αβ", "tool"))
+        );
+        assert_eq!(
+            parse_mcp_tool_namespace_with_servers("mcp_αβ", &non_ascii),
+            None
+        );
+        assert_eq!(
+            parse_mcp_tool_namespace_with_servers("mcp_αβ_", &non_ascii),
+            None
+        );
+        assert_eq!(
+            parse_mcp_tool_namespace_with_servers("mcp_αβγ_tool", &non_ascii),
+            Some(("αβγ", "tool"))
+        );
+
+        let ssh_target =
+            parse_ssh_plane_url("ssh://dev@gpu/srv?flag&harness=dsh").expect("ssh bare query key");
+        assert_eq!(ssh_target.harness.as_deref(), Some("dsh"));
+        assert!(parse_ssh_plane_url("ssh://dev@gpu/srv?%zz").is_err());
+        assert!(parse_ssh_plane_url("ssh://dev@gpu/srv?bad%0Aflag").is_err());
+
+        let harness_target =
+            parse_local_harness_plane_url("harness://qoder/srv/app?flag&cwd=/srv/other")
+                .expect("harness bare query key")
+                .expect("some target");
+        assert_eq!(harness_target.harness_kind, "qoder");
+        assert_eq!(
+            harness_target.workspace_dir,
+            Some(PathBuf::from("/srv/other"))
+        );
+        assert!(parse_local_harness_plane_url("harness://qoder/srv/app?bad%0Aflag").is_err());
+
+        assert_eq!(
+            endpoint_workspace_hint("http://127.0.0.1:8080/mcp?flag&cwd=/srv/app"),
+            Some("/srv/app".to_string())
+        );
+        assert_eq!(
+            endpoint_workspace_hint("http://127.0.0.1:8080/mcp?flag"),
+            None
+        );
     }
 }

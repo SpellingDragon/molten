@@ -68,6 +68,7 @@ static TASK_ID_TAG_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)<task-id>([^<\n]+)</task-id>").unwrap());
 static STATUS_TAG_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)<status>([^<\n]+)</status>").unwrap());
+static CWD_TAG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<cwd>([^<]*)</cwd>").unwrap());
 static TASK_NOTICE_PTR_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\[task-notification block=[a-z0-9_-]+\]").unwrap());
 static INTERRUPTED_USER_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -331,7 +332,7 @@ fn part_text(p: &Value) -> String {
     format!("<{tag}>")
 }
 
-pub fn project(m: &Value) -> String {
+fn project_parts(m: &Value) -> (&str, String, String) {
     let role = m.get("role").and_then(Value::as_str).unwrap_or("");
     let text = match m.get("content") {
         Some(Value::String(s)) => s.clone(),
@@ -363,7 +364,84 @@ pub fn project(m: &Value) -> String {
                 .join("|")
         })
         .unwrap_or_default();
+    (role, text, calls)
+}
+
+fn rewrite_plane_workspace_text(text: &str, plane_dir: &str) -> String {
+    const DOWNSTREAM_PREFIX: &str = "Downstream harness working directory:";
+    const DOWNSTREAM_SUFFIX_MARKER: &str = " (resolve all project file paths";
+    let mut out = String::with_capacity(text.len());
+    for segment in text.split_inclusive('\n') {
+        let (line, nl) = match segment.strip_suffix('\n') {
+            Some(l) => (l, "\n"),
+            None => (segment, ""),
+        };
+        let (line, cr) = match line.strip_suffix('\r') {
+            Some(l) => (l, "\r"),
+            None => (line, ""),
+        };
+        let after_bullet = line.trim_start().trim_start_matches('-').trim_start();
+        let lead_len = line.len() - after_bullet.len();
+        let rewritten = [
+            DOWNSTREAM_PREFIX,
+            "Primary working directory:",
+            "Working directory:",
+        ]
+        .into_iter()
+        .find_map(|prefix| after_bullet.strip_prefix(prefix).map(|r| (prefix, r)))
+        .and_then(|(label, rest)| {
+            let sep_len = rest.len() - rest.trim_start().len();
+            let after_sep = &rest[sep_len..];
+            let (old_dir, suffix) = if label == DOWNSTREAM_PREFIX {
+                match after_sep.find(DOWNSTREAM_SUFFIX_MARKER) {
+                    Some(idx) => (&after_sep[..idx], &after_sep[idx..]),
+                    None => (after_sep, ""),
+                }
+            } else {
+                (after_sep, "")
+            };
+            (!old_dir.trim().is_empty()).then(|| {
+                let mut s = String::with_capacity(
+                    lead_len + label.len() + sep_len + plane_dir.len() + suffix.len(),
+                );
+                s.push_str(&line[..lead_len]);
+                s.push_str(label);
+                s.push_str(&rest[..sep_len]);
+                s.push_str(plane_dir);
+                s.push_str(suffix);
+                s
+            })
+        });
+        out.push_str(rewritten.as_deref().unwrap_or(line));
+        out.push_str(cr);
+        out.push_str(nl);
+    }
+    if out.contains("<cwd>") && out.contains("</cwd>") {
+        out = CWD_TAG_RE
+            .replace_all(&out, |caps: &Captures| {
+                if caps[1].trim().is_empty() {
+                    caps[0].to_string()
+                } else {
+                    format!("<cwd>{plane_dir}</cwd>")
+                }
+            })
+            .into_owned();
+    }
+    out
+}
+
+pub fn project(m: &Value) -> String {
+    let (role, text, calls) = project_parts(m);
     format!("{role}\0{text}\0{calls}")
+}
+
+pub fn project_with_plane_workspace(m: &Value, plane_workspace_dir: Option<&str>) -> String {
+    let Some(plane_dir) = plane_workspace_dir.map(str::trim).filter(|s| !s.is_empty()) else {
+        return project(m);
+    };
+    let (role, text, calls) = project_parts(m);
+    let rewritten = rewrite_plane_workspace_text(&text, plane_dir);
+    format!("{role}\0{rewritten}\0{calls}")
 }
 
 fn find_tag(src: &str, tag: &str, from: usize) -> Option<usize> {
@@ -1396,6 +1474,7 @@ pub struct TurnBuildOptions {
     pub control_plane_fp: Option<String>,
     pub prev_control_plane_fp: Option<String>,
     pub runtime_hint: bool,
+    pub plane_workspace_dir: Option<String>,
     pub session_reloaded: bool,
     pub deferred_notices: Vec<String>,
     pub context_block_available: bool,
@@ -1414,6 +1493,7 @@ impl Default for TurnBuildOptions {
             control_plane_fp: None,
             prev_control_plane_fp: None,
             runtime_hint: false,
+            plane_workspace_dir: None,
             session_reloaded: false,
             deferred_notices: Vec::new(),
             context_block_available: true,
@@ -1877,16 +1957,29 @@ pub async fn build_turn(
             format!("The harness's tools have changed:\n{cp_text}")
         });
     }
+    let plane_ws_dir = opts
+        .plane_workspace_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let ws_dir = plane_ws_dir.map(ToOwned::to_owned).or_else(|| {
+        opts.runtime_hint
+            .then(|| extract_workspace_dir(&runtime_of(messages).environment))
+            .flatten()
+    });
+    let ws_notice = ws_dir.map(|dir| {
+        format!(
+            "Downstream harness working directory: {dir} (resolve all project file paths under this directory, not the upstream runtime's empty scratch workspace)."
+        )
+    });
     if opts.runtime_hint {
         let base_notice = "Runtime context (date, environment, project rules, recalled memory) is not inlined. Call local_mcp.get_runtime_context with {\"section\":\"environment\"} to read the currently effective project rules before acting; {\"section\":\"memory\"} returns recalled memory and {\"section\":\"all\"} (default) returns everything.";
-        let runtime_env = runtime_of(messages).environment;
-        if let Some(ws_dir) = extract_workspace_dir(&runtime_env) {
-            head.push(format!(
-                "Downstream harness working directory: {ws_dir} (resolve all project file paths under this directory, not the upstream runtime's empty scratch workspace).\n{base_notice}"
-            ));
-        } else {
-            head.push(base_notice.to_string());
+        match ws_notice {
+            Some(line) => head.push(format!("{line}\n{base_notice}")),
+            None => head.push(base_notice.to_string()),
         }
+    } else if let Some(line) = ws_notice {
+        head.push(line);
     }
     if opts.session_reloaded {
         head.push(
@@ -2666,5 +2759,250 @@ pub async fn build_turn(
         instructions_fp,
         control_plane_fp: cp_fp,
         extracted_blocks,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn joined_text(turn: &BuiltTurn) -> String {
+        turn.blocks
+            .iter()
+            .filter_map(|b| match b {
+                PromptBlock::Text { text } => Some(text.as_str()),
+                PromptBlock::Image { .. } => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn client_msg_with_dir(dir: &str, question: &str) -> Value {
+        json!({
+            "role": "user",
+            "content": format!(
+                "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# Environment\n- Primary working directory: {dir}\nos=darwin\n</system-reminder>\n{question}"
+            )
+        })
+    }
+
+    #[tokio::test]
+    async fn separated_plane_workspace_none_or_blank_preserves_default_behavior() {
+        let body = json!({
+            "messages": [client_msg_with_dir("/local/client-a", "Inspect crate")]
+        });
+        let baseline_hint = build_turn(
+            &body,
+            &TurnBuildOptions {
+                runtime_hint: true,
+                ..Default::default()
+            },
+            &MediaBudgets::default(),
+        )
+        .await;
+        let blank_hint = build_turn(
+            &body,
+            &TurnBuildOptions {
+                runtime_hint: true,
+                plane_workspace_dir: Some("   \t  ".to_string()),
+                ..Default::default()
+            },
+            &MediaBudgets::default(),
+        )
+        .await;
+        let hint_text = joined_text(&baseline_hint);
+        assert_eq!(joined_text(&blank_hint), hint_text);
+        assert!(hint_text.contains(
+            "Downstream harness working directory: /local/client-a (resolve all project file paths under this directory, not the upstream runtime's empty scratch workspace).\nRuntime context ("
+        ));
+
+        let no_hint = build_turn(
+            &body,
+            &TurnBuildOptions {
+                runtime_hint: false,
+                plane_workspace_dir: Some("".to_string()),
+                ..Default::default()
+            },
+            &MediaBudgets::default(),
+        )
+        .await;
+        assert!(!joined_text(&no_hint).contains("Downstream harness working directory:"));
+
+        let msg = client_msg_with_dir("/local/client-a", "Inspect crate");
+        assert_eq!(project_with_plane_workspace(&msg, None), project(&msg));
+        assert_eq!(
+            project_with_plane_workspace(&msg, Some("  \n\t ")),
+            project(&msg)
+        );
+    }
+
+    #[tokio::test]
+    async fn separated_plane_workspace_overrides_client_dir_in_head() {
+        let msg = client_msg_with_dir("/local/client-a", "Check Cargo.toml");
+        let messages = [msg];
+        assert_eq!(
+            extract_workspace_dir(&runtime_of(&messages).environment).as_deref(),
+            Some("/local/client-a")
+        );
+
+        let body = json!({ "messages": messages });
+        let turn = build_turn(
+            &body,
+            &TurnBuildOptions {
+                runtime_hint: true,
+                plane_workspace_dir: Some("  /remote/plane-c/repo  ".to_string()),
+                ..Default::default()
+            },
+            &MediaBudgets::default(),
+        )
+        .await;
+        let text = joined_text(&turn);
+        assert!(text.contains(
+            "Downstream harness working directory: /remote/plane-c/repo (resolve all project file paths under this directory, not the upstream runtime's empty scratch workspace).\nRuntime context ("
+        ));
+        assert!(!text.contains("/local/client-a"));
+    }
+
+    #[tokio::test]
+    async fn separated_plane_workspace_injects_when_client_has_no_dir() {
+        let body = json!({
+            "messages": [
+                { "role": "user", "content": "Read README.md" }
+            ]
+        });
+        let without_plane = build_turn(
+            &body,
+            &TurnBuildOptions {
+                runtime_hint: true,
+                ..Default::default()
+            },
+            &MediaBudgets::default(),
+        )
+        .await;
+        assert!(!joined_text(&without_plane).contains("Downstream harness working directory:"));
+
+        let with_plane = build_turn(
+            &body,
+            &TurnBuildOptions {
+                runtime_hint: true,
+                plane_workspace_dir: Some("/remote/plane-c/repo".to_string()),
+                ..Default::default()
+            },
+            &MediaBudgets::default(),
+        )
+        .await;
+        let text = joined_text(&with_plane);
+        assert!(text.contains(
+            "Downstream harness working directory: /remote/plane-c/repo (resolve all project file paths under this directory, not the upstream runtime's empty scratch workspace).\nRuntime context ("
+        ));
+    }
+
+    #[tokio::test]
+    async fn separated_plane_workspace_emits_when_runtime_hint_false_or_mid_session_switch() {
+        let body = json!({
+            "messages": [
+                client_msg_with_dir("/local/client-a", "First question"),
+                { "role": "assistant", "content": "First answer" },
+                { "role": "user", "content": "Run tests on plane" }
+            ]
+        });
+        let plane_b = build_turn(
+            &body,
+            &TurnBuildOptions {
+                first: false,
+                start: 2,
+                include_assistant: false,
+                runtime_hint: false,
+                plane_workspace_dir: Some("/remote/plane-b/repo".to_string()),
+                ..Default::default()
+            },
+            &MediaBudgets::default(),
+        )
+        .await;
+        let b_text = joined_text(&plane_b);
+        assert!(b_text.contains(
+            "Downstream harness working directory: /remote/plane-b/repo (resolve all project file paths under this directory, not the upstream runtime's empty scratch workspace)."
+        ));
+        assert!(!b_text.contains("is not inlined"));
+        assert!(!b_text.contains("/local/client-a"));
+
+        let plane_c = build_turn(
+            &body,
+            &TurnBuildOptions {
+                first: false,
+                start: 2,
+                include_assistant: false,
+                runtime_hint: false,
+                plane_workspace_dir: Some("/remote/plane-c/repo".to_string()),
+                ..Default::default()
+            },
+            &MediaBudgets::default(),
+        )
+        .await;
+        let c_text = joined_text(&plane_c);
+        assert!(c_text.contains(
+            "Downstream harness working directory: /remote/plane-c/repo (resolve all project file paths under this directory, not the upstream runtime's empty scratch workspace)."
+        ));
+        assert!(!c_text.contains("/remote/plane-b/repo"));
+        assert!(!c_text.contains("is not inlined"));
+    }
+
+    #[test]
+    fn separated_plane_workspace_project_rewrites_supported_formats() {
+        let first_line = json!({
+            "role": "user",
+            "content": "Primary working directory: /local/a"
+        });
+        assert_eq!(
+            project_with_plane_workspace(&first_line, Some("  /remote/c  ")),
+            "user\0Primary working directory: /remote/c\0"
+        );
+
+        let mixed = json!({
+            "role": "user",
+            "content": concat!(
+                "  - Primary working directory: /local/a\r\n",
+                "-- Working directory: /local/b\n",
+                "Working directory:   \n",
+                "Note: Working directory: /keep-inline-prose\n",
+                "Context <cwd> /local/d </cwd> and <cwd>/local/e</cwd> and <cwd></cwd>\n",
+                "Downstream harness working directory: /local/f (copy) (resolve all project file paths under this directory, not the upstream runtime's empty scratch workspace).\n",
+                "Downstream harness working directory: /local/g"
+            ),
+            "tool_calls": [
+                {
+                    "function": {
+                        "name": "Read",
+                        "arguments": "{\"path\":\"<cwd>/do-not-touch</cwd>\"}"
+                    }
+                }
+            ]
+        });
+        let projected = project_with_plane_workspace(&mixed, Some("/remote/$1/ws"));
+        let expected_text = concat!(
+            "  - Primary working directory: /remote/$1/ws\r\n",
+            "-- Working directory: /remote/$1/ws\n",
+            "Working directory:   \n",
+            "Note: Working directory: /keep-inline-prose\n",
+            "Context <cwd>/remote/$1/ws</cwd> and <cwd>/remote/$1/ws</cwd> and <cwd></cwd>\n",
+            "Downstream harness working directory: /remote/$1/ws (resolve all project file paths under this directory, not the upstream runtime's empty scratch workspace).\n",
+            "Downstream harness working directory: /remote/$1/ws"
+        );
+        assert_eq!(
+            projected,
+            format!("user\0{expected_text}\0Read:{{\"path\":\"<cwd>/do-not-touch</cwd>\"}}")
+        );
+
+        let array_msg = json!({
+            "role": "user",
+            "content": [
+                { "type": "text", "text": "Working directory: /local/arr" },
+                { "type": "text", "text": "Inline <cwd>/local/arr2</cwd>" }
+            ]
+        });
+        assert_eq!(
+            project_with_plane_workspace(&array_msg, Some("/remote/c")),
+            "user\0Working directory: /remote/c\nInline <cwd>/remote/c</cwd>\0"
+        );
     }
 }

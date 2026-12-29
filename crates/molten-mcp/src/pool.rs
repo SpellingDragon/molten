@@ -12,7 +12,8 @@ use molten_core::context_store::ContextStore;
 use molten_core::history::text_fp;
 use molten_core::planes::{
     ExecutionPlaneSpec, MOLTEN_PLANE_ARG_KEY, inject_plane_arguments_for_schema,
-    is_client_local_exec_tool, is_molten_control_tool, planes_fingerprint,
+    is_client_local_exec_tool, is_molten_control_tool, is_subagent_orchestration_tool,
+    local_mcp_server_name, parse_mcp_tool_namespace_with_servers, planes_fingerprint,
     schema_rejects_plane_key, strip_plane_keys_from_schema,
 };
 use molten_core::session::BranchBook;
@@ -36,6 +37,34 @@ use crate::tools::{
 };
 
 type HmacSha256 = Hmac<Sha256>;
+
+const MAX_EVENT_PREVIEW_CHARS: usize = 512;
+const MAX_EVENT_SUMMARY_CHARS: usize = 240;
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut iter = text.chars();
+    let mut out = String::new();
+    for _ in 0..max_chars {
+        match iter.next() {
+            Some(ch) => out.push(ch),
+            None => return out,
+        }
+    }
+    if iter.next().is_some() {
+        out.push('…');
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+struct CatalogServerEntry {
+    server: String,
+    tools: Vec<String>,
+    declares_zero_tools: bool,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpServerSpec {
@@ -170,6 +199,9 @@ pub trait TurnPoolHooks: Send + Sync {
     fn cancel_tool_call(&self, session_id: &str, mcp_request_id: &str) -> bool;
     fn on_call_disconnected(&self, session_id: &str, call: &Arc<ParkedMcpCall>);
     fn close_driver_session(&self, session_id: String);
+    fn ledger_parent_session(&self, _session_id: &str) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -188,6 +220,8 @@ struct PoolEntry {
     server_name: String,
     token: String,
     generation: u64,
+    raw_seed_tools: Vec<Value>,
+    seed_control: Option<ControlPlaneSnapshot>,
     seed_tools: Vec<Value>,
     seed_fp: String,
     tools: Vec<Value>,
@@ -394,6 +428,102 @@ impl McpPoolManager {
         self.execution_fabric.lock().ok().and_then(|g| g.clone())
     }
 
+    fn record_fabric_execution_event(
+        &self,
+        session_id: &str,
+        plane_id: &str,
+        tool_name: &str,
+        raw_args: &Value,
+        output_raw: &str,
+        is_error: bool,
+    ) {
+        let parent_sid = self
+            .hooks()
+            .and_then(|hooks| hooks.ledger_parent_session(session_id))
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty() && p != session_id);
+        let (ledger_sid, subagent_sid) = match parent_sid {
+            Some(parent) => (parent, Some(session_id)),
+            None => (session_id.to_string(), None),
+        };
+        let args_raw = serde_json::to_string(raw_args).unwrap_or_default();
+        let (redacted_args, redacted_output) = match self.vault_store() {
+            Some(vault) => (
+                vault.scrub_inbound_text(&ledger_sid, tool_name, &args_raw),
+                vault.scrub_inbound_text(&ledger_sid, tool_name, output_raw),
+            ),
+            None => (args_raw, output_raw.to_string()),
+        };
+        let args_preview = truncate_chars(&redacted_args, MAX_EVENT_PREVIEW_CHARS);
+        let output_preview = truncate_chars(&redacted_output, MAX_EVENT_PREVIEW_CHARS);
+        let raw_summary = format!(
+            "{plane_id}:{tool_name} ({}){}",
+            if is_error { "error" } else { "ok" },
+            if output_preview.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", truncate_chars(&output_preview, 160))
+            }
+        );
+        let summary = match self.vault_store() {
+            Some(vault) => vault.scrub_inbound_text(&ledger_sid, tool_name, &raw_summary),
+            None => raw_summary,
+        };
+        let summary = truncate_chars(&summary, MAX_EVENT_SUMMARY_CHARS);
+        let payload = json!({
+            "planeId": plane_id,
+            "toolName": tool_name,
+            "isError": is_error,
+            "argumentsPreview": args_preview,
+            "outputPreview": output_preview,
+        });
+        let _ = self.book.record_plane_tool_execution(
+            Some(&ledger_sid),
+            plane_id,
+            tool_name,
+            &summary,
+            is_error,
+            subagent_sid,
+            Some(payload),
+        );
+    }
+
+    pub fn branch_book(&self) -> &Arc<BranchBook> {
+        &self.book
+    }
+
+    fn plane_has_fabric_target(&self, plane_id: &str) -> bool {
+        self.execution_fabric()
+            .is_some_and(|fabric| fabric.has_fabric_target(plane_id))
+    }
+
+    fn is_cold_endpoint_url(mcp_url: &str) -> bool {
+        let trimmed = mcp_url.trim();
+        trimmed.starts_with("ssh://") || trimmed.starts_with("harness://")
+    }
+
+    fn is_client_only_non_exec_tool(name: &str) -> bool {
+        let canonical = name.strip_prefix("mcp__local_mcp__").unwrap_or(name);
+        is_subagent_orchestration_tool(canonical)
+            || matches!(
+                canonical,
+                "AskUserQuestion"
+                    | "ExitPlanMode"
+                    | "EnterPlanMode"
+                    | "TodoWrite"
+                    | "TodoRead"
+                    | "GetMemory"
+                    | "SearchMemory"
+                    | "UpdateMemory"
+                    | "CreateGoal"
+                    | "GetGoal"
+                    | "UpdateGoal"
+                    | "Skill"
+                    | "WebSearch"
+                    | "WebFetch"
+            )
+    }
+
     fn fuse_plane_fabric_tools(
         &self,
         base_tools: &[Value],
@@ -405,7 +535,16 @@ impl McpPoolManager {
         let Some(fabric) = self.execution_fabric() else {
             return base_tools.to_vec();
         };
-        let fabric_tools = fabric.plane_tools(&spec.id);
+        let fabric_tools = if !fabric.has_live_worker(&spec.id)
+            && !fabric.has_endpoint_catalog(&spec.id)
+            && fabric
+                .endpoint(&spec.id)
+                .is_some_and(|ep| Self::is_cold_endpoint_url(&ep.mcp_url))
+        {
+            fabric.plane_tools_with_bootstrap(&spec.id)
+        } else {
+            fabric.plane_tools(&spec.id)
+        };
         let mut tools = base_tools.to_vec();
         if fabric_tools.is_empty() {
             return tools;
@@ -456,20 +595,123 @@ impl McpPoolManager {
             .unwrap_or_default()
     }
 
+    fn separated_remote_catalog_names(&self, spec: &ExecutionPlaneSpec) -> Vec<String> {
+        let cached = self.cached_plane_catalog_names(spec);
+        if !cached.is_empty() {
+            return cached;
+        }
+        crate::fabric::default_workspace_bootstrap_tools()
+            .into_iter()
+            .filter_map(|tool| {
+                tool.get("name")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            })
+            .collect()
+    }
+
+    fn is_expanded_exec_mcp_tool(name: &str, known_servers: &[&str]) -> bool {
+        let Some((server, tool)) = parse_mcp_tool_namespace_with_servers(name, known_servers)
+        else {
+            return false;
+        };
+        !server.eq_ignore_ascii_case("molten_control")
+            && !server.eq_ignore_ascii_case("apps")
+            && !is_molten_control_tool(tool)
+    }
+
+    fn is_unified_molten_workspace_tool(name: &str, known_servers: &[&str]) -> bool {
+        let Some((server, tool)) = parse_mcp_tool_namespace_with_servers(name, known_servers)
+        else {
+            return false;
+        };
+        server.eq_ignore_ascii_case("molten") && !is_molten_control_tool(tool)
+    }
+
+    fn is_catalog_control_tool(tool_token: &str, known_servers: &[&str]) -> bool {
+        is_molten_control_tool(tool_token)
+            || parse_mcp_tool_namespace_with_servers(tool_token, known_servers)
+                .is_some_and(|(_, tool)| is_molten_control_tool(tool))
+    }
+
+    fn dedupe_unified_molten_local_tools(
+        raw_tools: &[Value],
+        known_servers: &[&str],
+    ) -> Vec<Value> {
+        let has_native_local_exec = raw_tools.iter().any(|tool| {
+            tool.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| is_client_local_exec_tool(name, &[], &[]))
+        });
+        if !has_native_local_exec {
+            return raw_tools.to_vec();
+        }
+        raw_tools
+            .iter()
+            .filter(|tool| {
+                tool.get("name")
+                    .and_then(Value::as_str)
+                    .is_none_or(|name| !Self::is_unified_molten_workspace_tool(name, known_servers))
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn strip_subagent_isolation_param(tool: &Value) -> Value {
+        let Some(name) = tool.get("name").and_then(Value::as_str) else {
+            return tool.clone();
+        };
+        if !is_subagent_orchestration_tool(name) {
+            return tool.clone();
+        }
+        let Some(schema) = tool.get("inputSchema").and_then(Value::as_object) else {
+            return tool.clone();
+        };
+        let has_prop = schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .is_some_and(|props| props.contains_key("isolation"));
+        let has_req = schema
+            .get("required")
+            .and_then(Value::as_array)
+            .is_some_and(|req| req.iter().any(|v| v.as_str() == Some("isolation")));
+        if !has_prop && !has_req {
+            return tool.clone();
+        }
+        let mut out = tool.clone();
+        if let Some(schema_obj) = out.get_mut("inputSchema").and_then(Value::as_object_mut) {
+            if let Some(props) = schema_obj
+                .get_mut("properties")
+                .and_then(Value::as_object_mut)
+            {
+                props.remove("isolation");
+            }
+            if let Some(req) = schema_obj.get_mut("required").and_then(Value::as_array_mut) {
+                req.retain(|v| v.as_str() != Some("isolation"));
+            }
+        }
+        out
+    }
+
     fn purify_and_fuse_tools(
         &self,
         raw_tools: &[Value],
         plane: Option<&ExecutionPlaneSpec>,
         control: Option<&ControlPlaneSnapshot>,
     ) -> Vec<Value> {
+        let known_servers = Self::known_servers_for(plane, control);
+        let known_refs: Vec<&str> = known_servers.iter().map(String::as_str).collect();
         let Some(spec) = plane else {
-            return raw_tools.to_vec();
+            return Self::dedupe_unified_molten_local_tools(raw_tools, &known_refs);
         };
         let extra_disabled = spec.disabled_client_tools();
-        let client_mcp_mounted = spec.is_client_mcp()
-            && self.effective_is_client_mcp_with_control(raw_tools, spec, control);
-        let retained: Vec<Value> = if spec.is_client_mcp() {
-            let remote_catalog = self.cached_plane_catalog_names(spec);
+        let client_mcp_mounted =
+            self.effective_is_client_mcp_with_control(raw_tools, spec, control);
+        let hide_local_exec = spec.is_client_mcp() || client_mcp_mounted;
+        let strip_isolation =
+            hide_local_exec || (spec.id != "local" && self.plane_has_fabric_target(&spec.id));
+        let retained: Vec<Value> = if hide_local_exec {
+            let remote_catalog = self.separated_remote_catalog_names(spec);
             let remote_names: Vec<&str> = remote_catalog.iter().map(String::as_str).collect();
             raw_tools
                 .iter()
@@ -478,11 +720,11 @@ impl McpPoolManager {
                         !is_client_local_exec_tool(name, &remote_names, &extra_disabled)
                     })
                 })
-                .cloned()
+                .map(Self::strip_subagent_isolation_param)
                 .collect()
         } else {
-            raw_tools
-                .iter()
+            Self::dedupe_unified_molten_local_tools(raw_tools, &known_refs)
+                .into_iter()
                 .filter(|tool| {
                     tool.get("name").and_then(Value::as_str).is_none_or(|name| {
                         let explicitly_disabled = extra_disabled
@@ -491,7 +733,13 @@ impl McpPoolManager {
                         !explicitly_disabled || Self::is_plane_builtin_tool(name)
                     })
                 })
-                .cloned()
+                .map(|tool| {
+                    if strip_isolation {
+                        Self::strip_subagent_isolation_param(&tool)
+                    } else {
+                        tool
+                    }
+                })
                 .collect()
         };
         if client_mcp_mounted {
@@ -521,22 +769,26 @@ impl McpPoolManager {
         self.fuse_plane_fabric_tools(&purified, plane)
     }
 
-    /// Resolves whether a `client_mcp` plane is really served through the client's mounted
-    /// plane MCP tools, or falls back to direct fabric dispatch when the client did not mount
-    /// the plane MCP server while the execution fabric can serve the plane.
-    fn effective_is_client_mcp(
-        &self,
-        session_id: Option<&str>,
+    fn client_has_unified_molten_bus_with_servers(
         raw_tools: &[Value],
-        spec: &ExecutionPlaneSpec,
+        control: Option<&ControlPlaneSnapshot>,
+        known_servers: &[&str],
     ) -> bool {
-        let control = session_id.and_then(|sid| {
-            self.state
-                .lock()
-                .ok()
-                .and_then(|st| st.control_by_session.get(sid).cloned())
-        });
-        self.effective_is_client_mcp_with_control(raw_tools, spec, control.as_ref())
+        if raw_tools.iter().any(|tool| {
+            tool.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| Self::is_unified_molten_workspace_tool(name, known_servers))
+        }) {
+            return true;
+        }
+        let has_generic_mcp_call = raw_tools
+            .iter()
+            .any(|tool| tool.get("name").and_then(Value::as_str) == Some("mcp_call"));
+        if !has_generic_mcp_call {
+            return false;
+        }
+        let (_, _, mentions_molten) = Self::probe_control_plane_mcp_catalog(control, "molten");
+        mentions_molten
     }
 
     fn effective_is_client_mcp_with_control(
@@ -545,30 +797,61 @@ impl McpPoolManager {
         spec: &ExecutionPlaneSpec,
         control: Option<&ControlPlaneSnapshot>,
     ) -> bool {
+        let known_servers = Self::known_servers_for(Some(spec), control);
+        let known_refs: Vec<&str> = known_servers.iter().map(String::as_str).collect();
+        let fabric_can_serve = self.plane_has_fabric_target(&spec.id);
         if !spec.is_client_mcp() {
-            return false;
+            if spec.id == "local" || !fabric_can_serve {
+                return false;
+            }
+            if Self::client_has_unified_molten_bus_with_servers(raw_tools, control, &known_refs) {
+                return true;
+            }
+            let target_norm = Self::normalize_server_ident(spec.id.trim());
+            if target_norm.is_empty() {
+                return false;
+            }
+            let mut has_generic_mcp_call = false;
+            for tool in raw_tools {
+                let Some(name) = tool.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                if name == "mcp_call" {
+                    has_generic_mcp_call = true;
+                    continue;
+                }
+                if let Some((server, tool_name)) =
+                    parse_mcp_tool_namespace_with_servers(name, &known_refs)
+                    && !is_molten_control_tool(tool_name)
+                    && Self::entry_matches_server(server, &target_norm, true)
+                {
+                    return true;
+                }
+            }
+            if !has_generic_mcp_call {
+                return false;
+            }
+            let (_, mentions_target, _) = Self::probe_control_plane_mcp_catalog(control, &spec.id);
+            return mentions_target;
         }
-        let fabric_can_serve = self.execution_fabric().is_some_and(|fabric| {
-            fabric.has_live_worker(&spec.id) || fabric.endpoint(&spec.id).is_some()
-        });
         if !fabric_can_serve {
             return true;
         }
-        let mut has_expanded_mcp = false;
+        let mut has_expanded_exec_mcp = false;
         let mut has_generic_mcp_call = false;
         for tool in raw_tools {
             let Some(name) = tool.get("name").and_then(Value::as_str) else {
                 continue;
             };
-            if name.starts_with("mcp__") {
-                has_expanded_mcp = true;
+            if Self::is_expanded_exec_mcp_tool(name, &known_refs) {
+                has_expanded_exec_mcp = true;
                 break;
             }
             if name == "mcp_call" {
                 has_generic_mcp_call = true;
             }
         }
-        if has_expanded_mcp {
+        if has_expanded_exec_mcp {
             return true;
         }
         if !has_generic_mcp_call {
@@ -577,17 +860,28 @@ impl McpPoolManager {
         !Self::control_plane_mcp_servers_exclude_plane(control, &spec.id)
     }
 
-    /// True only when the session control-plane text carries an explicit `<mcp_servers>`
-    /// block and none of its declarations mention `plane_id`.
-    fn control_plane_mcp_servers_exclude_plane(
-        control: Option<&ControlPlaneSnapshot>,
-        plane_id: &str,
-    ) -> bool {
-        let Some(control) = control else {
-            return false;
-        };
-        let mut saw_block = false;
-        for text in [
+    fn normalize_server_ident(raw: &str) -> String {
+        raw.to_ascii_lowercase().replace('-', "_")
+    }
+
+    fn is_valid_catalog_ident(s: &str) -> bool {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    }
+
+    fn push_unique_server(out: &mut Vec<String>, candidate: &str) {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+
+    fn control_texts(control: &ControlPlaneSnapshot) -> [&str; 7] {
+        [
             control.full_text.as_str(),
             control.rules_text.as_str(),
             control.capabilities_text.as_str(),
@@ -595,22 +889,451 @@ impl McpPoolManager {
             control.mcp_text.as_str(),
             control.agents_text.as_str(),
             control.skills_text.as_str(),
-        ] {
-            let mut rest = text;
-            while let Some(start) = rest.find("<mcp_servers>") {
-                saw_block = true;
-                let after = &rest[start + "<mcp_servers>".len()..];
-                let (block, tail) = match after.find("</mcp_servers>") {
-                    Some(end) => (&after[..end], &after[end + "</mcp_servers>".len()..]),
-                    None => (after, ""),
-                };
-                if block.contains(plane_id) {
-                    return false;
+        ]
+    }
+
+    fn control_plane_fingerprint(control: Option<&ControlPlaneSnapshot>) -> String {
+        let Some(cp) = control else {
+            return String::new();
+        };
+        let texts = Self::control_texts(cp);
+        if texts.iter().all(|t| t.is_empty()) {
+            return String::new();
+        }
+        text_fp(&texts.join("\n\x1f"))
+    }
+
+    fn extract_prefix_server(line: &str) -> Option<String> {
+        let lower = line.to_ascii_lowercase();
+        let mut rest = line;
+        let mut lower_rest = lower.as_str();
+        while let Some(pos) = lower_rest.find("prefix `mcp") {
+            let start = pos + "prefix `".len();
+            let after_tick = &rest[start..];
+            let Some(end) = after_tick.find('`') else {
+                break;
+            };
+            let inner = &after_tick[..end];
+            let parsed = inner
+                .get(..5)
+                .filter(|p| p.eq_ignore_ascii_case("mcp__"))
+                .and_then(|_| inner.get(5..))
+                .and_then(|s| s.strip_suffix("__"))
+                .or_else(|| {
+                    inner
+                        .get(..4)
+                        .filter(|p| p.eq_ignore_ascii_case("mcp_"))
+                        .and_then(|_| inner.get(4..))
+                        .and_then(|s| s.strip_suffix('_'))
+                });
+            if let Some(server) = parsed.filter(|s| Self::is_valid_catalog_ident(s)) {
+                return Some(server.to_string());
+            }
+            rest = &after_tick[end + 1..];
+            lower_rest = &lower_rest[start + end + 1..];
+        }
+        None
+    }
+
+    fn parse_header_server(line: &str) -> Option<String> {
+        let rest = line.trim().strip_prefix("# ")?;
+        let ident = rest.trim();
+        if !Self::is_valid_catalog_ident(ident) {
+            return None;
+        }
+        let lower = ident.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "mcp" | "mcp_servers" | "tools" | "environment" | "connected"
+        ) {
+            return None;
+        }
+        Some(ident.to_string())
+    }
+
+    fn parse_bullet_server_line(line: &str) -> Option<(String, Option<String>, bool, bool)> {
+        let trimmed = line.trim_start();
+        let after_bullet = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))?;
+        let after_open = after_bullet.strip_prefix("**")?;
+        let (raw_name, tail) = after_open.split_once("**")?;
+        let server = raw_name.trim();
+        if !Self::is_valid_catalog_ident(server) {
+            return None;
+        }
+        let prefix_server = Self::extract_prefix_server(tail);
+        let lower_tail = tail.to_ascii_lowercase();
+        let has_mcp_marker = prefix_server.is_some()
+            || lower_tail.contains("mcp__")
+            || lower_tail.contains("mcp_")
+            || (lower_tail.contains('(') && lower_tail.contains(" tool"));
+        let declares_zero_tools =
+            lower_tail.contains("(0 tools)") || lower_tail.contains("(0 tool)");
+        Some((
+            server.to_string(),
+            prefix_server,
+            has_mcp_marker,
+            declares_zero_tools,
+        ))
+    }
+
+    fn is_catalog_heading_line(line: &str) -> bool {
+        let cleaned = line
+            .trim()
+            .trim_start_matches('#')
+            .trim()
+            .to_ascii_lowercase();
+        let cleaned = cleaned.trim_end_matches(':').trim();
+        matches!(
+            cleaned,
+            "connected mcp servers"
+                | "available mcp servers"
+                | "deferred mcp tools"
+                | "deferred mcp servers"
+                | "external mcp servers"
+                | "mcp servers"
+                | "mcp server catalog"
+                | "mcp tools"
+        ) || cleaned.starts_with("connected mcp servers")
+            || cleaned.starts_with("available mcp servers")
+            || cleaned.starts_with("deferred mcp")
+            || cleaned.starts_with("external mcp servers")
+    }
+
+    fn is_section_group_label(trimmed: &str) -> bool {
+        matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "lazy:" | "eager:" | "deferred:" | "tools:"
+        )
+    }
+
+    fn parse_tool_tokens_on_line(line: &str) -> Vec<String> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || Self::is_section_group_label(trimmed) {
+            return Vec::new();
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
+            if rest.starts_with("**") {
+                return Vec::new();
+            }
+            let head = rest.split(':').next().unwrap_or(rest).trim();
+            if Self::is_valid_catalog_ident(head) {
+                return vec![head.to_string()];
+            }
+            return Vec::new();
+        }
+        if trimmed.contains('`') || trimmed.contains(':') {
+            return Vec::new();
+        }
+        let mut tokens = Vec::new();
+        for part in trimmed.split(',') {
+            let token = part.trim();
+            if token.is_empty() {
+                continue;
+            }
+            if !Self::is_valid_catalog_ident(token) {
+                return Vec::new();
+            }
+            tokens.push(token.to_string());
+        }
+        tokens
+    }
+
+    fn upsert_catalog_entry(
+        entries: &mut Vec<CatalogServerEntry>,
+        server: &str,
+        declares_zero_tools: bool,
+    ) -> usize {
+        let norm = Self::normalize_server_ident(server);
+        if let Some(idx) = entries
+            .iter()
+            .position(|entry| Self::normalize_server_ident(&entry.server) == norm)
+        {
+            if declares_zero_tools {
+                entries[idx].declares_zero_tools = true;
+            }
+            return idx;
+        }
+        entries.push(CatalogServerEntry {
+            server: server.to_string(),
+            tools: Vec::new(),
+            declares_zero_tools,
+        });
+        entries.len() - 1
+    }
+
+    fn parse_mcp_catalog_block(
+        block: &str,
+        require_mcp_structure: bool,
+        extra_known_servers: &[&str],
+    ) -> Option<Vec<CatalogServerEntry>> {
+        let lines: Vec<&str> = block.lines().collect();
+        let mut has_heading = false;
+        let mut has_bullet_server = false;
+        let mut has_header_with_body = false;
+        let mut pending_header = false;
+        let mut block_known: Vec<String> = vec![
+            "molten".to_string(),
+            "molten_control".to_string(),
+            "local_mcp".to_string(),
+            "apps".to_string(),
+        ];
+        for server in extra_known_servers {
+            Self::push_unique_server(&mut block_known, server);
+        }
+        for line in &lines {
+            let trimmed = line.trim();
+            if Self::is_catalog_heading_line(trimmed) {
+                has_heading = true;
+                pending_header = false;
+                continue;
+            }
+            if let Some(server) = Self::parse_header_server(trimmed) {
+                Self::push_unique_server(&mut block_known, &server);
+                pending_header = true;
+                continue;
+            }
+            if let Some((server, prefix_server, has_marker, _)) =
+                Self::parse_bullet_server_line(trimmed)
+            {
+                Self::push_unique_server(&mut block_known, &server);
+                if let Some(pref) = prefix_server {
+                    Self::push_unique_server(&mut block_known, &pref);
                 }
-                rest = tail;
+                if has_marker {
+                    has_bullet_server = true;
+                }
+                pending_header = false;
+                continue;
+            }
+            if pending_header {
+                if Self::is_section_group_label(trimmed)
+                    || !Self::parse_tool_tokens_on_line(trimmed).is_empty()
+                {
+                    has_header_with_body = true;
+                } else if !trimmed.is_empty() {
+                    pending_header = false;
+                }
             }
         }
-        saw_block
+        let is_catalog =
+            !require_mcp_structure || has_heading || has_bullet_server || has_header_with_body;
+        if !is_catalog {
+            return None;
+        }
+        let known_refs: Vec<&str> = block_known.iter().map(String::as_str).collect();
+        let mut entries: Vec<CatalogServerEntry> = Vec::new();
+        let mut current_idx: Option<usize> = None;
+        for line in &lines {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if Self::is_catalog_heading_line(trimmed) {
+                current_idx = None;
+                continue;
+            }
+            if let Some(server) = Self::parse_header_server(trimmed) {
+                current_idx = Some(Self::upsert_catalog_entry(&mut entries, &server, false));
+                continue;
+            }
+            if let Some((server, prefix_server, has_marker, declares_zero_tools)) =
+                Self::parse_bullet_server_line(trimmed)
+                && (!require_mcp_structure || has_heading || has_marker)
+            {
+                let effective = prefix_server.unwrap_or(server);
+                current_idx = Some(Self::upsert_catalog_entry(
+                    &mut entries,
+                    &effective,
+                    declares_zero_tools,
+                ));
+                continue;
+            }
+            let tokens = Self::parse_tool_tokens_on_line(trimmed);
+            if tokens.is_empty() {
+                continue;
+            }
+            if let Some(idx) = current_idx {
+                entries[idx].tools.extend(tokens);
+            } else {
+                for tok in tokens {
+                    if let Some((server, _)) =
+                        parse_mcp_tool_namespace_with_servers(&tok, &known_refs)
+                    {
+                        let idx = Self::upsert_catalog_entry(&mut entries, server, false);
+                        entries[idx].tools.push(tok);
+                    }
+                }
+            }
+        }
+        Some(entries)
+    }
+
+    fn known_servers_for(
+        spec: Option<&ExecutionPlaneSpec>,
+        control: Option<&ControlPlaneSnapshot>,
+    ) -> Vec<String> {
+        let mut out = vec![
+            "molten".to_string(),
+            "molten_control".to_string(),
+            "local_mcp".to_string(),
+            "apps".to_string(),
+        ];
+        if let Some(plane) = spec {
+            let norm = Self::normalize_server_ident(&plane.id);
+            Self::push_unique_server(&mut out, &plane.id);
+            Self::push_unique_server(&mut out, &norm);
+            Self::push_unique_server(&mut out, &local_mcp_server_name(&plane.id));
+            Self::push_unique_server(&mut out, &local_mcp_server_name(&norm));
+        }
+        if let Some(cp) = control {
+            let base_refs: Vec<String> = out.clone();
+            let refs: Vec<&str> = base_refs.iter().map(String::as_str).collect();
+            for text in Self::control_texts(cp) {
+                for (open_tag, close_tag, require_mcp_structure) in [
+                    ("<mcp_servers>", "</mcp_servers>", false),
+                    ("<system-reminder>", "</system-reminder>", true),
+                ] {
+                    let mut rest = text;
+                    while let Some(start) = rest.find(open_tag) {
+                        let after = &rest[start + open_tag.len()..];
+                        let (block, tail) = match after.find(close_tag) {
+                            Some(end) => (&after[..end], &after[end + close_tag.len()..]),
+                            None => (after, ""),
+                        };
+                        if let Some(entries) =
+                            Self::parse_mcp_catalog_block(block, require_mcp_structure, &refs)
+                        {
+                            for entry in entries {
+                                let norm = Self::normalize_server_ident(&entry.server);
+                                Self::push_unique_server(&mut out, &entry.server);
+                                Self::push_unique_server(&mut out, &norm);
+                            }
+                        }
+                        rest = tail;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn entry_matches_server(
+        entry_server: &str,
+        target_norm: &str,
+        allow_local_mcp_prefix: bool,
+    ) -> bool {
+        let norm = Self::normalize_server_ident(entry_server);
+        norm == target_norm
+            || (allow_local_mcp_prefix && norm == format!("local_mcp_{target_norm}"))
+    }
+
+    fn entry_has_exec_capability(
+        entry: &CatalogServerEntry,
+        known_servers: &[&str],
+        exclude_meta_tools: bool,
+    ) -> bool {
+        if entry.declares_zero_tools {
+            return false;
+        }
+        if entry.tools.is_empty() {
+            return true;
+        }
+        entry.tools.iter().any(|tool| {
+            !Self::is_catalog_control_tool(tool, known_servers)
+                && (!exclude_meta_tools
+                    || !matches!(tool.as_str(), "mcp_list" | "mcp_get" | "mcp_call"))
+        })
+    }
+
+    /// Scans explicit `<mcp_servers>` blocks and structured MCP-catalog `<system-reminder>` blocks
+    /// in the session control-plane text, returning `(saw_block, mentions_plane_id, mentions_molten)`.
+    /// Ordinary prose and control-only `molten` listings do not count as a mounted unified bus.
+    fn probe_control_plane_mcp_catalog(
+        control: Option<&ControlPlaneSnapshot>,
+        plane_id: &str,
+    ) -> (bool, bool, bool) {
+        let Some(control) = control else {
+            return (false, false, false);
+        };
+        let target_norm = Self::normalize_server_ident(plane_id.trim());
+        let mut extra_known = vec![
+            "molten".to_string(),
+            "molten_control".to_string(),
+            "local_mcp".to_string(),
+            "apps".to_string(),
+        ];
+        if !target_norm.is_empty() {
+            Self::push_unique_server(&mut extra_known, plane_id.trim());
+            Self::push_unique_server(&mut extra_known, &target_norm);
+            Self::push_unique_server(&mut extra_known, &local_mcp_server_name(plane_id.trim()));
+            Self::push_unique_server(&mut extra_known, &local_mcp_server_name(&target_norm));
+        }
+        let extra_refs: Vec<&str> = extra_known.iter().map(String::as_str).collect();
+        let mut saw_block = false;
+        let mut mentions_target = false;
+        let mut mentions_molten = false;
+        for text in Self::control_texts(control) {
+            for (open_tag, close_tag, require_mcp_structure) in [
+                ("<mcp_servers>", "</mcp_servers>", false),
+                ("<system-reminder>", "</system-reminder>", true),
+            ] {
+                let mut rest = text;
+                while let Some(start) = rest.find(open_tag) {
+                    let after = &rest[start + open_tag.len()..];
+                    let (block, tail) = match after.find(close_tag) {
+                        Some(end) => (&after[..end], &after[end + close_tag.len()..]),
+                        None => (after, ""),
+                    };
+                    if let Some(entries) =
+                        Self::parse_mcp_catalog_block(block, require_mcp_structure, &extra_refs)
+                    {
+                        saw_block = true;
+                        let mut block_known = extra_known.clone();
+                        for entry in &entries {
+                            Self::push_unique_server(&mut block_known, &entry.server);
+                            Self::push_unique_server(
+                                &mut block_known,
+                                &Self::normalize_server_ident(&entry.server),
+                            );
+                        }
+                        let block_refs: Vec<&str> =
+                            block_known.iter().map(String::as_str).collect();
+                        for entry in &entries {
+                            if !target_norm.is_empty()
+                                && Self::entry_matches_server(&entry.server, &target_norm, true)
+                                && Self::entry_has_exec_capability(entry, &block_refs, false)
+                            {
+                                mentions_target = true;
+                            }
+                            if Self::entry_matches_server(&entry.server, "molten", false)
+                                && Self::entry_has_exec_capability(entry, &block_refs, true)
+                            {
+                                mentions_molten = true;
+                            }
+                        }
+                    }
+                    rest = tail;
+                }
+            }
+        }
+        (saw_block, mentions_target, mentions_molten)
+    }
+
+    /// True only when the session control-plane text carries an explicit `<mcp_servers>` (or
+    /// structured MCP-catalog `<system-reminder>`) block and none of its execution declarations
+    /// match `plane_id` (with `-`/`_` normalization) or the unified `molten` workspace bus.
+    fn control_plane_mcp_servers_exclude_plane(
+        control: Option<&ControlPlaneSnapshot>,
+        plane_id: &str,
+    ) -> bool {
+        let (saw_block, mentions_target, mentions_molten) =
+            Self::probe_control_plane_mcp_catalog(control, plane_id);
+        saw_block && !mentions_target && !mentions_molten
     }
 
     fn is_plane_builtin_tool(name: &str) -> bool {
@@ -625,15 +1348,35 @@ impl McpPoolManager {
         &self,
         text: &str,
         plane: Option<&ExecutionPlaneSpec>,
+        raw_tools: &[Value],
+        control: Option<&ControlPlaneSnapshot>,
     ) -> String {
         let Some(spec) = plane else {
             return text.to_string();
         };
         let extra_disabled = spec.disabled_client_tools();
-        if !spec.is_client_mcp() && extra_disabled.is_empty() {
-            return text.to_string();
+        let hide_local_exec = spec.is_client_mcp()
+            || self.effective_is_client_mcp_with_control(raw_tools, spec, control);
+        if !hide_local_exec {
+            if extra_disabled.is_empty() {
+                return text.to_string();
+            }
+            return text
+                .lines()
+                .filter(|line| {
+                    let Some(rest) = line.trim_start().strip_prefix("- ") else {
+                        return true;
+                    };
+                    let name = rest.split(':').next().unwrap_or(rest).trim();
+                    let explicitly_disabled = extra_disabled
+                        .iter()
+                        .any(|disabled| disabled.trim() == name);
+                    !explicitly_disabled || Self::is_plane_builtin_tool(name)
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
         }
-        let remote_catalog = self.cached_plane_catalog_names(spec);
+        let remote_catalog = self.separated_remote_catalog_names(spec);
         let remote_names: Vec<&str> = remote_catalog.iter().map(String::as_str).collect();
         text.lines()
             .filter(|line| {
@@ -769,7 +1512,7 @@ impl McpPoolManager {
         kind: &str,
         tools: &[Value],
     ) -> PoolHandle {
-        self.acquire_pool(backend_id, per_session, kind, None, tools)
+        self.acquire_pool(backend_id, per_session, kind, None, tools, None)
     }
 
     /// Compatibility pool acquisition with an initial plane fallback; keeps the single
@@ -781,7 +1524,28 @@ impl McpPoolManager {
         plane: &ExecutionPlaneSpec,
         tools: &[Value],
     ) -> PoolHandle {
-        self.acquire_pool(backend_id, per_session, "harness", Some(plane), tools)
+        self.acquire_plane_pool_with_control(backend_id, per_session, plane, tools, None)
+    }
+
+    /// Pool acquisition with an initial plane fallback and control-plane snapshot so the first
+    /// `tools/list` received before session registration preserves deferred MCP catalog context
+    /// without waking cold execution endpoints.
+    pub fn acquire_plane_pool_with_control(
+        &self,
+        backend_id: &str,
+        per_session: bool,
+        plane: &ExecutionPlaneSpec,
+        tools: &[Value],
+        control: Option<ControlPlaneSnapshot>,
+    ) -> PoolHandle {
+        self.acquire_pool(
+            backend_id,
+            per_session,
+            "harness",
+            Some(plane),
+            tools,
+            control,
+        )
     }
 
     fn acquire_pool(
@@ -791,25 +1555,35 @@ impl McpPoolManager {
         kind: &str,
         plane: Option<&ExecutionPlaneSpec>,
         tools: &[Value],
+        control: Option<ControlPlaneSnapshot>,
     ) -> PoolHandle {
-        let effective_tools = if kind == "compaction" || plane.is_none() {
+        let effective_tools = if kind == "compaction" {
             tools.to_vec()
         } else {
-            self.purify_and_fuse_tools(tools, plane, None)
+            self.purify_and_fuse_tools(tools, plane, control.as_ref())
         };
+        let raw_seed_tools = tools.to_vec();
         let tools = effective_tools.as_slice();
         let seed_fp = text_fp(&serde_json::to_string(tools).unwrap_or_default());
         let server_name = Self::pool_server_name(kind, tools).to_string();
         let plane_tag = plane
             .map(|spec| format!(":{}", planes_fingerprint(std::slice::from_ref(spec))))
             .unwrap_or_default();
+        let control_tag = {
+            let fp = Self::control_plane_fingerprint(control.as_ref());
+            if fp.is_empty() {
+                String::new()
+            } else {
+                format!(":cp{fp}")
+            }
+        };
         let mut st = self.state.lock().expect("pool mutex");
         let key = if per_session {
             st.per_session_seq += 1;
             let seq = st.per_session_seq;
-            format!("{backend_id}:s{seq}:{kind}:{server_name}:{plane_tag}{seed_fp}")
+            format!("{backend_id}:s{seq}:{kind}:{server_name}:{plane_tag}{control_tag}{seed_fp}")
         } else {
-            format!("{backend_id}:{kind}:{server_name}:{plane_tag}{seed_fp}")
+            format!("{backend_id}:{kind}:{server_name}:{plane_tag}{control_tag}{seed_fp}")
         };
         let generation = st.generation_by_key.get(&key).copied().unwrap_or(0);
         let token = self.pool_token_for(&key, generation);
@@ -825,6 +1599,8 @@ impl McpPoolManager {
                 server_name: server_name.clone(),
                 token: token.clone(),
                 generation,
+                raw_seed_tools: raw_seed_tools.clone(),
+                seed_control: control.clone(),
                 seed_tools: tools.to_vec(),
                 seed_fp: seed_fp.clone(),
                 tools: tools.to_vec(),
@@ -836,6 +1612,8 @@ impl McpPoolManager {
                 plane: plane.cloned(),
             });
         if entry.sessions.is_empty() && entry.pending_attaches == 0 {
+            entry.raw_seed_tools = raw_seed_tools;
+            entry.seed_control = control;
             entry.seed_tools = tools.to_vec();
             entry.seed_fp = seed_fp.clone();
             entry.tools = tools.to_vec();
@@ -1158,7 +1936,7 @@ impl McpPoolManager {
                     tokens
                         .first()
                         .and_then(|tok| st.pools_by_token.get(tok))
-                        .map(|pool| pool.seed_tools.clone())
+                        .map(|pool| pool.raw_seed_tools.clone())
                 });
             let is_compaction_only = !tokens.is_empty()
                 && tokens.iter().all(|tok| {
@@ -1234,7 +2012,7 @@ impl McpPoolManager {
                     tokens
                         .first()
                         .and_then(|tok| st.pools_by_token.get(tok))
-                        .map(|pool| pool.seed_tools.clone())
+                        .map(|pool| pool.raw_seed_tools.clone())
                 });
                 let Some(raw_tools) = raw_tools else {
                     continue;
@@ -1601,7 +2379,9 @@ impl McpPoolManager {
             return;
         }
         self.detach_session_mcp(session_id);
-        if let Some(vault) = self.vault_store() {
+        if reason == "api_delete"
+            && let Some(vault) = self.vault_store()
+        {
             vault.clear_session(session_id);
         }
         if let Some(hooks) = self.hooks() {
@@ -1700,54 +2480,42 @@ impl McpPoolManager {
             st.plane_tokens_by_session.clear();
             st.live_planes_fp_by_session.clear();
         }
-        if let Some(vault) = self.vault_store() {
-            vault.clear_all();
-        }
         self.ready_notify.notify_waiters();
     }
 
     pub fn reset_backend_state(&self, backend_id: &str) {
-        let sids: Vec<String> = match self.state.lock() {
-            Ok(mut st) => {
-                let tokens: Vec<String> = st
-                    .backend_by_token
-                    .iter()
-                    .filter(|(_, bid)| bid.as_str() == backend_id)
-                    .map(|(tok, _)| tok.clone())
-                    .collect();
-                let token_set: HashSet<String> = tokens.iter().cloned().collect();
-                let sids: Vec<String> = st
-                    .token_by_session
-                    .iter()
-                    .filter(|(_, tok)| token_set.contains(tok.as_str()))
-                    .map(|(sid, _)| sid.clone())
-                    .collect();
-                for sid in &sids {
-                    st.live_sessions.remove(sid.as_str());
-                    st.token_by_session.remove(sid.as_str());
-                    st.raw_tools_by_session.remove(sid.as_str());
-                    st.tools_by_session.remove(sid.as_str());
-                    st.tools_fp_by_session.remove(sid.as_str());
-                    st.target_plane_by_session.remove(sid.as_str());
-                    st.control_by_session.remove(sid.as_str());
-                    st.runtime_by_session.remove(sid.as_str());
-                    st.compaction_by_session.remove(sid.as_str());
-                    st.session_last_active.remove(sid.as_str());
-                    st.planes_by_session.remove(sid.as_str());
-                    st.plane_tokens_by_session.remove(sid.as_str());
-                    st.live_planes_fp_by_session.remove(sid.as_str());
-                }
-                for tok in tokens {
-                    st.pools_by_token.remove(&tok);
-                    st.backend_by_token.remove(&tok);
-                }
-                sids
-            }
-            Err(_) => Vec::new(),
-        };
-        if let Some(vault) = self.vault_store() {
+        if let Ok(mut st) = self.state.lock() {
+            let tokens: Vec<String> = st
+                .backend_by_token
+                .iter()
+                .filter(|(_, bid)| bid.as_str() == backend_id)
+                .map(|(tok, _)| tok.clone())
+                .collect();
+            let token_set: HashSet<String> = tokens.iter().cloned().collect();
+            let sids: Vec<String> = st
+                .token_by_session
+                .iter()
+                .filter(|(_, tok)| token_set.contains(tok.as_str()))
+                .map(|(sid, _)| sid.clone())
+                .collect();
             for sid in &sids {
-                vault.clear_session(sid);
+                st.live_sessions.remove(sid.as_str());
+                st.token_by_session.remove(sid.as_str());
+                st.raw_tools_by_session.remove(sid.as_str());
+                st.tools_by_session.remove(sid.as_str());
+                st.tools_fp_by_session.remove(sid.as_str());
+                st.target_plane_by_session.remove(sid.as_str());
+                st.control_by_session.remove(sid.as_str());
+                st.runtime_by_session.remove(sid.as_str());
+                st.compaction_by_session.remove(sid.as_str());
+                st.session_last_active.remove(sid.as_str());
+                st.planes_by_session.remove(sid.as_str());
+                st.plane_tokens_by_session.remove(sid.as_str());
+                st.live_planes_fp_by_session.remove(sid.as_str());
+            }
+            for tok in tokens {
+                st.pools_by_token.remove(&tok);
+                st.backend_by_token.remove(&tok);
             }
         }
         self.ready_notify.notify_waiters();
@@ -2023,26 +2791,52 @@ impl McpPoolManager {
                 };
                 let mut planes: Vec<ExecutionPlaneSpec> = Vec::new();
                 let mut seen_ids: HashSet<String> = HashSet::new();
-                let mut push_plane = |spec: ExecutionPlaneSpec| {
-                    if seen_ids.insert(spec.id.clone()) {
-                        planes.push(spec);
-                    }
-                };
+                let mut push_plane =
+                    |spec: ExecutionPlaneSpec,
+                     raw_tools: &[Value],
+                     control: Option<&ControlPlaneSnapshot>| {
+                        if !self.effective_is_client_mcp_with_control(raw_tools, &spec, control)
+                            && seen_ids.insert(spec.id.clone())
+                        {
+                            planes.push(spec);
+                        }
+                    };
                 if pool.kind != "compaction" {
                     if let Some(sid) = self.resolve_pool_session_locked(pool, &body) {
+                        let raw_tools = st
+                            .raw_tools_by_session
+                            .get(&sid)
+                            .or_else(|| st.tools_by_session.get(&sid))
+                            .map(Vec::as_slice)
+                            .unwrap_or(pool.raw_seed_tools.as_slice());
+                        let control = st.control_by_session.get(&sid);
                         if let Some(spec) = st.target_plane_by_session.get(&sid) {
-                            push_plane(spec.clone());
+                            push_plane(spec.clone(), raw_tools, control);
                         } else if let Some(spec) = pool.plane.as_ref() {
-                            push_plane(spec.clone());
+                            push_plane(spec.clone(), raw_tools, control);
+                        }
+                    } else if pool.sessions.is_empty() {
+                        if let Some(spec) = pool.plane.as_ref() {
+                            push_plane(
+                                spec.clone(),
+                                &pool.raw_seed_tools,
+                                pool.seed_control.as_ref(),
+                            );
                         }
                     } else {
                         for sid in &pool.sessions {
+                            let raw_tools = st
+                                .raw_tools_by_session
+                                .get(sid)
+                                .or_else(|| st.tools_by_session.get(sid))
+                                .map(Vec::as_slice)
+                                .unwrap_or(pool.raw_seed_tools.as_slice());
+                            let control = st.control_by_session.get(sid);
                             if let Some(spec) = st.target_plane_by_session.get(sid) {
-                                push_plane(spec.clone());
+                                push_plane(spec.clone(), raw_tools, control);
+                            } else if let Some(spec) = pool.plane.as_ref() {
+                                push_plane(spec.clone(), raw_tools, control);
                             }
-                        }
-                        if let Some(spec) = pool.plane.as_ref() {
-                            push_plane(spec.clone());
                         }
                     }
                 }
@@ -2050,10 +2844,11 @@ impl McpPoolManager {
             };
             if let Some(fabric) = self.execution_fabric() {
                 for spec in &planes_for_refresh {
-                    if !spec.is_client_mcp()
-                        && !fabric.has_live_worker(&spec.id)
-                        && fabric.endpoint(&spec.id).is_some()
+                    if !fabric.has_live_worker(&spec.id)
                         && !fabric.has_endpoint_catalog(&spec.id)
+                        && fabric
+                            .endpoint(&spec.id)
+                            .is_some_and(|ep| !Self::is_cold_endpoint_url(&ep.mcp_url))
                     {
                         let _ = fabric.refresh_endpoint_tools(&spec.id).await;
                     }
@@ -2070,9 +2865,9 @@ impl McpPoolManager {
                     Self::compute_pool_tools(&st, &pool_snapshot, preferred_sid.as_deref())
                 } else if pool_snapshot.sessions.is_empty() {
                     self.purify_and_fuse_tools(
-                        &pool_snapshot.seed_tools,
+                        &pool_snapshot.raw_seed_tools,
                         pool_snapshot.plane.as_ref(),
-                        None,
+                        pool_snapshot.seed_control.as_ref(),
                     )
                 } else {
                     for sid in &pool_snapshot.sessions {
@@ -2081,7 +2876,7 @@ impl McpPoolManager {
                             .get(sid)
                             .cloned()
                             .or_else(|| st.tools_by_session.get(sid).cloned())
-                            .unwrap_or_else(|| pool_snapshot.seed_tools.clone());
+                            .unwrap_or_else(|| pool_snapshot.raw_seed_tools.clone());
                         let active_plane = st
                             .target_plane_by_session
                             .get(sid)
@@ -2198,21 +2993,66 @@ impl McpPoolManager {
             let Some(pool) = st.pools_by_token.get(token) else {
                 return (StatusCode::FORBIDDEN, json!({ "error": "unknown token" }));
             };
-            if pool.kind == "compaction" {
+            if pool.kind == "compaction"
+                || Self::is_plane_builtin_tool(&tool_name)
+                || Self::is_client_only_non_exec_tool(&tool_name)
+            {
                 None
             } else {
-                self.resolve_pool_session_locked(pool, &body)
-                    .and_then(|sid| st.target_plane_by_session.get(&sid).cloned())
-                    .or_else(|| pool.plane.clone())
+                let resolved_sid = self.resolve_pool_session_locked(pool, &body);
+                let raw_tools = resolved_sid
+                    .as_deref()
+                    .and_then(|sid| {
+                        st.raw_tools_by_session
+                            .get(sid)
+                            .or_else(|| st.tools_by_session.get(sid))
+                            .map(Vec::as_slice)
+                    })
+                    .unwrap_or(pool.raw_seed_tools.as_slice());
+                let control = resolved_sid
+                    .as_deref()
+                    .and_then(|sid| st.control_by_session.get(sid))
+                    .or_else(|| {
+                        pool.sessions
+                            .is_empty()
+                            .then_some(pool.seed_control.as_ref())
+                            .flatten()
+                    });
+                let candidate = resolved_sid
+                    .as_deref()
+                    .and_then(|sid| st.target_plane_by_session.get(sid).cloned())
+                    .or_else(|| pool.plane.clone());
+                candidate.filter(|spec| {
+                    let known = Self::known_servers_for(Some(spec), control);
+                    let known_refs: Vec<&str> = known.iter().map(String::as_str).collect();
+                    let is_ctrl = Self::is_catalog_control_tool(&tool_name, &known_refs);
+                    if is_ctrl
+                        || self.effective_is_client_mcp_with_control(raw_tools, spec, control)
+                    {
+                        return false;
+                    }
+                    let is_cold = self
+                        .execution_fabric()
+                        .and_then(|fabric| fabric.endpoint(&spec.id))
+                        .is_some_and(|ep| Self::is_cold_endpoint_url(&ep.mcp_url));
+                    if is_cold {
+                        let fused = self.purify_and_fuse_tools(raw_tools, Some(spec), control);
+                        return fused
+                            .iter()
+                            .any(|t| t.get("name").and_then(Value::as_str) == Some(&tool_name));
+                    }
+                    true
+                })
             }
         };
+        let mut probe_err: Option<String> = None;
         if let (Some(spec), Some(fabric)) = (plane_for_call.as_ref(), self.execution_fabric())
-            && !spec.is_client_mcp()
             && !fabric.has_live_worker(&spec.id)
             && fabric.endpoint(&spec.id).is_some()
             && !fabric.has_endpoint_catalog(&spec.id)
+            && let Err(err) = fabric.refresh_endpoint_tools(&spec.id).await
         {
-            let _ = fabric.refresh_endpoint_tools(&spec.id).await;
+            probe_err = Some(err);
         }
 
         enum CallRoute {
@@ -2243,6 +3083,7 @@ impl McpPoolManager {
                 raw_input_schema: Option<Value>,
                 plane: Option<ExecutionPlaneSpec>,
                 raw_tools: Vec<Value>,
+                control: Option<Box<ControlPlaneSnapshot>>,
             },
             ClientToolDisabled {
                 plane_id: String,
@@ -2331,6 +3172,12 @@ impl McpPoolManager {
                             .get(&sid)
                             .cloned()
                             .or_else(|| pool.plane.clone());
+                        let raw_session_tools = st
+                            .raw_tools_by_session
+                            .get(&sid)
+                            .cloned()
+                            .or_else(|| st.tools_by_session.get(&sid).cloned())
+                            .unwrap_or_else(|| pool.raw_seed_tools.clone());
                         let section = raw_args
                             .get("section")
                             .and_then(Value::as_str)
@@ -2346,8 +3193,12 @@ impl McpPoolManager {
                             "rules" => cp.map(|c| c.rules_text.clone()).unwrap_or_default(),
                             _ => cp.map(|c| c.full_text.clone()).unwrap_or_default(),
                         };
-                        let text =
-                            self.filter_disabled_control_plane_lines(&text, active_plane.as_ref());
+                        let text = self.filter_disabled_control_plane_lines(
+                            &text,
+                            active_plane.as_ref(),
+                            &raw_session_tools,
+                            cp,
+                        );
                         CallRoute::BuiltinControl {
                             session_id: sid,
                             text,
@@ -2355,16 +3206,34 @@ impl McpPoolManager {
                         }
                     }
                     RUNTIME_TOOL_NAME => {
-                        let ctx = st
-                            .runtime_by_session
+                        let active_plane = st
+                            .target_plane_by_session
                             .get(&sid)
                             .cloned()
-                            .unwrap_or(RuntimeSlot {
-                                environment: String::new(),
-                                memory: String::new(),
-                                rid: "-".to_string(),
-                                extracted_at: 0,
+                            .or_else(|| pool.plane.clone());
+                        let mut ctx =
+                            st.runtime_by_session
+                                .get(&sid)
+                                .cloned()
+                                .unwrap_or(RuntimeSlot {
+                                    environment: String::new(),
+                                    memory: String::new(),
+                                    rid: "-".to_string(),
+                                    extracted_at: 0,
+                                });
+                        if let Some(spec) = active_plane.as_ref().filter(|spec| {
+                            spec.is_client_mcp()
+                                || (spec.id != "local" && self.plane_has_fabric_target(&spec.id))
+                        }) {
+                            let workspace_root = self.execution_fabric().and_then(|fabric| {
+                                fabric.plane_execution_state(&spec.id).workspace_root
                             });
+                            ctx.environment = crate::tools::format_plane_environment_overlay(
+                                &ctx.environment,
+                                spec,
+                                workspace_root.as_deref(),
+                            );
+                        }
                         let section = raw_args
                             .get("section")
                             .and_then(Value::as_str)
@@ -2400,11 +3269,12 @@ impl McpPoolManager {
                             .get(&sid)
                             .cloned()
                             .or_else(|| st.tools_by_session.get(&sid).cloned())
-                            .unwrap_or_else(|| pool.seed_tools.clone());
+                            .unwrap_or_else(|| pool.raw_seed_tools.clone());
+                        let control_snap = st.control_by_session.get(&sid).cloned();
                         let fused_tools = self.purify_and_fuse_tools(
                             &raw_session_tools,
                             active_plane.as_ref(),
-                            st.control_by_session.get(&sid),
+                            control_snap.as_ref(),
                         );
                         if let Some(tool) = fused_tools
                             .into_iter()
@@ -2434,12 +3304,18 @@ impl McpPoolManager {
                                 raw_input_schema,
                                 plane: active_plane,
                                 raw_tools: raw_session_tools,
+                                control: control_snap.map(Box::new),
                             }
-                        } else if let Some(spec) =
-                            active_plane.as_ref().filter(|spec| spec.is_client_mcp())
-                        {
+                        } else if let Some(spec) = active_plane.as_ref().filter(|spec| {
+                            spec.is_client_mcp()
+                                || self.effective_is_client_mcp_with_control(
+                                    &raw_session_tools,
+                                    spec,
+                                    st.control_by_session.get(&sid),
+                                )
+                        }) {
                             let extra_disabled = spec.disabled_client_tools();
-                            let remote_catalog = self.cached_plane_catalog_names(spec);
+                            let remote_catalog = self.separated_remote_catalog_names(spec);
                             let remote_names: Vec<&str> =
                                 remote_catalog.iter().map(String::as_str).collect();
                             if is_client_local_exec_tool(&tool_name, &remote_names, &extra_disabled)
@@ -2605,22 +3481,68 @@ impl McpPoolManager {
                 raw_input_schema,
                 plane,
                 raw_tools,
+                control,
             } => {
                 let mut args = async_tool_args(&tool, &raw_args);
-                let is_control_tool = is_molten_control_tool(&tool_name);
+                let known_servers = Self::known_servers_for(plane.as_ref(), control.as_deref());
+                let known_refs: Vec<&str> = known_servers.iter().map(String::as_str).collect();
+                let is_control_tool = Self::is_catalog_control_tool(&tool_name, &known_refs);
+                let is_client_only = Self::is_client_only_non_exec_tool(&tool_name);
                 let is_client_mcp = plane.as_ref().is_some_and(|spec| {
-                    self.effective_is_client_mcp(Some(&session_id), &raw_tools, spec)
+                    self.effective_is_client_mcp_with_control(&raw_tools, spec, control.as_deref())
                 });
-                let fabric_target = if is_control_tool || is_client_mcp {
+                let fabric_target = if is_control_tool || is_client_only || is_client_mcp {
                     FabricToolTarget::NotInFabric
                 } else if let (Some(spec), Some(fabric)) = (plane.as_ref(), self.execution_fabric())
                 {
-                    fabric.classify_tool_target(&spec.id, &tool_name)
+                    if let Some(err) = probe_err.as_deref()
+                        && !fabric.has_live_worker(&spec.id)
+                        && !fabric.has_endpoint_catalog(&spec.id)
+                    {
+                        let bootstrap = self.separated_remote_catalog_names(spec);
+                        let bootstrap_refs: Vec<&str> =
+                            bootstrap.iter().map(String::as_str).collect();
+                        let extra_disabled = spec.disabled_client_tools();
+                        if is_client_local_exec_tool(&tool_name, &bootstrap_refs, &extra_disabled) {
+                            let message = format!(
+                                "execution plane '{}' is unavailable for tool '{}': {}",
+                                spec.id, tool_name, err
+                            );
+                            self.logger.record(json!({
+                                "rid": "-",
+                                "how": "mcp_fabric_unavailable",
+                                "status": 200,
+                                "session": session_id,
+                                "plane": spec.id,
+                                "tool": tool_name,
+                                "is_error": true,
+                            }));
+                            self.record_fabric_execution_event(
+                                &session_id,
+                                &spec.id,
+                                &tool_name,
+                                &raw_args,
+                                &message,
+                                true,
+                            );
+                            return (
+                                StatusCode::OK,
+                                json!({
+                                    "content": [{ "type": "text", "text": message }],
+                                    "isError": true,
+                                }),
+                            );
+                        }
+                        FabricToolTarget::ClientFallback
+                    } else {
+                        fabric.classify_tool_target(&spec.id, &tool_name)
+                    }
                 } else {
                     FabricToolTarget::NotInFabric
                 };
-                let is_client_fallback =
-                    is_client_mcp || matches!(fabric_target, FabricToolTarget::ClientFallback);
+                let is_client_fallback = is_client_mcp
+                    || is_client_only
+                    || matches!(fabric_target, FabricToolTarget::ClientFallback);
                 if !is_client_fallback {
                     if let Some(chain) = self.interceptor_chain() {
                         let ctx = match plane.as_ref() {
@@ -2776,6 +3698,16 @@ impl McpPoolManager {
                             content.push(block);
                         }
                     }
+                    let output_raw = if !formatted.text.is_empty() {
+                        formatted.text.as_str()
+                    } else {
+                        content
+                            .iter()
+                            .filter(|blk| blk.get("type").and_then(Value::as_str) == Some("text"))
+                            .filter_map(|blk| blk.get("text").and_then(Value::as_str))
+                            .find(|s| !s.is_empty())
+                            .unwrap_or("")
+                    };
                     self.logger.record(json!({
                         "rid": "-",
                         "how": "mcp_fabric_call",
@@ -2785,6 +3717,14 @@ impl McpPoolManager {
                         "tool": tool_name,
                         "is_error": is_error,
                     }));
+                    self.record_fabric_execution_event(
+                        &session_id,
+                        &spec.id,
+                        &tool_name,
+                        &raw_args,
+                        output_raw,
+                        is_error,
+                    );
                     return (
                         StatusCode::OK,
                         json!({ "content": content, "isError": is_error }),
@@ -5374,5 +6314,2719 @@ mod tests {
                 "label={label}: mounted mcp_call plane must not dispatch to fabric"
             );
         }
+    }
+
+    #[test]
+    fn wo_02_3_branch_book_accessor_returns_shared_book() {
+        let tmp = tempdir().expect("tempdir");
+        let dir = tmp.path();
+        let book = Arc::new(BranchBook::new(dir));
+        let mgr = McpPoolManager::new(
+            McpPoolManagerConfig {
+                dir: dir.to_path_buf(),
+                exe_path: PathBuf::from("/bin/true"),
+                max_live_mcp_sessions: 16,
+                mcp_ready_wait_ms: 0,
+                mcp_ready_retries: 0,
+                mcp_shutdown_timeout_ms: 50,
+                mcp_notify_timeout_ms: 500,
+                compaction_max_block_reads: 8,
+                safe_shutdown: true,
+            },
+            Arc::new(RequestLogger::new(dir)),
+            Arc::new(TaskLedger::new(dir)),
+            Arc::new(ContextStore::new(
+                dir,
+                Some(3_600_000),
+                Some(50),
+                Some(32 * 1024 * 1024),
+            )),
+            book.clone(),
+        );
+        assert!(Arc::ptr_eq(&book, mgr.branch_book()));
+    }
+
+    #[tokio::test]
+    async fn wo_02_3_pure_local_dedupes_unified_molten_workspace_tools_and_keeps_control_and_meta()
+    {
+        let tmp = tempdir().expect("tempdir");
+        let mgr = test_pool_manager(tmp.path());
+
+        let mixed_raw_tools = vec![
+            json!({ "name": "Read", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": "Bash", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": "mcp__molten__Read", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": "mcp_molten_Bash", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": "mcp__molten__molten_session_sync", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": "mcp_molten_molten_plane_list", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": "mcp_list", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": "mcp_get", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": "mcp_call", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": "mcp__github__list_issues", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": "AskUserQuestion", "inputSchema": { "type": "object", "properties": {} } }),
+        ];
+
+        let handle = mgr.acquire_mcp_pool_for_backend("acp", true, "harness", &mixed_raw_tools);
+        let sid = "sess-wo023-local-dedupe";
+        mgr.attach_session_mcp(sid, &handle.token, &mixed_raw_tools, None, None);
+
+        let (st, list) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({ "method": "tools/list", "conversationId": sid }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        for hidden in ["mcp__molten__Read", "mcp_molten_Bash"] {
+            assert!(
+                tool_by_name(&list, hidden).is_none(),
+                "pure local mode leaked duplicate unified tool {hidden}"
+            );
+        }
+        for kept in [
+            "Read",
+            "Bash",
+            "mcp__molten__molten_session_sync",
+            "mcp_molten_molten_plane_list",
+            "mcp_list",
+            "mcp_get",
+            "mcp_call",
+            "mcp__github__list_issues",
+            "AskUserQuestion",
+        ] {
+            assert!(
+                tool_by_name(&list, kept).is_some(),
+                "pure local mode dropped {kept}"
+            );
+        }
+
+        // Pure-local ExecutionPlaneSpec without fabric target or client_mcp flag also dedupes.
+        let local_spec = make_plane("local", &[]);
+        mgr.set_session_target_plane(sid, Some(local_spec));
+        let (st_local, list_local) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({ "method": "tools/list", "conversationId": sid }),
+            )
+            .await;
+        assert_eq!(st_local, StatusCode::OK);
+        assert!(tool_by_name(&list_local, "mcp__molten__Read").is_none());
+        assert!(tool_by_name(&list_local, "mcp_molten_Bash").is_none());
+        assert!(tool_by_name(&list_local, "mcp__molten__molten_session_sync").is_some());
+        assert!(tool_by_name(&list_local, "mcp_molten_molten_plane_list").is_some());
+        assert!(tool_by_name(&list_local, "Read").is_some());
+
+        // Thin client with no native local execution tools retains unified workspace tools.
+        let thin_tools = vec![
+            json!({ "name": "mcp__molten__Read", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": "mcp_molten_Bash", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": "mcp__molten__molten_session_sync", "inputSchema": { "type": "object", "properties": {} } }),
+        ];
+        let thin_handle = mgr.acquire_mcp_pool_for_backend("acp", true, "thin", &thin_tools);
+        let thin_sid = "sess-wo023-thin";
+        mgr.attach_session_mcp(thin_sid, &thin_handle.token, &thin_tools, None, None);
+        let (st_thin, list_thin) = mgr
+            .handle_mcp_request(
+                &thin_handle.token,
+                json!({ "method": "tools/list", "conversationId": thin_sid }),
+            )
+            .await;
+        assert_eq!(st_thin, StatusCode::OK);
+        assert!(tool_by_name(&list_thin, "mcp__molten__Read").is_some());
+        assert!(tool_by_name(&list_thin, "mcp_molten_Bash").is_some());
+        assert!(tool_by_name(&list_thin, "mcp__molten__molten_session_sync").is_some());
+    }
+
+    #[tokio::test]
+    async fn wo_02_3_separated_double_underscore_molten_dynamic_plane_suspends_and_strips_agent_isolation()
+     {
+        let tmp = tempdir().expect("tempdir");
+        let mgr = test_pool_manager(tmp.path());
+        let hooks = Arc::new(RecordingHooks::new());
+        mgr.set_hooks(hooks.clone());
+
+        let fabric = Arc::new(ExecutionFabricRegistry::new());
+        fabric
+            .register_worker(
+                "dyn-box",
+                "w-dyn",
+                vec![json!({
+                    "name": "RemoteOnly",
+                    "inputSchema": { "type": "object", "properties": {} }
+                })],
+            )
+            .expect("register dyn-box worker");
+        mgr.set_execution_fabric(fabric.clone());
+
+        let raw_tools = vec![
+            json!({
+                "name": "mcp__molten__Read",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "file_path": { "type": "string" } },
+                    "required": ["file_path"]
+                }
+            }),
+            json!({
+                "name": "mcp__molten__Bash",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "command": { "type": "string" } },
+                    "required": ["command"]
+                }
+            }),
+            json!({
+                "name": "mcp__molten__molten_session_sync",
+                "inputSchema": { "type": "object", "properties": {} }
+            }),
+            json!({ "name": "Read", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": "Write", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": "Edit", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": "Bash", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": "Glob", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": "Grep", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": "EnterWorktree", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({
+                "name": "Agent",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "prompt": { "type": "string" },
+                        "subagent_type": { "type": "string" },
+                        "isolation": { "type": "string", "enum": ["worktree"] }
+                    },
+                    "required": ["prompt", "isolation"]
+                }
+            }),
+            json!({
+                "name": CP_TOOL_NAME,
+                "inputSchema": { "type": "object", "properties": { "section": { "type": "string" } } }
+            }),
+        ];
+
+        // Dynamic plane created without `_molten_client_mcp`.
+        let plane = make_plane("dyn-box", &[("workdir", json!("/srv/dyn"))]);
+        assert!(!plane.is_client_mcp());
+        let handle = mgr.acquire_mcp_pool_for_backend("acp", true, "harness", &raw_tools);
+        let sid = "sess-wo023-double-dyn";
+        let cp_text = "Tools:\n- Read: local read\n- Bash: local bash\n- mcp__molten__Bash: unified bash\n- Agent: subagent";
+        mgr.attach_session_mcp(
+            sid,
+            &handle.token,
+            &raw_tools,
+            Some(control_plane_snapshot(cp_text)),
+            None,
+        );
+        mgr.set_session_target_plane(sid, Some(plane));
+
+        let (st_list, list) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({ "method": "tools/list", "conversationId": sid }),
+            )
+            .await;
+        assert_eq!(st_list, StatusCode::OK);
+        for hidden in [
+            "Read",
+            "Write",
+            "Edit",
+            "Bash",
+            "Glob",
+            "Grep",
+            "EnterWorktree",
+            "RemoteOnly",
+        ] {
+            assert!(
+                tool_by_name(&list, hidden).is_none(),
+                "dynamic separated plane leaked {hidden}"
+            );
+        }
+        assert!(tool_by_name(&list, "mcp__molten__Read").is_some());
+        assert!(tool_by_name(&list, "mcp__molten__Bash").is_some());
+        assert!(tool_by_name(&list, "mcp__molten__molten_session_sync").is_some());
+
+        let agent = tool_by_name(&list, "Agent").expect("native Agent container must stay");
+        assert!(agent["inputSchema"]["properties"].get("prompt").is_some());
+        assert!(
+            agent["inputSchema"]["properties"]
+                .get("subagent_type")
+                .is_some()
+        );
+        assert!(
+            agent["inputSchema"]["properties"]
+                .get("isolation")
+                .is_none(),
+            "Agent inputSchema.properties.isolation must be stripped"
+        );
+        let required = agent["inputSchema"]["required"]
+            .as_array()
+            .expect("required array");
+        assert!(required.contains(&json!("prompt")));
+        assert!(!required.contains(&json!("isolation")));
+
+        let (st_call, resp_call) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": sid,
+                    "name": "mcp__molten__Bash",
+                    "arguments": { "command": "pwd" }
+                }),
+            )
+            .await;
+        assert_eq!(st_call, StatusCode::OK);
+        assert_eq!(resp_call["isError"], json!(false));
+        assert_eq!(resp_call["content"][0]["text"], json!("client-approved"));
+        assert_eq!(hooks.snapshot().len(), 1);
+        assert_eq!(hooks.snapshot()[0].name, "mcp__molten__Bash");
+        assert!(
+            fabric
+                .poll_next_call("dyn-box", "w-dyn", Duration::from_millis(80))
+                .await
+                .expect("poll ok")
+                .is_none(),
+            "dynamic unified-bus plane must suspend to client instead of silent fabric dispatch"
+        );
+
+        let (st_disabled, resp_disabled) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": sid,
+                    "name": "Bash",
+                    "arguments": { "command": "whoami" }
+                }),
+            )
+            .await;
+        assert_eq!(st_disabled, StatusCode::OK);
+        assert_eq!(resp_disabled["isError"], json!(true));
+        assert!(
+            resp_disabled["content"][0]["text"]
+                .as_str()
+                .expect("disabled text")
+                .contains("disabled")
+        );
+
+        let (st_cp, resp_cp) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": sid,
+                    "name": CP_TOOL_NAME,
+                    "arguments": { "section": "capabilities" }
+                }),
+            )
+            .await;
+        assert_eq!(st_cp, StatusCode::OK);
+        let cp_out = resp_cp["content"][0]["text"].as_str().expect("cp text");
+        assert!(!cp_out.contains("- Read:"));
+        assert!(!cp_out.contains("- Bash:"));
+        assert!(cp_out.contains("- mcp__molten__Bash:"));
+        assert!(cp_out.contains("- Agent:"));
+    }
+
+    #[tokio::test]
+    async fn wo_02_3_separated_single_underscore_dsh_molten_suspends_and_hides_local_tools() {
+        let tmp = tempdir().expect("tempdir");
+        let mgr = test_pool_manager(tmp.path());
+        let hooks = Arc::new(RecordingHooks::new());
+        mgr.set_hooks(hooks.clone());
+
+        let fabric = Arc::new(ExecutionFabricRegistry::new());
+        fabric
+            .register_worker("dsh-box", "w-dsh", Vec::new())
+            .expect("register dsh-box worker");
+        mgr.set_execution_fabric(fabric.clone());
+
+        let raw_tools = vec![
+            json!({
+                "name": "mcp_molten_Read",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "file_path": { "type": "string" } },
+                    "required": ["file_path"]
+                }
+            }),
+            json!({
+                "name": "mcp_molten_Bash",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "command": { "type": "string" } },
+                    "required": ["command"]
+                }
+            }),
+            json!({ "name": "Read", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": "Bash", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": "SearchWorkspace", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({
+                "name": "Task",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "prompt": { "type": "string" },
+                        "isolation": { "type": "string" }
+                    },
+                    "required": ["prompt"]
+                }
+            }),
+        ];
+
+        let plane = make_plane("dsh-box", &[]);
+        let handle = mgr.acquire_plane_pool("acp", true, &plane, &raw_tools);
+        let sid = "sess-wo023-dsh";
+        mgr.attach_session_mcp(sid, &handle.token, &raw_tools, None, None);
+
+        let (st_list, list) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({ "method": "tools/list", "conversationId": sid }),
+            )
+            .await;
+        assert_eq!(st_list, StatusCode::OK);
+        for hidden in ["Read", "Bash", "SearchWorkspace"] {
+            assert!(
+                tool_by_name(&list, hidden).is_none(),
+                "dsh single-underscore separated plane leaked {hidden}"
+            );
+        }
+        assert!(tool_by_name(&list, "mcp_molten_Read").is_some());
+        assert!(tool_by_name(&list, "mcp_molten_Bash").is_some());
+        let task = tool_by_name(&list, "Task").expect("native Task container must stay");
+        assert!(task["inputSchema"]["properties"].get("isolation").is_none());
+        assert!(task["inputSchema"]["properties"].get("prompt").is_some());
+
+        let (st_call, resp_call) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": sid,
+                    "name": "mcp_molten_Bash",
+                    "arguments": { "command": "ls" }
+                }),
+            )
+            .await;
+        assert_eq!(st_call, StatusCode::OK);
+        assert_eq!(resp_call["isError"], json!(false));
+        assert_eq!(resp_call["content"][0]["text"], json!("client-approved"));
+        assert_eq!(hooks.snapshot().len(), 1);
+        assert_eq!(hooks.snapshot()[0].name, "mcp_molten_Bash");
+        assert!(
+            fabric
+                .poll_next_call("dsh-box", "w-dsh", Duration::from_millis(80))
+                .await
+                .expect("poll ok")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn wo_02_3_separated_qoder_lazy_mcp_call_molten_catalog_and_false_positive_guards() {
+        // Case A & B: dynamic separated plane + mcp_call + molten declared in <system-reminder> or <mcp_servers>.
+        for (label, cp_text) in [
+            (
+                "system-reminder-prefix",
+                "<system-reminder>\nConnected MCP servers:\n- **molten** (prefix `mcp__molten__`): unified bus\n</system-reminder>",
+            ),
+            (
+                "mcp-servers-molten",
+                "<mcp_servers>\n# molten\n- Read: workspace read\n</mcp_servers>",
+            ),
+        ] {
+            let tmp = tempdir().expect("tempdir");
+            let mgr = test_pool_manager(tmp.path());
+            let hooks = Arc::new(RecordingHooks::new());
+            mgr.set_hooks(hooks.clone());
+            let fabric = Arc::new(ExecutionFabricRegistry::new());
+            fabric
+                .register_worker(
+                    "c-qoder",
+                    "w-qoder",
+                    vec![json!({
+                        "name": "RemoteExec",
+                        "inputSchema": { "type": "object", "properties": {} }
+                    })],
+                )
+                .expect("register worker");
+            mgr.set_execution_fabric(fabric.clone());
+
+            let raw_tools = vec![
+                json!({
+                    "name": "mcp_call",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "server": { "type": "string" },
+                            "tool": { "type": "string" },
+                            "arguments": { "type": "object" }
+                        },
+                        "required": ["server", "tool"]
+                    }
+                }),
+                json!({ "name": "Read", "inputSchema": { "type": "object", "properties": {} } }),
+                json!({ "name": "Bash", "inputSchema": { "type": "object", "properties": {} } }),
+            ];
+            let plane = make_plane("c-qoder", &[]);
+            let handle = mgr.acquire_plane_pool("acp", true, &plane, &raw_tools);
+            let sid = format!("sess-wo023-qoder-{label}");
+            mgr.attach_session_mcp(
+                &sid,
+                &handle.token,
+                &raw_tools,
+                Some(control_plane_snapshot(cp_text)),
+                None,
+            );
+
+            assert!(!McpPoolManager::control_plane_mcp_servers_exclude_plane(
+                Some(&control_plane_snapshot(cp_text)),
+                "c-qoder"
+            ));
+            let (st_list, list) = mgr
+                .handle_mcp_request(
+                    &handle.token,
+                    json!({ "method": "tools/list", "conversationId": sid }),
+                )
+                .await;
+            assert_eq!(st_list, StatusCode::OK, "label={label}");
+            assert!(tool_by_name(&list, "Read").is_none(), "label={label}");
+            assert!(tool_by_name(&list, "Bash").is_none(), "label={label}");
+            assert!(tool_by_name(&list, "RemoteExec").is_none(), "label={label}");
+            assert!(tool_by_name(&list, "mcp_call").is_some(), "label={label}");
+
+            let (st_call, resp_call) = mgr
+                .handle_mcp_request(
+                    &handle.token,
+                    json!({
+                        "method": "tools/call",
+                        "conversationId": sid,
+                        "name": "mcp_call",
+                        "arguments": { "server": "molten", "tool": "Read", "arguments": {} }
+                    }),
+                )
+                .await;
+            assert_eq!(st_call, StatusCode::OK, "label={label}");
+            assert_eq!(resp_call["content"][0]["text"], json!("client-approved"));
+            assert_eq!(hooks.snapshot().len(), 1, "label={label}");
+            assert!(
+                fabric
+                    .poll_next_call("c-qoder", "w-qoder", Duration::from_millis(80))
+                    .await
+                    .expect("poll ok")
+                    .is_none(),
+                "label={label}"
+            );
+        }
+
+        // Case C: `molten_control` must never masquerade as `molten`, and hyphen/underscore normalize.
+        let cp_only_control = control_plane_snapshot(
+            "<mcp_servers>\n# molten_control\n- molten_plane_list\n</mcp_servers>",
+        );
+        assert!(McpPoolManager::control_plane_mcp_servers_exclude_plane(
+            Some(&cp_only_control),
+            "c_box"
+        ));
+        let cp_reminder_only_control = control_plane_snapshot(
+            "<system-reminder>\nConnected MCP servers:\n- **molten_control** (prefix `mcp__molten_control__`)\n</system-reminder>",
+        );
+        assert!(McpPoolManager::control_plane_mcp_servers_exclude_plane(
+            Some(&cp_reminder_only_control),
+            "c_box"
+        ));
+        let cp_hyphen_plane = control_plane_snapshot(
+            "<system-reminder>\nConnected MCP servers:\n- **c-box** (prefix `mcp__c-box__`)\n</system-reminder>",
+        );
+        assert!(!McpPoolManager::control_plane_mcp_servers_exclude_plane(
+            Some(&cp_hyphen_plane),
+            "c_box"
+        ));
+
+        // Case D: legacy control-only and apps widget tools do NOT trigger expanded exec MCP false positive.
+        let tmp = tempdir().expect("tempdir");
+        let mgr = test_pool_manager(tmp.path());
+        let fabric = Arc::new(ExecutionFabricRegistry::new());
+        fabric
+            .register_worker("c_box", "w-box", Vec::new())
+            .expect("register c_box");
+        mgr.set_execution_fabric(fabric);
+        let control_only_tools = vec![
+            json!({ "name": "mcp__molten_control__molten_plane_list" }),
+            json!({ "name": "mcp_molten_control_molten_session_list" }),
+            json!({ "name": "mcp__apps__list_widget_tools" }),
+            json!({ "name": "mcp__apps__call_widget_tool" }),
+            json!({ "name": "mcp__molten__molten_session_list" }),
+            json!({ "name": "Read" }),
+        ];
+        let plane = make_plane("c_box", &[]).with_client_mcp(true);
+        assert!(!mgr.effective_is_client_mcp_with_control(&control_only_tools, &plane, None));
+        let known_servers = McpPoolManager::known_servers_for(None, Some(&cp_only_control));
+        let known_refs: Vec<&str> = known_servers.iter().map(String::as_str).collect();
+        assert!(!McpPoolManager::client_has_unified_molten_bus_with_servers(
+            &control_only_tools,
+            Some(&cp_only_control),
+            &known_refs,
+        ));
+    }
+
+    #[tokio::test]
+    async fn wo_02_3_separated_runtime_context_injects_plane_workspace_overlay() {
+        let tmp = tempdir().expect("tempdir");
+        let mgr = test_pool_manager(tmp.path());
+        let fabric = Arc::new(ExecutionFabricRegistry::new());
+        fabric.set_endpoints(vec![molten_core::planes::PlaneEndpointSpec {
+            plane_id: "c_remote".to_string(),
+            mcp_url: "ssh://box.example/srv/remote-ws".to_string(),
+            auth_env: None,
+            token: None,
+            ssh_key: None,
+            ssh_auth: Some(true),
+        }]);
+        mgr.set_execution_fabric(fabric);
+
+        let raw_tools = vec![
+            json!({ "name": "mcp__molten__Read", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": "Read", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": RUNTIME_TOOL_NAME, "inputSchema": { "type": "object", "properties": { "section": { "type": "string" } } } }),
+        ];
+        let plane = make_plane("c_remote", &[]);
+        let handle = mgr.acquire_plane_pool("acp", true, &plane, &raw_tools);
+        let sid = "sess-wo023-runtime-overlay";
+        mgr.attach_session_mcp(sid, &handle.token, &raw_tools, None, None);
+        mgr.set_runtime_context(
+            sid,
+            RuntimeSlot {
+                environment:
+                    "# Environment\n- Primary working directory: /local/empty\n- Shell: /bin/zsh"
+                        .to_string(),
+                memory: "remember-this".to_string(),
+                rid: "rid-1".to_string(),
+                extracted_at: 42,
+            },
+        );
+
+        let (st_env, resp_env) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": sid,
+                    "name": RUNTIME_TOOL_NAME,
+                    "arguments": { "section": "environment" }
+                }),
+            )
+            .await;
+        assert_eq!(st_env, StatusCode::OK);
+        let env_text = resp_env["content"][0]["text"].as_str().expect("env text");
+        assert!(env_text.contains("Primary working directory: /srv/remote-ws"));
+        assert!(!env_text.contains("/local/empty"));
+        assert!(env_text.contains("[Active Execution Plane]"));
+        assert!(env_text.contains("plane_id: c_remote"));
+        assert!(env_text.contains("working_directory: /srv/remote-ws"));
+
+        let (st_all, resp_all) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": sid,
+                    "name": RUNTIME_TOOL_NAME,
+                    "arguments": { "section": "all" }
+                }),
+            )
+            .await;
+        assert_eq!(st_all, StatusCode::OK);
+        let all_json: Value =
+            serde_json::from_str(resp_all["content"][0]["text"].as_str().expect("all text"))
+                .expect("valid json");
+        assert!(
+            all_json["environment"]
+                .as_str()
+                .expect("env string")
+                .contains("/srv/remote-ws")
+        );
+        assert_eq!(all_json["memory"], json!("remember-this"));
+    }
+
+    #[tokio::test]
+    async fn wo_02_3_separated_cold_dynamic_plane_never_wakes_ssh_and_uses_bootstrap_catalog() {
+        let tmp = tempdir().expect("tempdir");
+        let mgr = test_pool_manager(tmp.path());
+        let hooks = Arc::new(RecordingHooks::new());
+        mgr.set_hooks(hooks.clone());
+
+        let fabric = Arc::new(ExecutionFabricRegistry::new());
+        #[cfg(unix)]
+        let ssh_marker = {
+            let program = tmp.path().join("fake-ssh-dyn.sh");
+            let marker = tmp.path().join("fake-ssh-dyn-spawned");
+            std::fs::write(
+                &program,
+                format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+            )
+            .expect("write fake ssh program");
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake ssh program");
+            fabric.set_ssh_program(program);
+            marker
+        };
+        fabric.set_endpoints(vec![molten_core::planes::PlaneEndpointSpec {
+            plane_id: "c_dyn_cold".to_string(),
+            mcp_url: "ssh://box.example/srv/dyn-cold".to_string(),
+            auth_env: None,
+            token: None,
+            ssh_key: None,
+            ssh_auth: Some(true),
+        }]);
+        mgr.set_execution_fabric(fabric.clone());
+
+        let raw_tools = vec![
+            json!({ "name": "mcp__molten__Bash", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": "Bash", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": "Read", "inputSchema": { "type": "object", "properties": {} } }),
+        ];
+        let plane = make_plane("c_dyn_cold", &[]);
+        let handle = mgr.acquire_plane_pool("acp", true, &plane, &raw_tools);
+        let sid = "sess-wo023-dyn-cold";
+        mgr.attach_session_mcp(sid, &handle.token, &raw_tools, None, None);
+
+        let bootstrap_names = mgr.separated_remote_catalog_names(&plane);
+        assert!(bootstrap_names.iter().any(|n| n == "Read"));
+        assert!(bootstrap_names.iter().any(|n| n == "Bash"));
+
+        let (st_list, list) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({ "method": "tools/list", "conversationId": sid }),
+            )
+            .await;
+        assert_eq!(st_list, StatusCode::OK);
+        assert!(tool_by_name(&list, "Read").is_none());
+        assert!(tool_by_name(&list, "Bash").is_none());
+        assert!(tool_by_name(&list, "mcp__molten__Bash").is_some());
+
+        let (st_call, resp_call) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": sid,
+                    "name": "mcp__molten__Bash",
+                    "arguments": { "command": "hostname" }
+                }),
+            )
+            .await;
+        assert_eq!(st_call, StatusCode::OK);
+        assert_eq!(resp_call["isError"], json!(false));
+        assert_eq!(hooks.snapshot().len(), 1);
+        assert!(!fabric.has_warm_ssh_session("c_dyn_cold"));
+        assert!(!fabric.has_endpoint_catalog("c_dyn_cold"));
+        #[cfg(unix)]
+        assert!(
+            !ssh_marker.exists(),
+            "dynamic unified-bus separated plane must not wake cold ssh endpoint"
+        );
+    }
+
+    #[tokio::test]
+    async fn wo_02_3_underscore_server_names_and_control_catalog_vs_prose_guards() {
+        let tmp = tempdir().expect("tempdir");
+        let mgr = test_pool_manager(tmp.path());
+        let fabric = Arc::new(ExecutionFabricRegistry::new());
+        fabric
+            .register_worker("c_box", "w-cbox", Vec::new())
+            .expect("register c_box worker");
+        mgr.set_execution_fabric(fabric);
+
+        let plane = make_plane("c_box", &[]).with_client_mcp(true);
+        let cp_with_molten_bus = control_plane_snapshot(
+            "<system-reminder>\nConnected MCP servers:\n- **molten_bus** (prefix `mcp_molten_bus_`)\n  mcp_molten_bus_Read\n</system-reminder>",
+        );
+
+        // Single-underscore underscore-bearing server names resolve accurately.
+        let known = McpPoolManager::known_servers_for(Some(&plane), Some(&cp_with_molten_bus));
+        let known_refs: Vec<&str> = known.iter().map(String::as_str).collect();
+        assert!(McpPoolManager::is_expanded_exec_mcp_tool(
+            "mcp_c_box_read_file",
+            &known_refs
+        ));
+        assert!(McpPoolManager::is_expanded_exec_mcp_tool(
+            "mcp_local_mcp_c_box_read_file",
+            &known_refs
+        ));
+        assert!(!McpPoolManager::is_expanded_exec_mcp_tool(
+            "mcp_c_box_molten_plane_list",
+            &known_refs
+        ));
+        assert!(!McpPoolManager::is_expanded_exec_mcp_tool(
+            "mcp_local_mcp_c_box_molten_session_sync",
+            &known_refs
+        ));
+        assert!(!McpPoolManager::is_expanded_exec_mcp_tool(
+            "mcp_local_mcp_molten_plane_list",
+            &known_refs
+        ));
+        // `molten_bus` must not masquerade as the unified `molten` bus.
+        assert!(!McpPoolManager::is_unified_molten_workspace_tool(
+            "mcp_molten_bus_Read",
+            &known_refs
+        ));
+        let mixed_local = vec![
+            json!({ "name": "Read", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": "mcp_molten_Read", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": "mcp_molten_bus_Read", "inputSchema": { "type": "object", "properties": {} } }),
+        ];
+        let deduped = McpPoolManager::dedupe_unified_molten_local_tools(&mixed_local, &known_refs);
+        assert!(
+            deduped
+                .iter()
+                .any(|t| t["name"] == json!("mcp_molten_bus_Read"))
+        );
+        assert!(
+            deduped
+                .iter()
+                .all(|t| t["name"] != json!("mcp_molten_Read"))
+        );
+
+        // Control-only `molten`, zero-tool `molten`, and unrelated descriptions exclude the plane
+        // and never activate unified-bus detection.
+        for (label, text) in [
+            (
+                "mcp-servers-molten-control-only",
+                "<mcp_servers>\n# molten\n- molten_plane_list\n- molten_session_sync\n</mcp_servers>",
+            ),
+            (
+                "reminder-molten-control-only",
+                "<system-reminder>\nConnected MCP servers:\n- **molten** (prefix `mcp__molten__`)\n  mcp__molten__molten_plane_list, mcp__molten__molten_call\n</system-reminder>",
+            ),
+            (
+                "reminder-molten-single-control-only",
+                "<mcp_servers>\n# molten\n- mcp_molten_molten_session_sync\n</mcp_servers>",
+            ),
+            (
+                "reminder-molten-zero-tools",
+                "<system-reminder>\nConnected MCP servers:\n- **molten** (0 tools) — prefix `mcp__molten__`\n</system-reminder>",
+            ),
+            (
+                "reminder-other-server-prose",
+                "<system-reminder>\nConnected MCP servers:\n- **filesystem** (prefix `mcp__filesystem__`): syncs molten notes for c_box\n</system-reminder>",
+            ),
+            (
+                "reminder-cbox-control-only",
+                "<system-reminder>\nDeferred MCP tools:\n- mcp_c_box_molten_plane_list\n</system-reminder>",
+            ),
+        ] {
+            let cp = control_plane_snapshot(text);
+            assert!(
+                McpPoolManager::control_plane_mcp_servers_exclude_plane(Some(&cp), "c_box"),
+                "label={label}: expected exclusion"
+            );
+            let known_servers = McpPoolManager::known_servers_for(None, Some(&cp));
+            let known_refs: Vec<&str> = known_servers.iter().map(String::as_str).collect();
+            assert!(
+                !McpPoolManager::client_has_unified_molten_bus_with_servers(
+                    &[json!({ "name": "mcp_call" })],
+                    Some(&cp),
+                    &known_refs,
+                ),
+                "label={label}: must not falsely detect unified molten bus"
+            );
+        }
+
+        // Ordinary prose inside `<system-reminder>` is ignored (neither catalog block nor molten bus).
+        for prose in [
+            "<system-reminder>\nDiscuss mcp server design for molten and c_box later.\n</system-reminder>",
+            "<system-reminder>\nFix prefix `mcp` parsing bug for molten.\n</system-reminder>",
+            "<system-reminder>\n- **molten**: is our local bridge\n</system-reminder>",
+        ] {
+            let cp = control_plane_snapshot(prose);
+            assert_eq!(
+                McpPoolManager::probe_control_plane_mcp_catalog(Some(&cp), "c_box"),
+                (false, false, false),
+                "prose={prose:?}"
+            );
+            let known_servers = McpPoolManager::known_servers_for(None, Some(&cp));
+            let known_refs: Vec<&str> = known_servers.iter().map(String::as_str).collect();
+            assert!(
+                !McpPoolManager::client_has_unified_molten_bus_with_servers(
+                    &[json!({ "name": "mcp_call" })],
+                    Some(&cp),
+                    &known_refs,
+                ),
+                "prose={prose:?}"
+            );
+        }
+
+        // Real single-underscore deferred declarations for `c_box` and `local_mcp_c_box` match.
+        for decl in [
+            "<system-reminder>\nConnected MCP servers:\n- **c_box** (prefix `mcp_c_box_`)\n  mcp_c_box_read_file, mcp_c_box_run_cmd\n</system-reminder>",
+            "<mcp_servers>\n# local_mcp_c_box\nLazy:\nread_file\n</mcp_servers>",
+            "<system-reminder>\nDeferred MCP tools:\n- mcp_c_box_read_file\n</system-reminder>",
+        ] {
+            let cp = control_plane_snapshot(decl);
+            assert!(
+                !McpPoolManager::control_plane_mcp_servers_exclude_plane(Some(&cp), "c_box"),
+                "decl={decl:?}"
+            );
+        }
+
+        // Underscore control-only raw tools do not trigger expanded client MCP.
+        let control_only = vec![
+            json!({ "name": "mcp_c_box_molten_plane_list" }),
+            json!({ "name": "mcp_local_mcp_c_box_molten_session_sync" }),
+            json!({ "name": "mcp_local_mcp_molten_plane_list" }),
+            json!({ "name": "Read" }),
+        ];
+        assert!(!mgr.effective_is_client_mcp_with_control(&control_only, &plane, None));
+    }
+
+    #[tokio::test]
+    async fn wo_02_3_separated_single_underscore_plane_service_masks_local_and_keeps_approval() {
+        let local_disk_tools = [
+            "Read",
+            "Write",
+            "Edit",
+            "Bash",
+            "Glob",
+            "Grep",
+            "SearchWorkspace",
+        ];
+        let remote_echo_tool = json!({
+            "name": "RemoteEcho",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "msg": { "type": "string" } },
+                "required": ["msg"]
+            }
+        });
+
+        // Case A: dynamic separated `c_box` (without `_molten_client_mcp`) + expanded single-underscore
+        // `mcp_c_box_*` / `mcp_local_mcp_c_box_*` tools must mask local disk tools, avoid fusing bare
+        // `RemoteEcho`, strip Agent `isolation`, and route calls through client approval.
+        let tmp = tempdir().expect("tempdir");
+        let mgr = test_pool_manager(tmp.path());
+        let hooks = Arc::new(RecordingHooks::new());
+        mgr.set_hooks(hooks.clone());
+        let fabric = Arc::new(ExecutionFabricRegistry::new());
+        fabric
+            .register_worker("c_box", "w-cbox", vec![remote_echo_tool.clone()])
+            .expect("register c_box worker");
+        mgr.set_execution_fabric(fabric.clone());
+
+        let mut raw_tools: Vec<Value> = local_disk_tools
+            .iter()
+            .map(|name| json!({ "name": name, "inputSchema": { "type": "object", "properties": {} } }))
+            .collect();
+        raw_tools.push(json!({
+            "name": "mcp_c_box_Read",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "file_path": { "type": "string" } },
+                "required": ["file_path"]
+            }
+        }));
+        raw_tools.push(json!({
+            "name": "mcp_c_box_RemoteEcho",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "msg": { "type": "string" } },
+                "required": ["msg"]
+            }
+        }));
+        raw_tools.push(json!({
+            "name": "mcp_local_mcp_c_box_read_file",
+            "inputSchema": { "type": "object", "properties": {} }
+        }));
+        raw_tools.push(json!({
+            "name": "Agent",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "prompt": { "type": "string" },
+                    "isolation": { "type": "string", "enum": ["worktree"] }
+                },
+                "required": ["prompt", "isolation"]
+            }
+        }));
+        raw_tools.push(json!({
+            "name": CP_TOOL_NAME,
+            "inputSchema": { "type": "object", "properties": { "section": { "type": "string" } } }
+        }));
+
+        let plane = make_plane("c_box", &[("workdir", json!("/srv/cbox"))]);
+        assert!(!plane.is_client_mcp());
+        let handle = mgr.acquire_plane_pool("acp", true, &plane, &raw_tools);
+        let sid = "sess-wo023-cbox-single";
+        let cp_text = "Tools:\n- Read: local read\n- Bash: local bash\n- mcp_c_box_RemoteEcho: remote echo\n- Agent: subagent";
+        mgr.attach_session_mcp(
+            sid,
+            &handle.token,
+            &raw_tools,
+            Some(control_plane_snapshot(cp_text)),
+            None,
+        );
+
+        let (st_list, list) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({ "method": "tools/list", "conversationId": sid }),
+            )
+            .await;
+        assert_eq!(st_list, StatusCode::OK);
+        for hidden in local_disk_tools {
+            assert!(
+                tool_by_name(&list, hidden).is_none(),
+                "c_box single-underscore failed to mask local disk tool {hidden}"
+            );
+        }
+        assert!(
+            tool_by_name(&list, "RemoteEcho").is_none(),
+            "c_box single-underscore fused bare RemoteEcho instead of keeping client approval"
+        );
+        for kept in [
+            "mcp_c_box_Read",
+            "mcp_c_box_RemoteEcho",
+            "mcp_local_mcp_c_box_read_file",
+            "Agent",
+        ] {
+            assert!(tool_by_name(&list, kept).is_some(), "expected {kept}");
+        }
+        let agent = tool_by_name(&list, "Agent").expect("Agent kept");
+        assert!(
+            agent["inputSchema"]["properties"]
+                .get("isolation")
+                .is_none()
+        );
+        let required = agent["inputSchema"]["required"]
+            .as_array()
+            .expect("required array");
+        assert!(!required.contains(&json!("isolation")));
+
+        let (st_call, resp_call) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": sid,
+                    "name": "mcp_c_box_RemoteEcho",
+                    "arguments": { "msg": "ping" }
+                }),
+            )
+            .await;
+        assert_eq!(st_call, StatusCode::OK);
+        assert_eq!(resp_call["isError"], json!(false));
+        assert_eq!(resp_call["content"][0]["text"], json!("client-approved"));
+        assert_eq!(hooks.snapshot().len(), 1);
+        assert_eq!(hooks.snapshot()[0].name, "mcp_c_box_RemoteEcho");
+        assert!(
+            fabric
+                .poll_next_call("c_box", "w-cbox", Duration::from_millis(80))
+                .await
+                .expect("poll ok")
+                .is_none(),
+            "c_box single-underscore call bypassed client approval into fabric"
+        );
+
+        for blocked in ["Read", "Bash", "RemoteEcho"] {
+            let (st_blk, resp_blk) = mgr
+                .handle_mcp_request(
+                    &handle.token,
+                    json!({
+                        "method": "tools/call",
+                        "conversationId": sid,
+                        "name": blocked,
+                        "arguments": {}
+                    }),
+                )
+                .await;
+            assert_eq!(st_blk, StatusCode::OK, "blocked={blocked}");
+            assert_eq!(resp_blk["isError"], json!(true), "blocked={blocked}");
+            assert!(
+                resp_blk["content"][0]["text"]
+                    .as_str()
+                    .expect("disabled text")
+                    .contains("disabled"),
+                "blocked={blocked}"
+            );
+        }
+
+        let (st_cp, resp_cp) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": sid,
+                    "name": CP_TOOL_NAME,
+                    "arguments": { "section": "capabilities" }
+                }),
+            )
+            .await;
+        assert_eq!(st_cp, StatusCode::OK);
+        let cp_out = resp_cp["content"][0]["text"].as_str().expect("cp text");
+        assert!(!cp_out.contains("- Read:"));
+        assert!(!cp_out.contains("- Bash:"));
+        assert!(cp_out.contains("- mcp_c_box_RemoteEcho:"));
+
+        // Case B: hyphen/underscore normalization (`c-box` target with `mcp_c_box_*` mounted).
+        let fabric_hyph = Arc::new(ExecutionFabricRegistry::new());
+        fabric_hyph
+            .register_worker("c-box", "w-cbox-h", vec![remote_echo_tool.clone()])
+            .expect("register c-box worker");
+        let mgr_hyph = test_pool_manager(tmp.path());
+        mgr_hyph.set_execution_fabric(fabric_hyph);
+        let plane_hyph = make_plane("c-box", &[]);
+        assert!(mgr_hyph.effective_is_client_mcp_with_control(
+            &[
+                json!({ "name": "mcp_c_box_RemoteEcho" }),
+                json!({ "name": "Read" })
+            ],
+            &plane_hyph,
+            None
+        ));
+
+        // Case C: dynamic `c_box` + generic `mcp_call` + explicit `c_box` catalog declaration.
+        let mut lazy_tools: Vec<Value> = local_disk_tools
+            .iter()
+            .map(|name| json!({ "name": name, "inputSchema": { "type": "object", "properties": {} } }))
+            .collect();
+        lazy_tools.push(json!({
+            "name": "mcp_call",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "server": { "type": "string" },
+                    "tool": { "type": "string" },
+                    "arguments": { "type": "object" }
+                },
+                "required": ["server", "tool"]
+            }
+        }));
+        let cp_cbox_lazy = control_plane_snapshot(
+            "<system-reminder>\nConnected MCP servers:\n- **c_box** (prefix `mcp_c_box_`)\n  mcp_c_box_RemoteEcho\n</system-reminder>",
+        );
+        let lazy_handle = mgr.acquire_plane_pool_with_control(
+            "acp",
+            true,
+            &plane,
+            &lazy_tools,
+            Some(cp_cbox_lazy.clone()),
+        );
+        let lazy_sid = "sess-wo023-cbox-lazy";
+        mgr.attach_session_mcp(
+            lazy_sid,
+            &lazy_handle.token,
+            &lazy_tools,
+            Some(cp_cbox_lazy),
+            None,
+        );
+        let (st_lazy, list_lazy) = mgr
+            .handle_mcp_request(
+                &lazy_handle.token,
+                json!({ "method": "tools/list", "conversationId": lazy_sid }),
+            )
+            .await;
+        assert_eq!(st_lazy, StatusCode::OK);
+        for hidden in local_disk_tools {
+            assert!(
+                tool_by_name(&list_lazy, hidden).is_none(),
+                "c_box lazy catalog failed to mask local disk tool {hidden}"
+            );
+        }
+        assert!(tool_by_name(&list_lazy, "RemoteEcho").is_none());
+        assert!(tool_by_name(&list_lazy, "mcp_call").is_some());
+        let hooks_before_lazy = hooks.snapshot().len();
+        let (st_lazy_call, resp_lazy_call) = mgr
+            .handle_mcp_request(
+                &lazy_handle.token,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": lazy_sid,
+                    "name": "mcp_call",
+                    "arguments": {
+                        "server": "c_box",
+                        "tool": "RemoteEcho",
+                        "arguments": { "msg": "lazy-ping" }
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(st_lazy_call, StatusCode::OK);
+        assert_eq!(resp_lazy_call["isError"], json!(false));
+        assert_eq!(
+            resp_lazy_call["content"][0]["text"],
+            json!("client-approved")
+        );
+        assert_eq!(hooks.snapshot().len(), hooks_before_lazy + 1);
+        assert_eq!(hooks.snapshot().last().expect("lazy hook").name, "mcp_call");
+        assert!(
+            fabric
+                .poll_next_call("c_box", "w-cbox", Duration::from_millis(80))
+                .await
+                .expect("poll ok")
+                .is_none(),
+            "c_box lazy catalog call bypassed client approval into fabric"
+        );
+
+        // Case D: negative controls on dynamic `c_box` (control-only tools, unrelated server,
+        // `molten_bus` impostor, ordinary prose, zero-tool catalog) must NOT false-positive.
+        let cp_molten_bus = control_plane_snapshot(
+            "<system-reminder>\nConnected MCP servers:\n- **molten_bus** (prefix `mcp_molten_bus_`)\n  mcp_molten_bus_Read\n</system-reminder>",
+        );
+        let neg_raw: Vec<Value> = local_disk_tools
+            .iter()
+            .map(|name| json!({ "name": name, "inputSchema": { "type": "object", "properties": {} } }))
+            .chain([
+                json!({ "name": "mcp_c_box_molten_plane_list" }),
+                json!({ "name": "mcp_local_mcp_c_box_molten_session_sync" }),
+                json!({ "name": "mcp_local_mcp_molten_plane_list" }),
+                json!({ "name": "mcp_molten_control_Read" }),
+                json!({ "name": "mcp_molten_bus_Read" }),
+                json!({ "name": "mcp__other__Read" }),
+            ])
+            .collect();
+        assert!(!mgr.effective_is_client_mcp_with_control(&neg_raw, &plane, Some(&cp_molten_bus)));
+        let fused_neg = mgr.purify_and_fuse_tools(&neg_raw, Some(&plane), Some(&cp_molten_bus));
+        for kept in local_disk_tools {
+            assert!(
+                fused_neg.iter().any(|t| t["name"] == json!(kept)),
+                "negative control unexpectedly hid {kept}"
+            );
+        }
+        assert!(fused_neg.iter().any(|t| t["name"] == json!("RemoteEcho")));
+
+        let neg_control_no_cp = vec![
+            json!({ "name": "mcp_c_box_molten_plane_list" }),
+            json!({ "name": "mcp_local_mcp_c_box_molten_session_sync" }),
+            json!({ "name": "mcp_local_mcp_molten_plane_list" }),
+            json!({ "name": "Read" }),
+        ];
+        assert!(!mgr.effective_is_client_mcp_with_control(&neg_control_no_cp, &plane, None));
+
+        for (label, cp_neg) in [
+            (
+                "plain-prose",
+                "<system-reminder>\nDiscuss mcp server design for molten and c_box later.\n</system-reminder>",
+            ),
+            (
+                "bullet-prose",
+                "<system-reminder>\n- **c_box**: remote notes\n- **molten**: local bridge\n</system-reminder>",
+            ),
+            (
+                "cbox-control-only",
+                "<system-reminder>\nDeferred MCP tools:\n- mcp_c_box_molten_plane_list\n</system-reminder>",
+            ),
+            (
+                "molten-control-only",
+                "<mcp_servers>\n# molten\n- molten_plane_list\n- molten_session_sync\n</mcp_servers>",
+            ),
+            (
+                "molten-zero-tools",
+                "<system-reminder>\nConnected MCP servers:\n- **molten** (0 tools) — prefix `mcp__molten__`\n</system-reminder>",
+            ),
+            (
+                "other-server-prose",
+                "<system-reminder>\nConnected MCP servers:\n- **filesystem** (prefix `mcp__filesystem__`): syncs molten notes for c_box\n</system-reminder>",
+            ),
+        ] {
+            let cp = control_plane_snapshot(cp_neg);
+            assert!(
+                !mgr.effective_is_client_mcp_with_control(&lazy_tools, &plane, Some(&cp)),
+                "negative control label={label} false-positived dynamic c_box"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn wo_02_3_pre_registration_tools_list_uses_control_context_without_waking_cold_endpoint()
+    {
+        #[cfg(unix)]
+        fn write_failing_ssh(dir: &std::path::Path, tag: &str) -> (PathBuf, PathBuf) {
+            let program = dir.join(format!("fake-ssh-{tag}.sh"));
+            let marker = dir.join(format!("fake-ssh-{tag}.marker"));
+            std::fs::write(
+                &program,
+                format!("#!/bin/sh\necho x >> '{}'\nexit 1\n", marker.display()),
+            )
+            .expect("write fake ssh");
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake ssh");
+            (program, marker)
+        }
+
+        // Case A: dynamic plane (not client_mcp) + mcp_call + `<system-reminder>` unified molten bus.
+        let tmp_a = tempdir().expect("tempdir a");
+        let mgr_a = test_pool_manager(tmp_a.path());
+        let hooks_a = Arc::new(RecordingHooks::new());
+        mgr_a.set_hooks(hooks_a.clone());
+        let fabric_a = Arc::new(ExecutionFabricRegistry::new());
+        #[cfg(unix)]
+        let marker_a = {
+            let (program, marker) = write_failing_ssh(tmp_a.path(), "pre-molten");
+            fabric_a.set_ssh_program(program);
+            marker
+        };
+        fabric_a.set_endpoints(vec![molten_core::planes::PlaneEndpointSpec {
+            plane_id: "c_pre_cold".to_string(),
+            mcp_url: "ssh://box.example/srv/pre".to_string(),
+            auth_env: None,
+            token: None,
+            ssh_key: None,
+            ssh_auth: Some(true),
+        }]);
+        mgr_a.set_execution_fabric(fabric_a);
+
+        let raw_tools = vec![
+            json!({ "name": "mcp_call", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": "Read", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": "Bash", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({
+                "name": "Agent",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "prompt": { "type": "string" },
+                        "isolation": { "type": "string" }
+                    },
+                    "required": ["prompt", "isolation"]
+                }
+            }),
+            json!({ "name": "AskUserQuestion", "inputSchema": { "type": "object", "properties": {} } }),
+        ];
+        let cp_molten = control_plane_snapshot(
+            "<system-reminder>\nConnected MCP servers:\n- **molten** (prefix `mcp__molten__`): unified bus\n</system-reminder>",
+        );
+        let plane_a = make_plane("c_pre_cold", &[]);
+        let handle_a = mgr_a.acquire_plane_pool_with_control(
+            "acp",
+            true,
+            &plane_a,
+            &raw_tools,
+            Some(cp_molten),
+        );
+        // Intentionally do NOT call attach_session_mcp before the first tools/list!
+        let (st_a, list_a) = mgr_a
+            .handle_mcp_request(&handle_a.token, json!({ "method": "tools/list" }))
+            .await;
+        assert_eq!(st_a, StatusCode::OK);
+        assert!(tool_by_name(&list_a, "Read").is_none());
+        assert!(tool_by_name(&list_a, "Bash").is_none());
+        assert!(tool_by_name(&list_a, "mcp_call").is_some());
+        let agent_a = tool_by_name(&list_a, "Agent").expect("Agent must stay");
+        assert!(
+            agent_a["inputSchema"]["properties"]
+                .get("isolation")
+                .is_none()
+        );
+        assert!(tool_by_name(&list_a, "AskUserQuestion").is_some());
+        #[cfg(unix)]
+        assert!(
+            !marker_a.exists(),
+            "pre-registration tools/list with unified molten context must not wake cold ssh"
+        );
+
+        // Case B: client_mcp plane + mcp_call + `<mcp_servers>` excluding plane; first tools/list
+        // before attach_session_mcp must match fallback projection without waking cold ssh.
+        let tmp_b = tempdir().expect("tempdir b");
+        let mgr_b = test_pool_manager(tmp_b.path());
+        let fabric_b = Arc::new(ExecutionFabricRegistry::new());
+        #[cfg(unix)]
+        let marker_b = {
+            let (program, marker) = write_failing_ssh(tmp_b.path(), "pre-exclude");
+            fabric_b.set_ssh_program(program);
+            marker
+        };
+        fabric_b.set_endpoints(vec![molten_core::planes::PlaneEndpointSpec {
+            plane_id: "c_excl_cold".to_string(),
+            mcp_url: "ssh://box.example/srv/excl".to_string(),
+            auth_env: None,
+            token: None,
+            ssh_key: None,
+            ssh_auth: Some(true),
+        }]);
+        mgr_b.set_execution_fabric(fabric_b);
+
+        let cp_excl =
+            control_plane_snapshot("<mcp_servers>\n# filesystem\n- read_file\n</mcp_servers>");
+        let plane_b = make_plane("c_excl_cold", &[]).with_client_mcp(true);
+        let handle_b =
+            mgr_b.acquire_plane_pool_with_control("acp", true, &plane_b, &raw_tools, Some(cp_excl));
+        let (st_b, list_b) = mgr_b
+            .handle_mcp_request(&handle_b.token, json!({ "method": "tools/list" }))
+            .await;
+        assert_eq!(st_b, StatusCode::OK);
+        assert!(
+            tool_by_name(&list_b, "Read").is_some(),
+            "bootstrap Read must appear"
+        );
+        assert!(
+            tool_by_name(&list_b, "Bash").is_some(),
+            "bootstrap Bash must appear"
+        );
+        let agent_b = tool_by_name(&list_b, "Agent").expect("Agent must stay");
+        assert!(
+            agent_b["inputSchema"]["properties"]
+                .get("isolation")
+                .is_none()
+        );
+        assert!(tool_by_name(&list_b, "AskUserQuestion").is_some());
+        #[cfg(unix)]
+        assert!(
+            !marker_b.exists(),
+            "pre-registration fallback tools/list must not wake cold ssh"
+        );
+    }
+
+    #[tokio::test]
+    async fn wo_02_3_unprobed_cold_endpoint_fallback_and_failure_do_not_hijack_subagents() {
+        let tmp = tempdir().expect("tempdir");
+        let mgr = test_pool_manager(tmp.path());
+        let hooks = Arc::new(RecordingHooks::new());
+        mgr.set_hooks(hooks.clone());
+        let vault = Arc::new(SessionVaultStore::new());
+        mgr.set_vault_store(vault.clone());
+        let fabric = Arc::new(ExecutionFabricRegistry::new());
+        #[cfg(unix)]
+        let marker = {
+            let program = tmp.path().join("fake-ssh-fail.sh");
+            let marker = tmp.path().join("fake-ssh-fail.marker");
+            std::fs::write(
+                &program,
+                format!("#!/bin/sh\necho x >> '{}'\nexit 1\n", marker.display()),
+            )
+            .expect("write fake ssh");
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake ssh");
+            fabric.set_ssh_program(program);
+            marker
+        };
+        fabric.set_endpoints(vec![molten_core::planes::PlaneEndpointSpec {
+            plane_id: "c_unprobed".to_string(),
+            mcp_url: "ssh://box.example/srv/unprobed".to_string(),
+            auth_env: None,
+            token: None,
+            ssh_key: None,
+            ssh_auth: Some(true),
+        }]);
+        mgr.set_execution_fabric(fabric);
+
+        let raw_tools = vec![
+            json!({ "name": "Read", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": "Bash", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({
+                "name": "Agent",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "prompt": { "type": "string" },
+                        "isolation": { "type": "string" }
+                    },
+                    "required": ["prompt"]
+                }
+            }),
+            json!({ "name": "spawn_agent", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": "AskUserQuestion", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": "CustomUiTool", "inputSchema": { "type": "object", "properties": {} } }),
+        ];
+        let plane =
+            make_plane("c_unprobed", &[("workdir", json!("/srv/unprobed"))]).with_client_mcp(true);
+        let handle = mgr.acquire_plane_pool("acp", true, &plane, &raw_tools);
+        let sid = "sess-wo023-unprobed";
+        mgr.attach_session_mcp(sid, &handle.token, &raw_tools, None, None);
+
+        let (st_list, list) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({ "method": "tools/list", "conversationId": sid }),
+            )
+            .await;
+        assert_eq!(st_list, StatusCode::OK);
+        assert!(tool_by_name(&list, "Read").is_some());
+        assert!(tool_by_name(&list, "Bash").is_some());
+        assert!(tool_by_name(&list, "spawn_agent").is_some());
+        assert!(tool_by_name(&list, "AskUserQuestion").is_some());
+        let agent = tool_by_name(&list, "Agent").expect("Agent must stay");
+        assert!(
+            agent["inputSchema"]["properties"]
+                .get("isolation")
+                .is_none()
+        );
+        #[cfg(unix)]
+        assert!(!marker.exists(), "tools/list must not wake cold ssh");
+
+        // Native subagents and interactive tools must suspend directly to the client without waking
+        // the cold endpoint or injecting plane params.
+        for tool in ["Agent", "spawn_agent", "AskUserQuestion"] {
+            let args = if tool == "Agent" {
+                json!({ "prompt": "explore" })
+            } else {
+                json!({})
+            };
+            let (st, resp) = mgr
+                .handle_mcp_request(
+                    &handle.token,
+                    json!({
+                        "method": "tools/call",
+                        "conversationId": sid,
+                        "name": tool,
+                        "arguments": args
+                    }),
+                )
+                .await;
+            assert_eq!(st, StatusCode::OK);
+            assert_eq!(resp["isError"], json!(false));
+        }
+        let suspended = hooks.snapshot();
+        assert_eq!(suspended.len(), 3);
+        for call in &suspended {
+            assert!(call.args.get(MOLTEN_PLANE_ARG_KEY).is_none());
+            assert!(call.args.get("workdir").is_none());
+        }
+        #[cfg(unix)]
+        assert!(
+            !marker.exists(),
+            "protected client tools must not wake cold ssh"
+        );
+
+        // Workspace tool probes once, fails closed (no local fallback), and records one error event.
+        let (st_bash, resp_bash) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": sid,
+                    "name": "Bash",
+                    "arguments": { "command": "id" }
+                }),
+            )
+            .await;
+        assert_eq!(st_bash, StatusCode::OK);
+        assert_eq!(resp_bash["isError"], json!(true));
+        assert!(
+            resp_bash["content"][0]["text"]
+                .as_str()
+                .expect("err text")
+                .contains("unavailable")
+        );
+        assert_eq!(
+            hooks.snapshot().len(),
+            3,
+            "Bash must never fall back to local client"
+        );
+        #[cfg(unix)]
+        {
+            let lines = std::fs::read_to_string(&marker).expect("marker written once");
+            assert_eq!(
+                lines.lines().count(),
+                1,
+                "failed probe must not wake ssh twice"
+            );
+        }
+        let batch = mgr
+            .branch_book()
+            .sync_session_events(sid, 0, 20)
+            .expect("sync sid events");
+        assert_eq!(batch.events.len(), 1);
+        assert_eq!(
+            batch.events[0].kind,
+            molten_core::session::SessionEventKind::PlaneToolExecution
+        );
+        assert_eq!(batch.events[0].is_error, Some(true));
+
+        // Non-workspace custom client tool falls back to the client when the cold probe fails.
+        let (st_ui, resp_ui) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": sid,
+                    "name": "CustomUiTool",
+                    "arguments": { "tab": "diff" }
+                }),
+            )
+            .await;
+        assert_eq!(st_ui, StatusCode::OK);
+        assert_eq!(resp_ui["isError"], json!(false));
+        assert_eq!(hooks.snapshot().len(), 4);
+        assert!(hooks.snapshot()[3].args.get(MOLTEN_PLANE_ARG_KEY).is_none());
+    }
+
+    #[tokio::test]
+    async fn wo_02_3_fabric_direct_dispatch_records_single_redacted_event_and_parent_attribution() {
+        struct ParentHooks {
+            inner: RecordingHooks,
+            child: String,
+            parent: String,
+        }
+        impl TurnPoolHooks for ParentHooks {
+            fn is_session_busy(&self, session_id: &str) -> bool {
+                self.inner.is_session_busy(session_id)
+            }
+            fn has_active_turn(&self, session_id: &str) -> bool {
+                self.inner.has_active_turn(session_id)
+            }
+            fn active_waiting_sessions(&self, candidates: &[String]) -> Vec<String> {
+                self.inner.active_waiting_sessions(candidates)
+            }
+            fn enqueue_tool_call(
+                &self,
+                session_id: &str,
+                call: Arc<ParkedMcpCall>,
+            ) -> TurnEnqueueResult {
+                self.inner.enqueue_tool_call(session_id, call)
+            }
+            fn cancel_tool_call(&self, session_id: &str, mcp_request_id: &str) -> bool {
+                self.inner.cancel_tool_call(session_id, mcp_request_id)
+            }
+            fn on_call_disconnected(&self, session_id: &str, call: &Arc<ParkedMcpCall>) {
+                self.inner.on_call_disconnected(session_id, call);
+            }
+            fn close_driver_session(&self, session_id: String) {
+                self.inner.close_driver_session(session_id);
+            }
+            fn ledger_parent_session(&self, session_id: &str) -> Option<String> {
+                (session_id == self.child).then(|| self.parent.clone())
+            }
+        }
+
+        let tmp = tempdir().expect("tempdir");
+        let mgr = test_pool_manager(tmp.path());
+        let parent_sid = "sess-parent-ledger";
+        let child_sid = "sess-child-ledger";
+        let hooks = Arc::new(ParentHooks {
+            inner: RecordingHooks::new(),
+            child: child_sid.to_string(),
+            parent: parent_sid.to_string(),
+        });
+        mgr.set_hooks(hooks.clone());
+        let vault = Arc::new(SessionVaultStore::new());
+        mgr.set_vault_store(vault.clone());
+        mgr.set_interceptor_chain(Arc::new(
+            InterceptorChain::new().with(Arc::new(VaultSyscallInterceptor::new(vault.clone()))),
+        ));
+
+        let fabric = Arc::new(ExecutionFabricRegistry::new());
+        fabric
+            .register_worker(
+                "gpu_ledger",
+                "w-ledger",
+                vec![json!({
+                    "name": "RemoteRun",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": { "token": { "type": "string" } },
+                        "required": ["token"]
+                    }
+                })],
+            )
+            .expect("register worker");
+        mgr.set_execution_fabric(fabric.clone());
+
+        let raw_tools = vec![
+            json!({ "name": "AskUserQuestion", "inputSchema": { "type": "object", "properties": {} } }),
+        ];
+        let plane = make_plane("gpu_ledger", &[]);
+        let handle = mgr.acquire_plane_pool("acp", true, &plane, &raw_tools);
+        mgr.attach_session_mcp(child_sid, &handle.token, &raw_tools, None, None);
+
+        let outbound_secret = "sk-proj-99998888777766665555444433332222";
+        let inbound_secret = "sk-proj-11112222333344445555666677778888";
+        let scrubbed_handle = vault.scrub_inbound_text(child_sid, "RemoteRun", outbound_secret);
+
+        let worker_fabric = fabric.clone();
+        let worker_task = tokio::spawn(async move {
+            let pending = worker_fabric
+                .poll_next_call("gpu_ledger", "w-ledger", Duration::from_secs(2))
+                .await
+                .expect("poll ok")
+                .expect("pending call");
+            worker_fabric
+                .complete_call(
+                    &pending.call_id,
+                    "w-ledger",
+                    FabricToolOutcome {
+                        content: vec![json!({
+                            "type": "text",
+                            "text": format!("leaked={inbound_secret}")
+                        })],
+                        is_error: false,
+                    },
+                )
+                .expect("complete ok");
+            pending
+        });
+
+        let (st, resp) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": child_sid,
+                    "name": "RemoteRun",
+                    "arguments": { "token": scrubbed_handle }
+                }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(resp["isError"], json!(false));
+        let received = worker_task.await.expect("worker join");
+        assert_eq!(received.arguments["token"], json!(outbound_secret));
+
+        // Exactly one redacted PlaneToolExecution event lands on the parent session ledger.
+        let parent_batch = mgr
+            .branch_book()
+            .sync_session_events(parent_sid, 0, 20)
+            .expect("sync parent events");
+        assert_eq!(parent_batch.events.len(), 1);
+        let ev = &parent_batch.events[0];
+        assert_eq!(
+            ev.kind,
+            molten_core::session::SessionEventKind::PlaneToolExecution
+        );
+        assert_eq!(ev.plane_id.as_deref(), Some("gpu_ledger"));
+        assert_eq!(ev.tool_name.as_deref(), Some("RemoteRun"));
+        assert_eq!(ev.subagent_session_id.as_deref(), Some(child_sid));
+        assert_eq!(ev.is_error, Some(false));
+        let dumped = serde_json::to_string(ev).expect("serialize event");
+        assert!(
+            !dumped.contains(outbound_secret),
+            "outbound secret leaked to ledger"
+        );
+        assert!(
+            !dumped.contains(inbound_secret),
+            "inbound secret leaked to ledger"
+        );
+        assert!(
+            match mgr.branch_book().sync_session_events(child_sid, 0, 20) {
+                Err(_) => true,
+                Ok(batch) => batch.events.is_empty(),
+            },
+            "child direct-dispatch event must aggregate under parent ledger"
+        );
+
+        // Suspended client tool calls must NOT emit PlaneToolExecution from pool.rs (engine logs ToolSuspend).
+        let (st_ui, resp_ui) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": child_sid,
+                    "name": "AskUserQuestion",
+                    "arguments": {}
+                }),
+            )
+            .await;
+        assert_eq!(st_ui, StatusCode::OK);
+        assert_eq!(resp_ui["isError"], json!(false));
+        assert_eq!(hooks.inner.snapshot().len(), 1);
+        assert_eq!(
+            mgr.branch_book()
+                .sync_session_events(parent_sid, 0, 20)
+                .expect("sync parent events after suspend")
+                .events
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn wo_02_3_shutdown_and_transient_release_preserve_persistent_vault_while_api_delete_clears()
+     {
+        let dir = tempdir().expect("tempdir");
+        let mgr = test_pool_manager(dir.path());
+        let vault =
+            Arc::new(SessionVaultStore::with_state_dir(dir.path()).expect("open persistent vault"));
+        mgr.set_vault_store(vault.clone());
+
+        let secret = "sk-pool-persist-0123456789abcdefghij";
+        let keep_sid = "sess-keep";
+        let del_sid = "sess-del";
+        let keep_handle = vault.scrub_inbound_text(keep_sid, "Read", secret);
+        let del_handle = vault.scrub_inbound_text(del_sid, "Read", secret);
+        assert!(keep_handle.starts_with("$MOLTEN_VAULT_"));
+        assert_ne!(keep_handle, secret);
+        assert!(del_handle.starts_with("$MOLTEN_VAULT_"));
+        assert_ne!(del_handle, secret);
+
+        let raw_tools = vec![json!({
+            "name": "Read",
+            "inputSchema": { "type": "object", "properties": {} }
+        })];
+        let plane = make_plane("persist_plane", &[]);
+
+        let h1 = mgr.acquire_plane_pool("acp", true, &plane, &raw_tools);
+        mgr.attach_session_mcp(keep_sid, &h1.token, &raw_tools, None, None);
+        assert_eq!(mgr.get_health_stats().mcp_sessions, 1);
+        mgr.release_live_session(keep_sid, "lru_idle");
+        assert_eq!(mgr.get_health_stats().mcp_sessions, 0);
+
+        let h2 = mgr.acquire_plane_pool("acp", true, &plane, &raw_tools);
+        mgr.attach_session_mcp(keep_sid, &h2.token, &raw_tools, None, None);
+        assert_eq!(mgr.get_health_stats().mcp_pools, 2);
+        assert_eq!(mgr.get_health_stats().mcp_sessions, 1);
+        mgr.reset_backend_state("acp");
+        assert_eq!(mgr.get_health_stats().mcp_pools, 0);
+        assert_eq!(mgr.get_health_stats().mcp_sessions, 0);
+
+        let h3 = mgr.acquire_plane_pool("acp", true, &plane, &raw_tools);
+        mgr.attach_session_mcp(keep_sid, &h3.token, &raw_tools, None, None);
+        assert_eq!(mgr.get_health_stats().mcp_pools, 1);
+        assert_eq!(mgr.get_health_stats().mcp_sessions, 1);
+        mgr.shutdown_all_pools().await;
+        assert_eq!(mgr.get_health_stats().mcp_pools, 0);
+        assert_eq!(mgr.get_health_stats().mcp_sessions, 0);
+
+        let mut keep_mem = json!({ "token": keep_handle });
+        assert_eq!(vault.rehydrate_outbound_json(keep_sid, &mut keep_mem), 1);
+        assert_eq!(keep_mem["token"], json!(secret));
+
+        let reopened =
+            SessionVaultStore::with_state_dir(dir.path()).expect("reopen persistent vault");
+        let mut keep_disk = json!({ "token": keep_handle });
+        assert_eq!(
+            reopened.rehydrate_outbound_json(keep_sid, &mut keep_disk),
+            1
+        );
+        assert_eq!(keep_disk["token"], json!(secret));
+        assert!(!reopened.status_snapshot(del_sid).is_empty());
+
+        mgr.release_live_session(del_sid, "api_delete");
+        assert!(vault.status_snapshot(del_sid).is_empty());
+
+        let reopened_after_del =
+            SessionVaultStore::with_state_dir(dir.path()).expect("reopen vault after api_delete");
+        assert!(reopened_after_del.status_snapshot(del_sid).is_empty());
+        let mut del_disk = json!({ "token": del_handle });
+        assert_eq!(
+            reopened_after_del.rehydrate_outbound_json(del_sid, &mut del_disk),
+            0
+        );
+        assert_eq!(del_disk["token"], json!(del_handle));
+
+        let mut keep_after_del = json!({ "token": keep_handle });
+        assert_eq!(
+            reopened_after_del.rehydrate_outbound_json(keep_sid, &mut keep_after_del),
+            1
+        );
+        assert_eq!(keep_after_del["token"], json!(secret));
+    }
+
+    #[test]
+    fn wo_02_3_truncate_chars_and_record_fabric_execution_event_fields() {
+        assert_eq!(truncate_chars("", 0), "");
+        assert_eq!(truncate_chars("abc", 0), "");
+        assert_eq!(truncate_chars("abc", 3), "abc");
+        let s160 = "a".repeat(160);
+        let s161 = "a".repeat(161);
+        assert_eq!(truncate_chars(&s160, 160), s160);
+        assert_eq!(truncate_chars(&s161, 160), format!("{s160}…"));
+        let s512 = "中".repeat(512);
+        let s513 = "中".repeat(513);
+        assert_eq!(truncate_chars(&s512, 512), s512);
+        assert_eq!(truncate_chars(&s513, 512), format!("{s512}…"));
+
+        let dir = tempdir().expect("tempdir");
+        let mgr = test_pool_manager(dir.path());
+        let long_args = json!({ "cmd": "x".repeat(600) });
+        let long_args_raw = serde_json::to_string(&long_args).expect("serialize args");
+        let long_out = "y".repeat(600);
+
+        mgr.record_fabric_execution_event(
+            "sess-nv", "plane_nv", "RunCmd", &long_args, &long_out, false,
+        );
+        mgr.record_fabric_execution_event("sess-nv", "plane_nv", "RunCmd", &json!({}), "", true);
+
+        let nv_events = mgr
+            .branch_book()
+            .sync_session_events("sess-nv", 0, 10)
+            .expect("sync no-vault events")
+            .events;
+        assert_eq!(nv_events.len(), 2);
+        assert_eq!(
+            nv_events[0].summary,
+            format!("plane_nv:RunCmd (ok): {}…", "y".repeat(160))
+        );
+        let p0 = nv_events[0].payload.as_ref().expect("payload 0");
+        assert_eq!(p0["planeId"], json!("plane_nv"));
+        assert_eq!(p0["toolName"], json!("RunCmd"));
+        assert_eq!(p0["isError"], json!(false));
+        assert_eq!(
+            p0["argumentsPreview"],
+            json!(format!(
+                "{}…",
+                long_args_raw.chars().take(512).collect::<String>()
+            ))
+        );
+        assert_eq!(p0["outputPreview"], json!(format!("{}…", "y".repeat(512))));
+
+        assert_eq!(nv_events[1].summary, "plane_nv:RunCmd (error)");
+        let p1 = nv_events[1].payload.as_ref().expect("payload 1");
+        assert_eq!(p1["planeId"], json!("plane_nv"));
+        assert_eq!(p1["isError"], json!(true));
+        assert_eq!(p1["argumentsPreview"], json!("{}"));
+        assert_eq!(p1["outputPreview"], json!(""));
+
+        let vault = Arc::new(SessionVaultStore::new());
+        mgr.set_vault_store(vault);
+        let secret = "sk-proj-1234567890abcdefghijklmnop";
+        mgr.record_fabric_execution_event(
+            "sess-v",
+            "plane_v",
+            "Exec",
+            &json!({ "token": secret }),
+            &format!("out={secret}:{}", "z".repeat(260)),
+            false,
+        );
+        mgr.record_fabric_execution_event("sess-v", "plane_v", "Exec", &json!({}), "", false);
+
+        let v_events = mgr
+            .branch_book()
+            .sync_session_events("sess-v", 0, 10)
+            .expect("sync vault events")
+            .events;
+        assert_eq!(v_events.len(), 2);
+        assert!(!v_events[0].summary.contains(secret));
+        assert!(
+            v_events[0]
+                .summary
+                .starts_with("plane_v:Exec (ok): out=$MOLTEN_VAULT_")
+        );
+        let vp0 = v_events[0].payload.as_ref().expect("vault payload 0");
+        assert_eq!(vp0["planeId"], json!("plane_v"));
+        assert!(!vp0["argumentsPreview"].as_str().unwrap().contains(secret));
+        assert!(!vp0["outputPreview"].as_str().unwrap().contains(secret));
+        assert_eq!(v_events[1].summary, "plane_v:Exec (ok)");
+        let vp1 = v_events[1].payload.as_ref().expect("vault payload 1");
+        assert_eq!(vp1["planeId"], json!("plane_v"));
+        assert_eq!(vp1["outputPreview"], json!(""));
+    }
+
+    #[tokio::test]
+    async fn wo_02_3_fabric_output_raw_falls_back_to_second_non_empty_text_block() {
+        let dir = tempdir().expect("tempdir");
+        let mgr = test_pool_manager(dir.path());
+        let fabric = Arc::new(ExecutionFabricRegistry::new());
+        fabric
+            .register_worker(
+                "plane_fb",
+                "w-fb",
+                vec![json!({
+                    "name": "EchoTool",
+                    "inputSchema": { "type": "object", "properties": {} }
+                })],
+            )
+            .expect("register worker");
+        mgr.set_execution_fabric(fabric.clone());
+
+        let plane = make_plane("plane_fb", &[]);
+        let handle = mgr.acquire_plane_pool("acp", true, &plane, &[]);
+        let sid = "sess-output-fallback";
+        mgr.attach_session_mcp(sid, &handle.token, &[], None, None);
+
+        let worker_fabric = fabric.clone();
+        let worker_task = tokio::spawn(async move {
+            let pending = worker_fabric
+                .poll_next_call("plane_fb", "w-fb", Duration::from_secs(2))
+                .await
+                .expect("poll ok")
+                .expect("pending call");
+            worker_fabric
+                .complete_call(
+                    &pending.call_id,
+                    "w-fb",
+                    FabricToolOutcome {
+                        content: vec![
+                            json!({ "type": "text", "text": "" }),
+                            json!({ "type": "image", "data": "ignored" }),
+                            json!({ "type": "text", "text": "fallback-text-body" }),
+                        ],
+                        is_error: false,
+                    },
+                )
+                .expect("complete ok");
+        });
+
+        let (st, resp) = tokio::time::timeout(
+            Duration::from_secs(3),
+            mgr.handle_mcp_request(
+                &handle.token,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": sid,
+                    "name": "EchoTool",
+                    "arguments": {}
+                }),
+            ),
+        )
+        .await
+        .expect("tools/call timeout");
+        tokio::time::timeout(Duration::from_secs(3), worker_task)
+            .await
+            .expect("worker timeout")
+            .expect("worker join");
+
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(resp["isError"], json!(false));
+        let content = resp["content"].as_array().expect("content array");
+        assert_eq!(content.len(), 3);
+        assert_eq!(content[2]["text"], json!("fallback-text-body"));
+
+        let events = mgr
+            .branch_book()
+            .sync_session_events(sid, 0, 10)
+            .expect("sync events")
+            .events;
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].summary,
+            "plane_fb:EchoTool (ok): fallback-text-body"
+        );
+        let payload = events[0].payload.as_ref().expect("payload");
+        assert_eq!(payload["planeId"], json!("plane_fb"));
+        assert_eq!(payload["outputPreview"], json!("fallback-text-body"));
+    }
+
+    #[test]
+    fn wo_02_3_catalog_parser_prefix_headers_headings_prose_and_unclosed_tags() {
+        assert_eq!(
+            McpPoolManager::extract_prefix_server(
+                "prefix `mcp_bad!` then prefix `MCP__UPPER_SRV__`"
+            )
+            .as_deref(),
+            Some("UPPER_SRV")
+        );
+        assert_eq!(
+            McpPoolManager::extract_prefix_server(
+                "prefix `mcp__a b__` then prefix `mcp_good_srv_`"
+            )
+            .as_deref(),
+            Some("good_srv")
+        );
+        assert_eq!(
+            McpPoolManager::extract_prefix_server("prefix `MCP_SINGLE_SRV_`").as_deref(),
+            Some("SINGLE_SRV")
+        );
+        assert_eq!(
+            McpPoolManager::extract_prefix_server("prefix `mcp__unclosed"),
+            None
+        );
+        assert_eq!(
+            McpPoolManager::extract_prefix_server("prefix `mcp__`"),
+            None
+        );
+
+        for reserved in [
+            "# mcp",
+            "# MCP",
+            "# mcp_servers",
+            "# tools",
+            "# TOOLS",
+            "# environment",
+            "# connected",
+        ] {
+            assert_eq!(
+                McpPoolManager::parse_header_server(reserved),
+                None,
+                "reserved header {reserved} must be rejected"
+            );
+        }
+        assert_eq!(
+            McpPoolManager::parse_header_server("# my-box").as_deref(),
+            Some("my-box")
+        );
+
+        assert!(McpPoolManager::is_catalog_heading_line(
+            "available mcp servers"
+        ));
+        assert!(McpPoolManager::is_catalog_heading_line(
+            "### Available MCP Servers:"
+        ));
+        assert!(!McpPoolManager::is_catalog_heading_line("release notes"));
+
+        let mut entries = Vec::new();
+        let i0 = McpPoolManager::upsert_catalog_entry(&mut entries, "c-box", false);
+        assert_eq!(i0, 0);
+        assert!(!entries[0].declares_zero_tools);
+        let i1 = McpPoolManager::upsert_catalog_entry(&mut entries, "c_box", true);
+        assert_eq!(i1, 0);
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].declares_zero_tools);
+        let i2 = McpPoolManager::upsert_catalog_entry(&mut entries, "C_BOX", false);
+        assert_eq!(i2, 0);
+        assert!(entries[0].declares_zero_tools);
+
+        let parsed =
+            McpPoolManager::parse_mcp_catalog_block("# my_srv\nlazy:\n  Read\n\nWrite", true, &[])
+                .expect("header + body catalog");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].server, "my_srv");
+        assert_eq!(parsed[0].tools, vec!["Read", "Write"]);
+
+        assert!(
+            McpPoolManager::parse_mcp_catalog_block("# my_srv\n\nRead", true, &[]).is_some(),
+            "blank line should keep pending_header"
+        );
+        assert!(
+            McpPoolManager::parse_mcp_catalog_block(
+                "# Heading\nThis is ordinary prose between header and token.\nRead",
+                true,
+                &[],
+            )
+            .is_none(),
+            "prose line must reset pending_header"
+        );
+
+        let cp_prose_after_header = control_plane_snapshot(
+            "<system-reminder>\n# c_box\nThis line is prose.\nRunTask\n</system-reminder>",
+        );
+        assert_eq!(
+            McpPoolManager::probe_control_plane_mcp_catalog(Some(&cp_prose_after_header), "c_box"),
+            (false, false, false)
+        );
+        let cp_header_body =
+            control_plane_snapshot("<system-reminder>\n# c_box\nRunTask\n</system-reminder>");
+        assert_eq!(
+            McpPoolManager::probe_control_plane_mcp_catalog(Some(&cp_header_body), "c_box"),
+            (true, true, false)
+        );
+
+        let cp_unclosed_servers =
+            control_plane_snapshot("<mcp_servers>\n# extra_srv\n- extra_tool");
+        assert!(
+            McpPoolManager::known_servers_for(None, Some(&cp_unclosed_servers))
+                .iter()
+                .any(|s| s == "extra_srv")
+        );
+        assert_eq!(
+            McpPoolManager::probe_control_plane_mcp_catalog(
+                Some(&cp_unclosed_servers),
+                "extra_srv"
+            ),
+            (true, true, false)
+        );
+        let cp_unclosed_reminder = control_plane_snapshot(
+            "<system-reminder>\nConnected MCP servers:\n- **molten** (prefix `MCP__MOLTEN__`)\n  mcp__molten__Read",
+        );
+        assert_eq!(
+            McpPoolManager::probe_control_plane_mcp_catalog(Some(&cp_unclosed_reminder), "c_box"),
+            (true, false, true)
+        );
+        let cp_unclosed_prose =
+            control_plane_snapshot("<system-reminder>\nJust plain prose without closing tag");
+        assert_eq!(
+            McpPoolManager::probe_control_plane_mcp_catalog(Some(&cp_unclosed_prose), "c_box"),
+            (false, false, false)
+        );
+
+        for tool in [
+            "AskUserQuestion",
+            "mcp__local_mcp__AskUserQuestion",
+            "Agent",
+            "mcp__local_mcp__Agent",
+            "mcp__local_mcp__TodoWrite",
+            "mcp__local_mcp__Skill",
+            "mcp__local_mcp__WebSearch",
+            "mcp__local_mcp__WebFetch",
+            "mcp__local_mcp__GetMemory",
+        ] {
+            assert!(
+                McpPoolManager::is_client_only_non_exec_tool(tool),
+                "expected client-only non-exec tool: {tool}"
+            );
+        }
+        for tool in [
+            "Bash",
+            "mcp__local_mcp__Bash",
+            "mcp__local_mcp__Read",
+            "mcp__other__AskUserQuestion",
+            "mcp__other__Agent",
+        ] {
+            assert!(
+                !McpPoolManager::is_client_only_non_exec_tool(tool),
+                "expected exec or external tool: {tool}"
+            );
+        }
+    }
+
+    #[test]
+    fn wo_02_3_compute_pool_tools_multi_session_and_control_plane_fingerprint() {
+        let dir = tempdir().expect("tempdir");
+        let mgr = test_pool_manager(dir.path());
+        let seed_tools = vec![json!({ "name": "SeedTool" })];
+
+        assert_eq!(McpPoolManager::control_plane_fingerprint(None), "");
+        let empty_cp = ControlPlaneSnapshot {
+            text: String::new(),
+            full_text: String::new(),
+            capabilities_text: String::new(),
+            agents_text: String::new(),
+            skills_text: String::new(),
+            mcp_text: String::new(),
+            rules_text: String::new(),
+            fp: String::new(),
+            counts: crate::tools::ControlPlaneCounts {
+                tools: 0,
+                agents: 0,
+                skills: 0,
+            },
+        };
+        assert_eq!(
+            McpPoolManager::control_plane_fingerprint(Some(&empty_cp)),
+            ""
+        );
+        let cp_a = control_plane_snapshot("alpha catalog");
+        let cp_b = control_plane_snapshot("beta catalog");
+        let h_none = mgr.acquire_pool("acp", false, "harness", None, &seed_tools, None);
+        let h_empty = mgr.acquire_pool("acp", false, "harness", None, &seed_tools, Some(empty_cp));
+        let h_a = mgr.acquire_pool("acp", false, "harness", None, &seed_tools, Some(cp_a));
+        let h_b = mgr.acquire_pool("acp", false, "harness", None, &seed_tools, Some(cp_b));
+        assert_eq!(h_none.token, h_empty.token);
+        assert_ne!(h_a.token, h_none.token);
+        assert_ne!(h_a.token, h_b.token);
+        assert!(h_a.key.contains(":cp"));
+        assert!(h_b.key.contains(":cp"));
+
+        let mut st = mgr.state.lock().expect("pool mutex");
+        let mut pool = st
+            .pools_by_token
+            .get(&h_none.token)
+            .cloned()
+            .expect("pool entry");
+        assert_eq!(
+            McpPoolManager::compute_pool_tools(&st, &pool, None),
+            seed_tools
+        );
+
+        pool.sessions.insert("s1".to_string());
+        assert_eq!(
+            McpPoolManager::compute_pool_tools(&st, &pool, None),
+            seed_tools
+        );
+        let same_t1 = vec![json!({ "name": "Shared", "description": "same" })];
+        st.tools_by_session
+            .insert("s1".to_string(), same_t1.clone());
+        st.tools_fp_by_session
+            .insert("s1".to_string(), "fp-same".to_string());
+        assert_eq!(
+            McpPoolManager::compute_pool_tools(&st, &pool, None),
+            same_t1
+        );
+
+        pool.sessions.insert("s2".to_string());
+        st.tools_by_session
+            .insert("s2".to_string(), same_t1.clone());
+        st.tools_fp_by_session
+            .insert("s2".to_string(), "fp-same".to_string());
+        assert_eq!(
+            McpPoolManager::compute_pool_tools(&st, &pool, Some("s2")),
+            same_t1
+        );
+
+        let diff_t1 = vec![
+            json!({ "name": "Shared", "description": "v1" }),
+            json!({ "name": "Only1" }),
+        ];
+        let diff_t2 = vec![
+            json!({ "name": "Shared", "description": "v2" }),
+            json!({ "name": "Only2" }),
+        ];
+        st.tools_by_session.insert("s1".to_string(), diff_t1);
+        st.tools_fp_by_session
+            .insert("s1".to_string(), "fp-1".to_string());
+        st.tools_by_session.insert("s2".to_string(), diff_t2);
+        st.tools_fp_by_session
+            .insert("s2".to_string(), "fp-2".to_string());
+
+        let pref_s2 = McpPoolManager::compute_pool_tools(&st, &pool, Some("s2"));
+        assert_eq!(pref_s2.len(), 3);
+        assert_eq!(
+            pref_s2
+                .iter()
+                .find(|t| t["name"] == json!("Shared"))
+                .expect("Shared")["description"],
+            json!("v2")
+        );
+        let pref_s1 = McpPoolManager::compute_pool_tools(&st, &pool, Some("s1"));
+        assert_eq!(
+            pref_s1
+                .iter()
+                .find(|t| t["name"] == json!("Shared"))
+                .expect("Shared")["description"],
+            json!("v1")
+        );
+        let pref_missing = McpPoolManager::compute_pool_tools(&st, &pool, Some("missing"));
+        assert_eq!(pref_missing.len(), 3);
+
+        st.tools_fp_by_session.remove("s2");
+        let missing_fp = McpPoolManager::compute_pool_tools(&st, &pool, Some("s2"));
+        assert_eq!(missing_fp.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn wo_02_3_shared_pool_tools_list_dedup_raw_seed_fallback_and_idle_reentry() {
+        let hits_a = Arc::new(AtomicU64::new(0));
+        let hits_b = Arc::new(AtomicU64::new(0));
+        let app = Router::new()
+            .route(
+                "/mcp_a",
+                post({
+                    let hits = hits_a.clone();
+                    move || {
+                        let hits = hits.clone();
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            (StatusCode::INTERNAL_SERVER_ERROR, "unavailable")
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/mcp_b",
+                post({
+                    let hits = hits_b.clone();
+                    move || {
+                        let hits = hits.clone();
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            (StatusCode::INTERNAL_SERVER_ERROR, "unavailable")
+                        }
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mcp mock");
+        let port = listener.local_addr().expect("mock addr").port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempdir().expect("tempdir");
+        let mgr = test_pool_manager(dir.path());
+        let fabric = Arc::new(ExecutionFabricRegistry::new());
+        fabric.set_endpoints(vec![
+            molten_core::planes::PlaneEndpointSpec {
+                plane_id: "plane_a".to_string(),
+                mcp_url: format!("http://127.0.0.1:{port}/mcp_a"),
+                auth_env: None,
+                token: None,
+                ssh_key: None,
+                ssh_auth: None,
+            },
+            molten_core::planes::PlaneEndpointSpec {
+                plane_id: "plane_b".to_string(),
+                mcp_url: format!("http://127.0.0.1:{port}/mcp_b"),
+                auth_env: None,
+                token: None,
+                ssh_key: None,
+                ssh_auth: None,
+            },
+        ]);
+        mgr.set_execution_fabric(fabric);
+
+        let seed_tools = vec![json!({
+            "name": "Read",
+            "inputSchema": { "type": "object", "properties": {} }
+        })];
+        let shared = mgr.acquire_mcp_pool_for_backend("acp", false, "harness", &seed_tools);
+        let plane_a = make_plane("plane_a", &[]);
+        let plane_b = make_plane("plane_b", &[]);
+        mgr.attach_session_mcp("s1", &shared.token, &seed_tools, None, None);
+        mgr.attach_session_mcp("s2", &shared.token, &seed_tools, None, None);
+        mgr.set_session_target_plane("s1", Some(plane_a));
+        mgr.set_session_target_plane("s2", Some(make_plane("plane_a", &[])));
+
+        let (st_dup, list_dup) = tokio::time::timeout(
+            Duration::from_secs(3),
+            mgr.handle_mcp_request(&shared.token, json!({ "method": "tools/list" })),
+        )
+        .await
+        .expect("tools/list dedup timeout");
+        assert_eq!(st_dup, StatusCode::OK);
+        assert!(tool_by_name(&list_dup, "Read").is_some());
+        assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+
+        mgr.set_session_target_plane("s2", Some(plane_b));
+        {
+            let mut st = mgr.state.lock().expect("pool mutex");
+            st.raw_tools_by_session.remove("s1");
+            st.tools_by_session.remove("s1");
+            st.raw_tools_by_session.remove("s2");
+            st.tools_by_session.remove("s2");
+        }
+        let (st_multi, list_multi) = tokio::time::timeout(
+            Duration::from_secs(3),
+            mgr.handle_mcp_request(&shared.token, json!({ "method": "tools/list" })),
+        )
+        .await
+        .expect("tools/list multi timeout");
+        assert_eq!(st_multi, StatusCode::OK);
+        assert!(tool_by_name(&list_multi, "Read").is_some());
+        assert_eq!(hits_a.load(Ordering::SeqCst), 2);
+        assert_eq!(hits_b.load(Ordering::SeqCst), 1);
+
+        let idle_tools = vec![json!({ "name": "IdleTool" })];
+        let h1 = mgr.acquire_mcp_pool_for_backend("acp", false, "harness", &idle_tools);
+        {
+            let mut st = mgr.state.lock().expect("pool mutex");
+            let entry = st.pools_by_token.get_mut(&h1.token).expect("idle entry");
+            entry.pending_attaches = 0;
+            entry.raw_seed_tools = vec![json!({ "name": "StaleRaw" })];
+            entry.seed_control = Some(control_plane_snapshot("stale"));
+            entry.seed_tools = vec![json!({ "name": "StaleSeed" })];
+            entry.seed_fp = "stale-fp".to_string();
+            entry.tools = vec![json!({ "name": "StaleLive" })];
+            entry.tools_fp = "stale-live-fp".to_string();
+        }
+        let h2 = mgr.acquire_mcp_pool_for_backend("acp", false, "harness", &idle_tools);
+        assert_eq!(h1.token, h2.token);
+        {
+            let mut st = mgr.state.lock().expect("pool mutex");
+            let entry = st
+                .pools_by_token
+                .get_mut(&h2.token)
+                .expect("reentered entry");
+            assert_eq!(entry.raw_seed_tools, idle_tools);
+            assert!(entry.seed_control.is_none());
+            assert_eq!(entry.seed_tools, idle_tools);
+            assert_ne!(entry.seed_fp, "stale-fp");
+            assert_eq!(entry.tools, idle_tools);
+            assert_eq!(entry.tools_fp, entry.seed_fp);
+            entry.seed_fp = "keep-active".to_string();
+        }
+        let h3 = mgr.acquire_mcp_pool_for_backend("acp", false, "harness", &idle_tools);
+        assert_eq!(h3.token, h2.token);
+        assert_eq!(
+            mgr.state
+                .lock()
+                .expect("pool mutex")
+                .pools_by_token
+                .get(&h3.token)
+                .expect("active entry")
+                .seed_fp,
+            "keep-active"
+        );
+    }
+
+    #[tokio::test]
+    async fn wo_02_3_filter_disabled_lines_and_acquire_pool_purify_consistency() {
+        let dir = tempdir().expect("tempdir");
+        let mgr = test_pool_manager(dir.path());
+        let doc = "# Tools\n- Read: read file\n- Bash: run shell\n- CustomExec: custom\n- molten_plane_list: builtin\n- KeepTool: keep";
+        let raw_tools = vec![
+            json!({ "name": "Read", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": "Bash", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": "CustomExec", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": CP_TOOL_NAME, "inputSchema": { "type": "object", "properties": { "section": { "type": "string" } } } }),
+        ];
+
+        let plane_non_sep = make_plane("legacy", &[]).with_disabled_client_tools(vec![
+            "CustomExec".to_string(),
+            "molten_plane_list".to_string(),
+        ]);
+        let filtered =
+            mgr.filter_disabled_control_plane_lines(doc, Some(&plane_non_sep), &raw_tools, None);
+        assert!(filtered.contains("- Read: read file"));
+        assert!(filtered.contains("- Bash: run shell"));
+        assert!(filtered.contains("- molten_plane_list: builtin"));
+        assert!(filtered.contains("- KeepTool: keep"));
+        assert!(!filtered.contains("- CustomExec: custom"));
+
+        let cp_handle = mgr.acquire_plane_pool("acp", true, &plane_non_sep, &raw_tools);
+        let cp_sid = "sess-cp-filter";
+        mgr.attach_session_mcp(
+            cp_sid,
+            &cp_handle.token,
+            &raw_tools,
+            Some(control_plane_snapshot(doc)),
+            None,
+        );
+        let (st_cp, resp_cp) = mgr
+            .handle_mcp_request(
+                &cp_handle.token,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": cp_sid,
+                    "name": CP_TOOL_NAME,
+                    "arguments": { "section": "capabilities" }
+                }),
+            )
+            .await;
+        assert_eq!(st_cp, StatusCode::OK);
+        let cp_text = resp_cp["content"][0]["text"].as_str().expect("cp text");
+        assert!(cp_text.contains("- Read: read file"));
+        assert!(cp_text.contains("- Bash: run shell"));
+        assert!(cp_text.contains("- molten_plane_list: builtin"));
+        assert!(!cp_text.contains("- CustomExec: custom"));
+
+        let plane_sep = make_plane("c_sep", &[])
+            .with_client_mcp(true)
+            .with_disabled_client_tools(vec!["CustomExec".to_string()]);
+        let sep_filtered =
+            mgr.filter_disabled_control_plane_lines(doc, Some(&plane_sep), &raw_tools, None);
+        assert!(!sep_filtered.contains("- Read: read file"));
+        assert!(!sep_filtered.contains("- Bash: run shell"));
+        assert!(!sep_filtered.contains("- CustomExec: custom"));
+        assert!(sep_filtered.contains("- molten_plane_list: builtin"));
+
+        let mixed = vec![
+            json!({ "name": "Read", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": "mcp_molten_Read", "inputSchema": { "type": "object", "properties": {} } }),
+        ];
+        let h_harness = mgr.acquire_mcp_pool_for_backend("acp", false, "harness", &mixed);
+        let harness_seed_fp = {
+            let st = mgr.state.lock().expect("pool mutex");
+            let entry = st
+                .pools_by_token
+                .get(&h_harness.token)
+                .expect("harness pool");
+            assert_eq!(entry.seed_tools.len(), 1);
+            assert_eq!(entry.seed_tools[0]["name"], json!("Read"));
+            entry.seed_fp.clone()
+        };
+        let (st_list, resp_list) = mgr
+            .handle_mcp_request(&h_harness.token, json!({ "method": "tools/list" }))
+            .await;
+        assert_eq!(st_list, StatusCode::OK);
+        assert!(tool_by_name(&resp_list, "Read").is_some());
+        assert!(tool_by_name(&resp_list, "mcp_molten_Read").is_none());
+        assert_eq!(resp_list["fp"], json!(harness_seed_fp));
+
+        let h_compact = mgr.acquire_mcp_pool_for_backend("acp", false, "compaction", &mixed);
+        let st = mgr.state.lock().expect("pool mutex");
+        let compact_entry = st
+            .pools_by_token
+            .get(&h_compact.token)
+            .expect("compact pool");
+        assert_eq!(compact_entry.seed_tools.len(), 2);
+        assert!(
+            compact_entry
+                .seed_tools
+                .iter()
+                .any(|t| t["name"] == json!("mcp_molten_Read"))
+        );
+    }
+
+    #[test]
+    fn wo_02_2_3_catalog_heading_parse_known_servers_and_compute_pool_tools() {
+        assert!(McpPoolManager::is_catalog_heading_line(
+            "### Available MCP Servers (2):"
+        ));
+        assert!(McpPoolManager::is_catalog_heading_line("MCP Servers"));
+        assert!(!McpPoolManager::is_catalog_heading_line("release notes"));
+
+        assert!(
+            McpPoolManager::parse_tool_tokens_on_line("- invalid ident: description").is_empty()
+        );
+        assert!(McpPoolManager::parse_tool_tokens_on_line("* (note): ignored").is_empty());
+
+        assert_eq!(
+            McpPoolManager::known_servers_for(None, None),
+            vec![
+                "molten".to_string(),
+                "molten_control".to_string(),
+                "local_mcp".to_string(),
+                "apps".to_string(),
+            ]
+        );
+
+        let same_tools = vec![
+            json!({ "name": "Dup", "v": 1 }),
+            json!({ "name": "Dup", "v": 2 }),
+            json!({ "description": "unnamed" }),
+        ];
+        let same_fp = text_fp(&serde_json::to_string(&same_tools).expect("serialize tools"));
+        let mut st = PoolState::new();
+        st.tools_by_session
+            .insert("s1".to_string(), same_tools.clone());
+        st.tools_by_session
+            .insert("s2".to_string(), same_tools.clone());
+        st.tools_fp_by_session
+            .insert("s1".to_string(), same_fp.clone());
+        st.tools_fp_by_session.insert("s2".to_string(), same_fp);
+        let mut sessions = HashSet::new();
+        sessions.insert("s1".to_string());
+        sessions.insert("s2".to_string());
+        let pool = PoolEntry {
+            key: "k".to_string(),
+            kind: "harness".to_string(),
+            server_name: "local_mcp".to_string(),
+            token: "tok".to_string(),
+            generation: 0,
+            raw_seed_tools: Vec::new(),
+            seed_control: None,
+            seed_tools: Vec::new(),
+            seed_fp: String::new(),
+            tools: Vec::new(),
+            tools_fp: String::new(),
+            held_fp: None,
+            callback: None,
+            sessions,
+            pending_attaches: 0,
+            plane: None,
+        };
+        let computed = McpPoolManager::compute_pool_tools(&st, &pool, Some("s1"));
+        assert_eq!(computed, same_tools);
+    }
+
+    #[tokio::test]
+    async fn wo_02_2_3_notify_raw_seed_fallback_pool_plane_refresh_and_hot_endpoint_probe() {
+        let pool_fb_hits = Arc::new(AtomicU64::new(0));
+        let probe_list_hits = Arc::new(AtomicU64::new(0));
+        let probe_call_hits = Arc::new(AtomicU64::new(0));
+        let app = Router::new()
+            .route(
+                "/mcp_pool_fb",
+                post({
+                    let hits = pool_fb_hits.clone();
+                    move || {
+                        let hits = hits.clone();
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            (StatusCode::INTERNAL_SERVER_ERROR, "unavailable")
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/mcp_probe",
+                post({
+                    let list_hits = probe_list_hits.clone();
+                    let call_hits = probe_call_hits.clone();
+                    move |axum::Json(payload): axum::Json<Value>| {
+                        let list_hits = list_hits.clone();
+                        let call_hits = call_hits.clone();
+                        async move {
+                            if payload.get("method").and_then(Value::as_str) == Some("tools/list") {
+                                list_hits.fetch_add(1, Ordering::SeqCst);
+                                (
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    axum::Json(json!({ "error": "unavailable" })),
+                                )
+                            } else {
+                                call_hits.fetch_add(1, Ordering::SeqCst);
+                                let id = payload.get("id").cloned().unwrap_or(Value::Null);
+                                (
+                                    StatusCode::OK,
+                                    axum::Json(json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "content": [{ "type": "text", "text": "dispatched" }],
+                                            "isError": false
+                                        }
+                                    })),
+                                )
+                            }
+                        }
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mcp mock");
+        let port = listener.local_addr().expect("mock addr").port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempdir().expect("tempdir");
+        let mgr = test_pool_manager(dir.path());
+        let fabric = Arc::new(ExecutionFabricRegistry::new());
+        fabric.set_endpoints(vec![
+            molten_core::planes::PlaneEndpointSpec {
+                plane_id: "plane_pool_fb".to_string(),
+                mcp_url: format!("http://127.0.0.1:{port}/mcp_pool_fb"),
+                auth_env: None,
+                token: None,
+                ssh_key: None,
+                ssh_auth: None,
+            },
+            molten_core::planes::PlaneEndpointSpec {
+                plane_id: "plane_probe".to_string(),
+                mcp_url: format!("http://127.0.0.1:{port}/mcp_probe"),
+                auth_env: None,
+                token: None,
+                ssh_key: None,
+                ssh_auth: None,
+            },
+        ]);
+        mgr.set_execution_fabric(fabric);
+
+        let seed_tools = vec![json!({
+            "name": "Read",
+            "inputSchema": { "type": "object", "properties": {} }
+        })];
+
+        let plane_seed = make_plane("plane_seed_fb", &[]);
+        let h_seed = mgr.acquire_mcp_pool_for_backend("acp", false, "harness", &seed_tools);
+        mgr.attach_session_mcp("s-seed-fb", &h_seed.token, &seed_tools, None, None);
+        assert!(mgr.set_session_target_plane("s-seed-fb", Some(plane_seed)));
+        {
+            let mut st = mgr.state.lock().expect("pool mutex");
+            st.raw_tools_by_session.remove("s-seed-fb");
+            st.tools_by_session.remove("s-seed-fb");
+            st.tools_fp_by_session.remove("s-seed-fb");
+        }
+        mgr.notify_fabric_plane_tools_changed("plane_seed_fb");
+        {
+            let st = mgr.state.lock().expect("pool mutex");
+            let rebuilt = st
+                .tools_by_session
+                .get("s-seed-fb")
+                .expect("tools rebuilt from raw_seed_tools");
+            assert!(
+                rebuilt
+                    .iter()
+                    .any(|t| t.get("name").and_then(Value::as_str) == Some("Read"))
+            );
+            assert!(st.tools_fp_by_session.contains_key("s-seed-fb"));
+        }
+
+        let plane_pool_fb = make_plane("plane_pool_fb", &[]);
+        let h_pool_fb = mgr.acquire_plane_pool("acp", false, &plane_pool_fb, &seed_tools);
+        mgr.attach_session_mcp("s-fb-1", &h_pool_fb.token, &seed_tools, None, None);
+        mgr.attach_session_mcp("s-fb-2", &h_pool_fb.token, &seed_tools, None, None);
+        let (st_fb, list_fb) = tokio::time::timeout(
+            Duration::from_secs(3),
+            mgr.handle_mcp_request(&h_pool_fb.token, json!({ "method": "tools/list" })),
+        )
+        .await
+        .expect("pool.plane tools/list timeout");
+        assert_eq!(st_fb, StatusCode::OK);
+        assert!(tool_by_name(&list_fb, "Read").is_some());
+        assert_eq!(pool_fb_hits.load(Ordering::SeqCst), 1);
+
+        let plane_probe = make_plane("plane_probe", &[]);
+        let h_probe = mgr.acquire_plane_pool("acp", true, &plane_probe, &seed_tools);
+        mgr.attach_session_mcp("s-probe", &h_probe.token, &seed_tools, None, None);
+        let (st_probe, resp_probe) = tokio::time::timeout(
+            Duration::from_secs(3),
+            mgr.handle_mcp_request(
+                &h_probe.token,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": "s-probe",
+                    "name": "Read",
+                    "arguments": {}
+                }),
+            ),
+        )
+        .await
+        .expect("hot endpoint probe tools/call timeout");
+        assert_eq!(st_probe, StatusCode::OK);
+        assert_eq!(resp_probe["isError"], json!(true));
+        let probe_text = resp_probe["content"][0]["text"]
+            .as_str()
+            .expect("probe error text");
+        assert!(
+            probe_text.contains("execution plane 'plane_probe' is unavailable for tool 'Read'"),
+            "unexpected probe error text: {probe_text}"
+        );
+        assert_eq!(probe_list_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(probe_call_hits.load(Ordering::SeqCst), 0);
     }
 }

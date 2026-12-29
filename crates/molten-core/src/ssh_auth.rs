@@ -1,12 +1,14 @@
 //! GitHub-style SSH public-key authentication over standard HTTP/HTTPS.
 //!
-//! Wraps the system `ssh-keygen -Y` process for challenge-response signing and
-//! verification (no custom cryptography or SSH tunneling required). Once a
-//! client proves possession of a registered SSH private key, the server mints a
-//! standard `Bearer` token (`molten_ssh_<hex>`), persisted in the state
-//! directory, for subsequent HTTP/HTTPS and standard MCP requests.
+//! Performs in-memory SSHSIG (`namespace = "molten"`) signature verification and
+//! regular local private-key signing with RustCrypto `ssh-key` (falling back to
+//! external `ssh-keygen -Y sign` only for `sk-*` security keys, encrypted key
+//! files, and `ssh-agent` candidates). Once a client proves possession of a
+//! registered SSH private key, the server mints a standard `Bearer` token
+//! (`molten_ssh_<hex>`) persisted in the `0600` SQLite `state.db` store for
+//! subsequent HTTP/HTTPS and standard MCP requests.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::Write;
@@ -18,11 +20,13 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use rand::RngCore;
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::store::{
-    ensure_dir_0700, home_dir, is_loopback_host, now_ms, set_mode_0600, write_bytes_atomic_0600,
+    StateDb, ensure_dir_0700, home_dir, is_loopback_host, now_ms, set_mode_0600, state_db_path,
+    write_bytes_atomic_0600,
 };
 
 pub const SSH_AUTH_NAMESPACE: &str = "molten";
@@ -30,8 +34,8 @@ pub const SSH_CHALLENGE_PATH: &str = "/v1/auth/ssh/challenge";
 pub const SSH_VERIFY_PATH: &str = "/v1/auth/ssh/verify";
 pub const SSH_WHOAMI_PATH: &str = "/v1/auth/whoami";
 pub const AUTHORIZED_KEYS_FILENAME: &str = "authorized_keys";
-pub const SSH_TOKENS_FILENAME: &str = "ssh_tokens.json";
-pub const SSH_ISSUED_TOKENS_FILENAME: &str = "ssh_issued_tokens.json";
+pub const SSH_TOKENS_FILENAME: &str = crate::store::STATE_DB_FILENAME;
+pub const SSH_ISSUED_TOKENS_FILENAME: &str = crate::store::STATE_DB_FILENAME;
 pub const SSH_TOKEN_PREFIX: &str = "molten_ssh_";
 pub const DEFAULT_SSH_TOKEN_TTL_SECS: u64 = 0;
 pub const DEFAULT_CHALLENGE_TTL_MS: i64 = 60_000;
@@ -59,10 +63,6 @@ impl SshAuthorizedKey {
         } else {
             format!("{} {} {}", self.key_type, self.key_blob, self.comment)
         }
-    }
-
-    fn allowed_signer_line(&self) -> String {
-        format!("{} {} {}", self.fingerprint, self.key_type, self.key_blob)
     }
 }
 
@@ -445,35 +445,45 @@ fn write_temp_file_0600(path: &Path, data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Reports readiness of SSH authentication verification.
+///
+/// Server-side SSHSIG verification runs natively in memory via RustCrypto
+/// `ssh-key`, so absence of an external `ssh-keygen` binary is not an error.
 pub fn ssh_keygen_available() -> Result<String, String> {
-    let out = Command::new("ssh")
-        .arg("-V")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|err| format!("OpenSSH client not found: {err}"))?;
-    let version = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    let version = if version.is_empty() {
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    } else {
-        version
-    };
-    let keygen_ok = Command::new("ssh-keygen")
+    let external = Command::new("ssh-keygen")
         .arg("-?")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .is_ok();
-    if !keygen_ok {
-        return Err("ssh-keygen executable not found in PATH".to_string());
-    }
-    Ok(if version.is_empty() {
-        "ssh-keygen available".to_string()
+    if external {
+        let version = Command::new("ssh")
+            .arg("-V")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .ok()
+            .map(|out| {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                if stderr.is_empty() {
+                    String::from_utf8_lossy(&out.stdout).trim().to_string()
+                } else {
+                    stderr
+                }
+            })
+            .filter(|s| !s.is_empty());
+        match version {
+            Some(ver) => Ok(format!("built-in ssh-key verifier ready ({ver})")),
+            None => Ok("built-in ssh-key verifier ready (ssh-keygen available)".to_string()),
+        }
     } else {
-        version
-    })
+        Ok(
+            "built-in ssh-key verifier ready (external ssh-keygen optional for sk-*/agent client signing)"
+                .to_string(),
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -606,6 +616,29 @@ fn discover_signing_candidates(
     Ok(out)
 }
 
+fn try_sign_private_key_in_memory(
+    challenge: &str,
+    key_path: &Path,
+) -> Option<Result<String, String>> {
+    let raw_bytes = fs::read(key_path).ok()?;
+    let priv_key = ssh_key::PrivateKey::from_openssh(&raw_bytes).ok()?;
+    let key_data = priv_key.public_key().key_data();
+    if priv_key.is_encrypted() || key_data.is_sk_ed25519() || key_data.is_sk_ecdsa_p256() {
+        return None;
+    }
+    let sig = priv_key
+        .sign(
+            SSH_AUTH_NAMESPACE,
+            ssh_key::HashAlg::Sha512,
+            challenge.as_bytes(),
+        )
+        .ok()?;
+    Some(
+        sig.to_pem(ssh_key::LineEnding::LF)
+            .map_err(|err| format!("failed to encode SSH signature: {err}")),
+    )
+}
+
 fn run_ssh_keygen_sign(
     challenge: &str,
     identity_file: &Path,
@@ -662,6 +695,9 @@ fn sign_with_candidate(challenge: &str, candidate: &SigningCandidate) -> Result<
             run_ssh_keygen_sign(challenge, pub_path, true)
         }
         SigningCandidate::PrivateKeyFile { key_path } => {
+            if let Some(result) = try_sign_private_key_in_memory(challenge, key_path) {
+                return result;
+            }
             run_ssh_keygen_sign(challenge, key_path, false)
         }
     }
@@ -682,7 +718,8 @@ pub fn sign_challenge_with_ssh_keygen(
     Err(format!("SSH signing failed: {last_err}"))
 }
 
-pub fn verify_signature_with_ssh_keygen(
+/// Verifies an SSHSIG PEM signature in memory against `authorized_keys`.
+pub fn verify_ssh_signature(
     challenge: &str,
     signature: &str,
     authorized_keys: &[SshAuthorizedKey],
@@ -700,67 +737,39 @@ pub fn verify_signature_with_ssh_keygen(
         return Err("invalid SSH signature format".to_string());
     }
 
-    let tmp = TempDirGuard::create("molten-ssh-verify")?;
-    let signers_path = tmp.path().join("allowed_signers");
-    let sig_path = tmp.path().join("challenge.sig");
-
-    let mut signers_buf = String::new();
-    for key in authorized_keys {
-        signers_buf.push_str(&key.allowed_signer_line());
-        signers_buf.push('\n');
-    }
-    write_temp_file_0600(&signers_path, signers_buf.as_bytes())?;
-    write_temp_file_0600(&sig_path, signature.as_bytes())?;
-
-    let find_out = Command::new("ssh-keygen")
-        .args(["-Y", "find-principals", "-f"])
-        .arg(&signers_path)
-        .arg("-s")
-        .arg(&sig_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|err| format!("failed to run ssh-keygen -Y find-principals: {err}"))?;
-    if !find_out.status.success() {
-        return Err("SSH key is not in authorized_keys".to_string());
-    }
-    let principal = String::from_utf8_lossy(&find_out.stdout)
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .ok_or_else(|| "SSH key is not in authorized_keys".to_string())?
-        .to_string();
-
-    let mut verify_child = Command::new("ssh-keygen")
-        .args(["-Y", "verify", "-f"])
-        .arg(&signers_path)
-        .arg("-I")
-        .arg(&principal)
-        .args(["-n", SSH_AUTH_NAMESPACE, "-s"])
-        .arg(&sig_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| format!("failed to run ssh-keygen -Y verify: {err}"))?;
-    if let Some(mut stdin) = verify_child.stdin.take() {
-        stdin
-            .write_all(challenge.as_bytes())
-            .map_err(|err| format!("failed to write challenge to ssh-keygen verify: {err}"))?;
-    }
-    let verify_out = verify_child
-        .wait_with_output()
-        .map_err(|err| format!("failed waiting for ssh-keygen -Y verify: {err}"))?;
-    if !verify_out.status.success() {
+    let sig = ssh_key::SshSig::from_pem(signature.as_bytes())
+        .map_err(|_| "invalid SSH signature format".to_string())?;
+    if sig.namespace() != SSH_AUTH_NAMESPACE {
         return Err("SSH signature verification failed".to_string());
     }
 
-    authorized_keys
-        .iter()
-        .find(|k| k.fingerprint == principal)
-        .cloned()
-        .ok_or_else(|| "verified SSH key no longer authorized".to_string())
+    let mut matched: Option<(SshAuthorizedKey, ssh_key::PublicKey)> = None;
+    for key in authorized_keys {
+        let line = format!("{} {}", key.key_type, key.key_blob);
+        if let Ok(pub_key) = ssh_key::PublicKey::from_openssh(&line)
+            && pub_key.key_data() == sig.public_key()
+        {
+            matched = Some((key.clone(), pub_key));
+            break;
+        }
+    }
+    let Some((authorized, pub_key)) = matched else {
+        return Err("SSH key is not in authorized_keys".to_string());
+    };
+
+    pub_key
+        .verify(SSH_AUTH_NAMESPACE, challenge.as_bytes(), &sig)
+        .map_err(|_| "SSH signature verification failed".to_string())?;
+    Ok(authorized)
+}
+
+/// Legacy symbol preserved for downstream compatibility; delegates to [`verify_ssh_signature`].
+pub fn verify_signature_with_ssh_keygen(
+    challenge: &str,
+    signature: &str,
+    authorized_keys: &[SshAuthorizedKey],
+) -> Result<SshAuthorizedKey, String> {
+    verify_ssh_signature(challenge, signature, authorized_keys)
 }
 
 #[derive(Debug, Clone)]
@@ -786,15 +795,25 @@ pub struct SshAuthVerifier {
     state: Mutex<VerifierState>,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct IssuedTokensFile {
-    #[serde(default)]
-    tokens: BTreeMap<String, SshSessionInfo>,
-}
-
-fn issued_tokens_path(state_dir: &Path) -> PathBuf {
-    state_dir.join(SSH_ISSUED_TOKENS_FILENAME)
+fn trim_tokens_to_limit(tokens: &mut HashMap<String, SshSessionInfo>) -> Vec<String> {
+    if tokens.len() <= MAX_ISSUED_TOKENS {
+        return Vec::new();
+    }
+    let mut ordered: Vec<(String, i64)> = tokens
+        .iter()
+        .map(|(tok, info)| (tok.clone(), info.expires_at_ms))
+        .collect();
+    // Match SQLite eviction order: ORDER BY expires_at_ms DESC, token DESC LIMIT MAX_ISSUED_TOKENS.
+    ordered.sort_by(|(ta, ea), (tb, eb)| eb.cmp(ea).then_with(|| tb.cmp(ta)));
+    let evicted: Vec<String> = ordered
+        .into_iter()
+        .skip(MAX_ISSUED_TOKENS)
+        .map(|(tok, _)| tok)
+        .collect();
+    for tok in &evicted {
+        tokens.remove(tok);
+    }
+    evicted
 }
 
 fn load_issued_tokens(
@@ -808,27 +827,48 @@ fn load_issued_tokens(
             .into_iter()
             .map(|key| key.fingerprint)
             .collect();
-    let mut tokens: HashMap<String, SshSessionInfo> =
-        fs::read_to_string(issued_tokens_path(state_dir))
-            .ok()
-            .and_then(|raw| serde_json::from_str::<IssuedTokensFile>(&raw).ok())
-            .map(|file| {
-                file.tokens
-                    .into_iter()
-                    .filter(|(_, session)| session.expires_at_ms > now)
-                    .filter(|(_, session)| authorized.contains(&session.fingerprint))
-                    .collect()
-            })
-            .unwrap_or_default();
-    while tokens.len() > MAX_ISSUED_TOKENS {
-        let Some(oldest) = tokens
-            .iter()
-            .min_by_key(|(_, session)| session.expires_at_ms)
-            .map(|(token, _)| token.clone())
-        else {
-            break;
-        };
-        tokens.remove(&oldest);
+    let Ok(db) = StateDb::open(state_dir) else {
+        return VerifierState::default();
+    };
+    let rows = db
+        .with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT token, fingerprint, label, issued_at_ms, expires_at_ms
+                 FROM ssh_issued_tokens",
+            )?;
+            let mapped = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    SshSessionInfo {
+                        fingerprint: row.get(1)?,
+                        label: row.get(2)?,
+                        issued_at_ms: row.get(3)?,
+                        expires_at_ms: row.get(4)?,
+                    },
+                ))
+            })?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .unwrap_or_default();
+
+    let mut tokens: HashMap<String, SshSessionInfo> = HashMap::new();
+    let mut stale_tokens: Vec<String> = Vec::new();
+    for (token, session) in rows {
+        if session.expires_at_ms > now && authorized.contains(&session.fingerprint) {
+            tokens.insert(token, session);
+        } else {
+            stale_tokens.push(token);
+        }
+    }
+    stale_tokens.extend(trim_tokens_to_limit(&mut tokens));
+    if !stale_tokens.is_empty() {
+        let _ = db.with_tx(|tx| {
+            let mut stmt = tx.prepare("DELETE FROM ssh_issued_tokens WHERE token = ?1")?;
+            for token in &stale_tokens {
+                stmt.execute(params![token])?;
+            }
+            Ok(())
+        });
     }
     VerifierState {
         challenges: HashMap::new(),
@@ -863,15 +903,70 @@ impl SshAuthVerifier {
         }
     }
 
-    fn persist_issued_tokens(&self, tokens: &HashMap<String, SshSessionInfo>) {
-        let file = IssuedTokensFile {
-            tokens: tokens
-                .iter()
-                .map(|(token, session)| (token.clone(), session.clone()))
-                .collect(),
-        };
-        if let Ok(bytes) = serde_json::to_vec_pretty(&file) {
-            let _ = write_bytes_atomic_0600(&issued_tokens_path(&self.state_dir), &bytes);
+    fn persist_issued_token_insert(
+        &self,
+        token: &str,
+        info: &SshSessionInfo,
+        now: i64,
+    ) -> Result<(), String> {
+        let db = StateDb::open(&self.state_dir)
+            .map_err(|err| format!("failed to open state db for SSH token persistence: {err}"))?;
+        db.with_tx(|tx| {
+            tx.execute(
+                "DELETE FROM ssh_issued_tokens WHERE expires_at_ms <= ?1",
+                params![now],
+            )?;
+            tx.execute(
+                "INSERT INTO ssh_issued_tokens (token, fingerprint, label, issued_at_ms, expires_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(token) DO UPDATE SET
+                     fingerprint = excluded.fingerprint,
+                     label = excluded.label,
+                     issued_at_ms = excluded.issued_at_ms,
+                     expires_at_ms = excluded.expires_at_ms",
+                params![
+                    token,
+                    info.fingerprint,
+                    info.label,
+                    info.issued_at_ms,
+                    info.expires_at_ms
+                ],
+            )?;
+            tx.execute(
+                "DELETE FROM ssh_issued_tokens
+                 WHERE token NOT IN (
+                     SELECT token FROM ssh_issued_tokens
+                     ORDER BY expires_at_ms DESC, token DESC
+                     LIMIT ?1
+                 )",
+                params![i64::try_from(MAX_ISSUED_TOKENS).unwrap_or(i64::MAX)],
+            )?;
+            Ok(())
+        })
+        .map_err(|err| format!("failed to persist issued SSH token: {err}"))
+    }
+
+    fn prune_expired_issued_tokens(&self, now: i64) {
+        if let Ok(db) = StateDb::open(&self.state_dir) {
+            let _ = db.with_tx(|tx| {
+                tx.execute(
+                    "DELETE FROM ssh_issued_tokens WHERE expires_at_ms <= ?1",
+                    params![now],
+                )?;
+                Ok(())
+            });
+        }
+    }
+
+    fn delete_revoked_issued_tokens(&self, token: &str, fingerprint: &str) {
+        if let Ok(db) = StateDb::open(&self.state_dir) {
+            let _ = db.with_tx(|tx| {
+                tx.execute(
+                    "DELETE FROM ssh_issued_tokens WHERE token = ?1 OR fingerprint = ?2",
+                    params![token, fingerprint],
+                )?;
+                Ok(())
+            });
         }
     }
 
@@ -954,7 +1049,7 @@ impl SshAuthVerifier {
         let challenge = pending.challenge;
         let signature = req.signature;
         let verified_key = tokio::task::spawn_blocking(move || {
-            verify_signature_with_ssh_keygen(&challenge, &signature, &keys)
+            verify_ssh_signature(&challenge, &signature, &keys)
         })
         .await
         .map_err(|err| format!("SSH verification task failed: {err}"))??;
@@ -981,17 +1076,9 @@ impl SshAuthVerifier {
 
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.tokens.retain(|_, t| t.expires_at_ms > issued_at_ms);
-        if guard.tokens.len() >= MAX_ISSUED_TOKENS
-            && let Some(oldest_tok) = guard
-                .tokens
-                .iter()
-                .min_by_key(|(_, t)| t.expires_at_ms)
-                .map(|(k, _)| k.clone())
-        {
-            guard.tokens.remove(&oldest_tok);
-        }
+        self.persist_issued_token_insert(&token, &info, issued_at_ms)?;
         guard.tokens.insert(token.clone(), info);
-        self.persist_issued_tokens(&guard.tokens);
+        let _ = trim_tokens_to_limit(&mut guard.tokens);
 
         Ok(SshTokenResponse {
             token,
@@ -1014,13 +1101,10 @@ impl SshAuthVerifier {
             let pruned = guard.tokens.len() != before;
             let session = guard.tokens.get(token).cloned();
             if pruned {
-                self.persist_issued_tokens(&guard.tokens);
+                self.prune_expired_issued_tokens(now);
             }
             session
         }?;
-        if session.expires_at_ms <= now {
-            return None;
-        }
         // Revoke immediately if the signing key was removed from authorized_keys.
         let still_authorized = self
             .list_authorized_keys()
@@ -1028,8 +1112,12 @@ impl SshAuthVerifier {
             .any(|k| k.fingerprint == session.fingerprint);
         if !still_authorized {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.tokens.remove(token).is_some() {
-                self.persist_issued_tokens(&guard.tokens);
+            let before = guard.tokens.len();
+            guard
+                .tokens
+                .retain(|tok, info| tok != token && info.fingerprint != session.fingerprint);
+            if guard.tokens.len() != before {
+                self.delete_revoked_issued_tokens(token, &session.fingerprint);
             }
             return None;
         }
@@ -1071,17 +1159,6 @@ struct CachedSshTokenEntry {
     expires_at_ms: i64,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SshTokenCacheFile {
-    #[serde(default)]
-    tokens: BTreeMap<String, CachedSshTokenEntry>,
-}
-
-fn token_cache_path(dir: &Path) -> PathBuf {
-    dir.join(SSH_TOKENS_FILENAME)
-}
-
 fn cache_key(origin: &str, ssh_key_hint: Option<&str>) -> String {
     match ssh_key_hint.map(str::trim).filter(|s| !s.is_empty()) {
         Some(hint) => format!("{origin}::{hint}"),
@@ -1094,9 +1171,30 @@ fn load_cached_token(
     origin: &str,
     ssh_key_hint: Option<&str>,
 ) -> Option<CachedSshTokenEntry> {
-    let raw = fs::read_to_string(token_cache_path(dir)).ok()?;
-    let file: SshTokenCacheFile = serde_json::from_str(&raw).ok()?;
-    let entry = file.tokens.get(&cache_key(origin, ssh_key_hint))?.clone();
+    if !state_db_path(dir).is_file() {
+        return None;
+    }
+    let db = StateDb::open(dir).ok()?;
+    let key = cache_key(origin, ssh_key_hint);
+    let entry = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT token, fingerprint, label, expires_at_ms
+                 FROM ssh_client_tokens
+                 WHERE cache_key = ?1",
+                params![key],
+                |row| {
+                    Ok(CachedSshTokenEntry {
+                        token: row.get(0)?,
+                        fingerprint: row.get(1)?,
+                        label: row.get(2)?,
+                        expires_at_ms: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
+        })
+        .ok()??;
     if entry.expires_at_ms > now_ms() + TOKEN_REFRESH_LEAD_MS {
         Some(entry)
     } else {
@@ -1110,36 +1208,51 @@ fn save_cached_token(
     ssh_key_hint: Option<&str>,
     entry: &CachedSshTokenEntry,
 ) {
-    let path = token_cache_path(dir);
-    let mut file = fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<SshTokenCacheFile>(&raw).ok())
-        .unwrap_or_default();
+    let Ok(db) = StateDb::open(dir) else {
+        return;
+    };
+    let key = cache_key(origin, ssh_key_hint);
     let now = now_ms();
-    file.tokens.retain(|_, v| v.expires_at_ms > now);
-    file.tokens
-        .insert(cache_key(origin, ssh_key_hint), entry.clone());
-    if let Ok(bytes) = serde_json::to_vec_pretty(&file) {
-        let _ = write_bytes_atomic_0600(&path, &bytes);
-    }
+    let _ = db.with_tx(|tx| {
+        tx.execute(
+            "DELETE FROM ssh_client_tokens WHERE expires_at_ms <= ?1",
+            params![now],
+        )?;
+        tx.execute(
+            "INSERT INTO ssh_client_tokens (cache_key, token, fingerprint, label, expires_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(cache_key) DO UPDATE SET
+                 token = excluded.token,
+                 fingerprint = excluded.fingerprint,
+                 label = excluded.label,
+                 expires_at_ms = excluded.expires_at_ms",
+            params![
+                key,
+                entry.token,
+                entry.fingerprint,
+                entry.label,
+                entry.expires_at_ms
+            ],
+        )?;
+        Ok(())
+    });
 }
 
 fn delete_cached_token(dir: &Path, origin: &str, ssh_key_hint: Option<&str>) {
-    let path = token_cache_path(dir);
-    let Ok(raw) = fs::read_to_string(&path) else {
+    if !state_db_path(dir).is_file() {
         return;
-    };
-    let Ok(mut file) = serde_json::from_str::<SshTokenCacheFile>(&raw) else {
-        return;
-    };
-    if file
-        .tokens
-        .remove(&cache_key(origin, ssh_key_hint))
-        .is_some()
-        && let Ok(bytes) = serde_json::to_vec_pretty(&file)
-    {
-        let _ = write_bytes_atomic_0600(&path, &bytes);
     }
+    let Ok(db) = StateDb::open(dir) else {
+        return;
+    };
+    let key = cache_key(origin, ssh_key_hint);
+    let _ = db.with_tx(|tx| {
+        tx.execute(
+            "DELETE FROM ssh_client_tokens WHERE cache_key = ?1",
+            params![key],
+        )?;
+        Ok(())
+    });
 }
 
 /// Executes an SSH public-key challenge-response exchange against `origin_url` over HTTP/HTTPS.
@@ -1398,29 +1511,87 @@ impl SshTokenManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ssh_key::{Algorithm, EcdsaCurve, HashAlg, LineEnding, PrivateKey, rand_core::OsRng};
     use tempfile::tempdir;
 
-    fn generate_test_keypair(dir: &Path, name: &str, key_type: &str) -> (PathBuf, PathBuf) {
+    fn write_keypair_files(
+        dir: &Path,
+        name: &str,
+        priv_key: &PrivateKey,
+    ) -> (PathBuf, PathBuf, SshAuthorizedKey) {
         let priv_path = dir.join(name);
         let pub_path = dir.join(format!("{name}.pub"));
-        let status = Command::new("ssh-keygen")
-            .args([
-                "-t",
-                key_type,
-                "-N",
-                "",
-                "-C",
-                &format!("{name}@test"),
-                "-f",
-            ])
-            .arg(&priv_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .expect("spawn ssh-keygen");
-        assert!(status.success(), "ssh-keygen failed for {key_type}");
-        (priv_path, pub_path)
+        let priv_pem = priv_key.to_openssh(LineEnding::LF).expect("encode privkey");
+        let pub_line = priv_key.public_key().to_openssh().expect("encode pubkey");
+        write_bytes_atomic_0600(&priv_path, priv_pem.as_bytes()).expect("write privkey");
+        write_bytes_atomic_0600(&pub_path, format!("{pub_line}\n").as_bytes())
+            .expect("write pubkey");
+        let parsed = parse_ssh_public_key(&pub_line, "test").expect("parse pubkey");
+        (priv_path, pub_path, parsed)
+    }
+
+    fn generate_ed25519_keypair(dir: &Path, name: &str) -> (PathBuf, PathBuf, PrivateKey) {
+        let mut priv_key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).expect("gen ed25519");
+        priv_key.set_comment(format!("{name}@test"));
+        let (priv_path, pub_path, _) = write_keypair_files(dir, name, &priv_key);
+        (priv_path, pub_path, priv_key)
+    }
+
+    fn assert_state_db_0600_without_legacy_json(dir: &Path) {
+        let db_path = state_db_path(dir);
+        assert!(
+            db_path.is_file(),
+            "expected state.db at {}",
+            db_path.display()
+        );
+        assert!(
+            !dir.join("ssh_issued_tokens.json").exists(),
+            "legacy ssh_issued_tokens.json must not be created"
+        );
+        assert!(
+            !dir.join("ssh_tokens.json").exists(),
+            "legacy ssh_tokens.json must not be created"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&db_path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "state.db permission must be 0600, got {mode:o}"
+            );
+        }
+    }
+
+    fn issued_token_exists_in_db(dir: &Path, token: &str) -> bool {
+        let db = StateDb::open(dir).expect("open state db");
+        db.with_conn(|conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM ssh_issued_tokens WHERE token = ?1",
+                params![token],
+                |row| row.get(0),
+            )?;
+            Ok(count > 0)
+        })
+        .expect("query ssh_issued_tokens")
+    }
+
+    fn cached_token_exists_in_db(dir: &Path, origin: &str, hint: Option<&str>) -> bool {
+        let db = StateDb::open(dir).expect("open state db");
+        let key = cache_key(origin, hint);
+        db.with_conn(|conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM ssh_client_tokens WHERE cache_key = ?1",
+                params![key],
+                |row| row.get(0),
+            )?;
+            Ok(count > 0)
+        })
+        .expect("query ssh_client_tokens")
     }
 
     #[test]
@@ -1436,11 +1607,241 @@ mod tests {
         );
     }
 
+    #[test]
+    fn compat_filename_constants_point_to_state_db_and_doctor_is_native_ready() {
+        assert_eq!(SSH_ISSUED_TOKENS_FILENAME, crate::store::STATE_DB_FILENAME);
+        assert_eq!(SSH_TOKENS_FILENAME, crate::store::STATE_DB_FILENAME);
+        let status = ssh_keygen_available().expect("native verifier must report ready");
+        assert!(
+            status.contains("built-in ssh-key verifier ready"),
+            "unexpected doctor status: {status}"
+        );
+    }
+
+    fn has_ssh_keygen() -> bool {
+        Command::new("ssh-keygen")
+            .arg("-?")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok()
+    }
+
+    fn generate_rsa_test_key(dir: &Path, name: &str) -> PrivateKey {
+        if has_ssh_keygen() {
+            let priv_path = dir.join(format!("{name}_seed"));
+            let pub_path = dir.join(format!("{name}_seed.pub"));
+            let status = Command::new("ssh-keygen")
+                .args([
+                    "-q", "-t", "rsa", "-b", "2048", "-N", "", "-C", "rsa@test", "-f",
+                ])
+                .arg(&priv_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            if status.is_ok_and(|s| s.success()) {
+                let raw = fs::read(&priv_path).expect("read generated rsa key");
+                let _ = fs::remove_file(&priv_path);
+                let _ = fs::remove_file(&pub_path);
+                return PrivateKey::from_openssh(&raw).expect("parse generated rsa key");
+            }
+        }
+        let rsa_kp = ssh_key::private::RsaKeypair::random(&mut OsRng, 2048).expect("gen rsa 2048");
+        let mut rsa_priv = PrivateKey::from(rsa_kp);
+        rsa_priv.set_comment("rsa@test");
+        rsa_priv
+    }
+
+    #[test]
+    fn native_sign_and_verify_ed25519_p256_p384_and_rsa() {
+        let dir = tempdir().expect("tempdir");
+        let rsa_priv = generate_rsa_test_key(dir.path(), "id_rsa");
+
+        let cases = [
+            (
+                "ed25519",
+                PrivateKey::random(&mut OsRng, Algorithm::Ed25519).expect("gen ed25519"),
+            ),
+            (
+                "p256",
+                PrivateKey::random(
+                    &mut OsRng,
+                    Algorithm::Ecdsa {
+                        curve: EcdsaCurve::NistP256,
+                    },
+                )
+                .expect("gen p256"),
+            ),
+            (
+                "p384",
+                PrivateKey::random(
+                    &mut OsRng,
+                    Algorithm::Ecdsa {
+                        curve: EcdsaCurve::NistP384,
+                    },
+                )
+                .expect("gen p384"),
+            ),
+            ("rsa", rsa_priv),
+        ];
+
+        for (label, priv_key) in &cases {
+            let (priv_path, _pub_path, authorized) =
+                write_keypair_files(dir.path(), &format!("id_{label}"), priv_key);
+            let challenge = format!("molten-ssh-auth:v1:native:{label}");
+            let sig = sign_challenge_with_ssh_keygen(&challenge, Some(priv_path.to_str().unwrap()))
+                .expect("in-memory sign");
+            let verified =
+                verify_ssh_signature(&challenge, &sig, std::slice::from_ref(&authorized))
+                    .expect("native verify");
+            assert_eq!(verified.fingerprint, authorized.fingerprint);
+            let compat = verify_signature_with_ssh_keygen(
+                &challenge,
+                &sig,
+                std::slice::from_ref(&authorized),
+            )
+            .expect("compat verify delegates to native");
+            assert_eq!(compat.fingerprint, authorized.fingerprint);
+        }
+    }
+
+    #[test]
+    fn external_ssh_keygen_signature_verifies_natively_when_present() {
+        if !has_ssh_keygen() {
+            return;
+        }
+        let dir = tempdir().expect("tempdir");
+        let (priv_ed, _pub_ed, priv_key) = generate_ed25519_keypair(dir.path(), "id_interop");
+        let pub_line = priv_key.public_key().to_openssh().expect("encode pub");
+        let authorized = parse_ssh_public_key(&pub_line, "interop").expect("parse pub");
+        let challenge = "molten-ssh-auth:v1:interop:challenge";
+        let sig = run_ssh_keygen_sign(challenge, &priv_ed, false).expect("ssh-keygen -Y sign");
+        let verified = verify_ssh_signature(challenge, &sig, &[authorized])
+            .expect("native verify must accept OpenSSH signature");
+        assert_eq!(verified.key_type, "ssh-ed25519");
+    }
+
+    #[tokio::test]
+    async fn native_verify_rejects_wrong_namespace_tampered_challenge_unauthorized_and_expired() {
+        let dir = tempdir().expect("tempdir");
+        let (_priv_ok, pub_ok, priv_key) = generate_ed25519_keypair(dir.path(), "id_ok");
+        let (_priv_other, _pub_other, other_key) = generate_ed25519_keypair(dir.path(), "id_bad");
+
+        let auth_keys_path = dir.path().join(AUTHORIZED_KEYS_FILENAME);
+        let (authorized, _) =
+            add_authorized_key_to_file(&auth_keys_path, pub_ok.to_str().unwrap(), Some("ok-mac"))
+                .expect("add ok key");
+        let challenge = "molten-ssh-auth:v1:neg:anchor";
+
+        // Wrong namespace
+        let wrong_ns_sig = priv_key
+            .sign("other-ns", HashAlg::Sha512, challenge.as_bytes())
+            .expect("sign wrong ns")
+            .to_pem(LineEnding::LF)
+            .expect("pem wrong ns");
+        let err_ns =
+            verify_ssh_signature(challenge, &wrong_ns_sig, std::slice::from_ref(&authorized))
+                .expect_err("wrong namespace must fail");
+        assert_eq!(err_ns, "SSH signature verification failed");
+
+        // Tampered challenge
+        let valid_sig = priv_key
+            .sign(SSH_AUTH_NAMESPACE, HashAlg::Sha512, challenge.as_bytes())
+            .expect("sign valid")
+            .to_pem(LineEnding::LF)
+            .expect("pem valid");
+        let err_chg = verify_ssh_signature(
+            "molten-ssh-auth:v1:neg:tampered",
+            &valid_sig,
+            std::slice::from_ref(&authorized),
+        )
+        .expect_err("tampered challenge must fail");
+        assert_eq!(err_chg, "SSH signature verification failed");
+
+        // Unauthorized public key
+        let unauth_sig = other_key
+            .sign(SSH_AUTH_NAMESPACE, HashAlg::Sha512, challenge.as_bytes())
+            .expect("sign unauth")
+            .to_pem(LineEnding::LF)
+            .expect("pem unauth");
+        let err_unauth =
+            verify_ssh_signature(challenge, &unauth_sig, std::slice::from_ref(&authorized))
+                .expect_err("unauthorized key must fail");
+        assert_eq!(err_unauth, "SSH key is not in authorized_keys");
+
+        // Malformed PEM signature
+        let err_fmt = verify_ssh_signature(
+            challenge,
+            "not-a-signature",
+            std::slice::from_ref(&authorized),
+        )
+        .expect_err("malformed signature must fail");
+        assert_eq!(err_fmt, "invalid SSH signature format");
+
+        // Expired challenge
+        let verifier = Arc::new(SshAuthVerifier::new(
+            dir.path().to_path_buf(),
+            None,
+            Vec::new(),
+            3600,
+            false,
+            "local-static-secret".to_string(),
+        ));
+        {
+            let mut guard = verifier.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.challenges.insert(
+                "chg_expired".to_string(),
+                PendingChallenge {
+                    challenge: challenge.to_string(),
+                    expires_at_ms: now_ms() - 1,
+                },
+            );
+        }
+        let err_exp = verifier
+            .verify_challenge(SshVerifyRequest {
+                challenge_id: "chg_expired".to_string(),
+                signature: valid_sig,
+            })
+            .await
+            .expect_err("expired challenge must fail");
+        assert!(
+            err_exp.contains("expired"),
+            "unexpected expired challenge error: {err_exp}"
+        );
+    }
+
+    #[test]
+    fn client_token_cache_persists_in_sqlite_without_json_file() {
+        let dir = tempdir().expect("tempdir");
+        let origin = "https://hub.example.com";
+        let hint = Some("dev-key");
+        let entry = CachedSshTokenEntry {
+            token: format!("{SSH_TOKEN_PREFIX}cached_test"),
+            fingerprint: "SHA256:testfp".to_string(),
+            label: "dev-mac".to_string(),
+            expires_at_ms: now_ms() + 300_000,
+        };
+        save_cached_token(dir.path(), origin, hint, &entry);
+        assert_state_db_0600_without_legacy_json(dir.path());
+        assert!(cached_token_exists_in_db(dir.path(), origin, hint));
+
+        let loaded = load_cached_token(dir.path(), origin, hint).expect("load cached token");
+        assert_eq!(loaded.token, entry.token);
+        assert_eq!(loaded.fingerprint, entry.fingerprint);
+
+        delete_cached_token(dir.path(), origin, hint);
+        assert!(!cached_token_exists_in_db(dir.path(), origin, hint));
+        assert!(load_cached_token(dir.path(), origin, hint).is_none());
+        assert_state_db_0600_without_legacy_json(dir.path());
+    }
+
     #[tokio::test]
     async fn ssh_challenge_sign_verify_replay_and_revocation_work_end_to_end() {
         let dir = tempdir().expect("tempdir");
-        let (priv_ed, pub_ed) = generate_test_keypair(dir.path(), "id_ed25519", "ed25519");
-        let (priv_other, _pub_other) = generate_test_keypair(dir.path(), "id_other", "ed25519");
+        let (priv_ed, pub_ed, _) = generate_ed25519_keypair(dir.path(), "id_ed25519");
+        let (priv_other, _pub_other, _) = generate_ed25519_keypair(dir.path(), "id_other");
 
         let auth_keys_path = dir.path().join(AUTHORIZED_KEYS_FILENAME);
         let (added_key, inserted) =
@@ -1532,12 +1933,14 @@ mod tests {
                 .authorize_token(Some(&tok_resp.token), true)
                 .is_ok()
         );
+        assert!(!issued_token_exists_in_db(dir.path(), &tok_resp.token));
+        assert_state_db_0600_without_legacy_json(dir.path());
     }
 
     #[tokio::test]
     async fn persistent_default_ttl_survives_verifier_restart() {
         let dir = tempdir().expect("tempdir");
-        let (priv_ed, pub_ed) = generate_test_keypair(dir.path(), "id_persistent", "ed25519");
+        let (priv_ed, pub_ed, _) = generate_ed25519_keypair(dir.path(), "id_persistent");
         let auth_keys_path = dir.path().join(AUTHORIZED_KEYS_FILENAME);
         let (added_key, inserted) = add_authorized_key_to_file(
             &auth_keys_path,
@@ -1574,19 +1977,8 @@ mod tests {
             tok.expires_at_ms
         );
 
-        let persisted_path = dir.path().join(SSH_ISSUED_TOKENS_FILENAME);
-        let raw = fs::read_to_string(&persisted_path).expect("persisted issued tokens file");
-        assert!(raw.contains(&tok.token));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&persisted_path)
-                .expect("metadata")
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(mode, 0o600, "ssh_issued_tokens.json permission");
-        }
+        assert_state_db_0600_without_legacy_json(dir.path());
+        assert!(issued_token_exists_in_db(dir.path(), &tok.token));
 
         // Simulate a server restart over the same state directory.
         let restarted = Arc::new(SshAuthVerifier::new(
@@ -1608,7 +2000,7 @@ mod tests {
     #[tokio::test]
     async fn removing_key_immediately_revokes_persisted_token_and_explicit_ttl_expires() {
         let dir = tempdir().expect("tempdir");
-        let (priv_ed, pub_ed) = generate_test_keypair(dir.path(), "id_revoke", "ed25519");
+        let (priv_ed, pub_ed, _) = generate_ed25519_keypair(dir.path(), "id_revoke");
         let auth_keys_path = dir.path().join(AUTHORIZED_KEYS_FILENAME);
         add_authorized_key_to_file(
             &auth_keys_path,
@@ -1642,11 +2034,10 @@ mod tests {
             !verifier.authorize_token(Some(&tok.token), true).is_ok(),
             "removed key should revoke the token on the live verifier"
         );
-        let persisted_path = dir.path().join(SSH_ISSUED_TOKENS_FILENAME);
-        let raw = fs::read_to_string(&persisted_path).expect("persisted issued tokens file");
+        assert_state_db_0600_without_legacy_json(dir.path());
         assert!(
-            !raw.contains(&tok.token),
-            "revoked token should be dropped from disk"
+            !issued_token_exists_in_db(dir.path(), &tok.token),
+            "revoked token should be dropped from state.db"
         );
 
         let restarted = Arc::new(SshAuthVerifier::new(
@@ -1701,6 +2092,7 @@ mod tests {
                 .is_ok(),
             "explicit positive TTL token should expire"
         );
+        assert!(!issued_token_exists_in_db(dir.path(), &ttl_tok.token));
         let ttl_restarted = Arc::new(SshAuthVerifier::new(
             dir.path().to_path_buf(),
             None,
@@ -1713,6 +2105,400 @@ mod tests {
             !ttl_restarted
                 .authorize_token(Some(&ttl_tok.token), true)
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn ssh_keygen_available_exact_output_with_normal_and_empty_path() {
+        const EMPTY_EXPECTED: &str = "built-in ssh-key verifier ready (external ssh-keygen optional for sk-*/agent client signing)";
+        if env::var_os("MOLTEN_TEST_EMPTY_PATH_CHILD").is_some() {
+            assert_eq!(
+                ssh_keygen_available().expect("empty path ready"),
+                EMPTY_EXPECTED
+            );
+            return;
+        }
+
+        let got = ssh_keygen_available().expect("normal path ready");
+        let expected = if has_ssh_keygen() {
+            let version = Command::new("ssh")
+                .arg("-V")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .ok()
+                .map(|out| {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    if stderr.is_empty() {
+                        String::from_utf8_lossy(&out.stdout).trim().to_string()
+                    } else {
+                        stderr
+                    }
+                })
+                .filter(|s| !s.is_empty());
+            match version {
+                Some(ver) => format!("built-in ssh-key verifier ready ({ver})"),
+                None => "built-in ssh-key verifier ready (ssh-keygen available)".to_string(),
+            }
+        } else {
+            EMPTY_EXPECTED.to_string()
+        };
+        assert_eq!(got, expected);
+
+        let exe = env::current_exe().expect("current test binary");
+        let child = Command::new(exe)
+            .args([
+                "--exact",
+                "ssh_auth::tests::ssh_keygen_available_exact_output_with_normal_and_empty_path",
+                "--nocapture",
+            ])
+            .env("PATH", "")
+            .env("MOLTEN_TEST_EMPTY_PATH_CHILD", "1")
+            .output()
+            .expect("spawn empty PATH child");
+        assert!(
+            child.status.success(),
+            "empty PATH child failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_keygen_available_falls_back_when_ssh_version_unavailable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const EXPECTED: &str = "built-in ssh-key verifier ready (ssh-keygen available)";
+        if env::var_os("MOLTEN_TEST_SSH_KEYGEN_ONLY_CHILD").is_some() {
+            assert_eq!(
+                ssh_keygen_available().expect("ssh-keygen-only path ready"),
+                EXPECTED
+            );
+            return;
+        }
+
+        let bin_dir = tempdir().expect("tempdir for stub ssh-keygen");
+        let stub = bin_dir.path().join("ssh-keygen");
+        fs::write(&stub, b"#!/bin/sh\nexit 0\n").expect("write stub ssh-keygen");
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755))
+            .expect("chmod stub ssh-keygen");
+
+        let exe = env::current_exe().expect("current test binary");
+        let child = Command::new(exe)
+            .args([
+                "--exact",
+                "ssh_auth::tests::ssh_keygen_available_falls_back_when_ssh_version_unavailable",
+                "--nocapture",
+            ])
+            .env("PATH", bin_dir.path())
+            .env("MOLTEN_TEST_SSH_KEYGEN_ONLY_CHILD", "1")
+            .output()
+            .expect("spawn ssh-keygen-only PATH child");
+        assert!(
+            child.status.success(),
+            "ssh-keygen-only PATH child failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+    }
+
+    #[test]
+    fn try_sign_private_key_in_memory_handles_plaintext_encrypted_sk_and_missing() {
+        let dir = tempdir().expect("tempdir");
+        assert!(try_sign_private_key_in_memory("chg", &dir.path().join("missing")).is_none());
+
+        let garbage = dir.path().join("garbage");
+        fs::write(&garbage, b"not an openssh key").expect("write garbage");
+        assert!(try_sign_private_key_in_memory("chg", &garbage).is_none());
+
+        let (priv_ed, _pub_ed, priv_key) = generate_ed25519_keypair(dir.path(), "id_mem");
+        let pub_line = priv_key.public_key().to_openssh().expect("encode pub");
+        let authorized = parse_ssh_public_key(&pub_line, "mem").expect("parse pub");
+        let sig = try_sign_private_key_in_memory("molten-mem-challenge", &priv_ed)
+            .expect("plaintext ed25519 must sign in memory")
+            .expect("in-memory signature encoding must succeed");
+        let verified = verify_ssh_signature("molten-mem-challenge", &sig, &[authorized])
+            .expect("verify in-memory signature");
+        assert_eq!(verified.key_type, "ssh-ed25519");
+
+        if has_ssh_keygen() {
+            let enc_path = dir.path().join("id_encrypted");
+            let status = Command::new("ssh-keygen")
+                .args([
+                    "-q", "-t", "ed25519", "-N", "testpass", "-C", "enc@test", "-f",
+                ])
+                .arg(&enc_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .expect("spawn ssh-keygen for encrypted key");
+            assert!(
+                status.success(),
+                "ssh-keygen failed to create encrypted key"
+            );
+            assert!(
+                try_sign_private_key_in_memory("molten-enc-challenge", &enc_path).is_none(),
+                "encrypted key must not sign in memory"
+            );
+        }
+
+        // Security-key (sk-ssh-ed25519@openssh.com) private key must return None.
+        let push_str = |buf: &mut Vec<u8>, data: &[u8]| {
+            buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            buf.extend_from_slice(data);
+        };
+        let mut pub_blob = Vec::new();
+        push_str(&mut pub_blob, b"sk-ssh-ed25519@openssh.com");
+        push_str(&mut pub_blob, &[1u8; 32]);
+        push_str(&mut pub_blob, b"ssh:");
+        let mut priv_blob = Vec::new();
+        priv_blob.extend_from_slice(&42u32.to_be_bytes());
+        priv_blob.extend_from_slice(&42u32.to_be_bytes());
+        priv_blob.extend_from_slice(&pub_blob);
+        priv_blob.push(0); // sk flags
+        push_str(&mut priv_blob, &[2u8; 32]); // key handle
+        push_str(&mut priv_blob, &[0u8; 0]); // reserved
+        push_str(&mut priv_blob, b"sk@test");
+        let mut pad = 1u8;
+        while priv_blob.len() % 8 != 0 {
+            priv_blob.push(pad);
+            pad += 1;
+        }
+        let mut raw = Vec::from(&b"openssh-key-v1\0"[..]);
+        push_str(&mut raw, b"none");
+        push_str(&mut raw, b"none");
+        push_str(&mut raw, b"");
+        raw.extend_from_slice(&1u32.to_be_bytes());
+        push_str(&mut raw, &pub_blob);
+        push_str(&mut raw, &priv_blob);
+        let sk_pem = format!(
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n{}\n-----END OPENSSH PRIVATE KEY-----\n",
+            STANDARD.encode(&raw)
+        );
+        let sk_path = dir.path().join("id_ed25519_sk");
+        fs::write(&sk_path, sk_pem).expect("write sk key");
+        assert!(
+            try_sign_private_key_in_memory("molten-sk-challenge", &sk_path).is_none(),
+            "sk-* key must not sign in memory"
+        );
+    }
+
+    #[test]
+    fn load_issued_tokens_prunes_expired_revoked_and_trims_in_db_order() {
+        let dir = tempdir().expect("tempdir");
+        let (_priv_ed, pub_ed, _) = generate_ed25519_keypair(dir.path(), "id_trim");
+        let auth_keys_path = dir.path().join(AUTHORIZED_KEYS_FILENAME);
+        let (authorized, _) =
+            add_authorized_key_to_file(&auth_keys_path, pub_ed.to_str().unwrap(), Some("trim"))
+                .expect("add key");
+        let now = now_ms();
+        let expired_tok = format!("{SSH_TOKEN_PREFIX}expired");
+        let revoked_tok = format!("{SSH_TOKEN_PREFIX}revoked");
+        let earliest_tok = format!("{SSH_TOKEN_PREFIX}earliest");
+        let tie_a_tok = format!("{SSH_TOKEN_PREFIX}tie_a");
+        let tie_b_tok = format!("{SSH_TOKEN_PREFIX}tie_b");
+
+        let db = StateDb::open(dir.path()).expect("open db");
+        db.with_tx(|tx| {
+            let mut stmt = tx.prepare(
+                "INSERT INTO ssh_issued_tokens
+                    (token, fingerprint, label, issued_at_ms, expires_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            stmt.execute(params![
+                expired_tok,
+                authorized.fingerprint,
+                "exp",
+                now - 20_000,
+                now - 1_000
+            ])?;
+            stmt.execute(params![
+                revoked_tok,
+                "SHA256:revoked",
+                "rev",
+                now,
+                now + 500_000
+            ])?;
+            stmt.execute(params![
+                earliest_tok,
+                authorized.fingerprint,
+                "early",
+                now,
+                now + 50_000
+            ])?;
+            stmt.execute(params![
+                tie_a_tok,
+                authorized.fingerprint,
+                "tie-a",
+                now,
+                now + 100_000
+            ])?;
+            stmt.execute(params![
+                tie_b_tok,
+                authorized.fingerprint,
+                "tie-b",
+                now,
+                now + 100_000
+            ])?;
+            for i in 0..(MAX_ISSUED_TOKENS - 1) {
+                let tok = format!("{SSH_TOKEN_PREFIX}keep_{i:05}");
+                stmt.execute(params![
+                    tok,
+                    authorized.fingerprint,
+                    "keep",
+                    now,
+                    now + 200_000 + i as i64
+                ])?;
+            }
+            Ok(())
+        })
+        .expect("seed issued tokens");
+
+        let verifier = SshAuthVerifier::new(
+            dir.path().to_path_buf(),
+            None,
+            Vec::new(),
+            DEFAULT_SSH_TOKEN_TTL_SECS,
+            false,
+            "local-static-secret".to_string(),
+        );
+        let mem_tokens: HashSet<String> = verifier
+            .state
+            .lock()
+            .unwrap()
+            .tokens
+            .keys()
+            .cloned()
+            .collect();
+        let db_tokens: HashSet<String> = db
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare("SELECT token FROM ssh_issued_tokens")?;
+                let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+                rows.collect::<rusqlite::Result<HashSet<_>>>()
+            })
+            .expect("query db tokens");
+
+        assert_eq!(mem_tokens.len(), MAX_ISSUED_TOKENS);
+        assert_eq!(mem_tokens, db_tokens);
+        for dropped in [&expired_tok, &revoked_tok, &earliest_tok, &tie_a_tok] {
+            assert!(!mem_tokens.contains(dropped), "expected {dropped} pruned");
+        }
+        assert!(mem_tokens.contains(&tie_b_tok), "tie_b must outrank tie_a");
+    }
+
+    #[tokio::test]
+    async fn verify_challenge_evicts_same_token_as_db_when_at_capacity() {
+        let dir = tempdir().expect("tempdir");
+        let (priv_ed, pub_ed, _) = generate_ed25519_keypair(dir.path(), "id_cap");
+        let auth_keys_path = dir.path().join(AUTHORIZED_KEYS_FILENAME);
+        let (authorized, _) =
+            add_authorized_key_to_file(&auth_keys_path, pub_ed.to_str().unwrap(), Some("cap"))
+                .expect("add key");
+        let now = now_ms();
+        let far_expiry = now + 10_000_000;
+
+        let db = StateDb::open(dir.path()).expect("open db");
+        db.with_tx(|tx| {
+            let mut stmt = tx.prepare(
+                "INSERT INTO ssh_issued_tokens
+                    (token, fingerprint, label, issued_at_ms, expires_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for i in 0..MAX_ISSUED_TOKENS {
+                let tok = format!("{SSH_TOKEN_PREFIX}existing_{i:05}");
+                stmt.execute(params![
+                    tok,
+                    authorized.fingerprint,
+                    "existing",
+                    now,
+                    far_expiry + i as i64
+                ])?;
+            }
+            Ok(())
+        })
+        .expect("fill issued token table");
+
+        // Explicit short TTL guarantees the newly minted token expires earlier than every
+        // existing row, so DB eviction drops the new token rather than an older row.
+        let verifier = Arc::new(SshAuthVerifier::new(
+            dir.path().to_path_buf(),
+            None,
+            Vec::new(),
+            60,
+            false,
+            "local-static-secret".to_string(),
+        ));
+        let ch = verifier.issue_challenge();
+        let sig = try_sign_private_key_in_memory(&ch.challenge, &priv_ed)
+            .expect("sign in memory")
+            .expect("signature");
+        let minted = verifier
+            .verify_challenge(SshVerifyRequest {
+                challenge_id: ch.challenge_id,
+                signature: sig,
+            })
+            .await
+            .expect("verify challenge");
+        assert!(minted.expires_at_ms < far_expiry);
+
+        let mem_tokens: HashSet<String> = verifier
+            .state
+            .lock()
+            .unwrap()
+            .tokens
+            .keys()
+            .cloned()
+            .collect();
+        let db_tokens: HashSet<String> = db
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare("SELECT token FROM ssh_issued_tokens")?;
+                let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+                rows.collect::<rusqlite::Result<HashSet<_>>>()
+            })
+            .expect("query db tokens");
+
+        assert_eq!(mem_tokens.len(), MAX_ISSUED_TOKENS);
+        assert_eq!(mem_tokens, db_tokens);
+        assert!(
+            !mem_tokens.contains(&minted.token),
+            "memory eviction must match DB and drop the earlier-expiring minted token"
+        );
+    }
+
+    #[test]
+    fn cached_token_open_failure_paths_do_not_panic() {
+        let dir = tempdir().expect("tempdir");
+        let origin = "https://hub.example.com";
+        let hint = Some("fail-key");
+        let entry = CachedSshTokenEntry {
+            token: format!("{SSH_TOKEN_PREFIX}cached_fail"),
+            fingerprint: "SHA256:failfp".to_string(),
+            label: "fail".to_string(),
+            expires_at_ms: now_ms() + 300_000,
+        };
+
+        // Regular file occupying state_dir causes StateDb::open to fail in save_cached_token.
+        let file_as_dir = dir.path().join("not_a_dir");
+        fs::write(&file_as_dir, b"blocker").expect("write blocker file");
+        save_cached_token(&file_as_dir, origin, hint, &entry);
+        delete_cached_token(&file_as_dir, origin, hint);
+        assert!(load_cached_token(&file_as_dir, origin, hint).is_none());
+        assert!(file_as_dir.is_file());
+
+        // Existing corrupt state.db passes is_file() and fails StateDb::open in delete_cached_token.
+        let corrupt_dir = dir.path().join("corrupt_state");
+        fs::create_dir_all(&corrupt_dir).expect("mkdir corrupt_state");
+        let corrupt_db = state_db_path(&corrupt_dir);
+        fs::write(&corrupt_db, b"not a sqlite database").expect("write corrupt state.db");
+        save_cached_token(&corrupt_dir, origin, hint, &entry);
+        delete_cached_token(&corrupt_dir, origin, hint);
+        assert!(load_cached_token(&corrupt_dir, origin, hint).is_none());
+        assert_eq!(
+            fs::read(&corrupt_db).expect("read corrupt db"),
+            b"not a sqlite database"
         );
     }
 }

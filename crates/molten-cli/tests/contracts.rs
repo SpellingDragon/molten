@@ -4521,8 +4521,23 @@ async fn c11_cold_harness_and_dual_visibility_lazy_mcp_and_ssh_on_demand_e2e() {
         "two consecutive plane tool calls must hot-reuse one harness CLI process"
     );
     assert!(
-        state_dir.join("ssh_plane_catalog_c_ssh.json").is_file(),
-        "ssh palette catalog cache must be persisted under the gateway state dir"
+        !state_dir.join("ssh_plane_catalog_c_ssh.json").exists(),
+        "legacy ssh_plane_catalog_c_ssh.json must not exist after SQLite single-store migration"
+    );
+    let catalog_db = molten_core::store::StateDb::open(&state_dir).expect("open gateway state.db");
+    let catalogs = catalog_db
+        .load_plane_catalogs()
+        .expect("load plane_catalogs");
+    let cached_tools = catalogs
+        .get("c_ssh")
+        .expect("plane_catalogs must contain c_ssh entry");
+    let cached_names: Vec<&str> = cached_tools
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert!(
+        cached_names.contains(&"Read") && cached_names.contains(&"Bash"),
+        "cached plane_catalogs[c_ssh] must include Read and Bash, got {cached_names:?}"
     );
 
     // 4. Idle timeout reclaims the warm SSH session; tools/list hits the cached
@@ -4677,24 +4692,49 @@ async fn c11_cold_harness_and_dual_visibility_persistent_ssh_auth_across_restart
         json!("molten-plane-c_auth")
     );
 
-    // The issued token is persisted with 0600 permissions.
+    // The issued token is persisted in 0600 WAL state.db with no legacy JSON files.
     let issued_path = state_dir.join(SSH_ISSUED_TOKENS_FILENAME);
-    let issued_raw = fs::read_to_string(&issued_path).expect("read ssh_issued_tokens.json");
+    assert_eq!(issued_path, state_dir.join("state.db"));
+    assert!(issued_path.is_file(), "state.db must exist after SSH login");
     assert!(
-        issued_raw.contains(&token),
-        "ssh_issued_tokens.json must persist the minted token"
+        !state_dir.join("ssh_issued_tokens.json").exists(),
+        "legacy ssh_issued_tokens.json must not be created"
+    );
+    assert!(
+        !state_dir.join("ssh_tokens.json").exists(),
+        "legacy ssh_tokens.json must not be created"
     );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
 
         let mode = fs::metadata(&issued_path)
-            .expect("issued tokens metadata")
+            .expect("state.db metadata")
             .permissions()
             .mode()
             & 0o777;
-        assert_eq!(mode, 0o600, "ssh_issued_tokens.json permission");
+        assert_eq!(mode, 0o600, "state.db permission");
     }
+    let issued_conn = rusqlite::Connection::open(&issued_path).expect("open state.db");
+    let journal_mode: String = issued_conn
+        .query_row("PRAGMA journal_mode;", [], |row| row.get(0))
+        .expect("query journal_mode");
+    assert!(
+        journal_mode.eq_ignore_ascii_case("wal"),
+        "expected WAL journal_mode, got {journal_mode}"
+    );
+    let token_count: i64 = issued_conn
+        .query_row(
+            "SELECT COUNT(*) FROM ssh_issued_tokens WHERE token = ?1",
+            rusqlite::params![token],
+            |row| row.get(0),
+        )
+        .expect("count issued ssh token");
+    assert_eq!(
+        token_count, 1,
+        "state.db ssh_issued_tokens must persist the minted token"
+    );
+    drop(issued_conn);
 
     // Simulate a server restart over the same state directory with a brand-new
     // verifier and router: the original token must stay valid without re-login.
@@ -7356,7 +7396,7 @@ async fn c12_spatiotemporal_four_tier_qoder_reasoning_cold_harness_and_connect_b
         .filter_map(|model| model.as_str())
         .collect();
     assert!(
-        connect_models.iter().any(|id| *id == "ultimate"),
+        connect_models.contains(&"ultimate"),
         "models={connect_models:?}"
     );
     assert!(
@@ -7511,6 +7551,8 @@ async fn c12_spatiotemporal_four_tier_qoder_reasoning_cold_harness_and_connect_b
         .args([
             "connect",
             "dsh",
+            "--session",
+            "latest",
             "--client-dir",
             dsh_dir.to_str().expect("dsh client dir"),
             "--hub",
@@ -8654,4 +8696,4935 @@ async fn c13_mobile_zero_config_usability_and_stability_connect_up_and_resilient
     );
 
     c12_kill_child(&mut bridge_serve).await;
+}
+
+const C14_KEY: &str = "molten_c14_contract_gateway_key";
+
+struct C14PidGuard(PathBuf);
+
+impl C14PidGuard {
+    fn stop_and_wait(&self) -> Option<u32> {
+        let raw = fs::read_to_string(&self.0).ok()?;
+        let pid = raw.trim().parse::<u32>().ok()?;
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let alive = Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if !alive {
+                return Some(pid);
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let _ = Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let kill_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < kill_deadline {
+            let alive = Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if !alive {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        Some(pid)
+    }
+}
+
+impl Drop for C14PidGuard {
+    fn drop(&mut self) {
+        let _ = self.stop_and_wait();
+    }
+}
+
+struct C14HoldGate {
+    marker: String,
+    entered: Mutex<Option<oneshot::Sender<()>>>,
+    release: tokio::sync::Mutex<Option<oneshot::Receiver<()>>>,
+}
+
+impl C14HoldGate {
+    fn new(marker: impl Into<String>) -> (Arc<Self>, oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        (
+            Arc::new(Self {
+                marker: marker.into(),
+                entered: Mutex::new(Some(entered_tx)),
+                release: tokio::sync::Mutex::new(Some(release_rx)),
+            }),
+            entered_rx,
+            release_tx,
+        )
+    }
+}
+
+struct C14MockPlaneC {
+    url: String,
+    exec_count: Arc<AtomicUsize>,
+    calls: Arc<Mutex<Vec<(String, Value)>>>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    join: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl C14MockPlaneC {
+    async fn spawn(c_workspace: PathBuf, remote_secret: String, subagent_secret: String) -> Self {
+        Self::spawn_with_gates(c_workspace, remote_secret, subagent_secret, Vec::new()).await
+    }
+
+    async fn spawn_with_gates(
+        c_workspace: PathBuf,
+        remote_secret: String,
+        subagent_secret: String,
+        gates: Vec<Arc<C14HoldGate>>,
+    ) -> Self {
+        let exec_count = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let exec_cl = exec_count.clone();
+        let calls_cl = calls.clone();
+        let gates = Arc::new(gates);
+        let ws_str = c_workspace.to_string_lossy().to_string();
+
+        let app = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(move |axum::Json(req): axum::Json<Value>| {
+                let exec_cl = exec_cl.clone();
+                let calls_cl = calls_cl.clone();
+                let gates = gates.clone();
+                let ws_str = ws_str.clone();
+                let remote_secret = remote_secret.clone();
+                let subagent_secret = subagent_secret.clone();
+                async move {
+                    let id = req.get("id").cloned().unwrap_or(json!(1));
+                    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                    match method {
+                        "initialize" => axum::Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-03-26",
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "mock-plane-c", "version": "1.0" }
+                            }
+                        })),
+                        "tools/list" => axum::Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "tools": [
+                                    {
+                                        "name": "Read",
+                                        "description": "Remote Read on plane C",
+                                        "inputSchema": {
+                                            "type": "object",
+                                            "properties": {
+                                                "file_path": { "type": "string" },
+                                                "note": { "type": "string" }
+                                            }
+                                        }
+                                    },
+                                    {
+                                        "name": "Write",
+                                        "description": "Remote Write on plane C",
+                                        "inputSchema": { "type": "object", "properties": {} }
+                                    },
+                                    {
+                                        "name": "Edit",
+                                        "description": "Remote Edit on plane C",
+                                        "inputSchema": { "type": "object", "properties": {} }
+                                    },
+                                    {
+                                        "name": "Bash",
+                                        "description": "Remote Bash on plane C",
+                                        "inputSchema": {
+                                            "type": "object",
+                                            "properties": { "command": { "type": "string" } }
+                                        }
+                                    },
+                                    {
+                                        "name": "Glob",
+                                        "description": "Remote Glob on plane C",
+                                        "inputSchema": { "type": "object", "properties": {} }
+                                    },
+                                    {
+                                        "name": "Grep",
+                                        "description": "Remote Grep on plane C",
+                                        "inputSchema": { "type": "object", "properties": {} }
+                                    },
+                                    {
+                                        "name": "WakeEcho",
+                                        "description": "Custom remote echo tool on plane C",
+                                        "inputSchema": {
+                                            "type": "object",
+                                            "properties": { "text": { "type": "string" } }
+                                        }
+                                    },
+                                    {
+                                        "name": "Agent",
+                                        "description": "Intentional duplicate remote subagent tool that must be filtered",
+                                        "inputSchema": {
+                                            "type": "object",
+                                            "properties": { "prompt": { "type": "string" } }
+                                        }
+                                    }
+                                ]
+                            }
+                        })),
+                        "tools/call" => {
+                            let name = req["params"]["name"]
+                                .as_str()
+                                .unwrap_or("unknown")
+                                .to_string();
+                            let args = req["params"]
+                                .get("arguments")
+                                .cloned()
+                                .unwrap_or_else(|| json!({}));
+                            exec_cl.fetch_add(1, Ordering::SeqCst);
+                            calls_cl.lock().unwrap().push((name.clone(), args.clone()));
+                            if name == "WakeEcho" {
+                                let arg_text =
+                                    args.get("text").and_then(Value::as_str).unwrap_or("");
+                                for gate in gates.iter() {
+                                    if arg_text.contains(&gate.marker) {
+                                        if let Some(tx) = gate.entered.lock().unwrap().take() {
+                                            let _ = tx.send(());
+                                        }
+                                        if let Some(rx) = gate.release.lock().await.take() {
+                                            let _ = tokio::time::timeout(
+                                                Duration::from_secs(5),
+                                                rx,
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                }
+                            }
+                            let text = match name.as_str() {
+                                "WakeEcho" => format!(
+                                    "wake_echo:{} ws={ws_str}",
+                                    args.get("text").and_then(Value::as_str).unwrap_or("")
+                                ),
+                                "Bash" => format!(
+                                    "bash_ok cwd={ws_str} cmd={} secret={subagent_secret}",
+                                    args.get("command").and_then(Value::as_str).unwrap_or("")
+                                ),
+                                "Read" => {
+                                    let file = args
+                                        .get("file_path")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    if args.get("note").is_some() {
+                                        format!(
+                                            "read_ok ws={ws_str} file={file} remote_secret={remote_secret}"
+                                        )
+                                    } else {
+                                        format!("read_ok ws={ws_str} file={file}")
+                                    }
+                                }
+                                _ => format!("ok:{name}"),
+                            };
+                            axum::Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [{ "type": "text", "text": text }],
+                                    "isError": false
+                                }
+                            }))
+                        }
+                        _ => axum::Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32601, "message": format!("unsupported method {method}") }
+                        })),
+                    }
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock plane C");
+        let addr = listener.local_addr().expect("mock plane C addr");
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let join = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await;
+        });
+
+        Self {
+            url: format!("http://{addr}/mcp"),
+            exec_count,
+            calls,
+            shutdown_tx: Some(shutdown_tx),
+            join: Some(join),
+        }
+    }
+
+    async fn stop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(join) = self.join.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+        }
+    }
+}
+
+struct C14Gateway {
+    addr: SocketAddr,
+    engine: Arc<TurnEngine>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    join: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl C14Gateway {
+    async fn start(
+        state_dir: PathBuf,
+        key: &str,
+        driver: Arc<dyn ReasoningDriver>,
+        upstream: &str,
+    ) -> Self {
+        Self::start_with_planes(state_dir, key, driver, upstream, Vec::new(), Vec::new()).await
+    }
+
+    async fn start_with_planes(
+        state_dir: PathBuf,
+        key: &str,
+        driver: Arc<dyn ReasoningDriver>,
+        upstream: &str,
+        execution_planes: Vec<molten_core::planes::ExecutionPlaneSpec>,
+        plane_endpoints: Vec<molten_core::planes::PlaneEndpointSpec>,
+    ) -> Self {
+        fs::create_dir_all(&state_dir).expect("create c14 state_dir");
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind c14 gateway");
+        let addr = listener.local_addr().expect("c14 local_addr");
+
+        let mut cfg = MoltenConfig {
+            host: "127.0.0.1".into(),
+            port: addr.port(),
+            key: key.to_string(),
+            min_interval_ms: 0,
+            jitter_ms: 0,
+            upstream: upstream.to_string(),
+            execution_planes,
+            plane_endpoints,
+            ..Default::default()
+        };
+        cfg.acp.mcp_only = false;
+        cfg.features.multi_plane = true;
+        cfg.features.distributed_fabric = true;
+        cfg.features.syscall_interceptors = true;
+        cfg.features.vault_redaction = true;
+
+        let config_toml = format!(
+            "host = \"127.0.0.1\"\n\
+             port = {}\n\
+             key = \"{}\"\n\
+             upstream = \"{}\"\n\
+             min_interval_ms = 0\n\
+             jitter_ms = 0\n\n\
+             [features]\n\
+             multi_plane = true\n\
+             distributed_fabric = true\n\
+             syscall_interceptors = true\n\
+             vault_redaction = true\n",
+            addr.port(),
+            key,
+            upstream,
+        );
+        fs::write(state_dir.join("config.toml"), config_toml).expect("write c14 config.toml");
+
+        let logger = Arc::new(RequestLogger::new(&state_dir));
+        let task_ledger = Arc::new(TaskLedger::new(&state_dir));
+        let book = Arc::new(BranchBook::new(&state_dir));
+        let context_store = Arc::new(ContextStore::new(
+            &state_dir,
+            Some(3_600_000),
+            Some(50),
+            Some(32 * 1024 * 1024),
+        ));
+        let trace_recorder = Arc::new(TraceRecorder::from_acp_config(&cfg.acp, &state_dir));
+        let exe_path = PathBuf::from(env!("CARGO_BIN_EXE_molten"));
+        let mcp_pool = McpPoolManager::new(
+            McpPoolManagerConfig {
+                dir: state_dir.clone(),
+                exe_path,
+                max_live_mcp_sessions: 16,
+                mcp_ready_wait_ms: 0,
+                mcp_ready_retries: 0,
+                mcp_shutdown_timeout_ms: 200,
+                mcp_notify_timeout_ms: 1_000,
+                compaction_max_block_reads: 8,
+                safe_shutdown: true,
+            },
+            logger.clone(),
+            task_ledger.clone(),
+            context_store.clone(),
+            book.clone(),
+        );
+        mcp_pool.set_port(addr.port());
+
+        let engine = TurnEngine::new(
+            cfg,
+            state_dir.clone(),
+            Some(driver),
+            None,
+            book,
+            task_ledger,
+            context_store,
+            Some(mcp_pool),
+            trace_recorder,
+            logger,
+        );
+        engine.set_vault_store(Arc::new(
+            molten_core::vault::SessionVaultStore::with_state_dir(&state_dir)
+                .expect("persistent vault store"),
+        ));
+        engine.set_plane_bindings(Arc::new(molten_core::planes::SessionPlaneBindings::new(
+            &state_dir,
+        )));
+        engine.ensure_driver_ready().await.expect("driver ready");
+
+        let router = build_router(engine.clone());
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let join = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+        });
+
+        Self {
+            addr,
+            engine,
+            shutdown_tx: Some(shutdown_tx),
+            join: Some(join),
+        }
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    async fn stop(&mut self) {
+        self.engine.shutdown("c14_test_end").await;
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(join) = self.join.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+        }
+    }
+}
+
+async fn c14_post_mcp(
+    client: &reqwest::Client,
+    url: &str,
+    key: &str,
+    headers: &[(&str, &str)],
+    payload: Value,
+) -> (u16, Value) {
+    let mut req = client.post(url).bearer_auth(key).json(&payload);
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let resp = req
+        .send()
+        .await
+        .unwrap_or_else(|err| panic!("POST {url} failed: {err}"));
+    let status = resp.status().as_u16();
+    let body = resp.json::<Value>().await.unwrap_or_else(|_| json!({}));
+    (status, body)
+}
+
+async fn c14_post_chat_with_headers(
+    client: &reqwest::Client,
+    url: &str,
+    key: &str,
+    headers: &[(&str, &str)],
+    body: Value,
+) -> C12ChatReply {
+    let mut req = client.post(url).bearer_auth(key).json(&body);
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let resp = req
+        .send()
+        .await
+        .unwrap_or_else(|err| panic!("POST {url} failed: {err}"));
+    let status = resp.status().as_u16();
+    let session = resp
+        .headers()
+        .get("x-molten-session-id")
+        .and_then(|value| value.to_str().ok())
+        .map(ToOwned::to_owned);
+    let plane = resp
+        .headers()
+        .get("x-molten-execution-plane")
+        .and_then(|value| value.to_str().ok())
+        .map(ToOwned::to_owned);
+    let body = resp.json::<Value>().await.unwrap_or_else(|_| json!({}));
+    C12ChatReply {
+        status,
+        body,
+        session,
+        plane,
+    }
+}
+
+fn c14_env_user_msg(local_dir: &str, extra_reminder: Option<&str>, tag: &str) -> Value {
+    let mut content = format!(
+        "<system-reminder>\n\
+         As you answer the user's questions, you can use the following context:\n\
+         # Environment\n\
+         - Primary working directory: {local_dir}\n\
+         os=darwin\n\
+         </system-reminder>\n"
+    );
+    if let Some(extra) = extra_reminder {
+        content.push_str(extra);
+        content.push('\n');
+    }
+    content.push_str(tag);
+    json!({ "role": "user", "content": content })
+}
+
+fn c14_local_disk_tools() -> Vec<Value> {
+    vec![
+        c12_fn_tool(
+            "Read",
+            "Local read",
+            json!({ "type": "object", "properties": { "file_path": { "type": "string" } } }),
+        ),
+        c12_fn_tool(
+            "Write",
+            "Local write",
+            json!({ "type": "object", "properties": { "file_path": { "type": "string" } } }),
+        ),
+        c12_fn_tool(
+            "Edit",
+            "Local edit",
+            json!({ "type": "object", "properties": { "file_path": { "type": "string" } } }),
+        ),
+        c12_fn_tool(
+            "Bash",
+            "Local bash",
+            json!({ "type": "object", "properties": { "command": { "type": "string" } } }),
+        ),
+        c12_fn_tool(
+            "Glob",
+            "Local glob",
+            json!({ "type": "object", "properties": { "pattern": { "type": "string" } } }),
+        ),
+        c12_fn_tool(
+            "Grep",
+            "Local grep",
+            json!({ "type": "object", "properties": { "pattern": { "type": "string" } } }),
+        ),
+        c12_fn_tool(
+            "SearchWorkspace",
+            "Local workspace search",
+            json!({ "type": "object", "properties": { "query": { "type": "string" } } }),
+        ),
+    ]
+}
+
+fn c14_agent_tool() -> Value {
+    c12_fn_tool(
+        "Agent",
+        "Spawn a native subagent",
+        json!({
+            "type": "object",
+            "properties": {
+                "prompt": { "type": "string" },
+                "subagent_type": { "type": "string" },
+                "isolation": { "type": "string", "enum": ["default", "worktree"] }
+            },
+            "required": ["prompt", "isolation"]
+        }),
+    )
+}
+
+fn c14_shape1_tools() -> Value {
+    let mut tools = c14_local_disk_tools();
+    tools.push(c12_fn_tool(
+        "mcp__molten__Read",
+        "Unified molten Read",
+        json!({
+            "type": "object",
+            "properties": {
+                "file_path": { "type": "string" },
+                "note": { "type": "string" }
+            }
+        }),
+    ));
+    tools.push(c12_fn_tool(
+        "mcp__molten__Bash",
+        "Unified molten Bash",
+        json!({ "type": "object", "properties": { "command": { "type": "string" } } }),
+    ));
+    tools.push(c12_fn_tool(
+        "mcp__molten__molten_session_sync",
+        "Unified molten session sync",
+        json!({ "type": "object", "properties": { "session_id": { "type": "string" } } }),
+    ));
+    tools.push(c14_agent_tool());
+    Value::Array(tools)
+}
+
+fn c14_shape2_dsh_tools() -> Value {
+    let mut tools = c14_local_disk_tools();
+    tools.push(c12_fn_tool(
+        "mcp_molten_Read",
+        "DSH single-underscore molten Read",
+        json!({ "type": "object", "properties": { "file_path": { "type": "string" } } }),
+    ));
+    tools.push(c12_fn_tool(
+        "mcp_molten_Bash",
+        "DSH single-underscore molten Bash",
+        json!({ "type": "object", "properties": { "command": { "type": "string" } } }),
+    ));
+    Value::Array(tools)
+}
+
+fn c14_shape3_lazy_tools() -> Value {
+    let mut tools = c14_local_disk_tools();
+    tools.push(c12_fn_tool(
+        "mcp_list",
+        "Lazy list MCP tools",
+        json!({ "type": "object", "properties": { "server": { "type": "string" } } }),
+    ));
+    tools.push(c12_fn_tool(
+        "mcp_get",
+        "Lazy get MCP tool schema",
+        json!({ "type": "object", "properties": { "name": { "type": "string" } } }),
+    ));
+    tools.push(c12_fn_tool(
+        "mcp_call",
+        "Lazy call MCP tool",
+        json!({
+            "type": "object",
+            "properties": {
+                "server": { "type": "string" },
+                "tool": { "type": "string" },
+                "arguments": { "type": "object" }
+            },
+            "required": ["server", "tool"]
+        }),
+    ));
+    Value::Array(tools)
+}
+
+fn c14_find_tool<'a>(tools: &'a [Value], name: &str) -> Option<&'a Value> {
+    tools
+        .iter()
+        .find(|item| item.get("name").and_then(Value::as_str) == Some(name))
+}
+
+fn c14_assert_state_db_0600_wal(state_dir: &Path) -> PathBuf {
+    let db_path = state_dir.join("state.db");
+    assert!(
+        db_path.is_file(),
+        "state.db must exist under {}",
+        state_dir.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode = fs::metadata(&db_path)
+            .expect("state.db metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "state.db permission must be 0600");
+    }
+    let db = molten_core::store::StateDb::open(state_dir).expect("open state.db");
+    let journal_mode = db.journal_mode().expect("query state.db journal_mode");
+    assert!(
+        journal_mode.eq_ignore_ascii_case("wal"),
+        "expected WAL journal_mode for {}, got {journal_mode}",
+        db_path.display()
+    );
+    db_path
+}
+
+fn c14_assert_no_context_index_json(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            c14_assert_no_context_index_json(&path);
+        } else if path.file_name().and_then(|n| n.to_str()) == Some("index.json") {
+            panic!(
+                "legacy context index.json must not exist: {}",
+                path.display()
+            );
+        }
+    }
+}
+
+fn c14_assert_sqlite_wal_and_zero_plaintext(state_dir: &Path, secrets: &[&str]) {
+    c14_assert_state_db_0600_wal(state_dir);
+
+    for legacy in [
+        "sessions.json",
+        "sessions.archive.gz",
+        "session_events.json",
+        "session_transcripts.json",
+        "session_planes.json",
+        "branch_planes.json",
+        "dynamic_endpoints.json",
+        "plane_catalogs.json",
+        "tasks.json",
+        "cooldown.json",
+        "ssh_issued_tokens.json",
+        "ssh_tokens.json",
+        "claude-known-sessions.json",
+        "autowake.lock",
+    ] {
+        assert!(
+            !state_dir.join(legacy).exists(),
+            "legacy state file must not exist: {}/{legacy}",
+            state_dir.display()
+        );
+    }
+
+    let context_dir = state_dir.join("context");
+    if context_dir.exists() {
+        c14_assert_no_context_index_json(&context_dir);
+    }
+
+    if let Ok(entries) = fs::read_dir(state_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            assert!(
+                !(name.starts_with("ssh_plane_catalog_") && name.ends_with(".json")),
+                "legacy ssh plane catalog file must not exist: {name}"
+            );
+        }
+    }
+
+    // Scan sqlite files in a child process: an in-process fs::read() closes an fd
+    // to the same inode and drops all POSIX fcntl locks held by StateDb, letting a
+    // subsequent `molten status`/`sessions` child checkpoint & unlink WAL/SHM while
+    // this process still holds stale WAL/SHM mappings (triggering SQLITE_IOERR_SHORT_READ).
+    let files_to_scan: Vec<PathBuf> = ["state.db", "state.db-wal", "state.db-shm"]
+        .into_iter()
+        .map(|fname| state_dir.join(fname))
+        .filter(|path| path.is_file())
+        .collect();
+    if !files_to_scan.is_empty() {
+        let non_empty_secrets: Vec<&str> =
+            secrets.iter().copied().filter(|s| !s.is_empty()).collect();
+        if !non_empty_secrets.is_empty() {
+            let payload = json!({
+                "files": files_to_scan
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>(),
+                "secrets": non_empty_secrets,
+            });
+            let mut child = Command::new("python3")
+                .args([
+                    "-c",
+                    concat!(
+                        "import json, sys\n",
+                        "cfg = json.load(sys.stdin)\n",
+                        "secrets = [s.encode('utf-8') for s in cfg['secrets']]\n",
+                        "for f in cfg['files']:\n",
+                        "    try:\n",
+                        "        data = open(f, 'rb').read()\n",
+                        "    except FileNotFoundError:\n",
+                        "        continue\n",
+                        "    for idx, sec in enumerate(secrets):\n",
+                        "        if sec in data:\n",
+                        "            sys.stderr.write(f'plaintext secret[{idx}] leaked into {f}\\n')\n",
+                        "            sys.exit(1)\n",
+                    ),
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn python3 sqlite zero-plaintext scan");
+            {
+                let stdin = child.stdin.as_mut().expect("python3 stdin");
+                serde_json::to_writer(stdin, &payload).expect("write scan payload");
+            }
+            let out = child
+                .wait_with_output()
+                .expect("wait python3 sqlite zero-plaintext scan");
+            assert!(
+                out.status.success(),
+                "sqlite zero-plaintext scan failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
+
+fn c14_seed_wake_state_db(state_dir: &Path, plane_id: &str, mcp_url: &str) {
+    let wake_db = molten_core::store::StateDb::open(state_dir).expect("open wake state.db");
+    let spec = molten_core::planes::PlaneEndpointSpec {
+        plane_id: plane_id.to_string(),
+        mcp_url: mcp_url.to_string(),
+        ..Default::default()
+    };
+    wake_db
+        .upsert_fabric_endpoint_tx(&spec, None)
+        .expect("seed wake endpoint");
+    let tools = vec![
+        json!({
+            "name": "WakeEcho",
+            "description": "Persisted wake echo tool",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "text": { "type": "string" } }
+            }
+        }),
+        json!({
+            "name": "Read",
+            "description": "Persisted wake Read",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "file_path": { "type": "string" } }
+            }
+        }),
+    ];
+    wake_db
+        .save_plane_catalog(plane_id, &tools)
+        .expect("seed wake catalog");
+    drop(wake_db);
+}
+
+fn c14_write_wake_config(state_dir: &Path, wake_port: u16, default_plane: &str) {
+    let wake_config_toml = format!(
+        "host = \"127.0.0.1\"\n\
+         port = {wake_port}\n\
+         key = \"{C14_KEY}\"\n\
+         upstream = \"qoder\"\n\
+         default_plane = \"{default_plane}\"\n\
+         min_interval_ms = 0\n\
+         jitter_ms = 0\n\n\
+         [features]\n\
+         multi_plane = true\n\
+         distributed_fabric = true\n\
+         syscall_interceptors = true\n\
+         vault_redaction = true\n"
+    );
+    fs::write(state_dir.join("config.toml"), wake_config_toml).expect("write wake config.toml");
+}
+
+fn c14_assert_autowake_flock_unlocked(state_dir: &Path) {
+    assert!(
+        !state_dir.join("autowake.lock").exists(),
+        "legacy autowake.lock must not exist"
+    );
+    assert!(
+        !state_dir.join("dynamic_endpoints.json").exists(),
+        "legacy dynamic_endpoints.json must not exist"
+    );
+    let flock_path = state_dir.join("autowake.flock");
+    assert!(
+        flock_path.is_file(),
+        "autowake.flock must remain on disk under {}",
+        state_dir.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode = fs::metadata(&flock_path)
+            .expect("autowake.flock metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "autowake.flock permission must be 0600");
+    }
+    let flock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&flock_path)
+        .expect("open autowake.flock");
+    fs4::fs_std::FileExt::try_lock_exclusive(&flock_file)
+        .expect("autowake.flock must be immediately re-acquirable after wake");
+    let _ = fs4::fs_std::FileExt::unlock(&flock_file);
+}
+
+async fn c14_run_mcp_child(
+    state_dir: &Path,
+    fake_home: &Path,
+    hub: &str,
+    stdin_payload: &str,
+) -> std::process::Output {
+    let mut mcp_child = tokio::process::Command::new(env!("CARGO_BIN_EXE_molten"))
+        .args(["mcp", "--hub", hub, "--key", C14_KEY])
+        .arg("--dir")
+        .arg(state_dir)
+        .env("HOME", fake_home)
+        .env_remove("MOLTEN_CONFIG")
+        .env_remove("BRIDGE_CONFIG")
+        .env_remove("MOLTEN_DIR")
+        .env_remove("BRIDGE_DIR")
+        .env_remove("MOLTEN_SESSION_ID")
+        .env_remove("MOLTEN_WORKSPACE")
+        .env_remove("MOLTEN_CLIENT_SCOPE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn molten mcp for autowake");
+
+    let mut stdin = mcp_child.stdin.take().expect("mcp stdin");
+    tokio::io::AsyncWriteExt::write_all(&mut stdin, stdin_payload.as_bytes())
+        .await
+        .expect("write molten mcp stdin");
+    tokio::io::AsyncWriteExt::flush(&mut stdin)
+        .await
+        .expect("flush molten mcp stdin");
+    drop(stdin);
+
+    tokio::time::timeout(Duration::from_secs(7), mcp_child.wait_with_output())
+        .await
+        .expect("molten mcp autowake timed out")
+        .expect("wait molten mcp")
+}
+
+struct C14ChildGuard(Option<tokio::process::Child>);
+
+impl C14ChildGuard {
+    async fn stop_and_wait(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+        }
+    }
+}
+
+impl Drop for C14ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.start_kill();
+        }
+    }
+}
+
+async fn c14_verify_long_session_events_pagination(tmp_root: &Path, client: &reqwest::Client) {
+    const TOTAL_EVENTS: u64 = 2_505;
+    let long_state_dir = tmp_root.join("long_events_state");
+    let mut long_gw = C14Gateway::start(
+        long_state_dir.clone(),
+        C14_KEY,
+        c14_noop_driver("long-seed"),
+        "claude-code",
+    )
+    .await;
+    let seed = c14_post_chat_with_headers(
+        client,
+        &format!("{}/v1/chat/completions", long_gw.base_url()),
+        C14_KEY,
+        &[],
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "messages": [{ "role": "user", "content": "seed long session" }]
+        }),
+    )
+    .await;
+    assert_eq!(seed.status, 200, "long seed={}", seed.body);
+    let long_sid = seed.session.expect("long_sid");
+    long_gw.stop().await;
+
+    let mut conn = rusqlite::Connection::open(long_state_dir.join("state.db"))
+        .expect("open long_events state.db");
+    let tx = conn.transaction().expect("begin long events seed tx");
+    tx.execute(
+        "DELETE FROM session_events WHERE session_id = ?1",
+        rusqlite::params![long_sid],
+    )
+    .expect("clear seed events");
+    tx.execute(
+        "DELETE FROM session_watermarks WHERE session_id = ?1",
+        rusqlite::params![long_sid],
+    )
+    .expect("clear seed watermark");
+    {
+        let mut stmt = tx
+            .prepare(
+                "INSERT INTO session_events (
+                    session_id, seq, at, kind, plane_id, tool_name, is_error,
+                    subagent_session_id, summary, payload_json, event_json
+                 ) VALUES (?1, ?2, ?3, 'user_turn', NULL, NULL, NULL, NULL, ?4, NULL, ?5)",
+            )
+            .expect("prepare long event insert");
+        for seq in 1..=TOTAL_EVENTS {
+            let summary = format!("long-ev-{seq}");
+            let event_json = format!(
+                "{{\"seq\":{seq},\"at\":{seq},\"kind\":\"user_turn\",\"summary\":\"{summary}\"}}"
+            );
+            stmt.execute(rusqlite::params![
+                long_sid, seq as i64, seq as i64, summary, event_json
+            ])
+            .expect("insert long event");
+        }
+    }
+    tx.execute(
+        "INSERT INTO session_watermarks (session_id, high_watermark_seq) VALUES (?1, ?2)",
+        rusqlite::params![long_sid, TOTAL_EVENTS as i64],
+    )
+    .expect("insert long watermark");
+    tx.commit().expect("commit long events seed tx");
+    drop(conn);
+
+    long_gw = C14Gateway::start(
+        long_state_dir.clone(),
+        C14_KEY,
+        c14_noop_driver("long-restarted"),
+        "claude-code",
+    )
+    .await;
+    let hub = long_gw.base_url();
+    let mut cursor = 0u64;
+    let mut collected_seqs = Vec::with_capacity(TOTAL_EVENTS as usize);
+    let mut pages = 0usize;
+    loop {
+        pages += 1;
+        assert!(
+            pages <= 10,
+            "unexpected excessive pagination loops: {pages}"
+        );
+        let resp = client
+            .get(format!(
+                "{hub}/v1/sessions/{long_sid}/events?since_seq={cursor}&limit=500"
+            ))
+            .bearer_auth(C14_KEY)
+            .send()
+            .await
+            .expect("GET paginated long session events");
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: Value = resp.json().await.expect("parse paginated events json");
+        assert_eq!(body["earliestSeq"], json!(1));
+        assert_eq!(body["latestSeq"], json!(TOTAL_EVENTS));
+        assert_eq!(body["truncated"], json!(false));
+        let evs = body["events"].as_array().expect("events array");
+        for ev in evs {
+            collected_seqs.push(ev["seq"].as_u64().expect("event seq"));
+        }
+        let has_more = body["hasMore"].as_bool().expect("hasMore bool");
+        if !has_more {
+            break;
+        }
+        let next_cursor = body["nextSinceSeq"].as_u64().expect("nextSinceSeq");
+        assert!(
+            next_cursor > cursor,
+            "cursor did not advance: {next_cursor}"
+        );
+        cursor = next_cursor;
+    }
+    assert_eq!(
+        pages, 6,
+        "expected 6 pages at server cap 500 for 2505 events"
+    );
+    let expected_seqs: Vec<u64> = (1..=TOTAL_EVENTS).collect();
+    assert_eq!(collected_seqs, expected_seqs);
+
+    let mcp_url = format!("{hub}/v1/mcp");
+    for (since, expected_first, expected_last, expected_more) in [
+        (0u64, 1u64, 500u64, true),
+        (2_000u64, 2_001u64, 2_500u64, true),
+        (2_500u64, 2_501u64, TOTAL_EVENTS, false),
+    ] {
+        let (_, sync_res) = c14_sync_session(
+            client,
+            &mcp_url,
+            &[],
+            json!({
+                "session_id": long_sid,
+                "since_seq": since,
+                "limit": 500,
+                "activate": false
+            }),
+        )
+        .await;
+        let sc = &sync_res["result"]["structuredContent"];
+        assert_eq!(sc["earliestSeq"], json!(1));
+        assert_eq!(sc["latestSeq"], json!(TOTAL_EVENTS));
+        assert_eq!(sc["truncated"], json!(false));
+        assert_eq!(sc["hasMore"], json!(expected_more));
+        let evs = sc["events"].as_array().expect("mcp sync events array");
+        assert_eq!(
+            evs.first().and_then(|e| e["seq"].as_u64()),
+            Some(expected_first)
+        );
+        assert_eq!(
+            evs.last().and_then(|e| e["seq"].as_u64()),
+            Some(expected_last)
+        );
+    }
+
+    long_gw.stop().await;
+}
+
+async fn c14_verify_ssh_native_verify_without_ssh_keygen(
+    tmp_root: &Path,
+    fake_home: &Path,
+    client: &reqwest::Client,
+) {
+    use molten_core::ssh_auth::{
+        AUTHORIZED_KEYS_FILENAME, SSH_CHALLENGE_PATH, SSH_TOKEN_PREFIX, SSH_VERIFY_PATH,
+        add_authorized_key_to_file, sign_challenge_with_ssh_keygen, ssh_keygen_available,
+    };
+
+    let readiness = ssh_keygen_available().expect("ssh auth verifier readiness");
+    assert!(
+        readiness.contains("ssh-key"),
+        "expected built-in ssh-key verifier readiness, got: {readiness}"
+    );
+
+    let ssh_state_dir = tmp_root.join("ssh_native_state");
+    let fake_bin_dir = tmp_root.join("ssh_fake_bin");
+    fs::create_dir_all(&ssh_state_dir).expect("create ssh_state_dir");
+    fs::create_dir_all(&fake_bin_dir).expect("create fake_bin_dir");
+
+    let priv_key = tmp_root.join("c14_id_ed25519");
+    let pub_key = tmp_root.join("c14_id_ed25519.pub");
+    let keygen_status = Command::new("ssh-keygen")
+        .args(["-t", "ed25519", "-N", "", "-C", "c14-native@test", "-f"])
+        .arg(&priv_key)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("spawn ssh-keygen for c14 test keypair");
+    assert!(keygen_status.success(), "ssh-keygen failed for c14 keypair");
+    add_authorized_key_to_file(
+        &ssh_state_dir.join(AUTHORIZED_KEYS_FILENAME),
+        pub_key.to_str().expect("pub_key utf8"),
+        Some("c14-native"),
+    )
+    .expect("register c14 authorized key");
+
+    let fake_keygen = fake_bin_dir.join("ssh-keygen");
+    fs::write(&fake_keygen, "#!/bin/sh\nexit 99\n").expect("write fake ssh-keygen");
+    chmod_executable(&fake_keygen);
+
+    let ssh_port = c13_free_port();
+    let ssh_hub = format!("http://127.0.0.1:{ssh_port}");
+    let ssh_cfg = format!(
+        "host = \"127.0.0.1\"\n\
+         port = {ssh_port}\n\
+         key = \"molten_c14_ssh_fallback_static\"\n\
+         upstream = \"qoder\"\n\
+         min_interval_ms = 0\n\
+         jitter_ms = 0\n\n\
+         [auth]\n\
+         require_ssh_auth = true\n\
+         token_ttl_secs = 0\n"
+    );
+    fs::write(ssh_state_dir.join("config.toml"), ssh_cfg).expect("write ssh config.toml");
+
+    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_molten"))
+        .args(["serve", "--dir"])
+        .arg(&ssh_state_dir)
+        .args(["--host", "127.0.0.1", "--port", &ssh_port.to_string()])
+        .env("HOME", fake_home)
+        .env("PATH", &fake_bin_dir)
+        .env_remove("MOLTEN_CONFIG")
+        .env_remove("BRIDGE_CONFIG")
+        .env_remove("MOLTEN_DIR")
+        .env_remove("BRIDGE_DIR")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn molten serve with failing ssh-keygen PATH");
+    let mut guard = C14ChildGuard(Some(child));
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut ready = false;
+    while std::time::Instant::now() < deadline {
+        if let Some(status) = guard.0.as_mut().and_then(|c| c.try_wait().ok().flatten()) {
+            panic!("molten serve exited early during ssh native verify test: {status}");
+        }
+        if client
+            .get(format!("{ssh_hub}/"))
+            .send()
+            .await
+            .is_ok_and(|r| r.status().as_u16() == 200)
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(ready, "molten serve failed to become ready on {ssh_hub}");
+
+    let ch_resp = client
+        .post(format!("{ssh_hub}{SSH_CHALLENGE_PATH}"))
+        .send()
+        .await
+        .expect("POST ssh challenge");
+    assert_eq!(ch_resp.status().as_u16(), 200);
+    let ch_json: Value = ch_resp.json().await.expect("parse ssh challenge");
+    let challenge_id = ch_json["challengeId"].as_str().expect("challengeId");
+    let challenge = ch_json["challenge"].as_str().expect("challenge");
+
+    let signature =
+        sign_challenge_with_ssh_keygen(challenge, Some(priv_key.to_str().expect("priv_key utf8")))
+            .expect("sign challenge in test parent");
+
+    let verify_resp = client
+        .post(format!("{ssh_hub}{SSH_VERIFY_PATH}"))
+        .json(&json!({
+            "challengeId": challenge_id,
+            "signature": signature
+        }))
+        .send()
+        .await
+        .expect("POST ssh verify");
+    let verify_status = verify_resp.status().as_u16();
+    let verify_json: Value = verify_resp.json().await.expect("parse ssh verify");
+    assert_eq!(
+        verify_status, 200,
+        "server with failing ssh-keygen PATH must still verify natively: {verify_json}"
+    );
+    let token = verify_json["token"].as_str().expect("issued ssh token");
+    assert!(token.starts_with(SSH_TOKEN_PREFIX));
+
+    let (mcp_st, mcp_body) = c14_post_mcp(
+        client,
+        &format!("{ssh_hub}/v1/mcp"),
+        token,
+        &[],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26" }
+        }),
+    )
+    .await;
+    assert_eq!(
+        mcp_st, 200,
+        "issued ssh token rejected on /v1/mcp: {mcp_body}"
+    );
+
+    let db_path = c14_assert_state_db_0600_wal(&ssh_state_dir);
+    assert!(!ssh_state_dir.join("ssh_issued_tokens.json").exists());
+    let conn = rusqlite::Connection::open(&db_path).expect("open ssh native state.db");
+    let token_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM ssh_issued_tokens WHERE token = ?1",
+            rusqlite::params![token],
+            |row| row.get(0),
+        )
+        .expect("count ssh_issued_tokens");
+    assert_eq!(token_count, 1);
+    drop(conn);
+
+    guard.stop_and_wait().await;
+}
+
+fn c14_verify_release_binary_budget_and_dylibs() {
+    let root = workspace_root();
+    let cargo_toml_raw = fs::read_to_string(root.join("Cargo.toml")).expect("read root Cargo.toml");
+    let cargo_toml: toml::Value = toml::from_str(&cargo_toml_raw).expect("parse root Cargo.toml");
+    let release_profile = cargo_toml
+        .get("profile")
+        .and_then(|v| v.get("release"))
+        .expect("[profile.release] missing in Cargo.toml");
+    assert_eq!(
+        release_profile.get("lto").and_then(toml::Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        release_profile
+            .get("opt-level")
+            .and_then(toml::Value::as_str),
+        Some("z")
+    );
+    assert_eq!(
+        release_profile
+            .get("codegen-units")
+            .and_then(toml::Value::as_integer),
+        Some(1)
+    );
+    assert_eq!(
+        release_profile.get("strip").and_then(toml::Value::as_str),
+        Some("symbols")
+    );
+
+    let bin_name = if cfg!(windows) {
+        "molten.exe"
+    } else {
+        "molten"
+    };
+    let mut located: Option<PathBuf> = None;
+
+    if let Some(target_dir) = env::var_os("CARGO_TARGET_DIR") {
+        let candidate = PathBuf::from(target_dir).join("release").join(bin_name);
+        if candidate.is_file() {
+            located = Some(candidate);
+        }
+    }
+
+    if located.is_none()
+        && let Ok(exe) = env::current_exe()
+    {
+        for anc in exe.ancestors() {
+            let name = anc.file_name().and_then(|n| n.to_str());
+            if !matches!(name, Some("debug" | "release")) {
+                continue;
+            }
+            let Some(target_root) = anc.parent() else {
+                continue;
+            };
+            let direct = target_root.join("release").join(bin_name);
+            if direct.is_file() {
+                located = Some(direct);
+                break;
+            }
+            if let Some(parent) = target_root.parent()
+                && parent.file_name().and_then(|n| n.to_str()) == Some("cargo-targets")
+                && let Ok(entries) = fs::read_dir(parent)
+            {
+                let newest = entries
+                    .flatten()
+                    .map(|e| e.path().join("release").join(bin_name))
+                    .filter(|p| p.is_file())
+                    .max_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok());
+                if newest.is_some() {
+                    located = newest;
+                    break;
+                }
+            }
+        }
+    }
+
+    if located.is_none() {
+        let fallback = root.join("target").join("release").join(bin_name);
+        if fallback.is_file() {
+            located = Some(fallback);
+        }
+    }
+
+    let release_bin = located.unwrap_or_else(|| {
+        let status = Command::new("cargo")
+            .args([
+                "build",
+                "--release",
+                "--locked",
+                "-p",
+                "molten",
+                "--bin",
+                "molten",
+            ])
+            .arg("--manifest-path")
+            .arg(root.join("Cargo.toml"))
+            .status()
+            .expect("spawn cargo build --release");
+        assert!(status.success(), "cargo build --release failed");
+        env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root.join("target"))
+            .join("release")
+            .join(bin_name)
+    });
+
+    let size_bytes = fs::metadata(&release_bin)
+        .expect("release molten metadata")
+        .len();
+    assert!(
+        size_bytes > 1_000_000 && size_bytes < 10_000_000,
+        "release binary {} size {size_bytes} outside (1MB, 10MB)",
+        release_bin.display()
+    );
+
+    #[cfg(target_os = "macos")]
+    {
+        let otool_out = Command::new("otool")
+            .args(["-L"])
+            .arg(&release_bin)
+            .output()
+            .expect("run otool -L");
+        assert!(
+            otool_out.status.success(),
+            "otool -L failed: {}",
+            String::from_utf8_lossy(&otool_out.stderr)
+        );
+        let text = String::from_utf8(otool_out.stdout).expect("otool utf8");
+        for line in text.lines().skip(1) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            assert!(
+                trimmed.starts_with("/usr/lib/") || trimmed.starts_with("/System/Library/"),
+                "unexpected external dylib dependency in {}: {trimmed}",
+                release_bin.display()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn c14_invisible_unified_bus_dual_write_projection_and_pull_session_sync() {
+    use std::collections::HashMap;
+
+    let tmp = tempdir().expect("c14 tempdir");
+    let fake_home = tmp.path().join("fake_home");
+    let connect_state = tmp.path().join("connect_state");
+    let qoder_dir = tmp.path().join("qoder_client");
+    let qoder_ws = tmp.path().join("qoder_ws");
+    let dsh_dir = tmp.path().join("dsh_client");
+    let up_state = tmp.path().join("up_state");
+    let up_qdir = tmp.path().join("up_qoder");
+    let up_ws = tmp.path().join("up_ws");
+    let c_workspace = tmp.path().join("c_workspace");
+    for dir in [
+        &fake_home,
+        &connect_state,
+        &qoder_dir,
+        &qoder_ws,
+        &dsh_dir,
+        &up_state,
+        &up_qdir,
+        &up_ws,
+        &c_workspace,
+    ] {
+        fs::create_dir_all(dir).expect("create c14 dir");
+    }
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("c14 reqwest client");
+
+    // -------------------------------------------------------------------------
+    // 1. Clean one-time assembly (qoder, dsh, up --dry-run) + pure-local zero-proxy dedup
+    // -------------------------------------------------------------------------
+    let unused_port = c13_free_port();
+    let unused_hub = format!("http://127.0.0.1:{unused_port}");
+
+    let qoder_connect = Command::new(env!("CARGO_BIN_EXE_molten"))
+        .args([
+            "connect",
+            "qoder",
+            "--hub",
+            &unused_hub,
+            "--key",
+            C14_KEY,
+            "--json",
+        ])
+        .arg("--dir")
+        .arg(&connect_state)
+        .arg("--client-dir")
+        .arg(&qoder_dir)
+        .arg("--workspace")
+        .arg(&qoder_ws)
+        .env("HOME", &fake_home)
+        .env_remove("MOLTEN_CONFIG")
+        .env_remove("BRIDGE_CONFIG")
+        .env_remove("MOLTEN_DIR")
+        .env_remove("BRIDGE_DIR")
+        .output()
+        .expect("run default molten connect qoder");
+    assert!(
+        qoder_connect.status.success(),
+        "connect qoder failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&qoder_connect.stdout),
+        String::from_utf8_lossy(&qoder_connect.stderr)
+    );
+    let qoder_doc: Value = serde_json::from_slice(&qoder_connect.stdout).expect("qoder json");
+    assert_eq!(
+        qoder_doc["providerBaseUrl"],
+        json!(format!("{unused_hub}/v1"))
+    );
+    assert!(
+        !qoder_doc["providerBaseUrl"]
+            .as_str()
+            .unwrap_or("")
+            .contains("/s/latest")
+    );
+    for path in [
+        qoder_dir.join("settings.json"),
+        qoder_dir.join("mcp.json"),
+        qoder_ws.join(".mcp.json"),
+    ] {
+        let doc: Value = serde_json::from_str(&fs::read_to_string(&path).expect("read qoder file"))
+            .expect("parse qoder file");
+        let servers = doc["mcpServers"].as_object().expect("mcpServers object");
+        assert_eq!(
+            servers.len(),
+            1,
+            "expected single molten mcp in {path:?}: {servers:?}"
+        );
+        assert_eq!(servers["molten"]["args"][0], json!("mcp"));
+    }
+
+    let dsh_connect = Command::new(env!("CARGO_BIN_EXE_molten"))
+        .args([
+            "connect",
+            "dsh",
+            "--hub",
+            &unused_hub,
+            "--key",
+            C14_KEY,
+            "--json",
+        ])
+        .arg("--dir")
+        .arg(&connect_state)
+        .env("HOME", &fake_home)
+        .env("DSH_HOME", &dsh_dir)
+        .env_remove("MOLTEN_CONFIG")
+        .env_remove("BRIDGE_CONFIG")
+        .env_remove("MOLTEN_DIR")
+        .env_remove("BRIDGE_DIR")
+        .output()
+        .expect("run default molten connect dsh");
+    assert!(
+        dsh_connect.status.success(),
+        "connect dsh failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&dsh_connect.stdout),
+        String::from_utf8_lossy(&dsh_connect.stderr)
+    );
+    let dsh_doc: Value = serde_json::from_slice(&dsh_connect.stdout).expect("dsh json");
+    assert_eq!(
+        dsh_doc["providerBaseUrl"],
+        json!(format!("{unused_hub}/v1"))
+    );
+    let dsh_patch =
+        fs::read_to_string(dsh_dir.join("molten.patch.yml")).expect("read dsh molten.patch.yml");
+    assert!(dsh_patch.contains(&format!("baseURL: \"{unused_hub}/v1\"")));
+    assert!(!dsh_patch.contains("/s/latest"));
+    assert!(dsh_patch.contains("serverName: molten"));
+    assert!(dsh_patch.contains("- \"mcp\""));
+    assert!(!dsh_patch.contains("molten_control"));
+    assert!(!dsh_patch.contains("control-mcp"));
+
+    let up_port = c13_free_port();
+    let up_out = Command::new(env!("CARGO_BIN_EXE_molten"))
+        .args(["up", "--client", "qoder", "--host", "127.0.0.1"])
+        .args(["--port", &up_port.to_string(), "--dry-run", "--json"])
+        .arg("--dir")
+        .arg(&up_state)
+        .arg("--workspace")
+        .arg(&up_ws)
+        .arg("--client-dir")
+        .arg(&up_qdir)
+        .env("HOME", &fake_home)
+        .env_remove("MOLTEN_CONFIG")
+        .env_remove("BRIDGE_CONFIG")
+        .env_remove("MOLTEN_DIR")
+        .env_remove("BRIDGE_DIR")
+        .output()
+        .expect("run molten up --dry-run --json");
+    assert!(
+        up_out.status.success(),
+        "molten up --dry-run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&up_out.stdout),
+        String::from_utf8_lossy(&up_out.stderr)
+    );
+    let up_settings: Value = serde_json::from_str(
+        &fs::read_to_string(up_qdir.join("settings.json")).expect("read up settings"),
+    )
+    .expect("parse up settings");
+    assert_eq!(
+        up_settings["providers"]["qoder-custom-molten"]["baseUrl"],
+        json!(format!("http://127.0.0.1:{up_port}/v1"))
+    );
+    assert_eq!(up_settings["mcpServers"]["molten"]["args"][0], json!("mcp"));
+    assert!(up_settings["mcpServers"].get("molten_control").is_none());
+    let up_mcp: Value = serde_json::from_str(
+        &fs::read_to_string(up_qdir.join("mcp.json")).expect("read up mcp.json"),
+    )
+    .expect("parse up mcp.json");
+    assert_eq!(
+        up_mcp["mcpServers"].as_object().map(serde_json::Map::len),
+        Some(1)
+    );
+    assert_eq!(up_mcp["mcpServers"]["molten"]["args"][0], json!("mcp"));
+
+    // Start main in-process gateway with MockHarnessDriver observing tools, env, prompts, and hold/preempt.
+    let tools_by_tag: Arc<Mutex<HashMap<String, Vec<Value>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let env_by_tag: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
+    let prompt_by_tag: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
+    let (hold_entered_tx, hold_entered_rx) = oneshot::channel::<()>();
+    let hold_entered_slot = Arc::new(Mutex::new(Some(hold_entered_tx)));
+    let (hold_release_tx, hold_release_rx) = oneshot::channel::<()>();
+    let hold_release_slot = Arc::new(tokio::sync::Mutex::new(Some(hold_release_rx)));
+
+    let arg_secret = "sk-ant-api03-argsecret111111111111111";
+    let remote_secret = "sk-ant-api03-remotesecretoutput9876543210";
+    let subagent_secret = "sk-ant-api03-subagentsecret5555555555";
+    let c_ws_str = c_workspace.to_string_lossy().to_string();
+
+    let tools_obs = tools_by_tag.clone();
+    let env_obs = env_by_tag.clone();
+    let prompt_obs = prompt_by_tag.clone();
+    let hold_entered_cl = hold_entered_slot.clone();
+    let hold_release_cl = hold_release_slot.clone();
+    let c_ws_for_script = c_ws_str.clone();
+
+    let script: PromptScript = Arc::new(move |sess, blocks, _on_update| {
+        let tools_obs = tools_obs.clone();
+        let env_obs = env_obs.clone();
+        let prompt_obs = prompt_obs.clone();
+        let hold_entered_cl = hold_entered_cl.clone();
+        let hold_release_cl = hold_release_cl.clone();
+        let c_ws_for_script = c_ws_for_script.clone();
+        Box::pin(async move {
+            let prompt_text = c12_prompt_text(&blocks);
+            let url = sess.mcp_url.expect("mcp_url");
+            let tok = sess.mcp_token.expect("mcp_token");
+            let sid = sess.session_id.clone();
+
+            let (st_list, list_body) = call_internal_mcp(
+                &url,
+                &tok,
+                json!({ "method": "tools/list", "conversationId": sid }),
+            )
+            .await;
+            assert_eq!(st_list, 200, "internal tools/list failed: {list_body}");
+            let visible_tools = list_body["tools"].as_array().cloned().unwrap_or_default();
+
+            let (st_env, env_body) = call_internal_mcp(
+                &url,
+                &tok,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": sid,
+                    "name": "get_runtime_context",
+                    "arguments": { "section": "environment" }
+                }),
+            )
+            .await;
+            let env_text = if st_env == 200 {
+                env_body["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string()
+            } else {
+                String::new()
+            };
+
+            let tag = if prompt_text.contains("TAG_TAKEOVER_FOLLOWUP") {
+                "takeover_followup"
+            } else if prompt_text.contains("TAG_HOLD_PREEMPT") {
+                "hold_preempt"
+            } else if prompt_text.contains("TAG_SUBAGENT_EXPLORE") {
+                "subagent_explore"
+            } else if prompt_text.contains("TAG_PARENT_AGENT") {
+                "parent_agent"
+            } else if prompt_text.contains("TAG_SHAPE3_LAZY") {
+                "shape3"
+            } else if prompt_text.contains("TAG_SHAPE2_SINGLE") {
+                "shape2"
+            } else if prompt_text.contains("TAG_SHAPE1_DOUBLE") {
+                "shape1"
+            } else {
+                "local_pure"
+            };
+            tools_obs
+                .lock()
+                .unwrap()
+                .insert(tag.to_string(), visible_tools);
+            env_obs.lock().unwrap().insert(tag.to_string(), env_text);
+            prompt_obs
+                .lock()
+                .unwrap()
+                .insert(tag.to_string(), prompt_text);
+
+            let response = match tag {
+                "local_pure" => "local-pure-ok".to_string(),
+                "shape1" => {
+                    let (st, res) = call_internal_mcp(
+                        &url,
+                        &tok,
+                        json!({
+                            "method": "tools/call",
+                            "requestId": "req-shape1-read",
+                            "conversationId": sid,
+                            "name": "mcp__molten__Read",
+                            "arguments": {
+                                "file_path": format!("{c_ws_for_script}/a.rs"),
+                                "note": arg_secret
+                            }
+                        }),
+                    )
+                    .await;
+                    assert_eq!(st, 200, "shape1 resume failed: {res}");
+                    "shape1-done".to_string()
+                }
+                "shape2" => {
+                    let (st, res) = call_internal_mcp(
+                        &url,
+                        &tok,
+                        json!({
+                            "method": "tools/call",
+                            "requestId": "req-shape2-read",
+                            "conversationId": sid,
+                            "name": "mcp_molten_Read",
+                            "arguments": { "file_path": format!("{c_ws_for_script}/b.rs") }
+                        }),
+                    )
+                    .await;
+                    assert_eq!(st, 200, "shape2 resume failed: {res}");
+                    "shape2-done".to_string()
+                }
+                "shape3" => {
+                    let (st, res) = call_internal_mcp(
+                        &url,
+                        &tok,
+                        json!({
+                            "method": "tools/call",
+                            "requestId": "req-shape3-read",
+                            "conversationId": sid,
+                            "name": "mcp_call",
+                            "arguments": {
+                                "server": "molten",
+                                "tool": "Read",
+                                "arguments": { "file_path": format!("{c_ws_for_script}/c.rs") }
+                            }
+                        }),
+                    )
+                    .await;
+                    assert_eq!(st, 200, "shape3 resume failed: {res}");
+                    "shape3-done".to_string()
+                }
+                "parent_agent" => {
+                    let (st, res) = call_internal_mcp(
+                        &url,
+                        &tok,
+                        json!({
+                            "method": "tools/call",
+                            "requestId": "req-parent-agent",
+                            "conversationId": sid,
+                            "name": "Agent",
+                            "arguments": {
+                                "prompt": "explore remote repo",
+                                "subagent_type": "Explore"
+                            }
+                        }),
+                    )
+                    .await;
+                    assert_eq!(st, 200, "parent agent resume failed: {res}");
+                    "parent-agent-done".to_string()
+                }
+                "subagent_explore" => {
+                    let (st, res) = call_internal_mcp(
+                        &url,
+                        &tok,
+                        json!({
+                            "method": "tools/call",
+                            "requestId": "req-subagent-bash",
+                            "conversationId": sid,
+                            "name": "mcp_call",
+                            "arguments": {
+                                "server": "molten",
+                                "tool": "Bash",
+                                "arguments": { "command": "pwd" }
+                            }
+                        }),
+                    )
+                    .await;
+                    assert_eq!(st, 200, "subagent bash resume failed: {res}");
+                    "subagent-done".to_string()
+                }
+                "hold_preempt" => {
+                    if let Some(tx) = hold_entered_cl.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let rx = hold_release_cl.lock().await.take();
+                    if let Some(rx) = rx {
+                        let _ = tokio::time::timeout(Duration::from_secs(4), rx).await;
+                    }
+                    "hold-finished".to_string()
+                }
+                "takeover_followup" => "takeover-followup-ok".to_string(),
+                _ => "ok".to_string(),
+            };
+
+            Ok(PromptOutcome {
+                response,
+                stop_reason: Some("end_turn".into()),
+                usage: Some(UpstreamUsage {
+                    input_tokens: 120,
+                    cached_read_tokens: 0,
+                    output_tokens: 24,
+                    thought_tokens: 0,
+                    total_tokens: Some(144),
+                }),
+                image_direct_supported: None,
+            })
+        })
+    });
+
+    let main_state_dir = tmp.path().join("main_state");
+    let main_driver = MockHarnessDriver::new(false, script);
+    let mut main_gw = C14Gateway::start(
+        main_state_dir.clone(),
+        C14_KEY,
+        main_driver.clone(),
+        "claude-code",
+    )
+    .await;
+    let hub_base = main_gw.base_url();
+    let chat_url = format!("{hub_base}/v1/chat/completions");
+    let mcp_url = format!("{hub_base}/v1/mcp");
+
+    let msg_local_u1 = c14_env_user_msg("/local/client-a-ws", None, "TAG_LOCAL_PURE");
+    let local_reply = c12_post_chat(
+        &client,
+        &chat_url,
+        C14_KEY,
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "tools": c14_shape1_tools(),
+            "messages": [msg_local_u1.clone()]
+        }),
+    )
+    .await;
+    assert_eq!(local_reply.status, 200, "local reply={}", local_reply.body);
+    let main_sid = local_reply.session.expect("main_sid");
+    {
+        let local_tools = tools_by_tag
+            .lock()
+            .unwrap()
+            .get("local_pure")
+            .cloned()
+            .expect("local_pure tools");
+        assert!(
+            c14_find_tool(&local_tools, "mcp__molten__Read").is_none(),
+            "pure-local mode must hide duplicate mcp__molten__Read: {local_tools:?}"
+        );
+        assert!(
+            c14_find_tool(&local_tools, "mcp__molten__Bash").is_none(),
+            "pure-local mode must hide duplicate mcp__molten__Bash: {local_tools:?}"
+        );
+        assert!(c14_find_tool(&local_tools, "Read").is_some());
+        assert!(c14_find_tool(&local_tools, "Bash").is_some());
+        assert!(c14_find_tool(&local_tools, "mcp__molten__molten_session_sync").is_some());
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Role Adapter self-describing blueprints & topology resources on POST /v1/mcp
+    // -------------------------------------------------------------------------
+    let (init_st, init_body) = c14_post_mcp(
+        &client,
+        &mcp_url,
+        C14_KEY,
+        &[],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26" }
+        }),
+    )
+    .await;
+    assert_eq!(init_st, 200, "init={init_body}");
+    let instructions = init_body["result"]["instructions"]
+        .as_str()
+        .expect("non-empty initialize instructions");
+    assert!(
+        !instructions.trim().is_empty()
+            && instructions.contains("molten://blueprints")
+            && instructions.contains("molten_plane_upsert")
+            && instructions.contains("molten_session_sync"),
+        "unexpected instructions: {instructions}"
+    );
+
+    let (rlist_st, rlist_body) = c14_post_mcp(
+        &client,
+        &mcp_url,
+        C14_KEY,
+        &[],
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "resources/list", "params": {} }),
+    )
+    .await;
+    assert_eq!(rlist_st, 200, "resources/list={rlist_body}");
+    let uris: Vec<&str> = rlist_body["result"]["resources"]
+        .as_array()
+        .expect("resources array")
+        .iter()
+        .filter_map(|r| r["uri"].as_str())
+        .collect();
+    assert_eq!(
+        uris,
+        vec![
+            "molten://blueprints",
+            "molten://topology",
+            "molten://sessions"
+        ]
+    );
+
+    let (_, bp_body) = c14_post_mcp(
+        &client,
+        &mcp_url,
+        C14_KEY,
+        &[],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "resources/read",
+            "params": { "uri": "molten://blueprints" }
+        }),
+    )
+    .await;
+    let blueprints: Vec<Value> = serde_json::from_str(
+        bp_body["result"]["contents"][0]["text"]
+            .as_str()
+            .expect("blueprints text"),
+    )
+    .expect("blueprints json");
+    for (family, expected_flag) in [
+        ("qoder", "mcp_only = true"),
+        ("dsh", "--profile acp"),
+        ("claude-code", "--tools \"\""),
+    ] {
+        let entry = blueprints
+            .iter()
+            .find(|row| row["harnessFamily"].as_str() == Some(family))
+            .unwrap_or_else(|| panic!("missing blueprint for {family}: {blueprints:?}"));
+        let setup = entry["controlEndpointSetup"]
+            .as_array()
+            .expect("controlEndpointSetup array");
+        assert!(
+            setup
+                .iter()
+                .any(|s| s.as_str().is_some_and(|t| t.contains("molten mcp"))),
+            "{family} missing unified bus setup: {entry}"
+        );
+        let disable_flags = entry["reasoningSlotDisableFlags"]
+            .as_array()
+            .expect("reasoningSlotDisableFlags array");
+        assert!(
+            disable_flags
+                .iter()
+                .any(|f| f.as_str() == Some(expected_flag)),
+            "{family} missing disable flag {expected_flag}: {entry}"
+        );
+        assert!(
+            entry["executionPlaneUrlTemplate"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("harness://")),
+            "{family} missing executionPlaneUrlTemplate: {entry}"
+        );
+    }
+
+    let (_, topo_body) = c14_post_mcp(
+        &client,
+        &mcp_url,
+        C14_KEY,
+        &[],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "resources/read",
+            "params": { "uri": "molten://topology" }
+        }),
+    )
+    .await;
+    let topo_json: Value = serde_json::from_str(
+        topo_body["result"]["contents"][0]["text"]
+            .as_str()
+            .expect("topology text"),
+    )
+    .expect("topology json");
+    assert!(topo_json["fabricStates"].is_array());
+
+    let (_, sess_res_body) = c14_post_mcp(
+        &client,
+        &mcp_url,
+        C14_KEY,
+        &[],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "resources/read",
+            "params": { "uri": "molten://sessions" }
+        }),
+    )
+    .await;
+    let sess_res_json: Value = serde_json::from_str(
+        sess_res_body["result"]["contents"][0]["text"]
+            .as_str()
+            .expect("sessions text"),
+    )
+    .expect("sessions json");
+    assert!(
+        sess_res_json["sessions"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|s| s["sessionId"] == json!(main_sid))),
+        "molten://sessions missing main_sid: {sess_res_json}"
+    );
+
+    // -------------------------------------------------------------------------
+    // 3. Mid-session dynamic plane upsert & bind (no restart) + 3 MCP mount shapes
+    // -------------------------------------------------------------------------
+    let mut plane_c = C14MockPlaneC::spawn(
+        c_workspace.clone(),
+        remote_secret.to_string(),
+        subagent_secret.to_string(),
+    )
+    .await;
+    let plane_c_endpoint = format!(
+        "{}?cwd={}",
+        plane_c.url,
+        percent_encode_query_value(&c_ws_str)
+    );
+
+    let (up_st, up_res) = c14_post_mcp(
+        &client,
+        &mcp_url,
+        C14_KEY,
+        &[],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "molten_plane_upsert",
+                "arguments": {
+                    "id": "plane_c",
+                    "description": "Dynamic execution plane C",
+                    "endpoint_url": plane_c_endpoint
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(up_st, 200, "upsert={up_res}");
+    assert_eq!(up_res["result"]["isError"], json!(false));
+    assert_eq!(
+        up_res["result"]["structuredContent"]["endpointRegistered"],
+        json!(true)
+    );
+    assert_eq!(
+        up_res["result"]["structuredContent"]["workspaceHint"],
+        json!(c_ws_str)
+    );
+
+    // Probe plane_c catalog and assert duplicate remote `Agent` tool is automatically stripped.
+    let (probe_st, probe_body) = c14_post_mcp(
+        &client,
+        &format!("{hub_base}/v1/planes/plane_c/mcp"),
+        C14_KEY,
+        &[],
+        json!({ "jsonrpc": "2.0", "id": 11, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    assert_eq!(probe_st, 200, "plane_c probe={probe_body}");
+    let probed_names = tool_names_from_list(&probe_body["result"]);
+    assert!(
+        probed_names.contains(&"Read".to_string())
+            && probed_names.contains(&"WakeEcho".to_string()),
+        "plane_c probe missing expected tools: {probed_names:?}"
+    );
+    assert!(
+        !probed_names.contains(&"Agent".to_string()),
+        "ExecutionFabricRegistry must filter duplicate remote Agent tool: {probed_names:?}"
+    );
+
+    // Bind main_sid to plane_c mid-session without restart.
+    let (_, bind_res) = c14_post_mcp(
+        &client,
+        &mcp_url,
+        C14_KEY,
+        &[],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "molten_session_bind_planes",
+                "arguments": {
+                    "session_id": main_sid,
+                    "planes": ["plane_c"]
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        bind_res["result"]["isError"],
+        json!(false),
+        "bind={bind_res}"
+    );
+
+    // Shape 1: double-underscore expanded (`mcp__molten__Read` + local disk tools) on main_sid.
+    let mut main_messages = vec![
+        msg_local_u1,
+        json!({ "role": "assistant", "content": "local-pure-ok" }),
+        c14_env_user_msg("/local/client-a-ws", None, "TAG_SHAPE1_DOUBLE"),
+    ];
+    let s1_susp = c12_post_chat(
+        &client,
+        &chat_url,
+        C14_KEY,
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "tools": c14_shape1_tools(),
+            "messages": main_messages
+        }),
+    )
+    .await;
+    assert_eq!(s1_susp.status, 200, "shape1 susp={}", s1_susp.body);
+    assert_eq!(s1_susp.session.as_deref(), Some(main_sid.as_str()));
+    assert_eq!(s1_susp.plane.as_deref(), Some("plane_c"));
+    assert_eq!(
+        s1_susp.body["choices"][0]["finish_reason"],
+        json!("tool_calls")
+    );
+    assert_eq!(
+        plane_c.exec_count.load(Ordering::SeqCst),
+        0,
+        "suspended card must await client A approval before executing on C"
+    );
+    let s1_tc = &s1_susp.body["choices"][0]["message"]["tool_calls"][0];
+    assert_eq!(s1_tc["function"]["name"], json!("mcp__molten__Read"));
+    {
+        let s1_tools = tools_by_tag.lock().unwrap()["shape1"].clone();
+        for hidden in [
+            "Read",
+            "Write",
+            "Edit",
+            "Bash",
+            "Glob",
+            "Grep",
+            "SearchWorkspace",
+        ] {
+            assert!(
+                c14_find_tool(&s1_tools, hidden).is_none(),
+                "shape1 leaked local tool {hidden}"
+            );
+        }
+        assert!(c14_find_tool(&s1_tools, "mcp__molten__Read").is_some());
+        let agent = c14_find_tool(&s1_tools, "Agent").expect("shape1 must keep native Agent");
+        assert!(
+            agent["inputSchema"]["properties"]
+                .get("isolation")
+                .is_none(),
+            "shape1 must strip Agent.isolation: {agent}"
+        );
+        assert!(
+            !agent["inputSchema"]["required"]
+                .as_array()
+                .is_some_and(|req| req.contains(&json!("isolation")))
+        );
+        let s1_prompt = prompt_by_tag.lock().unwrap()["shape1"].clone();
+        assert!(
+            s1_prompt.contains(&format!("Downstream harness working directory: {c_ws_str}")),
+            "shape1 prompt missing C workspace projection: {s1_prompt}"
+        );
+        let s1_env = env_by_tag.lock().unwrap()["shape1"].clone();
+        assert!(
+            s1_env.contains(&c_ws_str) && !s1_env.contains("/local/client-a-ws"),
+            "shape1 runtime context not projected to C: {s1_env}"
+        );
+    }
+    let s1_args: Value = serde_json::from_str(
+        s1_tc["function"]["arguments"]
+            .as_str()
+            .expect("shape1 tool args"),
+    )
+    .expect("parse shape1 args");
+    let (_, s1_mcp_exec) = c14_post_mcp(
+        &client,
+        &mcp_url,
+        C14_KEY,
+        &[("x-molten-session-id", &main_sid)],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": { "name": "Read", "arguments": s1_args }
+        }),
+    )
+    .await;
+    assert_eq!(
+        s1_mcp_exec["result"]["isError"],
+        json!(false),
+        "s1_mcp={s1_mcp_exec}"
+    );
+    assert_eq!(plane_c.exec_count.load(Ordering::SeqCst), 1);
+    let s1_tool_text = s1_mcp_exec["result"]["content"][0]["text"]
+        .as_str()
+        .expect("s1 tool text")
+        .to_string();
+    assert!(
+        !s1_tool_text.contains(remote_secret),
+        "vault must redact remote output"
+    );
+    let s1_remote_vault_handle =
+        extract_vault_handle(&s1_tool_text).expect("s1 remote vault handle");
+    c14_assert_sqlite_wal_and_zero_plaintext(&main_state_dir, &[arg_secret, remote_secret]);
+
+    main_messages.push(s1_susp.body["choices"][0]["message"].clone());
+    main_messages.push(json!({
+        "role": "tool",
+        "tool_call_id": s1_tc["id"],
+        "content": s1_tool_text
+    }));
+    let s1_final = c12_post_chat(
+        &client,
+        &chat_url,
+        C14_KEY,
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "tools": c14_shape1_tools(),
+            "messages": main_messages
+        }),
+    )
+    .await;
+    assert_eq!(s1_final.status, 200, "shape1 final={}", s1_final.body);
+    assert_eq!(
+        s1_final.body["choices"][0]["message"]["content"],
+        json!("shape1-done")
+    );
+    main_messages.push(json!({ "role": "assistant", "content": "shape1-done" }));
+
+    // Shape 2: DSH single-underscore expanded (`mcp_molten_Read` + local disk tools).
+    let (_, ws_bind2) = c14_post_mcp(
+        &client,
+        &mcp_url,
+        C14_KEY,
+        &[],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": {
+                "name": "molten_workspace_bind",
+                "arguments": { "workspace": "/local/dsh-shape2-ws", "plane": "plane_c" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        ws_bind2["result"]["isError"],
+        json!(false),
+        "ws_bind2={ws_bind2}"
+    );
+    let mut s2_messages = vec![c14_env_user_msg(
+        "/local/dsh-shape2-ws",
+        None,
+        "TAG_SHAPE2_SINGLE",
+    )];
+    let s2_susp = c12_post_chat(
+        &client,
+        &chat_url,
+        C14_KEY,
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "tools": c14_shape2_dsh_tools(),
+            "messages": s2_messages
+        }),
+    )
+    .await;
+    assert_eq!(s2_susp.status, 200, "shape2 susp={}", s2_susp.body);
+    assert_eq!(s2_susp.plane.as_deref(), Some("plane_c"));
+    assert_eq!(
+        s2_susp.body["choices"][0]["finish_reason"],
+        json!("tool_calls")
+    );
+    assert_eq!(plane_c.exec_count.load(Ordering::SeqCst), 1);
+    let shape2_sid = s2_susp.session.expect("shape2_sid");
+    let s2_tc = &s2_susp.body["choices"][0]["message"]["tool_calls"][0];
+    assert_eq!(s2_tc["function"]["name"], json!("mcp_molten_Read"));
+    {
+        let s2_tools = tools_by_tag.lock().unwrap()["shape2"].clone();
+        for hidden in [
+            "Read",
+            "Write",
+            "Edit",
+            "Bash",
+            "Glob",
+            "Grep",
+            "SearchWorkspace",
+        ] {
+            assert!(
+                c14_find_tool(&s2_tools, hidden).is_none(),
+                "shape2 leaked local tool {hidden}"
+            );
+        }
+        assert!(c14_find_tool(&s2_tools, "mcp_molten_Read").is_some());
+        assert!(
+            prompt_by_tag.lock().unwrap()["shape2"]
+                .contains(&format!("Downstream harness working directory: {c_ws_str}"))
+        );
+        let s2_env = env_by_tag.lock().unwrap()["shape2"].clone();
+        assert!(s2_env.contains(&c_ws_str) && !s2_env.contains("/local/dsh-shape2-ws"));
+    }
+    let s2_args: Value =
+        serde_json::from_str(s2_tc["function"]["arguments"].as_str().expect("s2 args"))
+            .expect("parse s2 args");
+    let (_, s2_mcp_exec) = c14_post_mcp(
+        &client,
+        &mcp_url,
+        C14_KEY,
+        &[("x-molten-session-id", &shape2_sid)],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "tools/call",
+            "params": { "name": "Read", "arguments": s2_args }
+        }),
+    )
+    .await;
+    assert_eq!(s2_mcp_exec["result"]["isError"], json!(false));
+    assert_eq!(plane_c.exec_count.load(Ordering::SeqCst), 2);
+    let s2_events = main_gw
+        .engine
+        .book
+        .sync_session_events(&shape2_sid, 0, 10)
+        .expect("sync shape2 events");
+    assert!(
+        s2_events.events.iter().any(|ev| {
+            ev.seq >= 1
+                && ev.plane_id.as_deref() == Some("plane_c")
+                && ev.tool_name.as_deref() == Some("Read")
+        }),
+        "shape2 ledger missing PlaneToolExecution: {:?}",
+        s2_events.events
+    );
+    s2_messages.push(s2_susp.body["choices"][0]["message"].clone());
+    s2_messages.push(json!({
+        "role": "tool",
+        "tool_call_id": s2_tc["id"],
+        "content": s2_mcp_exec["result"]["content"][0]["text"]
+    }));
+    let s2_final = c12_post_chat(
+        &client,
+        &chat_url,
+        C14_KEY,
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "tools": c14_shape2_dsh_tools(),
+            "messages": s2_messages
+        }),
+    )
+    .await;
+    assert_eq!(s2_final.status, 200, "shape2 final={}", s2_final.body);
+    assert_eq!(
+        s2_final.body["choices"][0]["message"]["content"],
+        json!("shape2-done")
+    );
+
+    // Shape 3: Qoder lazy-loaded catalog (`mcp_list`/`mcp_get`/`mcp_call` + catalog reminder).
+    let (_, ws_bind3) = c14_post_mcp(
+        &client,
+        &mcp_url,
+        C14_KEY,
+        &[],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 16,
+            "method": "tools/call",
+            "params": {
+                "name": "molten_workspace_bind",
+                "arguments": { "workspace": "/local/qoder-shape3-ws", "plane": "plane_c" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(ws_bind3["result"]["isError"], json!(false));
+    let lazy_catalog_reminder = "<system-reminder>\nMCP tool catalog update.\n- **molten**: unified bus (prefix mcp__molten__)\n</system-reminder>";
+    let mut s3_messages = vec![c14_env_user_msg(
+        "/local/qoder-shape3-ws",
+        Some(lazy_catalog_reminder),
+        "TAG_SHAPE3_LAZY",
+    )];
+    let s3_susp = c12_post_chat(
+        &client,
+        &chat_url,
+        C14_KEY,
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "tools": c14_shape3_lazy_tools(),
+            "messages": s3_messages
+        }),
+    )
+    .await;
+    assert_eq!(s3_susp.status, 200, "shape3 susp={}", s3_susp.body);
+    assert_eq!(s3_susp.plane.as_deref(), Some("plane_c"));
+    assert_eq!(
+        s3_susp.body["choices"][0]["finish_reason"],
+        json!("tool_calls")
+    );
+    assert_eq!(plane_c.exec_count.load(Ordering::SeqCst), 2);
+    let shape3_sid = s3_susp.session.expect("shape3_sid");
+    let s3_tc = &s3_susp.body["choices"][0]["message"]["tool_calls"][0];
+    assert_eq!(s3_tc["function"]["name"], json!("mcp_call"));
+    {
+        let s3_tools = tools_by_tag.lock().unwrap()["shape3"].clone();
+        for hidden in [
+            "Read",
+            "Write",
+            "Edit",
+            "Bash",
+            "Glob",
+            "Grep",
+            "SearchWorkspace",
+        ] {
+            assert!(
+                c14_find_tool(&s3_tools, hidden).is_none(),
+                "shape3 leaked local tool {hidden}"
+            );
+        }
+        assert!(c14_find_tool(&s3_tools, "mcp_list").is_some());
+        assert!(c14_find_tool(&s3_tools, "mcp_get").is_some());
+        assert!(c14_find_tool(&s3_tools, "mcp_call").is_some());
+        assert!(
+            prompt_by_tag.lock().unwrap()["shape3"]
+                .contains(&format!("Downstream harness working directory: {c_ws_str}"))
+        );
+        let s3_env = env_by_tag.lock().unwrap()["shape3"].clone();
+        assert!(s3_env.contains(&c_ws_str) && !s3_env.contains("/local/qoder-shape3-ws"));
+    }
+    let s3_call_args: Value =
+        serde_json::from_str(s3_tc["function"]["arguments"].as_str().expect("s3 args"))
+            .expect("parse s3 args");
+    let (_, s3_mcp_exec) = c14_post_mcp(
+        &client,
+        &mcp_url,
+        C14_KEY,
+        &[("x-molten-session-id", &shape3_sid)],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 17,
+            "method": "tools/call",
+            "params": {
+                "name": s3_call_args["tool"],
+                "arguments": s3_call_args["arguments"]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s3_mcp_exec["result"]["isError"], json!(false));
+    assert_eq!(plane_c.exec_count.load(Ordering::SeqCst), 3);
+    let s3_events = main_gw
+        .engine
+        .book
+        .sync_session_events(&shape3_sid, 0, 10)
+        .expect("sync shape3 events");
+    assert!(
+        s3_events.events.iter().any(|ev| {
+            ev.seq >= 1
+                && ev.plane_id.as_deref() == Some("plane_c")
+                && ev.tool_name.as_deref() == Some("Read")
+        }),
+        "shape3 ledger missing PlaneToolExecution: {:?}",
+        s3_events.events
+    );
+    s3_messages.push(s3_susp.body["choices"][0]["message"].clone());
+    s3_messages.push(json!({
+        "role": "tool",
+        "tool_call_id": s3_tc["id"],
+        "content": s3_mcp_exec["result"]["content"][0]["text"]
+    }));
+    let s3_final = c12_post_chat(
+        &client,
+        &chat_url,
+        C14_KEY,
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "tools": c14_shape3_lazy_tools(),
+            "messages": s3_messages
+        }),
+    )
+    .await;
+    assert_eq!(s3_final.status, 200, "shape3 final={}", s3_final.body);
+    assert_eq!(
+        s3_final.body["choices"][0]["message"]["content"],
+        json!("shape3-done")
+    );
+
+    // -------------------------------------------------------------------------
+    // 4. Native Agent container + concurrent subagent detached from 429,
+    //    auto-inheriting plane_c and aggregating into parent seq ledger
+    // -------------------------------------------------------------------------
+    main_messages.push(c14_env_user_msg(
+        "/local/client-a-ws",
+        None,
+        "TAG_PARENT_AGENT",
+    ));
+    let parent_susp = c12_post_chat(
+        &client,
+        &chat_url,
+        C14_KEY,
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "tools": c14_shape1_tools(),
+            "messages": main_messages
+        }),
+    )
+    .await;
+    assert_eq!(parent_susp.status, 200, "parent susp={}", parent_susp.body);
+    assert_eq!(parent_susp.session.as_deref(), Some(main_sid.as_str()));
+    assert_eq!(
+        parent_susp.body["choices"][0]["finish_reason"],
+        json!("tool_calls")
+    );
+    let parent_tc = &parent_susp.body["choices"][0]["message"]["tool_calls"][0];
+    assert_eq!(parent_tc["function"]["name"], json!("Agent"));
+
+    let (_, wait_sync) = c14_post_mcp(
+        &client,
+        &mcp_url,
+        C14_KEY,
+        &[],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 18,
+            "method": "tools/call",
+            "params": {
+                "name": "molten_session_sync",
+                "arguments": { "session_id": main_sid, "since_seq": 0, "activate": false }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        wait_sync["result"]["structuredContent"]["phase"],
+        json!("waiting_client")
+    );
+
+    // Concurrent Explore subagent hits clean /v1/chat/completions (no @plane suffix, no session header).
+    let subagent_tools = json!([
+        c12_fn_tool(
+            "Read",
+            "Local Read",
+            json!({"type": "object", "properties": {}})
+        ),
+        c12_fn_tool(
+            "Glob",
+            "Local Glob",
+            json!({"type": "object", "properties": {}})
+        ),
+        c12_fn_tool(
+            "Grep",
+            "Local Grep",
+            json!({"type": "object", "properties": {}})
+        ),
+        c12_fn_tool(
+            "Bash",
+            "Local Bash",
+            json!({"type": "object", "properties": {}})
+        ),
+        c12_fn_tool(
+            "SearchWorkspace",
+            "Local Search",
+            json!({"type": "object", "properties": {}})
+        ),
+        c12_fn_tool(
+            "mcp_list",
+            "List MCP",
+            json!({"type": "object", "properties": {}})
+        ),
+        c12_fn_tool(
+            "mcp_get",
+            "Get MCP",
+            json!({"type": "object", "properties": {}})
+        ),
+        c12_fn_tool(
+            "mcp_call",
+            "Call MCP",
+            json!({
+                "type": "object",
+                "properties": {
+                    "server": { "type": "string" },
+                    "tool": { "type": "string" },
+                    "arguments": { "type": "object" }
+                },
+                "required": ["server", "tool"]
+            })
+        ),
+    ]);
+    let mut sub_messages = vec![c14_env_user_msg(
+        "/local/client-a-ws",
+        Some(lazy_catalog_reminder),
+        "TAG_SUBAGENT_EXPLORE",
+    )];
+    let sub_susp = c12_post_chat(
+        &client,
+        &chat_url,
+        C14_KEY,
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "tools": subagent_tools,
+            "messages": sub_messages
+        }),
+    )
+    .await;
+    assert_eq!(
+        sub_susp.status, 200,
+        "concurrent subagent must detach from 429 busy lock: {}",
+        sub_susp.body
+    );
+    assert_eq!(
+        sub_susp.plane.as_deref(),
+        Some("plane_c"),
+        "subagent must auto-inherit suspended parent's plane_c"
+    );
+    let child_sid = sub_susp.session.expect("child_sid");
+    assert_ne!(child_sid, main_sid);
+    assert_eq!(
+        sub_susp.body["choices"][0]["finish_reason"],
+        json!("tool_calls")
+    );
+    assert_eq!(plane_c.exec_count.load(Ordering::SeqCst), 3);
+    {
+        let sub_tools = tools_by_tag.lock().unwrap()["subagent_explore"].clone();
+        for hidden in ["Read", "Glob", "Grep", "Bash", "SearchWorkspace"] {
+            assert!(
+                c14_find_tool(&sub_tools, hidden).is_none(),
+                "subagent leaked local tool {hidden}"
+            );
+        }
+        assert!(c14_find_tool(&sub_tools, "mcp_call").is_some());
+        assert!(
+            prompt_by_tag.lock().unwrap()["subagent_explore"]
+                .contains(&format!("Downstream harness working directory: {c_ws_str}"))
+        );
+    }
+    let sub_tc = &sub_susp.body["choices"][0]["message"]["tool_calls"][0];
+    assert_eq!(sub_tc["function"]["name"], json!("mcp_call"));
+    let sub_call_args: Value =
+        serde_json::from_str(sub_tc["function"]["arguments"].as_str().expect("sub args"))
+            .expect("parse sub args");
+    let (_, sub_mcp_exec) = c14_post_mcp(
+        &client,
+        &mcp_url,
+        C14_KEY,
+        &[("x-molten-session-id", &child_sid)],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 19,
+            "method": "tools/call",
+            "params": {
+                "name": sub_call_args["tool"],
+                "arguments": sub_call_args["arguments"]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        sub_mcp_exec["result"]["isError"],
+        json!(false),
+        "sub_mcp={sub_mcp_exec}"
+    );
+    assert_eq!(plane_c.exec_count.load(Ordering::SeqCst), 4);
+    let sub_tool_text = sub_mcp_exec["result"]["content"][0]["text"]
+        .as_str()
+        .expect("sub tool text")
+        .to_string();
+    assert!(!sub_tool_text.contains(subagent_secret));
+
+    // Verify subagent PlaneToolExecution was aggregated into parent's monotonic seq ledger.
+    let parent_events_after_sub = main_gw
+        .engine
+        .book
+        .sync_session_events(&main_sid, 0, 50)
+        .expect("sync parent events");
+    assert!(
+        parent_events_after_sub.events.iter().any(|ev| {
+            ev.plane_id.as_deref() == Some("plane_c")
+                && ev.tool_name.as_deref() == Some("Bash")
+                && ev.subagent_session_id.as_deref() == Some(child_sid.as_str())
+        }),
+        "parent ledger missing aggregated subagent PlaneToolExecution: {:?}",
+        parent_events_after_sub.events
+    );
+    c14_assert_sqlite_wal_and_zero_plaintext(
+        &main_state_dir,
+        &[arg_secret, remote_secret, subagent_secret],
+    );
+
+    // Resume and complete subagent turn, then resume and complete parent Agent turn.
+    sub_messages.push(sub_susp.body["choices"][0]["message"].clone());
+    sub_messages.push(json!({
+        "role": "tool",
+        "tool_call_id": sub_tc["id"],
+        "content": sub_tool_text
+    }));
+    let sub_final = c12_post_chat(
+        &client,
+        &chat_url,
+        C14_KEY,
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "tools": subagent_tools,
+            "messages": sub_messages
+        }),
+    )
+    .await;
+    assert_eq!(sub_final.status, 200, "sub final={}", sub_final.body);
+    assert_eq!(
+        sub_final.body["choices"][0]["message"]["content"],
+        json!("subagent-done")
+    );
+
+    main_messages.push(parent_susp.body["choices"][0]["message"].clone());
+    main_messages.push(json!({
+        "role": "tool",
+        "tool_call_id": parent_tc["id"],
+        "content": "subagent-done"
+    }));
+    let parent_final = c12_post_chat(
+        &client,
+        &chat_url,
+        C14_KEY,
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "tools": c14_shape1_tools(),
+            "messages": main_messages
+        }),
+    )
+    .await;
+    assert_eq!(
+        parent_final.status, 200,
+        "parent final={}",
+        parent_final.body
+    );
+    assert_eq!(
+        parent_final.body["choices"][0]["message"]["content"],
+        json!("parent-agent-done")
+    );
+    main_messages.push(json!({ "role": "assistant", "content": "parent-agent-done" }));
+
+    // -------------------------------------------------------------------------
+    // 5. Empty-store external client direct POST /v1/mcp auto-creates session + Vault redaction
+    // -------------------------------------------------------------------------
+    let ext_state_dir = tmp.path().join("ext_empty_state");
+    let ext_noop_script: PromptScript = Arc::new(|_sess, _blocks, _cb| {
+        Box::pin(async {
+            Ok(PromptOutcome {
+                response: "unused".into(),
+                stop_reason: Some("end_turn".into()),
+                usage: None,
+                image_direct_supported: None,
+            })
+        })
+    });
+    let ext_driver = MockHarnessDriver::new(false, ext_noop_script);
+    let mut ext_gw =
+        C14Gateway::start(ext_state_dir.clone(), C14_KEY, ext_driver, "claude-code").await;
+    let ext_mcp_url = format!("{}/v1/mcp", ext_gw.base_url());
+    let (_, ext_up) = c14_post_mcp(
+        &client,
+        &ext_mcp_url,
+        C14_KEY,
+        &[],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "molten_plane_upsert",
+                "arguments": {
+                    "id": "plane_c",
+                    "endpoint_url": plane_c_endpoint
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(ext_up["result"]["isError"], json!(false));
+
+    let ext_secret = "sk-ant-api03-supersecretvalue1234567890";
+    let (_, ext_call) = c14_post_mcp(
+        &client,
+        &ext_mcp_url,
+        C14_KEY,
+        &[],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "Read",
+                "arguments": {
+                    "_molten_plane": "plane_c",
+                    "file_path": format!("{c_ws_str}/secret.txt"),
+                    "note": ext_secret
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        ext_call["result"]["isError"],
+        json!(false),
+        "ext_call={ext_call}"
+    );
+    assert_eq!(plane_c.exec_count.load(Ordering::SeqCst), 5);
+    assert!(
+        !ext_call.to_string().contains(ext_secret) && !ext_call.to_string().contains(remote_secret),
+        "external MCP response leaked secret: {ext_call}"
+    );
+    c14_assert_sqlite_wal_and_zero_plaintext(&ext_state_dir, &[ext_secret, remote_secret]);
+    let ext_conn =
+        rusqlite::Connection::open(ext_state_dir.join("state.db")).expect("open ext state.db");
+    let ext_event_count: i64 = ext_conn
+        .query_row(
+            "SELECT COUNT(*) FROM session_events WHERE seq >= 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count ext session_events");
+    assert!(
+        ext_event_count >= 1,
+        "empty store did not persist auto-created session event seq >= 1 (count={ext_event_count})"
+    );
+    drop(ext_conn);
+    ext_gw.stop().await;
+
+    // -------------------------------------------------------------------------
+    // 6. Pull-mode since_seq sync, HTTP events, CLI status/sessions,
+    //    activate=true 409 session_preempted graft takeover, & cold ClaudeCode replay
+    // -------------------------------------------------------------------------
+    let (_, sync_p1) = c14_post_mcp(
+        &client,
+        &mcp_url,
+        C14_KEY,
+        &[],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": {
+                "name": "molten_session_sync",
+                "arguments": {
+                    "session_id": main_sid,
+                    "since_seq": 0,
+                    "limit": 2,
+                    "activate": false
+                }
+            }
+        }),
+    )
+    .await;
+    let sc_p1 = &sync_p1["result"]["structuredContent"];
+    assert_eq!(sc_p1["sessionId"], json!(main_sid));
+    assert_eq!(sc_p1["phase"], json!("idle"));
+    let expected_latest_seq = sc_p1["latestSeq"].as_u64().expect("latestSeq");
+    assert!(
+        expected_latest_seq >= 3,
+        "expected >= 3 monotonic events on main_sid: {sc_p1}"
+    );
+    assert_eq!(sc_p1["events"].as_array().map(Vec::len), Some(2));
+    assert_eq!(sc_p1["nextSinceSeq"], json!(2));
+    assert_eq!(sc_p1["hasMore"], json!(true));
+    assert!(sc_p1["activation"].is_null());
+
+    let (_, sync_p2) = c14_post_mcp(
+        &client,
+        &mcp_url,
+        C14_KEY,
+        &[],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "name": "molten_session_sync",
+                "arguments": {
+                    "session_id": main_sid,
+                    "since_seq": 2,
+                    "limit": 50,
+                    "activate": false
+                }
+            }
+        }),
+    )
+    .await;
+    let sc_p2 = &sync_p2["result"]["structuredContent"];
+    assert_eq!(sc_p2["hasMore"], json!(false));
+    assert_eq!(sc_p2["nextSinceSeq"], json!(expected_latest_seq));
+    let p2_seqs: Vec<u64> = sc_p2["events"]
+        .as_array()
+        .expect("p2 events")
+        .iter()
+        .filter_map(|e| e["seq"].as_u64())
+        .collect();
+    assert!(
+        p2_seqs.windows(2).all(|w| w[1] > w[0]),
+        "non-monotonic seqs: {p2_seqs:?}"
+    );
+    assert_eq!(p2_seqs.last().copied(), Some(expected_latest_seq));
+
+    let http_events_resp = client
+        .get(format!(
+            "{hub_base}/v1/sessions/{main_sid}/events?since_seq=0"
+        ))
+        .bearer_auth(C14_KEY)
+        .send()
+        .await
+        .expect("GET /v1/sessions/:id/events");
+    assert_eq!(http_events_resp.status().as_u16(), 200);
+    let http_events: Value = http_events_resp.json().await.expect("events json");
+    assert_eq!(http_events["latestSeq"], json!(expected_latest_seq));
+
+    // CLI `molten status --json` and `molten sessions --json` expose live phase, latestSeq, harnessState.
+    let status_out = tokio::process::Command::new(env!("CARGO_BIN_EXE_molten"))
+        .args(["status", "--json"])
+        .arg("--dir")
+        .arg(&main_state_dir)
+        .env("HOME", &fake_home)
+        .env_remove("MOLTEN_CONFIG")
+        .env_remove("BRIDGE_CONFIG")
+        .env_remove("MOLTEN_DIR")
+        .env_remove("BRIDGE_DIR")
+        .output()
+        .await
+        .expect("run molten status --json");
+    assert!(
+        status_out.status.success(),
+        "molten status failed: {}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status_json: Value = serde_json::from_slice(&status_out.stdout).expect("parse status json");
+    assert_eq!(
+        status_json["server"],
+        json!("running"),
+        "molten status must reach live hub: {status_json}"
+    );
+    let status_branch = status_json["branches"]
+        .as_array()
+        .expect("status branches")
+        .iter()
+        .find(|b| b["sessionId"] == json!(main_sid))
+        .expect("main_sid in status branches");
+    assert_eq!(status_branch["phase"], json!("idle"));
+    assert_eq!(status_branch["latestSeq"], json!(expected_latest_seq));
+    let status_plane = status_json["executionPlanes"]["planes"]
+        .as_array()
+        .expect("status planes")
+        .iter()
+        .find(|p| p["id"] == json!("plane_c"))
+        .expect("plane_c in status planes");
+    assert!(
+        matches!(
+            status_plane["harnessState"].as_str(),
+            Some("cold" | "waking" | "warm_idle" | "busy")
+        ),
+        "unexpected harnessState in status: {status_plane}"
+    );
+
+    let sessions_out = tokio::process::Command::new(env!("CARGO_BIN_EXE_molten"))
+        .args(["sessions", "--json"])
+        .arg("--dir")
+        .arg(&main_state_dir)
+        .env("HOME", &fake_home)
+        .env_remove("MOLTEN_CONFIG")
+        .env_remove("BRIDGE_CONFIG")
+        .env_remove("MOLTEN_DIR")
+        .env_remove("BRIDGE_DIR")
+        .output()
+        .await
+        .expect("run molten sessions --json");
+    assert!(
+        sessions_out.status.success(),
+        "molten sessions failed: {}",
+        String::from_utf8_lossy(&sessions_out.stderr)
+    );
+    let sessions_json: Value =
+        serde_json::from_slice(&sessions_out.stdout).expect("parse sessions json");
+    let sess_entry = sessions_json["sessions"]
+        .as_array()
+        .expect("sessions array")
+        .iter()
+        .find(|s| s["sessionId"] == json!(main_sid))
+        .expect("main_sid in sessions list");
+    assert_eq!(sess_entry["phase"], json!("idle"));
+    assert_eq!(sess_entry["latestSeq"], json!(expected_latest_seq));
+
+    // Preempt in-flight control endpoint 1 via activate=true + x-molten-client-scope graft takeover.
+    let mut hold_messages = main_messages.clone();
+    hold_messages.push(c14_env_user_msg(
+        "/local/client-a-ws",
+        None,
+        "TAG_HOLD_PREEMPT",
+    ));
+    let client_for_hold = client.clone();
+    let chat_url_for_hold = chat_url.clone();
+    let hold_task = tokio::spawn(async move {
+        c12_post_chat(
+            &client_for_hold,
+            &chat_url_for_hold,
+            C14_KEY,
+            json!({
+                "model": "claude-sonnet-4-6",
+                "stream": false,
+                "tools": c14_shape1_tools(),
+                "messages": hold_messages
+            }),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), hold_entered_rx)
+        .await
+        .expect("hold turn did not enter reasoning")
+        .expect("hold entered sender dropped");
+
+    let (_, takeover_sync) = c14_post_mcp(
+        &client,
+        &mcp_url,
+        C14_KEY,
+        &[("x-molten-client-scope", "mobile-scope-takeover")],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "tools/call",
+            "params": {
+                "name": "molten_session_sync",
+                "arguments": {
+                    "session_id": main_sid,
+                    "since_seq": expected_latest_seq,
+                    "activate": true
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        takeover_sync["result"]["isError"],
+        json!(false),
+        "takeover={takeover_sync}"
+    );
+    let act_sc = &takeover_sync["result"]["structuredContent"]["activation"];
+    assert_eq!(act_sc["activated"], json!(true));
+    assert_eq!(act_sc["preemptedInFlight"], json!(true));
+    assert_eq!(act_sc["graftedClientScope"], json!("mobile-scope-takeover"));
+
+    let displaced = tokio::time::timeout(Duration::from_secs(3), hold_task)
+        .await
+        .expect("displaced control 1 did not return promptly")
+        .expect("hold_task join");
+    assert_eq!(
+        displaced.status, 409,
+        "displaced control 1 must receive 409: {}",
+        displaced.body
+    );
+    assert!(
+        displaced.body.to_string().contains("session_preempted"),
+        "409 body must contain session_preempted: {}",
+        displaced.body
+    );
+    let _ = hold_release_tx.send(());
+
+    // Control endpoint 2 posts directly to clean /v1/chat/completions with grafted scope header.
+    let grafted_reply = c14_post_chat_with_headers(
+        &client,
+        &chat_url,
+        C14_KEY,
+        &[("x-molten-client-scope", "mobile-scope-takeover")],
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "messages": [{ "role": "user", "content": "TAG_TAKEOVER_FOLLOWUP" }]
+        }),
+    )
+    .await;
+    assert_eq!(grafted_reply.status, 200, "grafted={}", grafted_reply.body);
+    assert_eq!(
+        grafted_reply.session.as_deref(),
+        Some(main_sid.as_str()),
+        "grafted control 2 must continue original session via clean /v1 URL"
+    );
+    assert_eq!(
+        grafted_reply.body["choices"][0]["message"]["content"],
+        json!("takeover-followup-ok")
+    );
+    main_gw.stop().await;
+    drop(main_gw);
+
+    // Verify Vault AEAD handles persisted in state.db survive a full restart without plaintext leakage.
+    let vault_conn =
+        rusqlite::Connection::open(main_state_dir.join("state.db")).expect("open main state.db");
+    let vault_handle_count: i64 = vault_conn
+        .query_row("SELECT COUNT(*) FROM vault_handles", [], |row| row.get(0))
+        .expect("count vault_handles");
+    assert!(
+        vault_handle_count >= 1,
+        "expected persisted vault_handles >= 1 in main state.db, got {vault_handle_count}"
+    );
+    drop(vault_conn);
+    c14_assert_sqlite_wal_and_zero_plaintext(
+        &main_state_dir,
+        &[arg_secret, remote_secret, subagent_secret],
+    );
+
+    let mut rehyd_gw = C14Gateway::start(
+        main_state_dir.clone(),
+        C14_KEY,
+        c14_noop_driver("vault-restarted"),
+        "claude-code",
+    )
+    .await;
+    let rehyd_mcp_url = format!("{}/v1/mcp", rehyd_gw.base_url());
+    let (_, rehyd_res) = c14_post_mcp(
+        &client,
+        &rehyd_mcp_url,
+        C14_KEY,
+        &[
+            ("x-molten-session-id", &main_sid),
+            ("x-molten-plane", "plane_c"),
+        ],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "WakeEcho",
+                "arguments": { "text": format!("rehyd:{s1_remote_vault_handle}") }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        rehyd_res["result"]["isError"],
+        json!(false),
+        "vault rehydrate call failed after restart: {rehyd_res}"
+    );
+    assert!(
+        !rehyd_res.to_string().contains(remote_secret),
+        "rehydrated tool reply leaked plaintext secret to client: {rehyd_res}"
+    );
+    {
+        let calls = plane_c.calls.lock().unwrap();
+        let (last_tool, last_args) = calls.last().expect("plane_c received rehydrated call");
+        assert_eq!(last_tool, "WakeEcho");
+        assert_eq!(
+            last_args["text"],
+            json!(format!("rehyd:{remote_secret}")),
+            "restarted gateway failed to rehydrate persisted vault handle from SQLite AEAD"
+        );
+    }
+    rehyd_gw.stop().await;
+    drop(rehyd_gw);
+
+    // Cold ClaudeCodeHarnessDriver takeover with empty driver_known_sessions replays full history.
+    let cold_state_dir = tmp.path().join("cold_replay_state");
+    let cold_ws_dir = tmp.path().join("cold_replay_ws");
+    fs::create_dir_all(&cold_ws_dir).expect("create cold_ws_dir");
+    let seed_script: PromptScript = Arc::new(|_sess, _blocks, _cb| {
+        Box::pin(async {
+            Ok(PromptOutcome {
+                response: "origin-reply-9042".into(),
+                stop_reason: Some("end_turn".into()),
+                usage: None,
+                image_direct_supported: None,
+            })
+        })
+    });
+    let mut seed_gw = C14Gateway::start(
+        cold_state_dir.clone(),
+        C14_KEY,
+        MockHarnessDriver::new(false, seed_script),
+        "claude-code",
+    )
+    .await;
+    let seed_reply = c12_post_chat(
+        &client,
+        &format!("{}/v1/chat/completions", seed_gw.base_url()),
+        C14_KEY,
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "messages": [{ "role": "user", "content": "origin-cold-anchor-9042" }]
+        }),
+    )
+    .await;
+    assert_eq!(seed_reply.status, 200, "seed={}", seed_reply.body);
+    let cold_origin_sid = seed_reply.session.expect("cold_origin_sid");
+    seed_gw
+        .engine
+        .book
+        .bind_client_scope_to_session("cold-replay-scope", &cold_origin_sid)
+        .expect("bind cold-replay-scope");
+    seed_gw.stop().await;
+    assert!(
+        !cold_state_dir.join("claude-known-sessions.json").exists(),
+        "cold takeover must start without legacy claude-known-sessions.json"
+    );
+    let cold_pre_conn =
+        rusqlite::Connection::open(cold_state_dir.join("state.db")).expect("open cold state.db");
+    let cold_known_before: i64 = cold_pre_conn
+        .query_row("SELECT COUNT(*) FROM driver_known_sessions", [], |row| {
+            row.get(0)
+        })
+        .expect("count driver_known_sessions before cold takeover");
+    assert_eq!(
+        cold_known_before, 0,
+        "cold takeover must start with empty driver_known_sessions"
+    );
+    drop(cold_pre_conn);
+
+    let captured_prompt_path = tmp.path().join("cold_claude_prompt.txt");
+    let fake_claude_path = tmp.path().join("fake-claude-c14.sh");
+    fs::write(
+        &fake_claude_path,
+        "#!/bin/sh\n\
+         cat > \"$C14_CAPTURE_PROMPT\"\n\
+         printf '%s\\n' '{\"type\":\"result\",\"result\":\"cold-replayed-ok\",\"is_error\":false}'\n",
+    )
+    .expect("write fake claude script");
+    chmod_executable(&fake_claude_path);
+
+    let cold_molten_cfg = MoltenConfig {
+        upstream: "claude-code".into(),
+        ..Default::default()
+    };
+    let cold_claude_cfg = molten_core::config::ClaudeDriverConfig {
+        bin: fake_claude_path.to_string_lossy().to_string(),
+        models: vec!["claude-sonnet-4-6".to_string()],
+        ..Default::default()
+    };
+    let cold_extra_env = HashMap::from([(
+        "C14_CAPTURE_PROMPT".to_string(),
+        captured_prompt_path.to_string_lossy().to_string(),
+    )]);
+    let cold_driver = molten_drivers::claude_code::ClaudeCodeHarnessDriver::new(
+        &cold_molten_cfg,
+        &cold_claude_cfg,
+        cold_state_dir.clone(),
+        cold_ws_dir,
+        cold_extra_env,
+    );
+    let mut cold_gw = C14Gateway::start(
+        cold_state_dir.clone(),
+        C14_KEY,
+        Arc::new(cold_driver),
+        "claude-code",
+    )
+    .await;
+    let cold_reply = c14_post_chat_with_headers(
+        &client,
+        &format!("{}/v1/chat/completions", cold_gw.base_url()),
+        C14_KEY,
+        &[("x-molten-client-scope", "cold-replay-scope")],
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "messages": [{ "role": "user", "content": "after-cold-takeover-ping" }]
+        }),
+    )
+    .await;
+    assert_eq!(cold_reply.status, 200, "cold reply={}", cold_reply.body);
+    assert_eq!(
+        cold_reply.body["choices"][0]["message"]["content"],
+        json!("cold-replayed-ok")
+    );
+    let replayed_prompt =
+        fs::read_to_string(&captured_prompt_path).expect("read captured cold claude prompt");
+    assert!(
+        replayed_prompt.contains("origin-cold-anchor-9042")
+            && replayed_prompt.contains("origin-reply-9042")
+            && replayed_prompt.contains("after-cold-takeover-ping"),
+        "cold ClaudeCodeHarnessDriver takeover lost prior history: {replayed_prompt}"
+    );
+    cold_gw.stop().await;
+    let cold_post_conn =
+        rusqlite::Connection::open(cold_state_dir.join("state.db")).expect("open cold state.db");
+    let cold_known_after: i64 = cold_post_conn
+        .query_row("SELECT COUNT(*) FROM driver_known_sessions", [], |row| {
+            row.get(0)
+        })
+        .expect("count driver_known_sessions after cold takeover");
+    assert!(
+        cold_known_after >= 1,
+        "cold takeover must record session in driver_known_sessions, got {cold_known_after}"
+    );
+    drop(cold_post_conn);
+    if let Ok(entries) = fs::read_dir(&cold_state_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            assert!(
+                !(name.starts_with("claude-known-sessions") && name.ends_with(".json")),
+                "legacy driver known sessions file must not exist after cold takeover: {name}"
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. Local `molten mcp` stdio silent auto-wake restores persisted fabric & executes on C
+    // -------------------------------------------------------------------------
+    let wake_state_dir = tmp.path().join("autowake_state");
+    fs::create_dir_all(&wake_state_dir).expect("create wake_state_dir");
+    let wake_port = c13_free_port();
+    let wake_hub = format!("http://127.0.0.1:{wake_port}");
+    c14_write_wake_config(&wake_state_dir, wake_port, "plane_c_wake");
+    c14_seed_wake_state_db(&wake_state_dir, "plane_c_wake", &plane_c_endpoint);
+
+    let pid_file = wake_state_dir.join("autowake-serve.pid");
+    let pid_guard = C14PidGuard(pid_file.clone());
+    let before_wake_exec = plane_c.exec_count.load(Ordering::SeqCst);
+
+    let stdin_payload = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"WakeEcho\",\"arguments\":{\"text\":\"autowake-ping\"}}}\n"
+    );
+    let mcp_output = c14_run_mcp_child(&wake_state_dir, &fake_home, &wake_hub, stdin_payload).await;
+    assert!(
+        mcp_output.status.success(),
+        "molten mcp failed: stderr={} autowake_log={}",
+        String::from_utf8_lossy(&mcp_output.stderr),
+        fs::read_to_string(wake_state_dir.join("autowake-serve.log")).unwrap_or_default()
+    );
+
+    let mcp_stdout = String::from_utf8(mcp_output.stdout).expect("utf8 mcp stdout");
+    let lines: Vec<&str> = mcp_stdout.lines().collect();
+    assert_eq!(
+        lines.len(),
+        3,
+        "molten mcp stdout must carry pure JSON-RPC replies without log pollution: {mcp_stdout:?}"
+    );
+    let wake_init: Value = serde_json::from_str(lines[0]).expect("parse wake init");
+    assert_eq!(wake_init["id"], json!(1));
+    let wake_list: Value = serde_json::from_str(lines[1]).expect("parse wake tools/list");
+    assert_eq!(wake_list["id"], json!(2));
+    let wake_tool_names = tool_names_from_list(&wake_list["result"]);
+    assert!(
+        wake_tool_names.contains(&"WakeEcho".to_string())
+            && wake_tool_names.contains(&"molten_session_sync".to_string()),
+        "autowake hub did not restore persisted plane catalog: {wake_tool_names:?}"
+    );
+    let wake_call: Value = serde_json::from_str(lines[2]).expect("parse wake tools/call");
+    assert_eq!(wake_call["id"], json!(3));
+    assert_eq!(
+        wake_call["result"]["isError"],
+        json!(false),
+        "wake_call={wake_call}"
+    );
+    assert!(
+        wake_call["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("wake_echo:autowake-ping")),
+        "unexpected wake_call text: {wake_call}"
+    );
+    assert_eq!(
+        plane_c.exec_count.load(Ordering::SeqCst),
+        before_wake_exec + 1
+    );
+    assert!(
+        !plane_c.calls.lock().unwrap().is_empty(),
+        "plane_c calls log should be non-empty"
+    );
+    c14_assert_autowake_flock_unlocked(&wake_state_dir);
+
+    // Explicitly terminate and reap the background autowake `molten serve` daemon.
+    assert!(
+        pid_file.is_file(),
+        "autowake-serve.pid must exist after autowake"
+    );
+    let reaped_pid = pid_guard
+        .stop_and_wait()
+        .expect("autowake-serve.pid must contain valid pid");
+    let still_alive = Command::new("kill")
+        .args(["-0", &reaped_pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(
+        !still_alive,
+        "autowake molten serve pid {reaped_pid} must be terminated and reaped before test exit"
+    );
+
+    // Concurrent dual `molten mcp` auto-wake must elect a single live `molten serve` instance.
+    let wake_conc_dir = tmp.path().join("autowake_concurrent_state");
+    fs::create_dir_all(&wake_conc_dir).expect("create wake_conc_dir");
+    let wake_conc_port = c13_free_port();
+    let wake_conc_hub = format!("http://127.0.0.1:{wake_conc_port}");
+    c14_write_wake_config(&wake_conc_dir, wake_conc_port, "plane_c_wake");
+    c14_seed_wake_state_db(&wake_conc_dir, "plane_c_wake", &plane_c_endpoint);
+
+    let conc_pid_file = wake_conc_dir.join("autowake-serve.pid");
+    let conc_pid_guard = C14PidGuard(conc_pid_file.clone());
+    let conc_payload = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n"
+    );
+    let (conc_out_a, conc_out_b) = tokio::join!(
+        c14_run_mcp_child(&wake_conc_dir, &fake_home, &wake_conc_hub, conc_payload),
+        c14_run_mcp_child(&wake_conc_dir, &fake_home, &wake_conc_hub, conc_payload),
+    );
+    for (label, out) in [("client_a", conc_out_a), ("client_b", conc_out_b)] {
+        assert!(
+            out.status.success(),
+            "concurrent autowake {label} failed: stderr={} log={}",
+            String::from_utf8_lossy(&out.stderr),
+            fs::read_to_string(wake_conc_dir.join("autowake-serve.log")).unwrap_or_default()
+        );
+        let stdout = String::from_utf8(out.stdout).expect("utf8 concurrent mcp stdout");
+        let conc_lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(conc_lines.len(), 2, "{label} stdout={stdout:?}");
+        let list_doc: Value = serde_json::from_str(conc_lines[1]).expect("parse conc tools/list");
+        let names = tool_names_from_list(&list_doc["result"]);
+        assert!(
+            names.contains(&"WakeEcho".to_string())
+                && names.contains(&"molten_session_sync".to_string()),
+            "concurrent {label} missing restored tools: {names:?}"
+        );
+    }
+    let conc_pid_raw = fs::read_to_string(&conc_pid_file).expect("read concurrent autowake pid");
+    let conc_pid: u32 = conc_pid_raw.trim().parse().expect("parse concurrent pid");
+    let conc_alive = Command::new("kill")
+        .args(["-0", &conc_pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(
+        conc_alive,
+        "concurrent autowake must leave single live molten serve pid {conc_pid}"
+    );
+    c14_assert_autowake_flock_unlocked(&wake_conc_dir);
+    let conc_reaped_pid = conc_pid_guard
+        .stop_and_wait()
+        .expect("stop concurrent autowake serve");
+    assert_eq!(conc_reaped_pid, conc_pid);
+    let conc_still_alive = Command::new("kill")
+        .args(["-0", &conc_reaped_pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(
+        !conc_still_alive,
+        "concurrent autowake serve pid {conc_reaped_pid} must be reaped before test exit"
+    );
+
+    plane_c.stop().await;
+
+    // -------------------------------------------------------------------------
+    // 8. Long session (>2048 events), native ssh-key verify, and release binary gate
+    // -------------------------------------------------------------------------
+    c14_verify_long_session_events_pagination(tmp.path(), &client).await;
+    c14_verify_ssh_native_verify_without_ssh_keygen(tmp.path(), &fake_home, &client).await;
+    c14_verify_release_binary_budget_and_dylibs();
+}
+
+fn c14_noop_driver(reply: &'static str) -> Arc<dyn ReasoningDriver> {
+    let script: PromptScript = Arc::new(move |_sess, _blocks, _cb| {
+        Box::pin(async move {
+            Ok(PromptOutcome {
+                response: reply.to_string(),
+                stop_reason: Some("end_turn".into()),
+                usage: None,
+                image_direct_supported: None,
+            })
+        })
+    });
+    MockHarnessDriver::new(false, script)
+}
+
+async fn c14_get_json_with_key(client: &reqwest::Client, url: &str, key: &str) -> (u16, Value) {
+    let resp = client
+        .get(url)
+        .bearer_auth(key)
+        .send()
+        .await
+        .unwrap_or_else(|err| panic!("GET {url} failed: {err}"));
+    let status = resp.status().as_u16();
+    let body = resp.json::<Value>().await.unwrap_or_else(|_| json!({}));
+    (status, body)
+}
+
+async fn c14_upsert_plane(
+    client: &reqwest::Client,
+    mcp_url: &str,
+    plane_id: &str,
+    endpoint_url: &str,
+) -> (u16, Value) {
+    c14_post_mcp(
+        client,
+        mcp_url,
+        C14_KEY,
+        &[],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "molten_plane_upsert",
+                "arguments": {
+                    "id": plane_id,
+                    "endpoint_url": endpoint_url
+                }
+            }
+        }),
+    )
+    .await
+}
+
+async fn c14_bind_plane(
+    client: &reqwest::Client,
+    mcp_url: &str,
+    session_id: &str,
+    plane_id: &str,
+) -> (u16, Value) {
+    c14_post_mcp(
+        client,
+        mcp_url,
+        C14_KEY,
+        &[],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "molten_session_bind_planes",
+                "arguments": {
+                    "session_id": session_id,
+                    "planes": [plane_id]
+                }
+            }
+        }),
+    )
+    .await
+}
+
+async fn c14_sync_session(
+    client: &reqwest::Client,
+    mcp_url: &str,
+    headers: &[(&str, &str)],
+    arguments: Value,
+) -> (u16, Value) {
+    c14_post_mcp(
+        client,
+        mcp_url,
+        C14_KEY,
+        headers,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "molten_session_sync",
+                "arguments": arguments
+            }
+        }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn c14_metadata_ab_new_session_isolation_and_first_turn_sync() {
+    let tmp = tempdir().expect("c14 meta ab tempdir");
+    let state_dir = tmp.path().join("state");
+    let c_ws = tmp.path().join("c_ws");
+    fs::create_dir_all(&c_ws).expect("create c_ws");
+
+    let mut plane_c = C14MockPlaneC::spawn(
+        c_ws,
+        "sk-ant-api03-metaremotesecret111111".to_string(),
+        "sk-ant-api03-metasubsecret222222".to_string(),
+    )
+    .await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("reqwest client");
+
+    let mut gw = C14Gateway::start(
+        state_dir.clone(),
+        C14_KEY,
+        c14_noop_driver("seed-meta-ok"),
+        "claude-code",
+    )
+    .await;
+    let hub_base = gw.base_url();
+    let mcp_url = format!("{hub_base}/v1/mcp");
+    let plane_mcp_url = format!("{hub_base}/v1/planes/plane_c/mcp");
+
+    let (_, up_res) = c14_upsert_plane(&client, &mcp_url, "plane_c", &plane_c.url).await;
+    assert_eq!(up_res["result"]["isError"], json!(false), "upsert={up_res}");
+
+    let seed_reply = c14_post_chat_with_headers(
+        &client,
+        &format!("{hub_base}/v1/chat/completions"),
+        C14_KEY,
+        &[("x-molten-client-scope", "c14-meta-seed-scope")],
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "messages": [{ "role": "user", "content": "seed latest session" }]
+        }),
+    )
+    .await;
+    assert_eq!(seed_reply.status, 200, "seed={}", seed_reply.body);
+    let seed_sid = seed_reply.session.expect("seed_sid");
+    let (_, seed_sync_before) = c14_sync_session(
+        &client,
+        &mcp_url,
+        &[],
+        json!({ "session_id": seed_sid, "since_seq": 0, "limit": 50 }),
+    )
+    .await;
+    assert_eq!(
+        seed_sync_before["result"]["isError"],
+        json!(false),
+        "seed_sync_before={seed_sync_before}"
+    );
+    let seed_base_seq = seed_sync_before["result"]["structuredContent"]["latestSeq"]
+        .as_u64()
+        .unwrap_or(0);
+
+    let cases = [
+        (
+            "c14-meta-a",
+            "alpha-only",
+            mcp_url.as_str(),
+            vec![("x-molten-plane", "plane_c")],
+        ),
+        (
+            "c14-meta-b",
+            "beta-only",
+            mcp_url.as_str(),
+            vec![
+                ("x-molten-plane", "plane_c"),
+                ("x-claude-code-session-id", "scope-unmatched-c14-b"),
+            ],
+        ),
+        (
+            "c14-plane-meta-a",
+            "plane-gamma-only",
+            plane_mcp_url.as_str(),
+            vec![],
+        ),
+        (
+            "c14-plane-meta-b",
+            "plane-delta-only",
+            plane_mcp_url.as_str(),
+            vec![],
+        ),
+    ];
+
+    for (idx, (meta_sid, marker, url, headers)) in cases.iter().enumerate() {
+        let (_, call_res) = c14_post_mcp(
+            &client,
+            url,
+            C14_KEY,
+            headers,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 100 + idx,
+                "method": "tools/call",
+                "params": {
+                    "name": "WakeEcho",
+                    "arguments": { "text": marker },
+                    "_meta": { "sessionId": meta_sid }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            call_res["result"]["isError"],
+            json!(false),
+            "meta call {meta_sid} failed: {call_res}"
+        );
+    }
+    assert_eq!(plane_c.exec_count.load(Ordering::SeqCst), 4);
+
+    let markers: Vec<&str> = cases.iter().map(|(_, marker, _, _)| *marker).collect();
+    for phase in ["before_restart", "after_restart"] {
+        if phase == "after_restart" {
+            gw.stop().await;
+            gw = C14Gateway::start(
+                state_dir.clone(),
+                C14_KEY,
+                c14_noop_driver("seed-meta-restarted"),
+                "claude-code",
+            )
+            .await;
+        }
+        let cur_hub = gw.base_url();
+        let cur_mcp = format!("{cur_hub}/v1/mcp");
+
+        let (_, seed_sync) = c14_sync_session(
+            &client,
+            &cur_mcp,
+            &[],
+            json!({ "session_id": seed_sid, "since_seq": 0, "limit": 50 }),
+        )
+        .await;
+        assert_eq!(
+            seed_sync["result"]["isError"],
+            json!(false),
+            "{phase} seed_sync={seed_sync}"
+        );
+        let seed_sc = &seed_sync["result"]["structuredContent"];
+        assert_eq!(
+            seed_sc["latestSeq"],
+            json!(seed_base_seq),
+            "{phase} seed session seq polluted: {seed_sc}"
+        );
+        let seed_events_text = seed_sc["events"].to_string();
+        for marker in &markers {
+            assert!(
+                !seed_events_text.contains(marker),
+                "{phase} seed session leaked {marker}: {seed_sc}"
+            );
+        }
+
+        for (meta_sid, own_marker, _, _) in &cases {
+            let (_, mcp_sync) = c14_sync_session(
+                &client,
+                &cur_mcp,
+                &[],
+                json!({ "session_id": meta_sid, "since_seq": 0, "limit": 20 }),
+            )
+            .await;
+            assert_eq!(
+                mcp_sync["result"]["isError"],
+                json!(false),
+                "{phase} mcp sync {meta_sid}={mcp_sync}"
+            );
+            let sc = &mcp_sync["result"]["structuredContent"];
+            assert_eq!(sc["sessionId"], json!(meta_sid), "{phase} mcp {meta_sid}");
+            assert_eq!(sc["latestSeq"], json!(1), "{phase} mcp {meta_sid}: {sc}");
+            assert_eq!(
+                sc["events"].as_array().map(Vec::len),
+                Some(1),
+                "{phase} mcp {meta_sid}: {sc}"
+            );
+            let ev_text = sc["events"].to_string();
+            assert!(
+                ev_text.contains(own_marker),
+                "{phase} mcp {meta_sid} missing {own_marker}: {sc}"
+            );
+            for other in &markers {
+                if other != own_marker {
+                    assert!(
+                        !ev_text.contains(other),
+                        "{phase} mcp {meta_sid} leaked {other}: {sc}"
+                    );
+                }
+            }
+
+            let (rest_st, rest_doc) = c14_get_json_with_key(
+                &client,
+                &format!("{cur_hub}/v1/sessions/{meta_sid}/events?since_seq=0&limit=20"),
+                C14_KEY,
+            )
+            .await;
+            assert_eq!(rest_st, 200, "{phase} rest events {meta_sid}: {rest_doc}");
+            assert_eq!(rest_doc["sessionId"], json!(meta_sid));
+            assert_eq!(rest_doc["latestSeq"], json!(1));
+            let rest_text = rest_doc["events"].to_string();
+            assert!(
+                rest_text.contains(own_marker),
+                "{phase} rest {meta_sid} missing {own_marker}: {rest_doc}"
+            );
+        }
+    }
+
+    assert_eq!(plane_c.exec_count.load(Ordering::SeqCst), 4);
+    gw.stop().await;
+    plane_c.stop().await;
+}
+
+#[tokio::test]
+async fn c14_takeover_empty_and_full_page_boundaries_and_restart() {
+    let tmp = tempdir().expect("c14 takeover tempdir");
+    let state_dir = tmp.path().join("state");
+    let c_ws = tmp.path().join("c_ws");
+    fs::create_dir_all(&c_ws).expect("create c_ws");
+
+    let mut plane_c = C14MockPlaneC::spawn(
+        c_ws,
+        "sk-ant-api03-takeoverremote111111".to_string(),
+        "sk-ant-api03-takeoversub222222".to_string(),
+    )
+    .await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("reqwest client");
+
+    let mut gw = C14Gateway::start(
+        state_dir.clone(),
+        C14_KEY,
+        c14_noop_driver("takeover-ok"),
+        "claude-code",
+    )
+    .await;
+    let hub_base = gw.base_url();
+    let mcp_url = format!("{hub_base}/v1/mcp");
+
+    let (_, up_res) = c14_upsert_plane(&client, &mcp_url, "plane_c", &plane_c.url).await;
+    assert_eq!(up_res["result"]["isError"], json!(false), "upsert={up_res}");
+
+    let seed = c14_post_chat_with_headers(
+        &client,
+        &format!("{hub_base}/v1/chat/completions"),
+        C14_KEY,
+        &[("x-molten-client-scope", "c14-takeover-origin")],
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "messages": [{ "role": "user", "content": "origin turn" }]
+        }),
+    )
+    .await;
+    assert_eq!(seed.status, 200, "seed={}", seed.body);
+    let main_sid = seed.session.expect("main_sid");
+
+    let (_, bind_res) = c14_bind_plane(&client, &mcp_url, &main_sid, "plane_c").await;
+    assert_eq!(
+        bind_res["result"]["isError"],
+        json!(false),
+        "bind={bind_res}"
+    );
+
+    for idx in 1..=3 {
+        let (_, call_res) = c14_post_mcp(
+            &client,
+            &mcp_url,
+            C14_KEY,
+            &[("x-molten-session-id", &main_sid)],
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10 + idx,
+                "method": "tools/call",
+                "params": {
+                    "name": "WakeEcho",
+                    "arguments": { "text": format!("ev-{idx}") }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            call_res["result"]["isError"],
+            json!(false),
+            "echo {idx}={call_res}"
+        );
+    }
+    assert_eq!(plane_c.exec_count.load(Ordering::SeqCst), 3);
+
+    let (_, pre_sync) = c14_sync_session(
+        &client,
+        &mcp_url,
+        &[],
+        json!({ "session_id": main_sid, "since_seq": 0, "limit": 50 }),
+    )
+    .await;
+    let base_seq = pre_sync["result"]["structuredContent"]["latestSeq"]
+        .as_u64()
+        .expect("base_seq");
+    assert!(base_seq >= 3, "expected >= 3 events: {pre_sync}");
+
+    // 1. Full-page takeover via `latest` alias: must keep page snapshot full and advance latestSeq.
+    let full_since = base_seq - 2;
+    let (_, full_res) = c14_sync_session(
+        &client,
+        &mcp_url,
+        &[("x-molten-client-scope", "c14-scope-full")],
+        json!({
+            "session_id": "latest",
+            "since_seq": full_since,
+            "limit": 2,
+            "activate": true
+        }),
+    )
+    .await;
+    assert_eq!(
+        full_res["result"]["isError"],
+        json!(false),
+        "full_res={full_res}"
+    );
+    let full_sc = &full_res["result"]["structuredContent"];
+    assert_eq!(full_sc["sessionId"], json!(main_sid));
+    assert_eq!(full_sc["sinceSeq"], json!(full_since));
+    assert_eq!(full_sc["latestSeq"], json!(base_seq + 1));
+    assert_eq!(full_sc["nextSinceSeq"], json!(base_seq));
+    assert_eq!(full_sc["hasMore"], json!(true));
+    assert_eq!(full_sc["events"].as_array().map(Vec::len), Some(2));
+    assert_eq!(full_sc["events"][0]["seq"], json!(full_since + 1));
+    assert_eq!(full_sc["events"][1]["seq"], json!(base_seq));
+    assert_eq!(full_sc["activation"]["activated"], json!(true));
+    assert_eq!(
+        full_sc["activation"]["graftedClientScope"],
+        json!("c14-scope-full")
+    );
+
+    let (_, tail_res) = c14_sync_session(
+        &client,
+        &mcp_url,
+        &[],
+        json!({
+            "session_id": main_sid,
+            "since_seq": base_seq,
+            "limit": 2,
+            "activate": false
+        }),
+    )
+    .await;
+    let tail_sc = &tail_res["result"]["structuredContent"];
+    assert_eq!(tail_sc["hasMore"], json!(false));
+    assert_eq!(tail_sc["latestSeq"], json!(base_seq + 1));
+    assert_eq!(tail_sc["nextSinceSeq"], json!(base_seq + 1));
+    assert_eq!(tail_sc["events"].as_array().map(Vec::len), Some(1));
+    assert_eq!(tail_sc["events"][0]["seq"], json!(base_seq + 1));
+    assert_eq!(tail_sc["events"][0]["kind"], json!("session_preempted"));
+
+    // 2. Empty-page takeover at exact cursor (MCP via `latest`).
+    let cur1 = base_seq + 1;
+    let (_, empty_mcp_res) = c14_sync_session(
+        &client,
+        &mcp_url,
+        &[("x-molten-client-scope", "c14-scope-empty-mcp")],
+        json!({
+            "session_id": "latest",
+            "since_seq": cur1,
+            "limit": 2,
+            "activate": true
+        }),
+    )
+    .await;
+    assert_eq!(
+        empty_mcp_res["result"]["isError"],
+        json!(false),
+        "empty_mcp_res={empty_mcp_res}"
+    );
+    let em_sc = &empty_mcp_res["result"]["structuredContent"];
+    assert_eq!(em_sc["sessionId"], json!(main_sid));
+    assert_eq!(em_sc["sinceSeq"], json!(cur1));
+    assert_eq!(em_sc["latestSeq"], json!(cur1 + 1));
+    assert_eq!(em_sc["nextSinceSeq"], json!(cur1 + 1));
+    assert_eq!(em_sc["hasMore"], json!(false));
+    assert_eq!(em_sc["events"].as_array().map(Vec::len), Some(1));
+    assert_eq!(em_sc["events"][0]["seq"], json!(cur1 + 1));
+    assert_eq!(em_sc["events"][0]["kind"], json!("session_preempted"));
+    assert_eq!(em_sc["activation"]["activated"], json!(true));
+    assert_eq!(
+        em_sc["activation"]["graftedClientScope"],
+        json!("c14-scope-empty-mcp")
+    );
+
+    // 3. Empty-page takeover at exact cursor (REST via `latest`).
+    let cur2 = cur1 + 1;
+    let rest_resp = client
+        .get(format!(
+            "{hub_base}/v1/sessions/latest/events?since_seq={cur2}&limit=2&activate=true"
+        ))
+        .bearer_auth(C14_KEY)
+        .header("x-molten-client-scope", "c14-scope-empty-rest")
+        .send()
+        .await
+        .expect("REST empty takeover");
+    assert_eq!(rest_resp.status().as_u16(), 200);
+    let er_doc: Value = rest_resp.json().await.expect("REST empty takeover json");
+    assert_eq!(er_doc["sessionId"], json!(main_sid));
+    assert_eq!(er_doc["sinceSeq"], json!(cur2));
+    assert_eq!(er_doc["latestSeq"], json!(cur2 + 1));
+    assert_eq!(er_doc["nextSinceSeq"], json!(cur2 + 1));
+    assert_eq!(er_doc["hasMore"], json!(false));
+    assert_eq!(er_doc["events"].as_array().map(Vec::len), Some(1));
+    assert_eq!(er_doc["events"][0]["seq"], json!(cur2 + 1));
+    assert_eq!(er_doc["events"][0]["kind"], json!("session_preempted"));
+    assert_eq!(er_doc["activation"]["activated"], json!(true));
+    assert_eq!(
+        er_doc["activation"]["graftedClientScope"],
+        json!("c14-scope-empty-rest")
+    );
+    let final_seq = cur2 + 1;
+
+    // 4. Ahead-of-head cursor returns empty page without advancing latestSeq.
+    let (ahead_st, ahead_doc) = c14_get_json_with_key(
+        &client,
+        &format!(
+            "{hub_base}/v1/sessions/{main_sid}/events?since_seq={}&limit=2",
+            final_seq + 100
+        ),
+        C14_KEY,
+    )
+    .await;
+    assert_eq!(ahead_st, 200, "ahead={ahead_doc}");
+    assert_eq!(ahead_doc["events"], json!([]));
+    assert_eq!(ahead_doc["hasMore"], json!(false));
+    assert_eq!(ahead_doc["latestSeq"], json!(final_seq));
+
+    // 5. Truly zero-event session takeover from since_seq=0.
+    let zero_sid = "c14-zero-event-session";
+    gw.engine.book.put(molten_core::session::BranchRecord {
+        session_id: zero_sid.to_string(),
+        items: 0,
+        turn_items: Some(0),
+        v: Some(2),
+        chain: "chain-zero".to_string(),
+        reply: String::new(),
+        usage: None,
+        model: "claude-sonnet-4-6".to_string(),
+        backend: Some("claude-code".to_string()),
+        at: 1,
+        instructions_fp: None,
+        control_plane_fp: None,
+        opening: Some("zero".to_string()),
+        client_session_fp: None,
+        kept: None,
+        deferred_notices: None,
+        archived_at: None,
+    });
+    let (_, zero_res) = c14_sync_session(
+        &client,
+        &mcp_url,
+        &[],
+        json!({
+            "session_id": zero_sid,
+            "since_seq": 0,
+            "limit": 2,
+            "activate": true
+        }),
+    )
+    .await;
+    assert_eq!(
+        zero_res["result"]["isError"],
+        json!(false),
+        "zero_res={zero_res}"
+    );
+    let zero_sc = &zero_res["result"]["structuredContent"];
+    assert_eq!(zero_sc["sessionId"], json!(zero_sid));
+    assert_eq!(zero_sc["sinceSeq"], json!(0));
+    assert_eq!(zero_sc["latestSeq"], json!(1));
+    assert_eq!(zero_sc["nextSinceSeq"], json!(1));
+    assert_eq!(zero_sc["hasMore"], json!(false));
+    assert_eq!(zero_sc["events"].as_array().map(Vec::len), Some(1));
+    assert_eq!(zero_sc["events"][0]["seq"], json!(1));
+    assert_eq!(zero_sc["events"][0]["kind"], json!("session_preempted"));
+
+    // 6. Restart verifies monotonic ledger persistence and grafted scope routing without tool replay.
+    gw.stop().await;
+    gw = C14Gateway::start(
+        state_dir.clone(),
+        C14_KEY,
+        c14_noop_driver("takeover-after-restart"),
+        "claude-code",
+    )
+    .await;
+    let cur_hub = gw.base_url();
+    let cur_mcp = format!("{cur_hub}/v1/mcp");
+
+    let (_, restarted_sync) = c14_sync_session(
+        &client,
+        &cur_mcp,
+        &[],
+        json!({ "session_id": main_sid, "since_seq": 0, "limit": 50 }),
+    )
+    .await;
+    let rs_sc = &restarted_sync["result"]["structuredContent"];
+    assert_eq!(rs_sc["latestSeq"], json!(final_seq));
+    let rs_seqs: Vec<u64> = rs_sc["events"]
+        .as_array()
+        .expect("restarted events")
+        .iter()
+        .filter_map(|e| e["seq"].as_u64())
+        .collect();
+    let expected_seqs: Vec<u64> = (1..=final_seq).collect();
+    assert_eq!(rs_seqs, expected_seqs, "non-contiguous seqs after restart");
+
+    let grafted_chat = c14_post_chat_with_headers(
+        &client,
+        &format!("{cur_hub}/v1/chat/completions"),
+        C14_KEY,
+        &[("x-molten-client-scope", "c14-scope-empty-rest")],
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "messages": [{ "role": "user", "content": "post restart continuation" }]
+        }),
+    )
+    .await;
+    assert_eq!(grafted_chat.status, 200, "grafted={}", grafted_chat.body);
+    assert_eq!(grafted_chat.session.as_deref(), Some(main_sid.as_str()));
+    assert_eq!(plane_c.exec_count.load(Ordering::SeqCst), 3);
+
+    gw.stop().await;
+    plane_c.stop().await;
+}
+
+#[tokio::test]
+async fn c14_static_plane_mutation_and_delete_protection_across_restart() {
+    let tmp = tempdir().expect("c14 static plane tempdir");
+    let state_dir = tmp.path().join("state");
+    let static_ws = tmp.path().join("static_ws");
+    let alt_ws = tmp.path().join("alt_ws");
+    fs::create_dir_all(&static_ws).expect("create static_ws");
+    fs::create_dir_all(&alt_ws).expect("create alt_ws");
+
+    let mut mock_static = C14MockPlaneC::spawn(
+        static_ws.clone(),
+        "sk-ant-api03-staticsecret111111".to_string(),
+        "sk-ant-api03-staticsub222222".to_string(),
+    )
+    .await;
+    let mut mock_alt = C14MockPlaneC::spawn(
+        alt_ws.clone(),
+        "sk-ant-api03-altsecret111111".to_string(),
+        "sk-ant-api03-altsub222222".to_string(),
+    )
+    .await;
+
+    let static_planes = vec![c12_plane_spec("plane_static")];
+    let static_endpoints = vec![molten_core::planes::PlaneEndpointSpec {
+        plane_id: "plane_static".to_string(),
+        mcp_url: mock_static.url.clone(),
+        auth_env: None,
+        token: None,
+        ssh_key: None,
+        ssh_auth: None,
+    }];
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("reqwest client");
+    let mut gw = C14Gateway::start_with_planes(
+        state_dir.clone(),
+        C14_KEY,
+        c14_noop_driver("static-ok"),
+        "claude-code",
+        static_planes.clone(),
+        static_endpoints.clone(),
+    )
+    .await;
+    let hub_base = gw.base_url();
+    let mcp_url = format!("{hub_base}/v1/mcp");
+    let mut issues: Vec<String> = Vec::new();
+
+    // 1. MCP upsert/delete against static plane must fail.
+    let (_, mcp_upsert) = c14_upsert_plane(&client, &mcp_url, "plane_static", &mock_alt.url).await;
+    if mcp_upsert["result"]["isError"] != json!(true) {
+        issues.push(format!(
+            "MCP molten_plane_upsert on static plane was not rejected: {mcp_upsert}"
+        ));
+    }
+
+    let (_, mcp_delete) = c14_post_mcp(
+        &client,
+        &mcp_url,
+        C14_KEY,
+        &[],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "molten_plane_delete",
+                "arguments": { "id": "plane_static" }
+            }
+        }),
+    )
+    .await;
+    if mcp_delete["result"]["isError"] != json!(true) {
+        issues.push(format!(
+            "MCP molten_plane_delete on static plane was not rejected: {mcp_delete}"
+        ));
+    }
+
+    // 2. REST PUT (with endpoint and metadata-only) and DELETE against static plane must return 409 static_plane.
+    for (label, body) in [
+        (
+            "REST PUT endpoint",
+            json!({ "id": "plane_static", "endpointUrl": mock_alt.url }),
+        ),
+        (
+            "REST PUT metadata",
+            json!({ "id": "plane_static", "description": "mutated" }),
+        ),
+    ] {
+        let resp = client
+            .put(format!("{hub_base}/v1/planes/plane_static"))
+            .bearer_auth(C14_KEY)
+            .json(&body)
+            .send()
+            .await
+            .expect("REST PUT static plane");
+        let st = resp.status().as_u16();
+        let doc: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+        if st != 409 || doc["error"] != json!("static_plane") {
+            issues.push(format!(
+                "{label} on static plane expected 409 static_plane, got {st}: {doc}"
+            ));
+        }
+    }
+
+    let del_resp = client
+        .delete(format!("{hub_base}/v1/planes/plane_static"))
+        .bearer_auth(C14_KEY)
+        .send()
+        .await
+        .expect("REST DELETE static plane");
+    let del_st = del_resp.status().as_u16();
+    let del_doc: Value = del_resp.json().await.unwrap_or_else(|_| json!({}));
+    if del_st != 409 || del_doc["error"] != json!("static_plane") {
+        issues.push(format!(
+            "REST DELETE static plane expected 409 static_plane, got {del_st}: {del_doc}"
+        ));
+    }
+
+    // 3. Static route must still target mock_static.
+    let static_ws_str = static_ws.to_string_lossy().to_string();
+    let (_, echo1) = c14_post_mcp(
+        &client,
+        &mcp_url,
+        C14_KEY,
+        &[("x-molten-plane", "plane_static")],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "WakeEcho",
+                "arguments": { "text": "after-rejected" }
+            }
+        }),
+    )
+    .await;
+    if echo1["result"]["isError"] != json!(false) || !echo1.to_string().contains(&static_ws_str) {
+        issues.push(format!(
+            "static route changed before restart: expected {static_ws_str}, got {echo1}"
+        ));
+    }
+    if mock_static.exec_count.load(Ordering::SeqCst) != 1
+        || mock_alt.exec_count.load(Ordering::SeqCst) != 0
+    {
+        issues.push(format!(
+            "unexpected exec counts before restart: static={} alt={}",
+            mock_static.exec_count.load(Ordering::SeqCst),
+            mock_alt.exec_count.load(Ordering::SeqCst)
+        ));
+    }
+
+    // 4. Control case: dynamic plane upsert, execute, and delete still succeed.
+    let (_, dyn_up) = c14_upsert_plane(&client, &mcp_url, "plane_dyn", &mock_alt.url).await;
+    if dyn_up["result"]["isError"] != json!(false) {
+        issues.push(format!("dynamic plane upsert failed: {dyn_up}"));
+    }
+    let (_, dyn_echo) = c14_post_mcp(
+        &client,
+        &mcp_url,
+        C14_KEY,
+        &[("x-molten-plane", "plane_dyn")],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "WakeEcho",
+                "arguments": { "text": "dyn-ok" }
+            }
+        }),
+    )
+    .await;
+    if dyn_echo["result"]["isError"] != json!(false) {
+        issues.push(format!("dynamic plane echo failed: {dyn_echo}"));
+    }
+    let dyn_del_resp = client
+        .delete(format!("{hub_base}/v1/planes/plane_dyn"))
+        .bearer_auth(C14_KEY)
+        .send()
+        .await
+        .expect("REST DELETE plane_dyn");
+    let dyn_del_st = dyn_del_resp.status().as_u16();
+    let dyn_del_doc: Value = dyn_del_resp.json().await.unwrap_or_else(|_| json!({}));
+    if dyn_del_st != 200 || dyn_del_doc["deleted"] != json!(true) {
+        issues.push(format!(
+            "dynamic plane delete failed: {dyn_del_st} {dyn_del_doc}"
+        ));
+    }
+
+    if state_dir.join("dynamic_endpoints.json").exists() {
+        issues.push("legacy dynamic_endpoints.json must not exist".to_string());
+    }
+    match molten_core::store::StateDb::open(&state_dir).and_then(|db| db.load_fabric_endpoints()) {
+        Ok(endpoints) => {
+            if endpoints.contains_key("plane_static")
+                || endpoints.contains_key("plane_dyn")
+                || endpoints.values().any(|spec| spec.mcp_url == mock_alt.url)
+            {
+                issues.push(format!(
+                    "fabric_endpoints table persisted static override or deleted plane: {endpoints:?}"
+                ));
+            }
+        }
+        Err(err) => {
+            issues.push(format!(
+                "failed to inspect state.db fabric_endpoints: {err}"
+            ));
+        }
+    }
+
+    // 5. Restart and verify static route stays pinned to mock_static and deleted plane_dyn stays gone.
+    gw.stop().await;
+    gw = C14Gateway::start_with_planes(
+        state_dir.clone(),
+        C14_KEY,
+        c14_noop_driver("static-after-restart"),
+        "claude-code",
+        static_planes,
+        static_endpoints,
+    )
+    .await;
+    let cur_mcp = format!("{}/v1/mcp", gw.base_url());
+    let (_, echo2) = c14_post_mcp(
+        &client,
+        &cur_mcp,
+        C14_KEY,
+        &[("x-molten-plane", "plane_static")],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "WakeEcho",
+                "arguments": { "text": "after-restart" }
+            }
+        }),
+    )
+    .await;
+    if echo2["result"]["isError"] != json!(false) || !echo2.to_string().contains(&static_ws_str) {
+        issues.push(format!(
+            "static route changed after restart: expected {static_ws_str}, got {echo2}"
+        ));
+    }
+    let (_, dyn_after) = c14_post_mcp(
+        &client,
+        &cur_mcp,
+        C14_KEY,
+        &[("x-molten-plane", "plane_dyn")],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "WakeEcho",
+                "arguments": { "text": "should-not-run" }
+            }
+        }),
+    )
+    .await;
+    if dyn_after["result"]["isError"] != json!(true) {
+        issues.push(format!(
+            "deleted dynamic plane still executable after restart: {dyn_after}"
+        ));
+    }
+    if mock_static.exec_count.load(Ordering::SeqCst) != 2
+        || mock_alt.exec_count.load(Ordering::SeqCst) != 1
+    {
+        issues.push(format!(
+            "unexpected exec counts after restart: static={} alt={}",
+            mock_static.exec_count.load(Ordering::SeqCst),
+            mock_alt.exec_count.load(Ordering::SeqCst)
+        ));
+    }
+
+    gw.stop().await;
+    mock_static.stop().await;
+    mock_alt.stop().await;
+    assert!(
+        issues.is_empty(),
+        "static plane protection failures:\n{}",
+        issues.join("\n")
+    );
+}
+
+#[tokio::test]
+async fn c14_shared_plane_inflight_attribution_across_mcp_and_rest() {
+    let tmp = tempdir().expect("c14 shared plane tempdir");
+    let state_dir = tmp.path().join("state");
+    let c_ws = tmp.path().join("c_ws");
+    fs::create_dir_all(&c_ws).expect("create c_ws");
+
+    let (bus_gate, bus_entered_rx, bus_release_tx) = C14HoldGate::new("hold-bus");
+    let (direct_gate, direct_entered_rx, direct_release_tx) = C14HoldGate::new("hold-direct");
+    let mut plane_c = C14MockPlaneC::spawn_with_gates(
+        c_ws,
+        "sk-ant-api03-sharedremote111111".to_string(),
+        "sk-ant-api03-sharedsub222222".to_string(),
+        vec![bus_gate, direct_gate],
+    )
+    .await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("reqwest client");
+
+    let mut gw = C14Gateway::start(
+        state_dir,
+        C14_KEY,
+        c14_noop_driver("shared-ok"),
+        "claude-code",
+    )
+    .await;
+    let hub_base = gw.base_url();
+    let mcp_url = format!("{hub_base}/v1/mcp");
+    let plane_mcp_url = format!("{hub_base}/v1/planes/plane_c/mcp");
+
+    let (_, up_res) = c14_upsert_plane(&client, &mcp_url, "plane_c", &plane_c.url).await;
+    assert_eq!(up_res["result"]["isError"], json!(false), "upsert={up_res}");
+
+    let reply_a = c14_post_chat_with_headers(
+        &client,
+        &format!("{hub_base}/v1/chat/completions"),
+        C14_KEY,
+        &[("x-molten-client-scope", "c14-shared-a")],
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "messages": [{ "role": "user", "content": "session A seed" }]
+        }),
+    )
+    .await;
+    let reply_b = c14_post_chat_with_headers(
+        &client,
+        &format!("{hub_base}/v1/chat/completions"),
+        C14_KEY,
+        &[("x-molten-client-scope", "c14-shared-b")],
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "messages": [{ "role": "user", "content": "session B seed" }]
+        }),
+    )
+    .await;
+    let sess_a = reply_a.session.expect("sess_a");
+    let sess_b = reply_b.session.expect("sess_b");
+    assert_ne!(sess_a, sess_b);
+    for sid in [&sess_a, &sess_b] {
+        let (_, bind_res) = c14_bind_plane(&client, &mcp_url, sid, "plane_c").await;
+        assert_eq!(
+            bind_res["result"]["isError"],
+            json!(false),
+            "bind={bind_res}"
+        );
+    }
+
+    let (_, pre_a) = c14_sync_session(
+        &client,
+        &mcp_url,
+        &[],
+        json!({ "session_id": sess_a, "since_seq": 0, "limit": 10 }),
+    )
+    .await;
+    let (_, pre_b) = c14_sync_session(
+        &client,
+        &mcp_url,
+        &[],
+        json!({ "session_id": sess_b, "since_seq": 0, "limit": 10 }),
+    )
+    .await;
+    let before_a_seq = pre_a["result"]["structuredContent"]["latestSeq"]
+        .as_u64()
+        .unwrap_or(0);
+    let before_b_seq = pre_b["result"]["structuredContent"]["latestSeq"]
+        .as_u64()
+        .unwrap_or(0);
+
+    let mut issues: Vec<String> = Vec::new();
+    let sample_all = |client: reqwest::Client, hub_base: String, mcp_url: String, sid: String| async move {
+        let (_, mcp_doc) = c14_sync_session(
+            &client,
+            &mcp_url,
+            &[],
+            json!({ "session_id": sid, "since_seq": 0, "limit": 10 }),
+        )
+        .await;
+        let mcp_sc = mcp_doc["result"]["structuredContent"].clone();
+        let (_, rest_sess) =
+            c14_get_json_with_key(&client, &format!("{hub_base}/v1/sessions/{sid}"), C14_KEY).await;
+        let (_, rest_ev) = c14_get_json_with_key(
+            &client,
+            &format!("{hub_base}/v1/sessions/{sid}/events?since_seq=0&limit=10"),
+            C14_KEY,
+        )
+        .await;
+        vec![
+            ("mcp_sync", mcp_sc),
+            ("rest_session", rest_sess),
+            ("rest_events", rest_ev),
+        ]
+    };
+
+    let stages = [
+        (
+            "bus",
+            mcp_url.clone(),
+            "hold-bus",
+            bus_entered_rx,
+            bus_release_tx,
+        ),
+        (
+            "direct",
+            plane_mcp_url.clone(),
+            "hold-direct",
+            direct_entered_rx,
+            direct_release_tx,
+        ),
+    ];
+
+    for (idx, (stage, target_url, marker, entered_rx, release_tx)) in stages.into_iter().enumerate()
+    {
+        let c_cl = client.clone();
+        let sa_cl = sess_a.clone();
+        let inflight_task = tokio::spawn(async move {
+            c14_post_mcp(
+                &c_cl,
+                &target_url,
+                C14_KEY,
+                &[("x-molten-session-id", &sa_cl)],
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 50 + idx,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "WakeEcho",
+                        "arguments": { "text": marker }
+                    }
+                }),
+            )
+            .await
+        });
+
+        let entered = tokio::time::timeout(Duration::from_secs(3), entered_rx).await;
+        if entered.is_err() {
+            issues.push(format!("{stage}: mock plane gate was never reached"));
+        } else {
+            for (label, doc) in sample_all(
+                client.clone(),
+                hub_base.clone(),
+                mcp_url.clone(),
+                sess_a.clone(),
+            )
+            .await
+            {
+                let has_call = doc["activeCalls"]
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|v| v == "WakeEcho"));
+                if doc["phase"] != json!("executing_remote") || !has_call {
+                    issues.push(format!(
+                        "{stage} inflight initiator sess_a {label} mismatch: phase={} activeCalls={}",
+                        doc["phase"], doc["activeCalls"]
+                    ));
+                }
+            }
+            for (label, doc) in sample_all(
+                client.clone(),
+                hub_base.clone(),
+                mcp_url.clone(),
+                sess_b.clone(),
+            )
+            .await
+            {
+                let is_empty = doc["activeCalls"].as_array().is_some_and(Vec::is_empty);
+                if doc["phase"] != json!("idle") || !is_empty {
+                    issues.push(format!(
+                        "{stage} inflight peer sess_b {label} polluted: phase={} activeCalls={}",
+                        doc["phase"], doc["activeCalls"]
+                    ));
+                }
+            }
+        }
+
+        let _ = release_tx.send(());
+        match tokio::time::timeout(Duration::from_secs(5), inflight_task).await {
+            Ok(Ok((_, res))) => {
+                if res["result"]["isError"] != json!(false) {
+                    issues.push(format!("{stage} call returned error: {res}"));
+                }
+            }
+            other => issues.push(format!("{stage} call task join failed: {other:?}")),
+        }
+
+        for (who, sid) in [("sess_a", &sess_a), ("sess_b", &sess_b)] {
+            for (label, doc) in sample_all(
+                client.clone(),
+                hub_base.clone(),
+                mcp_url.clone(),
+                sid.clone(),
+            )
+            .await
+            {
+                let is_empty = doc["activeCalls"].as_array().is_some_and(Vec::is_empty);
+                if doc["phase"] != json!("idle") || !is_empty {
+                    issues.push(format!(
+                        "{stage} post-finish {who} {label} did not drain: phase={} activeCalls={}",
+                        doc["phase"], doc["activeCalls"]
+                    ));
+                }
+            }
+        }
+
+        let expected_exec = idx + 1;
+        let actual_exec = plane_c.exec_count.load(Ordering::SeqCst);
+        if actual_exec != expected_exec {
+            issues.push(format!(
+                "{stage} expected exec_count={expected_exec}, got {actual_exec}"
+            ));
+        }
+
+        let (_, post_a) = c14_sync_session(
+            &client,
+            &mcp_url,
+            &[],
+            json!({ "session_id": sess_a, "since_seq": 0, "limit": 20 }),
+        )
+        .await;
+        let (_, post_b) = c14_sync_session(
+            &client,
+            &mcp_url,
+            &[],
+            json!({ "session_id": sess_b, "since_seq": 0, "limit": 20 }),
+        )
+        .await;
+        let after_a = post_a["result"]["structuredContent"]["latestSeq"]
+            .as_u64()
+            .unwrap_or(0);
+        let after_b = post_b["result"]["structuredContent"]["latestSeq"]
+            .as_u64()
+            .unwrap_or(0);
+        if after_a != before_a_seq + (idx as u64) + 1 {
+            issues.push(format!(
+                "{stage} sess_a seq expected {}, got {after_a}",
+                before_a_seq + (idx as u64) + 1
+            ));
+        }
+        if after_b != before_b_seq {
+            issues.push(format!(
+                "{stage} sess_b seq changed from {before_b_seq} to {after_b}"
+            ));
+        }
+    }
+
+    gw.stop().await;
+    plane_c.stop().await;
+    assert!(
+        issues.is_empty(),
+        "shared plane inflight attribution failures:\n{}",
+        issues.join("\n")
+    );
+}
+
+#[tokio::test]
+async fn c14_events_persist_failure_reports_error_without_second_execution() {
+    let tmp = tempdir().expect("c14 persist failure tempdir");
+    let state_dir = tmp.path().join("state");
+    let c_ws = tmp.path().join("c_ws");
+    fs::create_dir_all(&c_ws).expect("create c_ws");
+
+    let mut plane_c = C14MockPlaneC::spawn(
+        c_ws,
+        "sk-ant-api03-persistremote111111".to_string(),
+        "sk-ant-api03-persistsub222222".to_string(),
+    )
+    .await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("reqwest client");
+
+    let mut gw = C14Gateway::start(
+        state_dir.clone(),
+        C14_KEY,
+        c14_noop_driver("persist-ok"),
+        "claude-code",
+    )
+    .await;
+    let hub_base = gw.base_url();
+    let mcp_url = format!("{hub_base}/v1/mcp");
+    let plane_mcp_url = format!("{hub_base}/v1/planes/plane_c/mcp");
+
+    let (_, up_res) = c14_upsert_plane(&client, &mcp_url, "plane_c", &plane_c.url).await;
+    assert_eq!(up_res["result"]["isError"], json!(false), "upsert={up_res}");
+
+    let seed = c14_post_chat_with_headers(
+        &client,
+        &format!("{hub_base}/v1/chat/completions"),
+        C14_KEY,
+        &[("x-molten-client-scope", "c14-persist-scope")],
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "messages": [{ "role": "user", "content": "persist seed" }]
+        }),
+    )
+    .await;
+    assert_eq!(seed.status, 200, "seed={}", seed.body);
+    let sid = seed.session.expect("persist sid");
+    let (_, bind_res) = c14_bind_plane(&client, &mcp_url, &sid, "plane_c").await;
+    assert_eq!(
+        bind_res["result"]["isError"],
+        json!(false),
+        "bind={bind_res}"
+    );
+
+    let (_, ok_call) = c14_post_mcp(
+        &client,
+        &mcp_url,
+        C14_KEY,
+        &[("x-molten-session-id", &sid)],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "WakeEcho",
+                "arguments": { "text": "seed-ok" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        ok_call["result"]["isError"],
+        json!(false),
+        "ok_call={ok_call}"
+    );
+    assert_eq!(plane_c.exec_count.load(Ordering::SeqCst), 1);
+
+    let db_path = state_dir.join("state.db");
+    assert!(
+        db_path.is_file(),
+        "state.db must exist before fault injection"
+    );
+    assert!(
+        !state_dir.join("session_events.json").exists(),
+        "legacy session_events.json must not exist"
+    );
+    let (_, ok_sync) = c14_sync_session(
+        &client,
+        &mcp_url,
+        &[],
+        json!({ "session_id": sid, "since_seq": 0, "limit": 20 }),
+    )
+    .await;
+    let ok_seq = ok_sync["result"]["structuredContent"]["latestSeq"]
+        .as_u64()
+        .expect("ok_seq");
+    assert!(ok_seq >= 1, "expected ok_seq >= 1: {ok_sync}");
+
+    // Deterministic SQLite write failure: abort inserts into session_events via trigger.
+    let trig_conn = rusqlite::Connection::open(&db_path).expect("open state.db for trigger");
+    trig_conn
+        .execute_batch(
+            "CREATE TRIGGER abort_c14_events_write \
+             BEFORE INSERT ON session_events \
+             BEGIN \
+                 SELECT RAISE(ABORT, 'c14_injected_events_write_failure'); \
+             END;",
+        )
+        .expect("create abort_c14_events_write trigger");
+    drop(trig_conn);
+
+    let (_, bus_res) = c14_post_mcp(
+        &client,
+        &mcp_url,
+        C14_KEY,
+        &[("x-molten-session-id", &sid)],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "WakeEcho",
+                "arguments": { "text": "bus-persist-fail" }
+            }
+        }),
+    )
+    .await;
+    let exec_after_bus = plane_c.exec_count.load(Ordering::SeqCst);
+    let (_, sync_after_bus) = c14_sync_session(
+        &client,
+        &mcp_url,
+        &[],
+        json!({ "session_id": sid, "since_seq": 0, "limit": 20 }),
+    )
+    .await;
+    let seq_after_bus = sync_after_bus["result"]["structuredContent"]["latestSeq"].as_u64();
+
+    let (_, direct_res) = c14_post_mcp(
+        &client,
+        &plane_mcp_url,
+        C14_KEY,
+        &[("x-molten-session-id", &sid)],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "WakeEcho",
+                "arguments": { "text": "direct-persist-fail" }
+            }
+        }),
+    )
+    .await;
+    let exec_after_direct = plane_c.exec_count.load(Ordering::SeqCst);
+    let (_, sync_after_direct) = c14_sync_session(
+        &client,
+        &mcp_url,
+        &[],
+        json!({ "session_id": sid, "since_seq": 0, "limit": 20 }),
+    )
+    .await;
+    let seq_after_direct = sync_after_direct["result"]["structuredContent"]["latestSeq"].as_u64();
+
+    // Always drop the fault-injection trigger before restart verification and final assertion.
+    let drop_conn = rusqlite::Connection::open(&db_path).expect("open state.db to drop trigger");
+    drop_conn
+        .execute_batch("DROP TRIGGER abort_c14_events_write;")
+        .expect("drop abort_c14_events_write trigger");
+    drop(drop_conn);
+
+    gw.stop().await;
+    gw = C14Gateway::start(
+        state_dir.clone(),
+        C14_KEY,
+        c14_noop_driver("persist-restarted"),
+        "claude-code",
+    )
+    .await;
+    let cur_mcp = format!("{}/v1/mcp", gw.base_url());
+    let (_, sync_after_restart) = c14_sync_session(
+        &client,
+        &cur_mcp,
+        &[],
+        json!({ "session_id": sid, "since_seq": 0, "limit": 20 }),
+    )
+    .await;
+    let seq_after_restart = sync_after_restart["result"]["structuredContent"]["latestSeq"].as_u64();
+
+    let (_, recover_res) = c14_post_mcp(
+        &client,
+        &cur_mcp,
+        C14_KEY,
+        &[("x-molten-plane", "plane_c"), ("x-molten-session-id", &sid)],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "WakeEcho",
+                "arguments": { "text": "after-recover" }
+            }
+        }),
+    )
+    .await;
+    let exec_after_recover = plane_c.exec_count.load(Ordering::SeqCst);
+    let (_, sync_after_recover) = c14_sync_session(
+        &client,
+        &cur_mcp,
+        &[],
+        json!({ "session_id": sid, "since_seq": 0, "limit": 20 }),
+    )
+    .await;
+    let seq_after_recover = sync_after_recover["result"]["structuredContent"]["latestSeq"].as_u64();
+
+    let mut issues: Vec<String> = Vec::new();
+    if exec_after_bus != 2 {
+        issues.push(format!(
+            "bus persist failure triggered unexpected exec_count={exec_after_bus} (expected 2)"
+        ));
+    }
+    if exec_after_direct != 3 {
+        issues.push(format!(
+            "direct plane persist failure triggered unexpected exec_count={exec_after_direct} (expected 3)"
+        ));
+    }
+    if bus_res["result"]["isError"] != json!(true) {
+        issues.push(format!(
+            "bus persist failure must return isError=true, got: {bus_res}"
+        ));
+    }
+    if direct_res["result"]["isError"] != json!(true) {
+        issues.push(format!(
+            "direct plane persist failure must return isError=true, got: {direct_res}"
+        ));
+    }
+    if seq_after_bus != Some(ok_seq) {
+        issues.push(format!(
+            "bus persist failure confirmed unpersisted cursor: ok_seq={ok_seq} seq_after_bus={seq_after_bus:?}"
+        ));
+    }
+    if seq_after_direct != Some(ok_seq) {
+        issues.push(format!(
+            "direct plane persist failure confirmed unpersisted cursor: ok_seq={ok_seq} seq_after_direct={seq_after_direct:?}"
+        ));
+    }
+    if seq_after_restart != Some(ok_seq) {
+        issues.push(format!(
+            "restart cursor mismatch: ok_seq={ok_seq} seq_after_restart={seq_after_restart:?}"
+        ));
+    }
+    if recover_res["result"]["isError"] != json!(false)
+        || exec_after_recover != 4
+        || seq_after_recover != Some(ok_seq + 1)
+    {
+        issues.push(format!(
+            "recovery after restoring ledger failed: res={recover_res} exec={exec_after_recover} seq={seq_after_recover:?} expected_seq={}",
+            ok_seq + 1
+        ));
+    }
+
+    gw.stop().await;
+    plane_c.stop().await;
+    assert!(
+        issues.is_empty(),
+        "events persist failure contract violations:\n{}",
+        issues.join("\n")
+    );
 }

@@ -1,5 +1,5 @@
 //! Always-on global state, session, transcript, context-block, execution-plane, and
-//! workspace-binding REST API (`GET /v1/state`, `/v1/sessions*`, `/v1/planes`, `/v1/workspaces`).
+//! workspace-binding REST API (`GET /v1/state`, `/v1/sessions*`, `/v1/planes*`, `/v1/workspaces`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
@@ -9,23 +9,27 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::{ConnectInfo, Path, Query, Request, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::Response;
-use axum::routing::get;
+use axum::routing::{get, put};
 use molten_core::context_store::{ContextStore, utf8_safe_end};
+use molten_core::history::CLIENT_SESSION_HEADERS;
 use molten_core::planes::{
-    ExecutionPlaneSpec, PlaneRouteSource, SessionPlaneBindings, is_valid_plane_id,
-    normalize_workspace_path, resolve_target_plane,
+    ExecutionPlaneSpec, PlaneEndpointSpec, PlaneRouteSource, SessionPlaneBindings,
+    endpoint_workspace_hint, is_valid_plane_id, normalize_workspace_path, resolve_target_plane,
+    validate_plane_endpoints,
 };
-use molten_core::session::{BranchBook, BranchRecord, SessionSelectorError};
+use molten_core::session::{
+    BranchBook, BranchRecord, SessionEventKind, SessionSelectorError, SessionSyncBatch,
+};
 use molten_core::ssh_auth::SshAuthVerifier;
-use molten_mcp::fabric::ExecutionFabricRegistry;
+use molten_mcp::fabric::{ExecutionFabricRegistry, PlaneExecutionState};
 use molten_mcp::pool::McpPoolManager;
 use serde_json::{Map, Value, json};
 
 use crate::auth::authorize_request;
-use crate::control_mcp::{LiveSessionRuntimeInfo, SessionRuntimeInspector};
+use crate::control_mcp::{LiveSessionRuntimeInfo, SessionExecutionPhase, SessionRuntimeInspector};
 
 const MAX_STATE_API_BODY_BYTES: usize = 1024 * 1024;
 const OPENING_SUMMARY_MAX_CHARS: usize = 120;
@@ -33,6 +37,9 @@ const DEFAULT_CONTEXT_LIMIT_BYTES: usize = 8192;
 const MIN_CONTEXT_LIMIT_BYTES: usize = 32;
 const MAX_CONTEXT_LIMIT_BYTES: usize = 65_536;
 const MAX_BLOCK_ID_LEN: usize = 256;
+const DEFAULT_SYNC_LIMIT: usize = 100;
+const MAX_SYNC_LIMIT: usize = 500;
+const MOLTEN_CLIENT_SCOPE_HEADER: &str = "x-molten-client-scope";
 
 pub struct StateApiContext {
     pub key: String,
@@ -62,6 +69,7 @@ pub fn state_api_router(ctx: Arc<StateApiContext>) -> Router {
                 .patch(handle_session_patch)
                 .delete(handle_session_delete),
         )
+        .route("/v1/sessions/:id/events", get(handle_session_events))
         .route(
             "/v1/sessions/:id/transcript",
             get(handle_session_transcript),
@@ -72,6 +80,10 @@ pub fn state_api_router(ctx: Arc<StateApiContext>) -> Router {
             get(handle_session_context_read),
         )
         .route("/v1/planes", get(handle_planes_list))
+        .route(
+            "/v1/planes/:id",
+            put(handle_plane_put).delete(handle_plane_delete),
+        )
         .route(
             "/v1/workspaces",
             get(handle_workspaces_list)
@@ -402,6 +414,52 @@ fn resolve_session_route(
     }
 }
 
+fn fabric_active_calls_for_session(ctx: &StateApiContext, session_id: &str) -> Vec<String> {
+    let mut children: Vec<String> = ctx
+        .inspector
+        .live_sessions()
+        .into_iter()
+        .filter(|info| {
+            !info.session_id.is_empty()
+                && ctx
+                    .inspector
+                    .parent_session_for_subagent(&info.session_id)
+                    .as_deref()
+                    == Some(session_id)
+        })
+        .map(|info| info.session_id)
+        .collect();
+    children.sort();
+    children.dedup();
+    let mut calls = ctx.execution_fabric.session_active_calls(session_id);
+    for child_sid in children {
+        for name in ctx.execution_fabric.session_active_calls(&child_sid) {
+            if !calls.iter().any(|existing| existing == &name) {
+                calls.push(name);
+            }
+        }
+    }
+    calls
+}
+
+fn effective_session_phase(ctx: &StateApiContext, session_id: &str) -> SessionExecutionPhase {
+    if !fabric_active_calls_for_session(ctx, session_id).is_empty() {
+        SessionExecutionPhase::ExecutingRemote
+    } else {
+        ctx.inspector.session_execution_phase(session_id)
+    }
+}
+
+fn effective_session_active_calls(ctx: &StateApiContext, session_id: &str) -> Vec<String> {
+    let mut calls = ctx.inspector.session_active_calls(session_id);
+    for name in fabric_active_calls_for_session(ctx, session_id) {
+        if !calls.iter().any(|existing| existing == &name) {
+            calls.push(name);
+        }
+    }
+    calls
+}
+
 fn build_session_value(
     ctx: &StateApiContext,
     agg: &SessionAggregate,
@@ -423,7 +481,10 @@ fn build_session_value(
         templates,
     );
     let effective_plane = resolved_plane.map(|spec| spec.id);
-    json!({
+    let phase = effective_session_phase(ctx, &agg.session_id);
+    let latest_seq = ctx.book.latest_session_seq(&agg.session_id);
+    let active_calls = effective_session_active_calls(ctx, &agg.session_id);
+    let mut value = json!({
         "sessionId": agg.session_id,
         "workspace": workspace,
         "boundPlane": bound_plane,
@@ -434,10 +495,19 @@ fn build_session_value(
         "backend": agg.backend,
         "items": agg.items,
         "inFlight": agg.in_flight,
+        "phase": phase,
+        "latestSeq": latest_seq,
+        "activeCalls": active_calls,
         "lastActiveAt": agg.last_active_at,
         "openingSummary": agg.opening_summary,
         "clientSessionFp": agg.client_session_fp,
-    })
+    });
+    if let Some(parent_id) = ctx.inspector.parent_session_for_subagent(&agg.session_id)
+        && let Some(obj) = value.as_object_mut()
+    {
+        obj.insert("parentSessionId".to_string(), Value::String(parent_id));
+    }
+    value
 }
 
 fn build_sessions_list(ctx: &StateApiContext) -> Vec<Value> {
@@ -450,6 +520,74 @@ fn build_sessions_list(ctx: &StateApiContext) -> Vec<Value> {
         .collect()
 }
 
+fn plane_workspace_root(
+    exec_state: &PlaneExecutionState,
+    params: &Map<String, Value>,
+) -> Option<String> {
+    exec_state
+        .workspace_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            ["cwd", "workdir", "workspace_root", "workspace"]
+                .iter()
+                .find_map(|key| {
+                    params
+                        .get(*key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                })
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_plane_value(
+    ctx: &StateApiContext,
+    id: &str,
+    description: &str,
+    source: &str,
+    workers: usize,
+    param_keys: &[String],
+    params: &Map<String, Value>,
+    exec_state: &PlaneExecutionState,
+) -> Value {
+    let has_endpoint = ctx.execution_fabric.endpoint(id).is_some();
+    let connected = workers > 0 || has_endpoint;
+    let mut seen_tools: HashSet<String> = HashSet::new();
+    let mut tools: Vec<String> = Vec::new();
+    for tool in ctx.execution_fabric.plane_tools(id) {
+        if let Some(name) = tool
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && seen_tools.insert(name.to_string())
+        {
+            tools.push(name.to_string());
+        }
+    }
+    let workspace_root = plane_workspace_root(exec_state, params);
+    json!({
+        "id": id,
+        "description": description,
+        "source": source,
+        "connected": connected,
+        "workers": workers,
+        "hasEndpoint": has_endpoint,
+        "paramKeys": param_keys,
+        "tools": tools,
+        "harnessState": exec_state.phase,
+        "inflightCalls": exec_state.inflight_calls,
+        "cachedToolCount": exec_state.cached_tool_count,
+        "workspaceRoot": workspace_root,
+        "endpointUrl": exec_state.endpoint_url,
+    })
+}
+
 fn build_planes_list(ctx: &StateApiContext) -> Vec<Value> {
     struct PlaneRow {
         id: String,
@@ -457,6 +595,7 @@ fn build_planes_list(ctx: &StateApiContext) -> Vec<Value> {
         source: &'static str,
         workers: usize,
         param_keys: Vec<String>,
+        params: Map<String, Value>,
     }
 
     let (templates, dynamic_ids) = merged_templates(ctx);
@@ -478,6 +617,7 @@ fn build_planes_list(ctx: &StateApiContext) -> Vec<Value> {
                 source,
                 workers: 0,
                 param_keys,
+                params: spec.params,
             },
         );
     }
@@ -493,33 +633,28 @@ fn build_planes_list(ctx: &StateApiContext) -> Vec<Value> {
             source: "fabric",
             workers: 0,
             param_keys: Vec::new(),
+            params: Map::new(),
         });
         entry.workers += 1;
     }
 
-    let (ws_map, _) = merged_workspaces(ctx);
-    let default_plane = effective_default_plane(ctx);
-    let mut extra_plane_ids: BTreeSet<String> = ws_map.values().cloned().collect();
-    if let Some(dp) = default_plane {
-        extra_plane_ids.insert(dp);
-    }
-    for (_, specs) in ctx.bindings.session_bindings() {
-        for spec in specs {
-            if !spec.id.trim().is_empty() {
-                extra_plane_ids.insert(spec.id);
-            }
-        }
-    }
-    for pid in extra_plane_ids {
-        if !rows.contains_key(&pid) && ctx.execution_fabric.endpoint(&pid).is_some() {
+    let mut fabric_states: BTreeMap<String, PlaneExecutionState> = ctx
+        .execution_fabric
+        .plane_execution_states()
+        .into_iter()
+        .map(|st| (st.plane_id.clone(), st))
+        .collect();
+    for pid in fabric_states.keys() {
+        if !pid.trim().is_empty() && !rows.contains_key(pid) {
             rows.insert(
                 pid.clone(),
                 PlaneRow {
-                    id: pid,
+                    id: pid.clone(),
                     description: String::new(),
                     source: "fabric",
                     workers: 0,
                     param_keys: Vec::new(),
+                    params: Map::new(),
                 },
             );
         }
@@ -527,31 +662,19 @@ fn build_planes_list(ctx: &StateApiContext) -> Vec<Value> {
 
     rows.into_values()
         .map(|row| {
-            let has_endpoint = ctx.execution_fabric.endpoint(&row.id).is_some();
-            let connected = row.workers > 0 || has_endpoint;
-            let mut seen_tools: HashSet<String> = HashSet::new();
-            let mut tools: Vec<String> = Vec::new();
-            for tool in ctx.execution_fabric.plane_tools(&row.id) {
-                if let Some(name) = tool
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    && seen_tools.insert(name.to_string())
-                {
-                    tools.push(name.to_string());
-                }
-            }
-            json!({
-                "id": row.id,
-                "description": row.description,
-                "source": row.source,
-                "connected": connected,
-                "workers": row.workers,
-                "hasEndpoint": has_endpoint,
-                "paramKeys": row.param_keys,
-                "tools": tools,
-            })
+            let exec_state = fabric_states
+                .remove(&row.id)
+                .unwrap_or_else(|| ctx.execution_fabric.plane_execution_state(&row.id));
+            build_plane_value(
+                ctx,
+                &row.id,
+                &row.description,
+                row.source,
+                row.workers,
+                &row.param_keys,
+                &row.params,
+                &exec_state,
+            )
         })
         .collect()
 }
@@ -569,7 +692,11 @@ fn build_workspaces_list(ctx: &StateApiContext) -> Vec<Value> {
         .collect()
 }
 
-fn resolve_selector(ctx: &StateApiContext, raw_selector: &str) -> Result<String, Response> {
+fn resolve_selector_with_ambiguous_status(
+    ctx: &StateApiContext,
+    raw_selector: &str,
+    ambiguous_status: StatusCode,
+) -> Result<String, Response> {
     match ctx.book.resolve_session_selector(raw_selector) {
         Ok(branch) => Ok(branch.session_id),
         Err(SessionSelectorError::InvalidSelector(selector)) => Err(json_response(
@@ -581,7 +708,7 @@ fn resolve_selector(ctx: &StateApiContext, raw_selector: &str) -> Result<String,
             }),
         )),
         Err(SessionSelectorError::AmbiguousPrefix { prefix, candidates }) => Err(json_response(
-            StatusCode::BAD_REQUEST,
+            ambiguous_status,
             json!({
                 "error": "ambiguous_session_prefix",
                 "prefix": prefix,
@@ -598,11 +725,19 @@ fn resolve_selector(ctx: &StateApiContext, raw_selector: &str) -> Result<String,
                 .filter(|info| !info.session_id.trim().is_empty())
                 .collect();
             if sel.eq_ignore_ascii_case("latest") {
-                if let Some(best) = live.iter().max_by(|a, b| {
-                    a.in_flight
-                        .cmp(&b.in_flight)
-                        .then_with(|| b.session_id.cmp(&a.session_id))
-                }) {
+                if let Some(best) = live
+                    .iter()
+                    .filter(|info| {
+                        ctx.inspector
+                            .parent_session_for_subagent(&info.session_id)
+                            .is_none()
+                    })
+                    .max_by(|a, b| {
+                        a.in_flight
+                            .cmp(&b.in_flight)
+                            .then_with(|| a.session_id.cmp(&b.session_id))
+                    })
+                {
                     return Ok(best.session_id.clone());
                 }
                 return Err(json_response(
@@ -635,7 +770,7 @@ fn resolve_selector(ctx: &StateApiContext, raw_selector: &str) -> Result<String,
                 )),
                 1 => Ok(matches.into_iter().next().unwrap()),
                 _ => Err(json_response(
-                    StatusCode::BAD_REQUEST,
+                    ambiguous_status,
                     json!({
                         "error": "ambiguous_session_prefix",
                         "prefix": sel,
@@ -646,6 +781,17 @@ fn resolve_selector(ctx: &StateApiContext, raw_selector: &str) -> Result<String,
             }
         }
     }
+}
+
+fn resolve_selector(ctx: &StateApiContext, raw_selector: &str) -> Result<String, Response> {
+    resolve_selector_with_ambiguous_status(ctx, raw_selector, StatusCode::BAD_REQUEST)
+}
+
+fn resolve_selector_for_events(
+    ctx: &StateApiContext,
+    raw_selector: &str,
+) -> Result<String, Response> {
+    resolve_selector_with_ambiguous_status(ctx, raw_selector, StatusCode::CONFLICT)
 }
 
 fn workspace_matches_prefix(workspace: &str, normalized_prefix: &str) -> bool {
@@ -1051,6 +1197,313 @@ async fn handle_session_delete(
     )
 }
 
+fn header_non_empty(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn extract_header_client_scope(headers: &HeaderMap) -> Option<String> {
+    header_non_empty(headers, MOLTEN_CLIENT_SCOPE_HEADER).or_else(|| {
+        CLIENT_SESSION_HEADERS
+            .iter()
+            .find_map(|name| header_non_empty(headers, name))
+    })
+}
+
+fn parse_query_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "false" | "0" => Some(false),
+        "true" | "1" => Some(true),
+        _ => None,
+    }
+}
+
+fn session_selector_error_response(
+    raw_selector: &str,
+    err: SessionSelectorError,
+    ambiguous_status: StatusCode,
+) -> Response {
+    match err {
+        SessionSelectorError::InvalidSelector(selector) => json_response(
+            StatusCode::BAD_REQUEST,
+            json!({
+                "error": "invalid_session_selector",
+                "selector": selector,
+                "message": format!("invalid session selector: {raw_selector}"),
+            }),
+        ),
+        SessionSelectorError::AmbiguousPrefix { prefix, candidates } => json_response(
+            ambiguous_status,
+            json!({
+                "error": "ambiguous_session_prefix",
+                "prefix": prefix,
+                "candidates": candidates,
+                "message": "ambiguous session prefix",
+            }),
+        ),
+        SessionSelectorError::NotFound(selector) => json_response(
+            StatusCode::NOT_FOUND,
+            json!({
+                "error": "session_not_found",
+                "selector": selector,
+                "message": format!("session not found: {selector}"),
+            }),
+        ),
+    }
+}
+
+async fn handle_session_events(
+    State(ctx): State<Arc<StateApiContext>>,
+    Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let since_seq = match query.get("since_seq").map(String::as_str) {
+        None | Some("") => 0u64,
+        Some(raw) => match raw.trim().parse::<u64>() {
+            Ok(val) => val,
+            Err(_) => {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "error": "invalid_since_seq",
+                        "message": format!("invalid since_seq: {raw}"),
+                    }),
+                );
+            }
+        },
+    };
+    let limit = match query.get("limit").map(String::as_str) {
+        None | Some("") => DEFAULT_SYNC_LIMIT,
+        Some(raw) => match raw.trim().parse::<usize>() {
+            Ok(val) if val > 0 => val.min(MAX_SYNC_LIMIT),
+            _ => {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "error": "invalid_limit",
+                        "message": "limit must be an integer > 0",
+                    }),
+                );
+            }
+        },
+    };
+    let activate = match query.get("activate").map(String::as_str) {
+        None => false,
+        Some(raw) => match parse_query_bool(raw) {
+            Some(flag) => flag,
+            None => {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "error": "invalid_activate",
+                        "message": "activate must be a boolean",
+                    }),
+                );
+            }
+        },
+    };
+
+    let resolved_sid = match resolve_selector_for_events(&ctx, &id) {
+        Ok(sid) => sid,
+        Err(resp) => return resp,
+    };
+    let (mut batch, is_live_only) =
+        match ctx
+            .book
+            .sync_session_events(&resolved_sid, since_seq, limit)
+        {
+            Ok(batch) => (batch, false),
+            Err(SessionSelectorError::NotFound(_))
+                if ctx.inspector.session_by_id(&resolved_sid).is_some() =>
+            {
+                (
+                    SessionSyncBatch {
+                        session_id: resolved_sid.clone(),
+                        since_seq,
+                        latest_seq: ctx.book.latest_session_seq(&resolved_sid),
+                        earliest_seq: 0,
+                        next_since_seq: 0,
+                        has_more: false,
+                        truncated: false,
+                        events: Vec::new(),
+                    },
+                    true,
+                )
+            }
+            Err(err) => {
+                return session_selector_error_response(&id, err, StatusCode::CONFLICT);
+            }
+        };
+
+    let activation = if activate {
+        let outcome = match ctx.inspector.activate_session(&batch.session_id) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                let status = if err.contains("not found") {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                };
+                return json_response(
+                    status,
+                    json!({ "error": "activation_failed", "message": err }),
+                );
+            }
+        };
+        if is_live_only {
+            let opening = ctx
+                .inspector
+                .session_by_id(&batch.session_id)
+                .map(|info| summarize_opening(&info.opening_summary))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "live session".to_string());
+            let _ = ctx
+                .book
+                .ensure_external_session(Some(&batch.session_id), &opening);
+        }
+        let scope = query
+            .get("client_scope")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| extract_header_client_scope(&headers));
+        let event_payload = json!({
+            "activated": outcome.activated,
+            "preemptedInFlight": outcome.preempted_in_flight,
+            "clearedPendingSuspend": outcome.cleared_pending_suspend,
+            "graftedClientScope": scope,
+        });
+        if let Some(scope_value) = scope.as_deref() {
+            if let Err(err) = ctx
+                .book
+                .bind_client_scope_to_session(scope_value, &batch.session_id)
+            {
+                return json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({
+                        "error": "scope_bind_failed",
+                        "executed": true,
+                        "retryable": false,
+                        "doNotRetry": true,
+                        "sessionId": batch.session_id,
+                        "activation": event_payload,
+                        "message": format!(
+                            "scope_bind_failed: session '{}' takeover already executed (activated={}, preempted_in_flight={}, cleared_pending_suspend={}), but failed to bind client_scope '{scope_value}': {err}; do not blindly retry takeover",
+                            batch.session_id,
+                            outcome.activated,
+                            outcome.preempted_in_flight,
+                            outcome.cleared_pending_suspend
+                        ),
+                    }),
+                );
+            }
+        }
+        let bound_plane = session_explicit_binding(&ctx, &batch.session_id)
+            .and_then(|list| list.into_iter().next())
+            .map(|spec| spec.id);
+        let summary = format!(
+            "session activated and taken over (preempted_in_flight={}, cleared_pending_suspend={})",
+            outcome.preempted_in_flight, outcome.cleared_pending_suspend
+        );
+        let seq = ctx.book.append_session_event(
+            &batch.session_id,
+            SessionEventKind::SessionPreempted,
+            bound_plane,
+            None,
+            None,
+            None,
+            summary,
+            Some(event_payload.clone()),
+        );
+        if seq == 0 {
+            return json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({
+                    "error": "persist_failed",
+                    "executed": true,
+                    "retryable": false,
+                    "doNotRetry": true,
+                    "sessionId": batch.session_id,
+                    "seq": 0,
+                    "activation": event_payload,
+                    "message": format!(
+                        "persist_failed: session '{}' takeover already executed (activated={}, preempted_in_flight={}, cleared_pending_suspend={}, grafted_client_scope={}), but failed to persist session_preempted ledger event (seq=0); do not blindly retry takeover",
+                        batch.session_id,
+                        outcome.activated,
+                        outcome.preempted_in_flight,
+                        outcome.cleared_pending_suspend,
+                        scope.as_deref().unwrap_or("")
+                    ),
+                }),
+            );
+        }
+        let session_id = batch.session_id;
+        batch = match ctx.book.sync_session_events(&session_id, since_seq, limit) {
+            Ok(refreshed) => refreshed,
+            Err(err) => {
+                return json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({
+                        "error": "persist_failed",
+                        "executed": true,
+                        "retryable": false,
+                        "doNotRetry": true,
+                        "sessionId": session_id,
+                        "activation": event_payload,
+                        "message": format!(
+                            "persist_failed: session '{session_id}' takeover already executed, but failed to reload event snapshot: {err}; do not blindly retry takeover"
+                        ),
+                    }),
+                );
+            }
+        };
+        Some(event_payload)
+    } else {
+        None
+    };
+
+    let mut payload = json!({
+        "sessionId": batch.session_id,
+        "phase": effective_session_phase(&ctx, &batch.session_id),
+        "activeCalls": effective_session_active_calls(&ctx, &batch.session_id),
+        "sinceSeq": batch.since_seq,
+        "earliestSeq": batch.earliest_seq,
+        "latestSeq": batch.latest_seq,
+        "nextSinceSeq": batch.next_since_seq,
+        "hasMore": batch.has_more,
+        "truncated": batch.truncated,
+        "events": batch.events,
+    });
+    if batch.truncated
+        && let Some(obj) = payload.as_object_mut()
+    {
+        let notice = if batch.earliest_seq > 0 {
+            format!(
+                "event history was truncated; requested since_seq={since_seq} predates earliest retained seq={} (latest_seq={})",
+                batch.earliest_seq, batch.latest_seq
+            )
+        } else {
+            format!(
+                "event history was truncated; no retained events remain for since_seq={since_seq} (latest_seq={})",
+                batch.latest_seq
+            )
+        };
+        obj.insert("truncationNotice".to_string(), Value::String(notice));
+    }
+    if let Some(activation_val) = activation
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("activation".to_string(), activation_val);
+    }
+    json_response(StatusCode::OK, payload)
+}
+
 async fn handle_session_transcript(
     State(ctx): State<Arc<StateApiContext>>,
     Path(id): Path<String>,
@@ -1340,6 +1793,378 @@ async fn handle_planes_list(State(ctx): State<Arc<StateApiContext>>) -> Response
     )
 }
 
+fn optional_trimmed_string(
+    map: &Map<String, Value>,
+    keys: &[&str],
+    error_code: &str,
+    field_label: &str,
+) -> Result<Option<String>, Response> {
+    let mut resolved: Option<String> = None;
+    for key in keys {
+        let Some(val) = map.get(*key) else {
+            continue;
+        };
+        let parsed = match val {
+            Value::Null => None,
+            Value::String(raw) => {
+                let trimmed = raw.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            }
+            _ => {
+                return Err(json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "error": error_code,
+                        "message": format!("{field_label} must be a string"),
+                    }),
+                ));
+            }
+        };
+        match (&resolved, &parsed) {
+            (Some(prev), Some(next)) if prev != next => {
+                return Err(json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "error": format!("conflicting_{field_label}"),
+                        "message": format!("conflicting values for {field_label}"),
+                    }),
+                ));
+            }
+            (None, Some(next)) => resolved = Some(next.clone()),
+            _ => {}
+        }
+    }
+    Ok(resolved)
+}
+
+async fn handle_plane_put(
+    State(ctx): State<Arc<StateApiContext>>,
+    Path(id): Path<String>,
+    body: Body,
+) -> Response {
+    let plane_id = id.trim();
+    if !is_valid_plane_id(plane_id) {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({
+                "error": "invalid_plane_id",
+                "plane": plane_id,
+                "message": format!("invalid execution plane id: {plane_id}"),
+            }),
+        );
+    }
+    let map = match read_json_object(body).await {
+        Ok(map) => map,
+        Err(resp) => return resp,
+    };
+
+    if let Some(body_id_val) = map.get("id")
+        && !body_id_val.is_null()
+    {
+        let Some(body_id) = body_id_val.as_str().map(str::trim) else {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "error": "invalid_plane_id",
+                    "message": "id must be a string",
+                }),
+            );
+        };
+        if body_id != plane_id {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "error": "plane_id_mismatch",
+                    "plane": plane_id,
+                    "bodyId": body_id,
+                    "message": format!("body id '{body_id}' does not match path id '{plane_id}'"),
+                }),
+            );
+        }
+    }
+
+    let description = match map.get("description") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(_) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "error": "invalid_description",
+                    "message": "description must be a string",
+                }),
+            );
+        }
+    };
+    let params = match map.get("params") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(obj)) => obj.clone(),
+        Some(_) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "error": "invalid_params",
+                    "message": "params must be a JSON object",
+                }),
+            );
+        }
+    };
+    let inject_plane_key = match map
+        .get("injectPlaneKey")
+        .or_else(|| map.get("inject_plane_key"))
+    {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "error": "invalid_inject_plane_key",
+                    "message": "injectPlaneKey must be a boolean",
+                }),
+            );
+        }
+    };
+    let endpoint_url = match optional_trimmed_string(
+        &map,
+        &["endpointUrl", "endpoint_url", "url"],
+        "invalid_endpoint_url",
+        "endpoint_url",
+    ) {
+        Ok(val) => val,
+        Err(resp) => return resp,
+    };
+    let token = match optional_trimmed_string(&map, &["token"], "invalid_token", "token") {
+        Ok(val) => val,
+        Err(resp) => return resp,
+    };
+    let token_env = match optional_trimmed_string(
+        &map,
+        &["tokenEnv", "token_env"],
+        "invalid_token_env",
+        "token_env",
+    ) {
+        Ok(val) => val,
+        Err(resp) => return resp,
+    };
+
+    let mut spec = ExecutionPlaneSpec {
+        id: plane_id.to_string(),
+        description,
+        params,
+        inject_plane_key,
+    };
+
+    let mut endpoint_registered = false;
+    let mut previous_endpoint: Option<PlaneEndpointSpec> = None;
+    let mut workspace_hint: Option<String> = None;
+    if ctx.execution_fabric.is_static_endpoint(&spec.id) {
+        return json_response(
+            StatusCode::CONFLICT,
+            json!({
+                "error": "static_plane",
+                "plane": spec.id,
+                "id": spec.id,
+                "message": format!("cannot overwrite static execution plane endpoint: {}", spec.id),
+            }),
+        );
+    }
+    if let Some(raw_url) = endpoint_url.as_deref() {
+        let ep_spec = PlaneEndpointSpec {
+            plane_id: spec.id.clone(),
+            mcp_url: raw_url.to_string(),
+            auth_env: token_env,
+            token,
+            ssh_key: None,
+            ssh_auth: None,
+        };
+        let validated_ep = match validate_plane_endpoints(vec![ep_spec]) {
+            Ok(mut eps) => eps.remove(0),
+            Err(err) => {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "error": "invalid_endpoint_url",
+                        "plane": spec.id,
+                        "message": err.to_string(),
+                    }),
+                );
+            }
+        };
+        previous_endpoint = ctx.execution_fabric.endpoint(&spec.id);
+        if let Err(err) = ctx.execution_fabric.upsert_endpoint(validated_ep) {
+            return json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({
+                    "error": "persist_failed",
+                    "plane": spec.id,
+                    "id": spec.id,
+                    "message": err,
+                }),
+            );
+        }
+        endpoint_registered = true;
+        workspace_hint = endpoint_workspace_hint(raw_url);
+        if let Some(ws) = workspace_hint.as_deref()
+            && !spec.params.contains_key("cwd")
+        {
+            spec.params
+                .insert("cwd".to_string(), Value::String(ws.to_string()));
+        }
+    }
+
+    if let Err(err) = ctx.bindings.upsert_template(&spec) {
+        if endpoint_registered {
+            match previous_endpoint {
+                Some(prev) => {
+                    let _ = ctx.execution_fabric.upsert_endpoint(prev);
+                }
+                None => {
+                    let _ = ctx.execution_fabric.try_remove_endpoint(&spec.id);
+                }
+            }
+        }
+        return json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({
+                "error": "persist_failed",
+                "plane": spec.id,
+                "message": err.to_string(),
+            }),
+        );
+    }
+
+    let exec_state = ctx.execution_fabric.plane_execution_state(&spec.id);
+    let mut param_keys: Vec<String> = spec.params.keys().cloned().collect();
+    param_keys.sort();
+    param_keys.dedup();
+    let workers = ctx
+        .execution_fabric
+        .active_workers()
+        .into_iter()
+        .filter(|worker| worker.plane_id.trim() == spec.id)
+        .count();
+    let mut plane_val = build_plane_value(
+        &ctx,
+        &spec.id,
+        &spec.description,
+        "dynamic",
+        workers,
+        &param_keys,
+        &spec.params,
+        &exec_state,
+    );
+    if let Some(obj) = plane_val.as_object_mut() {
+        obj.insert("upserted".to_string(), Value::Bool(true));
+        if endpoint_registered {
+            obj.insert("endpointRegistered".to_string(), Value::Bool(true));
+            if let Some(hint) = workspace_hint {
+                obj.insert("workspaceHint".to_string(), Value::String(hint));
+            }
+        }
+    }
+    json_response(StatusCode::OK, plane_val)
+}
+
+async fn handle_plane_delete(
+    State(ctx): State<Arc<StateApiContext>>,
+    Path(id): Path<String>,
+) -> Response {
+    let plane_id = id.trim();
+    if !is_valid_plane_id(plane_id) {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({
+                "error": "invalid_plane_id",
+                "plane": plane_id,
+                "message": format!("invalid execution plane id: {plane_id}"),
+            }),
+        );
+    }
+    let is_static_template = ctx.static_planes.iter().any(|s| s.id.trim() == plane_id);
+    let is_static_endpoint = ctx.execution_fabric.is_static_endpoint(plane_id);
+    let has_dynamic_template = ctx.bindings.template(plane_id).is_some();
+    let previous_endpoint = ctx.execution_fabric.endpoint(plane_id);
+    let has_endpoint = previous_endpoint.is_some();
+    if is_static_endpoint {
+        return json_response(
+            StatusCode::CONFLICT,
+            json!({
+                "error": "static_plane",
+                "id": plane_id,
+                "message": format!("cannot delete static execution plane endpoint: {plane_id}"),
+            }),
+        );
+    }
+    if !has_dynamic_template && (is_static_template || !has_endpoint) {
+        if is_static_template {
+            return json_response(
+                StatusCode::CONFLICT,
+                json!({
+                    "error": "static_plane",
+                    "id": plane_id,
+                    "message": format!("cannot delete static execution plane: {plane_id}"),
+                }),
+            );
+        }
+        return json_response(
+            StatusCode::NOT_FOUND,
+            json!({
+                "error": "plane_not_found",
+                "id": plane_id,
+                "message": format!("execution plane not found: {plane_id}"),
+            }),
+        );
+    }
+
+    let endpoint_deleted = if has_endpoint {
+        match ctx.execution_fabric.try_remove_endpoint(plane_id) {
+            Ok(deleted) => deleted,
+            Err(err) => {
+                return json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({
+                        "error": "persist_failed",
+                        "id": plane_id,
+                        "message": err,
+                    }),
+                );
+            }
+        }
+    } else {
+        false
+    };
+    let template_deleted = if has_dynamic_template {
+        match ctx.bindings.delete_template(plane_id) {
+            Ok(deleted) => deleted,
+            Err(err) => {
+                if endpoint_deleted && let Some(prev) = previous_endpoint {
+                    let _ = ctx.execution_fabric.upsert_endpoint(prev);
+                }
+                return json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({
+                        "error": "persist_failed",
+                        "id": plane_id,
+                        "message": err.to_string(),
+                    }),
+                );
+            }
+        }
+    } else {
+        false
+    };
+    json_response(
+        StatusCode::OK,
+        json!({
+            "id": plane_id,
+            "deleted": template_deleted || endpoint_deleted,
+            "templateDeleted": template_deleted,
+            "endpointDeleted": endpoint_deleted,
+        }),
+    )
+}
+
 async fn handle_workspaces_list(State(ctx): State<Arc<StateApiContext>>) -> Response {
     json_response(
         StatusCode::OK,
@@ -1510,10 +2335,13 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
-    use crate::control_mcp::SessionActivationOutcome;
+    use crate::control_mcp::{SessionActivationOutcome, SessionExecutionPhase};
 
     struct TestInspector {
         live: Mutex<Vec<LiveSessionRuntimeInfo>>,
+        phases: Mutex<HashMap<String, SessionExecutionPhase>>,
+        active_calls: Mutex<HashMap<String, Vec<String>>>,
+        parent_sessions: Mutex<HashMap<String, String>>,
         activation_calls: Mutex<Vec<String>>,
         activation_error: Mutex<Option<String>>,
     }
@@ -1522,8 +2350,32 @@ mod tests {
         fn new(items: Vec<LiveSessionRuntimeInfo>) -> Self {
             Self {
                 live: Mutex::new(items),
+                phases: Mutex::new(HashMap::new()),
+                active_calls: Mutex::new(HashMap::new()),
+                parent_sessions: Mutex::new(HashMap::new()),
                 activation_calls: Mutex::new(Vec::new()),
                 activation_error: Mutex::new(None),
+            }
+        }
+
+        fn set_phase(&self, session_id: &str, phase: SessionExecutionPhase) {
+            if let Ok(mut guard) = self.phases.lock() {
+                guard.insert(session_id.to_string(), phase);
+            }
+        }
+
+        fn set_active_calls(&self, session_id: &str, calls: Vec<String>) {
+            if let Ok(mut guard) = self.active_calls.lock() {
+                guard.insert(session_id.to_string(), calls);
+            }
+        }
+
+        fn set_parent_session(&self, subagent_session_id: &str, parent_session_id: &str) {
+            if let Ok(mut guard) = self.parent_sessions.lock() {
+                guard.insert(
+                    subagent_session_id.to_string(),
+                    parent_session_id.to_string(),
+                );
             }
         }
 
@@ -1544,6 +2396,32 @@ mod tests {
     impl SessionRuntimeInspector for TestInspector {
         fn live_sessions(&self) -> Vec<LiveSessionRuntimeInfo> {
             self.live.lock().map(|g| g.clone()).unwrap_or_default()
+        }
+
+        fn session_execution_phase(&self, session_id: &str) -> SessionExecutionPhase {
+            if let Ok(guard) = self.phases.lock()
+                && let Some(phase) = guard.get(session_id)
+            {
+                return *phase;
+            }
+            self.session_by_id(session_id)
+                .map(|info| info.inferred_phase())
+                .unwrap_or(SessionExecutionPhase::Idle)
+        }
+
+        fn session_active_calls(&self, session_id: &str) -> Vec<String> {
+            self.active_calls
+                .lock()
+                .ok()
+                .and_then(|guard| guard.get(session_id).cloned())
+                .unwrap_or_default()
+        }
+
+        fn parent_session_for_subagent(&self, session_id: &str) -> Option<String> {
+            self.parent_sessions
+                .lock()
+                .ok()
+                .and_then(|guard| guard.get(session_id).cloned())
         }
 
         fn activate_session(&self, session_id: &str) -> Result<SessionActivationOutcome, String> {
@@ -1634,6 +2512,7 @@ mod tests {
         let bindings = Arc::new(SessionPlaneBindings::new(&state_dir));
         let context_store = Arc::new(ContextStore::new(&state_dir, None, None, None));
         let execution_fabric = Arc::new(ExecutionFabricRegistry::new());
+        execution_fabric.set_state_dir(state_dir.clone());
         let logger = Arc::new(RequestLogger::new(&state_dir));
         let task_ledger = Arc::new(TaskLedger::new(&state_dir));
         let pool = McpPoolManager::new(
@@ -2767,5 +3646,2212 @@ mod tests {
             .await
             .expect("activation not found");
         assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn wo_03_3_live_execution_state_projection_in_state_sessions_and_planes() {
+        let h = spawn_harness("k-live", vec![], BTreeMap::new(), None).await;
+        let parent_sid = "sess-parent-001";
+        let child_sid = "sess-child-001";
+        h.ctx.book.put(sample_branch(
+            parent_sid,
+            2000,
+            4,
+            "gemini-2.5-pro",
+            "Parent session",
+        ));
+        h.ctx.book.put(sample_branch(
+            child_sid,
+            2100,
+            2,
+            "gemini-2.5-pro",
+            "Subagent session",
+        ));
+        h.ctx.book.append_session_event(
+            parent_sid,
+            SessionEventKind::UserTurn,
+            None,
+            None,
+            None,
+            None,
+            "hello parent".to_string(),
+            None,
+        );
+        h.ctx.book.append_session_event(
+            parent_sid,
+            SessionEventKind::PlaneToolExecution,
+            Some("ws_alpha".to_string()),
+            Some("Read".to_string()),
+            Some(false),
+            Some(child_sid.to_string()),
+            "read file".to_string(),
+            None,
+        );
+        h.inspector
+            .set_phase(parent_sid, SessionExecutionPhase::WaitingClient);
+        h.inspector
+            .set_active_calls(parent_sid, vec!["AskUser".to_string()]);
+        h.inspector
+            .set_phase(child_sid, SessionExecutionPhase::ExecutingRemote);
+        h.inspector
+            .set_active_calls(child_sid, vec!["Bash".to_string()]);
+        h.inspector.set_parent_session(child_sid, parent_sid);
+
+        // Register dynamic fabric endpoint and worker without writing templates into `bindings`.
+        h.ctx
+            .execution_fabric
+            .upsert_endpoint(PlaneEndpointSpec {
+                plane_id: "dyn_ep_only".to_string(),
+                mcp_url: "harness://qoder//tmp/dyn-ep-ws".to_string(),
+                token: Some("FABRIC_SECRET_TOKEN_123".to_string()),
+                ..Default::default()
+            })
+            .expect("upsert dynamic fabric endpoint");
+        h.ctx
+            .execution_fabric
+            .register_worker(
+                "dyn_worker_only",
+                "w-dyn-1",
+                vec![json!({ "name": "Read" }), json!({ "name": "Edit" })],
+            )
+            .expect("register dynamic fabric worker");
+        h.ctx
+            .bindings
+            .upsert_template(&plane_spec(
+                "tpl_workdir",
+                "Template workdir fallback",
+                "workdir",
+                "/tmp/tpl-workdir",
+            ))
+            .expect("upsert tpl_workdir");
+        h.ctx
+            .bindings
+            .upsert_template(&plane_spec(
+                "tpl_ws_root",
+                "Template workspace_root fallback",
+                "workspace_root",
+                "/tmp/tpl-ws-root",
+            ))
+            .expect("upsert tpl_ws_root");
+        h.ctx
+            .bindings
+            .upsert_template(&plane_spec(
+                "tpl_workspace",
+                "Template workspace fallback",
+                "workspace",
+                "/tmp/tpl-workspace",
+            ))
+            .expect("upsert tpl_workspace");
+
+        let state_doc: Value = h
+            .client
+            .get(format!("{}/v1/state", h.base_url))
+            .header("x-api-key", "k-live")
+            .send()
+            .await
+            .expect("state")
+            .json()
+            .await
+            .expect("state json");
+        let sessions_doc: Value = h
+            .client
+            .get(format!("{}/v1/sessions", h.base_url))
+            .header("x-api-key", "k-live")
+            .send()
+            .await
+            .expect("sessions")
+            .json()
+            .await
+            .expect("sessions json");
+        let parent_doc: Value = h
+            .client
+            .get(format!("{}/v1/sessions/{parent_sid}", h.base_url))
+            .header("x-api-key", "k-live")
+            .send()
+            .await
+            .expect("parent")
+            .json()
+            .await
+            .expect("parent json");
+        let child_doc: Value = h
+            .client
+            .get(format!("{}/v1/sessions/{child_sid}", h.base_url))
+            .header("x-api-key", "k-live")
+            .send()
+            .await
+            .expect("child")
+            .json()
+            .await
+            .expect("child json");
+
+        for arr in [
+            state_doc["sessions"].as_array().expect("state sessions"),
+            sessions_doc["sessions"].as_array().expect("list sessions"),
+        ] {
+            let by_sid: HashMap<&str, &Value> = arr
+                .iter()
+                .map(|s| (s["sessionId"].as_str().unwrap(), s))
+                .collect();
+            assert_eq!(by_sid[parent_sid]["phase"], json!("waiting_client"));
+            assert_eq!(by_sid[parent_sid]["latestSeq"], json!(2));
+            assert_eq!(by_sid[parent_sid]["activeCalls"], json!(["AskUser"]));
+            assert!(by_sid[parent_sid].get("parentSessionId").is_none());
+
+            assert_eq!(by_sid[child_sid]["phase"], json!("executing_remote"));
+            assert_eq!(by_sid[child_sid]["latestSeq"], json!(0));
+            assert_eq!(by_sid[child_sid]["activeCalls"], json!(["Bash"]));
+            assert_eq!(by_sid[child_sid]["parentSessionId"], json!(parent_sid));
+        }
+
+        assert_eq!(parent_doc["phase"], json!("waiting_client"));
+        assert_eq!(parent_doc["latestSeq"], json!(2));
+        assert_eq!(parent_doc["activeCalls"], json!(["AskUser"]));
+        assert!(parent_doc.get("parentSessionId").is_none());
+
+        assert_eq!(child_doc["phase"], json!("executing_remote"));
+        assert_eq!(child_doc["latestSeq"], json!(0));
+        assert_eq!(child_doc["activeCalls"], json!(["Bash"]));
+        assert_eq!(child_doc["parentSessionId"], json!(parent_sid));
+
+        let planes_doc: Value = h
+            .client
+            .get(format!("{}/v1/planes", h.base_url))
+            .header("x-api-key", "k-live")
+            .send()
+            .await
+            .expect("planes")
+            .json()
+            .await
+            .expect("planes json");
+        assert!(!planes_doc.to_string().contains("FABRIC_SECRET_TOKEN_123"));
+        assert!(!state_doc.to_string().contains("FABRIC_SECRET_TOKEN_123"));
+
+        for arr in [
+            state_doc["planes"].as_array().expect("state planes"),
+            planes_doc["planes"].as_array().expect("list planes"),
+        ] {
+            let by_id: HashMap<&str, &Value> =
+                arr.iter().map(|p| (p["id"].as_str().unwrap(), p)).collect();
+            assert_eq!(by_id["dyn_ep_only"]["source"], json!("fabric"));
+            assert_eq!(by_id["dyn_ep_only"]["hasEndpoint"], json!(true));
+            assert_eq!(by_id["dyn_ep_only"]["connected"], json!(true));
+            assert_eq!(by_id["dyn_ep_only"]["harnessState"], json!("cold"));
+            assert_eq!(by_id["dyn_ep_only"]["inflightCalls"], json!(0));
+            assert_eq!(by_id["dyn_ep_only"]["cachedToolCount"], json!(0));
+            assert_eq!(
+                by_id["dyn_ep_only"]["endpointUrl"],
+                json!("harness://qoder//tmp/dyn-ep-ws")
+            );
+            assert_eq!(
+                by_id["dyn_ep_only"]["workspaceRoot"],
+                json!("/tmp/dyn-ep-ws")
+            );
+
+            assert_eq!(by_id["dyn_worker_only"]["source"], json!("fabric"));
+            assert_eq!(by_id["dyn_worker_only"]["workers"], json!(1));
+            assert_eq!(by_id["dyn_worker_only"]["harnessState"], json!("warm_idle"));
+            assert_eq!(by_id["dyn_worker_only"]["inflightCalls"], json!(0));
+            assert_eq!(by_id["dyn_worker_only"]["cachedToolCount"], json!(2));
+            assert_eq!(by_id["dyn_worker_only"]["endpointUrl"], Value::Null);
+            assert_eq!(by_id["dyn_worker_only"]["workspaceRoot"], Value::Null);
+
+            assert_eq!(
+                by_id["tpl_workdir"]["workspaceRoot"],
+                json!("/tmp/tpl-workdir")
+            );
+            assert_eq!(
+                by_id["tpl_ws_root"]["workspaceRoot"],
+                json!("/tmp/tpl-ws-root")
+            );
+            assert_eq!(
+                by_id["tpl_workspace"]["workspaceRoot"],
+                json!("/tmp/tpl-workspace")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn wo_03_3_session_events_pull_sync_pagination_errors_and_activate() {
+        let h = spawn_harness("k-ev", vec![], BTreeMap::new(), None).await;
+        let sid1 = "sess-ev-001";
+        let sid2 = "sess-ev-002";
+        h.ctx
+            .book
+            .put(sample_branch(sid1, 1000, 2, "gemini-2.5-pro", "Events one"));
+        h.ctx
+            .book
+            .put(sample_branch(sid2, 2000, 3, "gemini-2.5-pro", "Events two"));
+        h.inspector
+            .set_phase(sid2, SessionExecutionPhase::ExecutingRemote);
+        h.inspector.set_active_calls(sid2, vec!["Read".to_string()]);
+
+        for idx in 1..=3 {
+            h.ctx.book.append_session_event(
+                sid2,
+                SessionEventKind::PlaneToolExecution,
+                Some("ws_alpha".to_string()),
+                Some(format!("Tool{idx}")),
+                Some(false),
+                None,
+                format!("step {idx}"),
+                Some(json!({ "idx": idx })),
+            );
+        }
+
+        // Pull page 1 via `latest` selector.
+        let page1_res = h
+            .client
+            .get(format!(
+                "{}/v1/sessions/latest/events?since_seq=0&limit=2",
+                h.base_url
+            ))
+            .header("x-api-key", "k-ev")
+            .send()
+            .await
+            .expect("events page 1");
+        assert_eq!(page1_res.status(), StatusCode::OK);
+        let page1: Value = page1_res.json().await.expect("page1 json");
+        assert_eq!(page1["sessionId"], json!(sid2));
+        assert_eq!(page1["phase"], json!("executing_remote"));
+        assert_eq!(page1["activeCalls"], json!(["Read"]));
+        assert_eq!(page1["sinceSeq"], json!(0));
+        assert_eq!(page1["latestSeq"], json!(3));
+        assert_eq!(page1["nextSinceSeq"], json!(2));
+        assert_eq!(page1["hasMore"], json!(true));
+        assert_eq!(page1["events"].as_array().map(Vec::len), Some(2));
+        assert_eq!(page1["events"][0]["seq"], json!(1));
+        assert_eq!(page1["events"][1]["seq"], json!(2));
+        assert!(page1.get("activation").is_none());
+        assert!(h.inspector.activation_calls().is_empty());
+
+        // Pull page 2 via unique prefix.
+        let page2: Value = h
+            .client
+            .get(format!(
+                "{}/v1/sessions/sess-ev-002/events?since_seq=2&limit=999",
+                h.base_url
+            ))
+            .header("x-api-key", "k-ev")
+            .send()
+            .await
+            .expect("events page 2")
+            .json()
+            .await
+            .expect("page2 json");
+        assert_eq!(page2["sinceSeq"], json!(2));
+        assert_eq!(page2["latestSeq"], json!(3));
+        assert_eq!(page2["nextSinceSeq"], json!(3));
+        assert_eq!(page2["hasMore"], json!(false));
+        assert_eq!(page2["events"].as_array().map(Vec::len), Some(1));
+        assert_eq!(page2["events"][0]["seq"], json!(3));
+
+        // Error status code mappings.
+        let zero_limit = h
+            .client
+            .get(format!("{}/v1/sessions/{sid2}/events?limit=0", h.base_url))
+            .header("x-api-key", "k-ev")
+            .send()
+            .await
+            .expect("zero limit");
+        assert_eq!(zero_limit.status(), StatusCode::BAD_REQUEST);
+
+        let bad_since = h
+            .client
+            .get(format!(
+                "{}/v1/sessions/{sid2}/events?since_seq=nope",
+                h.base_url
+            ))
+            .header("x-api-key", "k-ev")
+            .send()
+            .await
+            .expect("bad since_seq");
+        assert_eq!(bad_since.status(), StatusCode::BAD_REQUEST);
+
+        let bad_act = h
+            .client
+            .get(format!(
+                "{}/v1/sessions/{sid2}/events?activate=maybe",
+                h.base_url
+            ))
+            .header("x-api-key", "k-ev")
+            .send()
+            .await
+            .expect("bad activate");
+        assert_eq!(bad_act.status(), StatusCode::BAD_REQUEST);
+
+        let nf = h
+            .client
+            .get(format!("{}/v1/sessions/no-such-session/events", h.base_url))
+            .header("x-api-key", "k-ev")
+            .send()
+            .await
+            .expect("not found");
+        assert_eq!(nf.status(), StatusCode::NOT_FOUND);
+
+        let amb = h
+            .client
+            .get(format!("{}/v1/sessions/sess-ev/events", h.base_url))
+            .header("x-api-key", "k-ev")
+            .send()
+            .await
+            .expect("ambiguous prefix");
+        assert_eq!(amb.status(), StatusCode::CONFLICT);
+        let amb_doc: Value = amb.json().await.expect("amb json");
+        assert_eq!(amb_doc["error"], json!("ambiguous_session_prefix"));
+        assert_eq!(amb_doc["candidates"], json!([sid1, sid2]));
+
+        let invalid = h
+            .client
+            .get(format!("{}/v1/sessions/bad..id/events", h.base_url))
+            .header("x-api-key", "k-ev")
+            .send()
+            .await
+            .expect("invalid selector");
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+        // Ensure limit > 500 is clamped to 500.
+        let clamp_sid = "sess-clamp-505";
+        h.ctx.book.put(sample_branch(
+            clamp_sid,
+            500,
+            1,
+            "gemini-2.5-pro",
+            "Clamp test",
+        ));
+        for idx in 1..=502 {
+            h.ctx.book.append_session_event(
+                clamp_sid,
+                SessionEventKind::PlaneToolExecution,
+                None,
+                Some("Read".to_string()),
+                Some(false),
+                None,
+                format!("e{idx}"),
+                None,
+            );
+        }
+        let clamped: Value = h
+            .client
+            .get(format!(
+                "{}/v1/sessions/{clamp_sid}/events?since_seq=0&limit=999",
+                h.base_url
+            ))
+            .header("x-api-key", "k-ev")
+            .send()
+            .await
+            .expect("clamped")
+            .json()
+            .await
+            .expect("clamped json");
+        assert_eq!(clamped["events"].as_array().map(Vec::len), Some(500));
+        assert_eq!(clamped["hasMore"], json!(true));
+        assert_eq!(clamped["nextSinceSeq"], json!(500));
+        assert_eq!(clamped["latestSeq"], json!(502));
+
+        // activate=true with query client_scope.
+        let act_query: Value = h
+            .client
+            .get(format!(
+                "{}/v1/sessions/{sid1}/events?activate=true&client_scope=scope-query-1",
+                h.base_url
+            ))
+            .header("x-api-key", "k-ev")
+            .send()
+            .await
+            .expect("activate query")
+            .json()
+            .await
+            .expect("activate query json");
+        assert_eq!(act_query["sessionId"], json!(sid1));
+        assert_eq!(act_query["sinceSeq"], json!(0));
+        assert_eq!(act_query["latestSeq"], json!(1));
+        assert_eq!(act_query["nextSinceSeq"], json!(1));
+        assert_eq!(act_query["hasMore"], json!(false));
+        assert_eq!(act_query["events"].as_array().map(Vec::len), Some(1));
+        assert_eq!(act_query["events"][0]["seq"], json!(1));
+        assert_eq!(act_query["events"][0]["kind"], json!("session_preempted"));
+        assert_eq!(act_query["activation"]["activated"], json!(true));
+        assert_eq!(
+            act_query["activation"]["graftedClientScope"],
+            json!("scope-query-1")
+        );
+        assert_eq!(
+            h.ctx
+                .book
+                .grafted_session_for_scope("scope-query-1")
+                .map(|r| r.session_id),
+            Some(sid1.to_string())
+        );
+
+        // activate=true with header `x-molten-client-scope`.
+        let act_hdr: Value = h
+            .client
+            .get(format!(
+                "{}/v1/sessions/{sid2}/events?activate=1",
+                h.base_url
+            ))
+            .header("x-api-key", "k-ev")
+            .header("x-molten-client-scope", "scope-hdr-2")
+            .send()
+            .await
+            .expect("activate hdr")
+            .json()
+            .await
+            .expect("activate hdr json");
+        assert_eq!(act_hdr["sinceSeq"], json!(0));
+        assert_eq!(act_hdr["latestSeq"], json!(4));
+        assert_eq!(act_hdr["nextSinceSeq"], json!(4));
+        assert_eq!(act_hdr["hasMore"], json!(false));
+        assert_eq!(act_hdr["events"].as_array().map(Vec::len), Some(4));
+        assert_eq!(act_hdr["events"][3]["seq"], json!(4));
+        assert_eq!(act_hdr["events"][3]["kind"], json!("session_preempted"));
+        assert_eq!(
+            act_hdr["activation"]["graftedClientScope"],
+            json!("scope-hdr-2")
+        );
+        assert_eq!(
+            h.ctx
+                .book
+                .grafted_session_for_scope("scope-hdr-2")
+                .map(|r| r.session_id),
+            Some(sid2.to_string())
+        );
+
+        // activate=true falling back to CLIENT_SESSION_HEADERS (`x-session-id`).
+        let act_fallback_hdr: Value = h
+            .client
+            .get(format!(
+                "{}/v1/sessions/{sid1}/events?activate=true",
+                h.base_url
+            ))
+            .header("x-api-key", "k-ev")
+            .header("x-session-id", "scope-client-hdr-3")
+            .send()
+            .await
+            .expect("activate fallback hdr")
+            .json()
+            .await
+            .expect("activate fallback hdr json");
+        assert_eq!(act_fallback_hdr["sinceSeq"], json!(0));
+        assert_eq!(act_fallback_hdr["latestSeq"], json!(2));
+        assert_eq!(act_fallback_hdr["nextSinceSeq"], json!(2));
+        assert_eq!(act_fallback_hdr["hasMore"], json!(false));
+        assert_eq!(act_fallback_hdr["events"].as_array().map(Vec::len), Some(2));
+        assert_eq!(act_fallback_hdr["events"][1]["seq"], json!(2));
+        assert_eq!(
+            act_fallback_hdr["events"][1]["kind"],
+            json!("session_preempted")
+        );
+        assert_eq!(
+            act_fallback_hdr["activation"]["graftedClientScope"],
+            json!("scope-client-hdr-3")
+        );
+        assert_eq!(
+            h.ctx
+                .book
+                .grafted_session_for_scope("scope-client-hdr-3")
+                .map(|r| r.session_id),
+            Some(sid1.to_string())
+        );
+        assert_eq!(
+            h.inspector.activation_calls(),
+            vec![sid1.to_string(), sid2.to_string(), sid1.to_string()]
+        );
+
+        // Full-page and non-zero empty-page activation via `latest` refresh from the resolved full SID.
+        let full_sid = "sess-ev-full";
+        h.ctx.book.put(sample_branch(
+            full_sid,
+            3000,
+            2,
+            "gemini-2.5-pro",
+            "Full page",
+        ));
+        for idx in 1..=2 {
+            h.ctx.book.append_session_event(
+                full_sid,
+                SessionEventKind::PlaneToolExecution,
+                None,
+                Some("Read".to_string()),
+                Some(false),
+                None,
+                format!("full-{idx}"),
+                None,
+            );
+        }
+        let act_full_res = h
+            .client
+            .get(format!(
+                "{}/v1/sessions/latest/events?since_seq=0&limit=2&activate=true",
+                h.base_url
+            ))
+            .header("x-api-key", "k-ev")
+            .send()
+            .await
+            .expect("activate full page");
+        assert_eq!(act_full_res.status(), StatusCode::OK);
+        let act_full: Value = act_full_res.json().await.expect("activate full json");
+        assert_eq!(act_full["sessionId"], json!(full_sid));
+        assert_eq!(act_full["sinceSeq"], json!(0));
+        assert_eq!(act_full["latestSeq"], json!(3));
+        assert_eq!(act_full["nextSinceSeq"], json!(2));
+        assert_eq!(act_full["hasMore"], json!(true));
+        assert_eq!(act_full["events"].as_array().map(Vec::len), Some(2));
+        assert_eq!(act_full["events"][0]["seq"], json!(1));
+        assert_eq!(act_full["events"][1]["seq"], json!(2));
+
+        let act_full_tail: Value = h
+            .client
+            .get(format!(
+                "{}/v1/sessions/{full_sid}/events?since_seq=2&limit=2",
+                h.base_url
+            ))
+            .header("x-api-key", "k-ev")
+            .send()
+            .await
+            .expect("activate full tail")
+            .json()
+            .await
+            .expect("activate full tail json");
+        assert_eq!(act_full_tail["sinceSeq"], json!(2));
+        assert_eq!(act_full_tail["latestSeq"], json!(3));
+        assert_eq!(act_full_tail["nextSinceSeq"], json!(3));
+        assert_eq!(act_full_tail["hasMore"], json!(false));
+        assert_eq!(act_full_tail["events"].as_array().map(Vec::len), Some(1));
+        assert_eq!(act_full_tail["events"][0]["seq"], json!(3));
+        assert_eq!(
+            act_full_tail["events"][0]["kind"],
+            json!("session_preempted")
+        );
+
+        let act_empty_res = h
+            .client
+            .get(format!(
+                "{}/v1/sessions/latest/events?since_seq=3&limit=2&activate=true",
+                h.base_url
+            ))
+            .header("x-api-key", "k-ev")
+            .send()
+            .await
+            .expect("activate empty cursor");
+        assert_eq!(act_empty_res.status(), StatusCode::OK);
+        let act_empty: Value = act_empty_res.json().await.expect("activate empty json");
+        assert_eq!(act_empty["sessionId"], json!(full_sid));
+        assert_eq!(act_empty["sinceSeq"], json!(3));
+        assert_eq!(act_empty["latestSeq"], json!(4));
+        assert_eq!(act_empty["nextSinceSeq"], json!(4));
+        assert_eq!(act_empty["hasMore"], json!(false));
+        assert_eq!(act_empty["events"].as_array().map(Vec::len), Some(1));
+        assert_eq!(act_empty["events"][0]["seq"], json!(4));
+        assert_eq!(act_empty["events"][0]["kind"], json!("session_preempted"));
+        assert_eq!(
+            h.inspector.activation_calls(),
+            vec![
+                sid1.to_string(),
+                sid2.to_string(),
+                sid1.to_string(),
+                full_sid.to_string(),
+                full_sid.to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn wo_03_3_planes_put_and_delete_dynamic_endpoints() {
+        let h = spawn_harness("k-pl", vec![], BTreeMap::new(), None).await;
+
+        // Invalid plane id.
+        let bad_id = h
+            .client
+            .put(format!("{}/v1/planes/INVALID_ID", h.base_url))
+            .header("x-api-key", "k-pl")
+            .json(&json!({}))
+            .send()
+            .await
+            .expect("bad id put");
+        assert_eq!(bad_id.status(), StatusCode::BAD_REQUEST);
+
+        // Body id mismatch.
+        let mismatch = h
+            .client
+            .put(format!("{}/v1/planes/dyn_one", h.base_url))
+            .header("x-api-key", "k-pl")
+            .json(&json!({ "id": "other_plane" }))
+            .send()
+            .await
+            .expect("mismatch put");
+        assert_eq!(mismatch.status(), StatusCode::BAD_REQUEST);
+        let mismatch_doc: Value = mismatch.json().await.expect("mismatch json");
+        assert_eq!(mismatch_doc["error"], json!("plane_id_mismatch"));
+
+        // Invalid endpoint URL must reject with 400 and never pollute `bindings`.
+        let bad_url = h
+            .client
+            .put(format!("{}/v1/planes/dyn_bad", h.base_url))
+            .header("x-api-key", "k-pl")
+            .json(&json!({
+                "description": "Bad endpoint",
+                "endpointUrl": "ftp://invalid.example/mcp"
+            }))
+            .send()
+            .await
+            .expect("bad url put");
+        assert_eq!(bad_url.status(), StatusCode::BAD_REQUEST);
+        let bad_url_doc: Value = bad_url.json().await.expect("bad url json");
+        assert_eq!(bad_url_doc["error"], json!("invalid_endpoint_url"));
+        assert!(h.ctx.bindings.template("dyn_bad").is_none());
+        assert!(h.ctx.execution_fabric.endpoint("dyn_bad").is_none());
+
+        // Conflicting endpointUrl and url aliases.
+        let conflict = h
+            .client
+            .put(format!("{}/v1/planes/dyn_conflict", h.base_url))
+            .header("x-api-key", "k-pl")
+            .json(&json!({
+                "endpointUrl": "http://127.0.0.1:9001/mcp",
+                "url": "http://127.0.0.1:9002/mcp"
+            }))
+            .send()
+            .await
+            .expect("conflict put");
+        assert_eq!(conflict.status(), StatusCode::BAD_REQUEST);
+        assert!(h.ctx.bindings.template("dyn_conflict").is_none());
+
+        // Register harness:// endpoint dynamically and auto-populate params.cwd.
+        let harness_res = h
+            .client
+            .put(format!("{}/v1/planes/dyn_harness", h.base_url))
+            .header("x-api-key", "k-pl")
+            .json(&json!({
+                "description": "Local qoder plane",
+                "injectPlaneKey": false,
+                "endpointUrl": "harness://qoder//tmp/ws-test"
+            }))
+            .send()
+            .await
+            .expect("harness put");
+        assert_eq!(harness_res.status(), StatusCode::OK);
+        let harness_doc: Value = harness_res.json().await.expect("harness json");
+        assert_eq!(harness_doc["id"], json!("dyn_harness"));
+        assert_eq!(harness_doc["upserted"], json!(true));
+        assert_eq!(harness_doc["endpointRegistered"], json!(true));
+        assert_eq!(harness_doc["workspaceHint"], json!("/tmp/ws-test"));
+        assert_eq!(harness_doc["connected"], json!(true));
+        assert_eq!(harness_doc["hasEndpoint"], json!(true));
+        assert_eq!(harness_doc["harnessState"], json!("cold"));
+        assert_eq!(
+            harness_doc["endpointUrl"],
+            json!("harness://qoder//tmp/ws-test")
+        );
+        assert_eq!(harness_doc["workspaceRoot"], json!("/tmp/ws-test"));
+        assert_eq!(harness_doc["paramKeys"], json!(["cwd"]));
+        let stored_tpl = h
+            .ctx
+            .bindings
+            .template("dyn_harness")
+            .expect("stored template");
+        assert!(!stored_tpl.inject_plane_key);
+        assert_eq!(stored_tpl.params.get("cwd"), Some(&json!("/tmp/ws-test")));
+
+        // Register http:// endpoint via `url` alias with token; token must never leak.
+        let http_res = h
+            .client
+            .put(format!("{}/v1/planes/dyn_http", h.base_url))
+            .header("x-api-key", "k-pl")
+            .json(&json!({
+                "description": "Remote http plane",
+                "url": "http://127.0.0.1:9999/mcp?workspace=/tmp/http-ws",
+                "token": "ULTRA_SECRET_TOKEN_XYZ",
+                "tokenEnv": "REMOTE_PLANE_TOKEN"
+            }))
+            .send()
+            .await
+            .expect("http put");
+        assert_eq!(http_res.status(), StatusCode::OK);
+        let http_doc: Value = http_res.json().await.expect("http json");
+        assert!(!http_doc.to_string().contains("ULTRA_SECRET_TOKEN_XYZ"));
+        assert_eq!(
+            http_doc["endpointUrl"],
+            json!("http://127.0.0.1:9999/mcp?workspace=/tmp/http-ws")
+        );
+        assert_eq!(http_doc["workspaceRoot"], json!("/tmp/http-ws"));
+        let list_after: Value = h
+            .client
+            .get(format!("{}/v1/planes", h.base_url))
+            .header("x-api-key", "k-pl")
+            .send()
+            .await
+            .expect("list planes")
+            .json()
+            .await
+            .expect("list planes json");
+        assert!(!list_after.to_string().contains("ULTRA_SECRET_TOKEN_XYZ"));
+
+        // Explicit params.cwd must not be overwritten by endpoint_workspace_hint.
+        let keep_cwd: Value = h
+            .client
+            .put(format!("{}/v1/planes/dyn_keep_cwd", h.base_url))
+            .header("x-api-key", "k-pl")
+            .json(&json!({
+                "params": { "cwd": "/custom/cwd" },
+                "endpointUrl": "harness://qoder//tmp/hint-ignored"
+            }))
+            .send()
+            .await
+            .expect("keep cwd put")
+            .json()
+            .await
+            .expect("keep cwd json");
+        assert_eq!(keep_cwd["workspaceHint"], json!("/tmp/hint-ignored"));
+        assert_eq!(
+            h.ctx
+                .bindings
+                .template("dyn_keep_cwd")
+                .and_then(|spec| spec.params.get("cwd").cloned()),
+            Some(json!("/custom/cwd"))
+        );
+
+        // DELETE validation: invalid id -> 400, static plane -> 409, unknown -> 404.
+        let del_bad = h
+            .client
+            .delete(format!("{}/v1/planes/BAD_ID", h.base_url))
+            .header("x-api-key", "k-pl")
+            .send()
+            .await
+            .expect("delete bad id");
+        assert_eq!(del_bad.status(), StatusCode::BAD_REQUEST);
+
+        let del_static = h
+            .client
+            .delete(format!("{}/v1/planes/ws_alpha", h.base_url))
+            .header("x-api-key", "k-pl")
+            .send()
+            .await
+            .expect("delete static plane");
+        assert_eq!(del_static.status(), StatusCode::CONFLICT);
+        let del_static_doc: Value = del_static.json().await.expect("del static json");
+        assert_eq!(del_static_doc["error"], json!("static_plane"));
+
+        let del_missing = h
+            .client
+            .delete(format!("{}/v1/planes/missing_plane", h.base_url))
+            .header("x-api-key", "k-pl")
+            .send()
+            .await
+            .expect("delete missing plane");
+        assert_eq!(del_missing.status(), StatusCode::NOT_FOUND);
+
+        // DELETE dynamic plane removes both template and fabric endpoint.
+        let del_dyn = h
+            .client
+            .delete(format!("{}/v1/planes/dyn_harness", h.base_url))
+            .header("x-api-key", "k-pl")
+            .send()
+            .await
+            .expect("delete dynamic plane");
+        assert_eq!(del_dyn.status(), StatusCode::OK);
+        let del_dyn_doc: Value = del_dyn.json().await.expect("del dyn json");
+        assert_eq!(
+            del_dyn_doc,
+            json!({
+                "id": "dyn_harness",
+                "deleted": true,
+                "templateDeleted": true,
+                "endpointDeleted": true,
+            })
+        );
+        assert!(h.ctx.bindings.template("dyn_harness").is_none());
+        assert!(h.ctx.execution_fabric.endpoint("dyn_harness").is_none());
+
+        // DELETE fabric-only endpoint removes endpoint with templateDeleted=false.
+        h.ctx
+            .execution_fabric
+            .upsert_endpoint(PlaneEndpointSpec {
+                plane_id: "fabric_only_del".to_string(),
+                mcp_url: "http://127.0.0.1:9988/mcp".to_string(),
+                ..Default::default()
+            })
+            .expect("upsert fabric only");
+        let del_fabric_only = h
+            .client
+            .delete(format!("{}/v1/planes/fabric_only_del", h.base_url))
+            .header("x-api-key", "k-pl")
+            .send()
+            .await
+            .expect("delete fabric only");
+        assert_eq!(del_fabric_only.status(), StatusCode::OK);
+        let del_fabric_doc: Value = del_fabric_only.json().await.expect("del fabric json");
+        assert_eq!(
+            del_fabric_doc,
+            json!({
+                "id": "fabric_only_del",
+                "deleted": true,
+                "templateDeleted": false,
+                "endpointDeleted": true,
+            })
+        );
+        assert!(h.ctx.execution_fabric.endpoint("fabric_only_del").is_none());
+    }
+
+    #[tokio::test]
+    async fn wo_03_3_fixes_fabric_phase_isolation_static_endpoint_conflict_live_only_and_persist_errors()
+     {
+        let h = spawn_harness(
+            "k-fix",
+            vec![
+                LiveSessionRuntimeInfo {
+                    session_id: "sess-live-a".to_string(),
+                    opening_summary: "Live A".to_string(),
+                    client_session_fp: None,
+                    in_flight: false,
+                    live_planes_fp: None,
+                },
+                LiveSessionRuntimeInfo {
+                    session_id: "sess-live-b".to_string(),
+                    opening_summary: "Live B".to_string(),
+                    client_session_fp: None,
+                    in_flight: true,
+                    live_planes_fp: None,
+                },
+            ],
+            BTreeMap::new(),
+            None,
+        )
+        .await;
+
+        // 1) First-turn live-only sessions work and `latest` prioritizes in-flight.
+        let live_res = h
+            .client
+            .get(format!("{}/v1/sessions/latest/events", h.base_url))
+            .header("x-api-key", "k-fix")
+            .send()
+            .await
+            .expect("live events");
+        assert_eq!(live_res.status(), StatusCode::OK);
+        let live_doc: Value = live_res.json().await.expect("live events json");
+        assert_eq!(live_doc["sessionId"], json!("sess-live-b"));
+        assert_eq!(live_doc["phase"], json!("reasoning"));
+        assert_eq!(live_doc["earliestSeq"], json!(0));
+        assert_eq!(live_doc["latestSeq"], json!(0));
+        assert_eq!(live_doc["truncated"], json!(false));
+        assert_eq!(live_doc["events"], json!([]));
+
+        // 2) Two sessions sharing one plane: only the initiator reflects activeCalls & executing_remote.
+        h.ctx
+            .book
+            .put(sample_branch("sess-a", 1000, 1, "m", "Session A"));
+        h.ctx
+            .book
+            .put(sample_branch("sess-b", 1001, 1, "m", "Session B"));
+        h.ctx
+            .execution_fabric
+            .register_worker("shared_p", "w-shared", vec![json!({ "name": "SlowRead" })])
+            .expect("register worker");
+
+        let dispatch_fabric = Arc::clone(&h.ctx.execution_fabric);
+        let dispatch_task = tokio::spawn(async move {
+            dispatch_fabric
+                .dispatch_tool_call(
+                    "shared_p",
+                    "sess-a",
+                    "SlowRead",
+                    json!({}),
+                    std::time::Duration::from_secs(5),
+                )
+                .await
+        });
+        let pending = h
+            .ctx
+            .execution_fabric
+            .poll_next_call("shared_p", "w-shared", std::time::Duration::from_secs(2))
+            .await
+            .expect("poll")
+            .expect("pending call");
+
+        let sess_a_doc: Value = h
+            .client
+            .get(format!("{}/v1/sessions/sess-a", h.base_url))
+            .header("x-api-key", "k-fix")
+            .send()
+            .await
+            .expect("get sess-a")
+            .json()
+            .await
+            .expect("sess-a json");
+        let sess_b_doc: Value = h
+            .client
+            .get(format!("{}/v1/sessions/sess-b", h.base_url))
+            .header("x-api-key", "k-fix")
+            .send()
+            .await
+            .expect("get sess-b")
+            .json()
+            .await
+            .expect("sess-b json");
+        let ev_a_doc: Value = h
+            .client
+            .get(format!("{}/v1/sessions/sess-a/events", h.base_url))
+            .header("x-api-key", "k-fix")
+            .send()
+            .await
+            .expect("events sess-a")
+            .json()
+            .await
+            .expect("ev-a json");
+        let ev_b_doc: Value = h
+            .client
+            .get(format!("{}/v1/sessions/sess-b/events", h.base_url))
+            .header("x-api-key", "k-fix")
+            .send()
+            .await
+            .expect("events sess-b")
+            .json()
+            .await
+            .expect("ev-b json");
+
+        assert_eq!(sess_a_doc["phase"], json!("executing_remote"));
+        assert_eq!(sess_a_doc["activeCalls"], json!(["SlowRead"]));
+        assert_eq!(ev_a_doc["phase"], json!("executing_remote"));
+        assert_eq!(ev_a_doc["activeCalls"], json!(["SlowRead"]));
+        assert_eq!(sess_b_doc["phase"], json!("idle"));
+        assert_eq!(sess_b_doc["activeCalls"], json!([]));
+        assert_eq!(ev_b_doc["phase"], json!("idle"));
+        assert_eq!(ev_b_doc["activeCalls"], json!([]));
+
+        h.ctx
+            .execution_fabric
+            .complete_call(
+                &pending.call_id,
+                "w-shared",
+                molten_mcp::fabric::FabricToolOutcome {
+                    content: vec![json!({ "type": "text", "text": "done" })],
+                    is_error: false,
+                },
+            )
+            .expect("complete call");
+        let _ = dispatch_task.await.expect("dispatch join");
+
+        // 3) Static endpoint conflict rejects PUT overwrite and DELETE without deleting overlay template.
+        h.ctx
+            .execution_fabric
+            .set_endpoints(vec![PlaneEndpointSpec {
+                plane_id: "static_ep".to_string(),
+                mcp_url: "http://127.0.0.1:9100/mcp".to_string(),
+                ..Default::default()
+            }]);
+        let put_static = h
+            .client
+            .put(format!("{}/v1/planes/static_ep", h.base_url))
+            .header("x-api-key", "k-fix")
+            .json(&json!({ "endpointUrl": "http://127.0.0.1:9200/mcp" }))
+            .send()
+            .await
+            .expect("put static ep");
+        assert_eq!(put_static.status(), StatusCode::CONFLICT);
+        let put_static_doc: Value = put_static.json().await.expect("put static json");
+        assert_eq!(put_static_doc["error"], json!("static_plane"));
+        assert!(h.ctx.bindings.template("static_ep").is_none());
+
+        h.ctx
+            .bindings
+            .upsert_template(&plane_spec("static_ep", "overlay", "k", "v"))
+            .expect("upsert overlay");
+        let del_static = h
+            .client
+            .delete(format!("{}/v1/planes/static_ep", h.base_url))
+            .header("x-api-key", "k-fix")
+            .send()
+            .await
+            .expect("delete static ep");
+        assert_eq!(del_static.status(), StatusCode::CONFLICT);
+        let del_static_doc: Value = del_static.json().await.expect("del static json");
+        assert_eq!(del_static_doc["error"], json!("static_plane"));
+        assert!(
+            h.ctx.bindings.template("static_ep").is_some(),
+            "template must survive static endpoint delete conflict"
+        );
+
+        // 4) Dynamic endpoint removal persistence failure must not delete template first.
+        let put_dyn = h
+            .client
+            .put(format!("{}/v1/planes/dyn_ro", h.base_url))
+            .header("x-api-key", "k-fix")
+            .json(&json!({ "endpointUrl": "http://127.0.0.1:9300/mcp" }))
+            .send()
+            .await
+            .expect("put dyn_ro");
+        assert_eq!(put_dyn.status(), StatusCode::OK);
+        assert_no_legacy_json_files(&h.ctx.state_dir);
+        let db_path = molten_core::store::StateDb::open(&h.ctx.state_dir)
+            .expect("open state db")
+            .path()
+            .to_path_buf();
+        run_sqlite(
+            &db_path,
+            "CREATE TRIGGER abort_ep_del BEFORE DELETE ON fabric_endpoints BEGIN SELECT RAISE(ABORT, 'ep_del_fail'); END;",
+        );
+        let del_dyn = h
+            .client
+            .delete(format!("{}/v1/planes/dyn_ro", h.base_url))
+            .header("x-api-key", "k-fix")
+            .send()
+            .await
+            .expect("delete dyn_ro");
+        assert_eq!(del_dyn.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let del_dyn_doc: Value = del_dyn.json().await.expect("del dyn json");
+        assert_eq!(del_dyn_doc["error"], json!("persist_failed"));
+        assert!(
+            del_dyn_doc["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("ep_del_fail"),
+            "expected ep_del_fail trigger error, got: {del_dyn_doc}"
+        );
+        assert!(h.ctx.bindings.template("dyn_ro").is_some());
+        assert!(h.ctx.execution_fabric.endpoint("dyn_ro").is_some());
+        run_sqlite(&db_path, "DROP TRIGGER abort_ep_del;");
+
+        // 5) Takeover append failure reports executed=true, retryable=false, doNotRetry=true.
+        run_sqlite(
+            &db_path,
+            "CREATE TRIGGER abort_ev_ins BEFORE INSERT ON session_events BEGIN SELECT RAISE(ABORT, 'ev_fail'); END;",
+        );
+        let act_fail = h
+            .client
+            .get(format!(
+                "{}/v1/sessions/sess-a/events?activate=true&client_scope=sc-1",
+                h.base_url
+            ))
+            .header("x-api-key", "k-fix")
+            .send()
+            .await
+            .expect("activate fail");
+        assert_eq!(act_fail.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let act_fail_doc: Value = act_fail.json().await.expect("act fail json");
+        assert_eq!(act_fail_doc["error"], json!("persist_failed"));
+        assert_eq!(act_fail_doc["executed"], json!(true));
+        assert_eq!(act_fail_doc["retryable"], json!(false));
+        assert_eq!(act_fail_doc["doNotRetry"], json!(true));
+        assert_eq!(act_fail_doc["seq"], json!(0));
+        assert_eq!(h.ctx.book.latest_session_seq("sess-a"), 0);
+        run_sqlite(&db_path, "DROP TRIGGER abort_ev_ins;");
+
+        // 5b) session_scope_grafts write failure reports scope_bind_failed without advancing seq.
+        run_sqlite(
+            &db_path,
+            "CREATE TRIGGER abort_graft_ins BEFORE INSERT ON session_scope_grafts BEGIN SELECT RAISE(ABORT, 'graft_fail'); END;",
+        );
+        let graft_fail = h
+            .client
+            .get(format!(
+                "{}/v1/sessions/sess-a/events?activate=true&client_scope=sc-graft-fail",
+                h.base_url
+            ))
+            .header("x-api-key", "k-fix")
+            .send()
+            .await
+            .expect("graft fail");
+        assert_eq!(graft_fail.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let graft_fail_doc: Value = graft_fail.json().await.expect("graft fail json");
+        assert_eq!(graft_fail_doc["error"], json!("scope_bind_failed"));
+        assert_eq!(graft_fail_doc["executed"], json!(true));
+        assert_eq!(graft_fail_doc["retryable"], json!(false));
+        assert_eq!(graft_fail_doc["doNotRetry"], json!(true));
+        assert!(
+            graft_fail_doc["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("graft"),
+            "expected graft failure detail, got: {graft_fail_doc}"
+        );
+        assert_eq!(h.ctx.book.latest_session_seq("sess-a"), 0);
+        assert!(
+            h.ctx
+                .book
+                .grafted_session_for_scope("sc-graft-fail")
+                .is_none()
+        );
+        run_sqlite(&db_path, "DROP TRIGGER abort_graft_ins;");
+        assert_no_legacy_json_files(&h.ctx.state_dir);
+
+        // 6) Truncated history via SQLite watermark gap exposes earliestSeq, truncated=true, and truncationNotice.
+        let trunc_h = spawn_harness("k-tr", vec![], BTreeMap::new(), None).await;
+        trunc_h
+            .ctx
+            .book
+            .put(sample_branch("sess-trunc", 500, 1, "m", "Trunc"));
+        for seq_idx in 1..=7u64 {
+            let seq = trunc_h.ctx.book.append_session_event(
+                "sess-trunc",
+                SessionEventKind::PlaneToolExecution,
+                None,
+                None,
+                None,
+                None,
+                format!("e{seq_idx}"),
+                None,
+            );
+            assert_eq!(seq, seq_idx);
+        }
+        assert_no_legacy_json_files(&trunc_h.ctx.state_dir);
+        run_sqlite(
+            &trunc_h.ctx.state_dir.join("state.db"),
+            "DELETE FROM session_events WHERE seq < 4;",
+        );
+        let trunc_doc: Value = trunc_h
+            .client
+            .get(format!(
+                "{}/v1/sessions/sess-trunc/events?since_seq=0&limit=10",
+                trunc_h.base_url
+            ))
+            .header("x-api-key", "k-tr")
+            .send()
+            .await
+            .expect("trunc get")
+            .json()
+            .await
+            .expect("trunc json");
+        assert_eq!(trunc_doc["earliestSeq"], json!(4));
+        assert_eq!(trunc_doc["latestSeq"], json!(7));
+        assert_eq!(trunc_doc["truncated"], json!(true));
+        assert!(
+            trunc_doc["truncationNotice"]
+                .as_str()
+                .unwrap_or("")
+                .contains("earliest retained seq=4")
+        );
+
+        // 7) Unbounded SQLite event ledger retains > 2,048 events without truncation across pages.
+        trunc_h
+            .ctx
+            .book
+            .put(sample_branch("sess-large", 600, 1, "m", "Large"));
+        for seq_idx in 1..=2_100u64 {
+            let seq = trunc_h.ctx.book.append_session_event(
+                "sess-large",
+                SessionEventKind::PlaneToolExecution,
+                None,
+                None,
+                None,
+                None,
+                format!("large-{seq_idx}"),
+                None,
+            );
+            assert_eq!(seq, seq_idx);
+        }
+        let mut cursor = 0u64;
+        let mut seen_seqs = Vec::with_capacity(2_100);
+        loop {
+            let page_doc: Value = trunc_h
+                .client
+                .get(format!(
+                    "{}/v1/sessions/sess-large/events?since_seq={cursor}&limit=500",
+                    trunc_h.base_url
+                ))
+                .header("x-api-key", "k-tr")
+                .send()
+                .await
+                .expect("large page get")
+                .json()
+                .await
+                .expect("large page json");
+            assert_eq!(page_doc["earliestSeq"], json!(1));
+            assert_eq!(page_doc["latestSeq"], json!(2_100));
+            assert_eq!(page_doc["truncated"], json!(false));
+            let events = page_doc["events"].as_array().expect("page events");
+            for ev in events {
+                seen_seqs.push(ev["seq"].as_u64().expect("event seq"));
+            }
+            if !page_doc["hasMore"].as_bool().expect("hasMore bool") {
+                break;
+            }
+            cursor = page_doc["nextSinceSeq"].as_u64().expect("nextSinceSeq");
+        }
+        let expected_seqs: Vec<u64> = (1..=2_100).collect();
+        assert_eq!(seen_seqs, expected_seqs);
+        assert_no_legacy_json_files(&trunc_h.ctx.state_dir);
+    }
+
+    fn live_session(session_id: &str, in_flight: bool) -> LiveSessionRuntimeInfo {
+        LiveSessionRuntimeInfo {
+            session_id: session_id.to_string(),
+            opening_summary: format!("Live {session_id}"),
+            client_session_fp: None,
+            in_flight,
+            live_planes_fp: None,
+        }
+    }
+
+    async fn get_json(h: &TestHarness, key: &str, path: &str) -> (StatusCode, Value) {
+        let res = h
+            .client
+            .get(format!("{}{path}", h.base_url))
+            .header("x-api-key", key)
+            .send()
+            .await
+            .expect("GET request");
+        let status = res.status();
+        let doc: Value = res.json().await.expect("GET json");
+        (status, doc)
+    }
+
+    #[tokio::test]
+    async fn wo_03_3_live_latest_excludes_subagent_and_preserves_explicit_and_committed_rules() {
+        let h = spawn_harness(
+            "k-sub",
+            vec![
+                live_session("sess-main-a", true),
+                live_session("sess-z-sub", true),
+                live_session("sess-main-idle", false),
+                live_session("sess-amb-parent", false),
+                live_session("sess-amb-child", true),
+            ],
+            BTreeMap::new(),
+            None,
+        )
+        .await;
+        h.inspector.set_parent_session("sess-z-sub", "sess-main-a");
+        h.inspector
+            .set_parent_session("sess-amb-child", "sess-amb-parent");
+
+        let (st_latest, latest) = get_json(&h, "k-sub", "/v1/sessions/latest").await;
+        let (st_latest_ev, latest_ev) = get_json(&h, "k-sub", "/v1/sessions/latest/events").await;
+        assert_eq!(
+            (
+                st_latest,
+                &latest["sessionId"],
+                st_latest_ev,
+                &latest_ev["sessionId"],
+            ),
+            (
+                StatusCode::OK,
+                &json!("sess-main-a"),
+                StatusCode::OK,
+                &json!("sess-main-a"),
+            ),
+            "latest={latest} latest_events={latest_ev}"
+        );
+
+        for (path, expected_sid) in [
+            ("/v1/sessions/sess-z-sub", "sess-z-sub"),
+            ("/v1/sessions/sess-z-sub/events", "sess-z-sub"),
+            ("/v1/sessions/sess-z-", "sess-z-sub"),
+        ] {
+            let (st, doc) = get_json(&h, "k-sub", path).await;
+            assert_eq!(st, StatusCode::OK, "{path}: {doc}");
+            assert_eq!(doc["sessionId"], json!(expected_sid), "{path}: {doc}");
+        }
+
+        let (st_list, list_doc) = get_json(&h, "k-sub", "/v1/sessions").await;
+        assert_eq!(st_list, StatusCode::OK);
+        let listed_ids: HashSet<&str> = list_doc["sessions"]
+            .as_array()
+            .expect("sessions array")
+            .iter()
+            .filter_map(|row| row["sessionId"].as_str())
+            .collect();
+        for sid in [
+            "sess-main-a",
+            "sess-z-sub",
+            "sess-main-idle",
+            "sess-amb-parent",
+            "sess-amb-child",
+        ] {
+            assert!(listed_ids.contains(sid), "missing {sid} in {listed_ids:?}");
+        }
+
+        for (path, expected_status) in [
+            ("/v1/sessions/sess-amb-", StatusCode::BAD_REQUEST),
+            ("/v1/sessions/sess-amb-/events", StatusCode::CONFLICT),
+        ] {
+            let (st, doc) = get_json(&h, "k-sub", path).await;
+            assert_eq!(st, expected_status, "{path}: {doc}");
+            assert_eq!(doc["error"], json!("ambiguous_session_prefix"), "{doc}");
+            assert_eq!(
+                doc["candidates"],
+                json!(["sess-amb-child", "sess-amb-parent"]),
+                "{doc}"
+            );
+        }
+
+        h.ctx
+            .book
+            .put(sample_branch("sess-committed-0", 100, 1, "m", "Committed"));
+        for path in ["/v1/sessions/latest", "/v1/sessions/latest/events"] {
+            let (st, doc) = get_json(&h, "k-sub", path).await;
+            assert_eq!(st, StatusCode::OK, "{path}: {doc}");
+            assert_eq!(doc["sessionId"], json!("sess-committed-0"), "{path}: {doc}");
+        }
+
+        let h_idle = spawn_harness(
+            "k-idle",
+            vec![
+                live_session("sess-main-a", false),
+                live_session("sess-main-c", false),
+                live_session("sess-z-sub", true),
+            ],
+            BTreeMap::new(),
+            None,
+        )
+        .await;
+        h_idle
+            .inspector
+            .set_parent_session("sess-z-sub", "sess-main-a");
+        for path in ["/v1/sessions/latest", "/v1/sessions/latest/events"] {
+            let (st, doc) = get_json(&h_idle, "k-idle", path).await;
+            assert_eq!(st, StatusCode::OK, "{path}: {doc}");
+            assert_eq!(doc["sessionId"], json!("sess-main-c"), "{path}: {doc}");
+        }
+    }
+
+    #[tokio::test]
+    async fn wo_03_3_live_latest_child_only_returns_not_found_while_explicit_child_succeeds() {
+        let h = spawn_harness(
+            "k-only-sub",
+            vec![live_session("sess-only-sub", true)],
+            BTreeMap::new(),
+            None,
+        )
+        .await;
+        h.inspector
+            .set_parent_session("sess-only-sub", "sess-missing-parent");
+
+        let (st_latest, latest) = get_json(&h, "k-only-sub", "/v1/sessions/latest").await;
+        let (st_latest_ev, latest_ev) =
+            get_json(&h, "k-only-sub", "/v1/sessions/latest/events").await;
+        assert_eq!(
+            (
+                st_latest,
+                &latest["error"],
+                &latest["message"],
+                st_latest_ev,
+                &latest_ev["error"],
+                &latest_ev["message"],
+            ),
+            (
+                StatusCode::NOT_FOUND,
+                &json!("session_not_found"),
+                &json!("session not found: latest"),
+                StatusCode::NOT_FOUND,
+                &json!("session_not_found"),
+                &json!("session not found: latest"),
+            ),
+            "latest={latest} latest_events={latest_ev}"
+        );
+
+        for path in [
+            "/v1/sessions/sess-only-sub",
+            "/v1/sessions/sess-only-sub/events",
+            "/v1/sessions/sess-only-",
+        ] {
+            let (st, doc) = get_json(&h, "k-only-sub", path).await;
+            assert_eq!(st, StatusCode::OK, "{path}: {doc}");
+            assert_eq!(doc["sessionId"], json!("sess-only-sub"), "{path}: {doc}");
+        }
+
+        let (st_list, list_doc) = get_json(&h, "k-only-sub", "/v1/sessions").await;
+        assert_eq!(st_list, StatusCode::OK);
+        assert_eq!(
+            list_doc["sessions"][0]["sessionId"],
+            json!("sess-only-sub"),
+            "{list_doc}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wo_03_3_plane_put_validation_and_template_persist_rollback() {
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            let h = spawn_harness("k-val", vec![], BTreeMap::new(), None).await;
+
+            for (payload, expected_err) in [
+                (json!({ "id": 123 }), "invalid_plane_id"),
+                (json!({ "description": 42 }), "invalid_description"),
+                (json!({ "params": ["not-an-object"] }), "invalid_params"),
+                (
+                    json!({ "injectPlaneKey": "yes" }),
+                    "invalid_inject_plane_key",
+                ),
+                (json!({ "token": 99 }), "invalid_token"),
+                (json!({ "tokenEnv": true }), "invalid_token_env"),
+            ] {
+                let res = h
+                    .client
+                    .put(format!("{}/v1/planes/dyn_type_bad", h.base_url))
+                    .header("x-api-key", "k-val")
+                    .json(&payload)
+                    .send()
+                    .await
+                    .expect("invalid type put");
+                assert_eq!(res.status(), StatusCode::BAD_REQUEST, "payload={payload}");
+                let doc: Value = res.json().await.expect("invalid type json");
+                assert_eq!(doc["error"], json!(expected_err), "payload={payload}: {doc}");
+                assert!(h.ctx.bindings.template("dyn_type_bad").is_none());
+                assert!(h.ctx.execution_fabric.endpoint("dyn_type_bad").is_none());
+            }
+
+            let seed = h
+                .client
+                .put(format!("{}/v1/planes/dyn_seed", h.base_url))
+                .header("x-api-key", "k-val")
+                .json(&json!({
+                    "description": "seed",
+                    "endpointUrl": "http://127.0.0.1:9400/mcp"
+                }))
+                .send()
+                .await
+                .expect("seed put");
+            assert_eq!(seed.status(), StatusCode::OK);
+            let db_path = molten_core::store::StateDb::open(&h.ctx.state_dir)
+                .expect("open state db")
+                .path()
+                .to_path_buf();
+
+            // Endpoint persist error whose message contains "static" stays 500 persist_failed.
+            run_sqlite(
+                &db_path,
+                "CREATE TRIGGER abort_ep_ins BEFORE INSERT ON fabric_endpoints BEGIN SELECT RAISE(ABORT, 'static_ep_db_err'); END;",
+            );
+            let ep_fail = h
+                .client
+                .put(format!("{}/v1/planes/dyn_ep_fail", h.base_url))
+                .header("x-api-key", "k-val")
+                .json(&json!({ "endpointUrl": "http://127.0.0.1:9401/mcp" }))
+                .send()
+                .await
+                .expect("ep fail put");
+            assert_eq!(ep_fail.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let ep_fail_doc: Value = ep_fail.json().await.expect("ep fail json");
+            assert_eq!(ep_fail_doc["error"], json!("persist_failed"));
+            assert!(
+                ep_fail_doc["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("static_ep_db_err")
+            );
+            assert!(h.ctx.bindings.template("dyn_ep_fail").is_none());
+            assert!(h.ctx.execution_fabric.endpoint("dyn_ep_fail").is_none());
+            run_sqlite(&db_path, "DROP TRIGGER abort_ep_ins;");
+
+            // New dynamic plane: upsert_template failure rolls back newly registered endpoint.
+            run_sqlite(
+                &db_path,
+                "CREATE TRIGGER abort_tpl_upd BEFORE UPDATE ON plane_router_ledger BEGIN SELECT RAISE(ABORT, 'tpl_upd_fail'); END;
+                 CREATE TRIGGER abort_tpl_ins BEFORE INSERT ON plane_router_ledger BEGIN SELECT RAISE(ABORT, 'tpl_ins_fail'); END;",
+            );
+            let new_rb = h
+                .client
+                .put(format!("{}/v1/planes/dyn_new_rb", h.base_url))
+                .header("x-api-key", "k-val")
+                .json(&json!({
+                    "description": "new rb",
+                    "endpointUrl": "http://127.0.0.1:9402/mcp"
+                }))
+                .send()
+                .await
+                .expect("new rb put");
+            assert_eq!(new_rb.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let new_rb_doc: Value = new_rb.json().await.expect("new rb json");
+            assert_eq!(new_rb_doc["error"], json!("persist_failed"));
+            assert!(h.ctx.bindings.template("dyn_new_rb").is_none());
+            assert!(h.ctx.execution_fabric.endpoint("dyn_new_rb").is_none());
+            assert!(
+                SessionPlaneBindings::new(&h.ctx.state_dir)
+                    .template("dyn_new_rb")
+                    .is_none()
+            );
+            let reloaded_new = ExecutionFabricRegistry::new();
+            reloaded_new.set_state_dir(h.ctx.state_dir.clone());
+            reloaded_new
+                .load_persisted_state(&h.ctx.state_dir)
+                .expect("reload fabric after new rb");
+            assert!(reloaded_new.endpoint("dyn_new_rb").is_none());
+            run_sqlite(
+                &db_path,
+                "DROP TRIGGER abort_tpl_upd; DROP TRIGGER abort_tpl_ins;",
+            );
+
+            // Existing dynamic plane: upsert_template and delete_template failures restore prior state.
+            let orig_put = h
+                .client
+                .put(format!("{}/v1/planes/dyn_upd_rb", h.base_url))
+                .header("x-api-key", "k-val")
+                .json(&json!({
+                    "description": "orig",
+                    "endpointUrl": "http://127.0.0.1:9403/mcp"
+                }))
+                .send()
+                .await
+                .expect("orig put");
+            assert_eq!(orig_put.status(), StatusCode::OK);
+
+            run_sqlite(
+                &db_path,
+                "CREATE TRIGGER abort_tpl_upd BEFORE UPDATE ON plane_router_ledger BEGIN SELECT RAISE(ABORT, 'tpl_upd_fail'); END;
+                 CREATE TRIGGER abort_tpl_ins BEFORE INSERT ON plane_router_ledger BEGIN SELECT RAISE(ABORT, 'tpl_ins_fail'); END;",
+            );
+            let upd_rb = h
+                .client
+                .put(format!("{}/v1/planes/dyn_upd_rb", h.base_url))
+                .header("x-api-key", "k-val")
+                .json(&json!({
+                    "description": "updated",
+                    "endpointUrl": "http://127.0.0.1:9404/mcp"
+                }))
+                .send()
+                .await
+                .expect("upd rb put");
+            assert_eq!(upd_rb.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let upd_rb_doc: Value = upd_rb.json().await.expect("upd rb json");
+            assert_eq!(upd_rb_doc["error"], json!("persist_failed"));
+            assert_eq!(
+                h.ctx
+                    .bindings
+                    .template("dyn_upd_rb")
+                    .map(|t| t.description),
+                Some("orig".to_string())
+            );
+            assert_eq!(
+                h.ctx
+                    .execution_fabric
+                    .endpoint("dyn_upd_rb")
+                    .map(|ep| ep.mcp_url),
+                Some("http://127.0.0.1:9403/mcp".to_string())
+            );
+            assert_eq!(
+                SessionPlaneBindings::new(&h.ctx.state_dir)
+                    .template("dyn_upd_rb")
+                    .map(|t| t.description),
+                Some("orig".to_string())
+            );
+            let reloaded_upd = ExecutionFabricRegistry::new();
+            reloaded_upd.set_state_dir(h.ctx.state_dir.clone());
+            reloaded_upd
+                .load_persisted_state(&h.ctx.state_dir)
+                .expect("reload fabric after upd rb");
+            assert_eq!(
+                reloaded_upd.endpoint("dyn_upd_rb").map(|ep| ep.mcp_url),
+                Some("http://127.0.0.1:9403/mcp".to_string())
+            );
+
+            let del_rb = h
+                .client
+                .delete(format!("{}/v1/planes/dyn_upd_rb", h.base_url))
+                .header("x-api-key", "k-val")
+                .send()
+                .await
+                .expect("del rb");
+            assert_eq!(del_rb.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let del_rb_doc: Value = del_rb.json().await.expect("del rb json");
+            assert_eq!(del_rb_doc["error"], json!("persist_failed"));
+            assert_eq!(
+                h.ctx
+                    .bindings
+                    .template("dyn_upd_rb")
+                    .map(|t| t.description),
+                Some("orig".to_string())
+            );
+            assert_eq!(
+                h.ctx
+                    .execution_fabric
+                    .endpoint("dyn_upd_rb")
+                    .map(|ep| ep.mcp_url),
+                Some("http://127.0.0.1:9403/mcp".to_string())
+            );
+            assert_eq!(
+                SessionPlaneBindings::new(&h.ctx.state_dir)
+                    .template("dyn_upd_rb")
+                    .map(|t| t.description),
+                Some("orig".to_string())
+            );
+            let reloaded_del = ExecutionFabricRegistry::new();
+            reloaded_del.set_state_dir(h.ctx.state_dir.clone());
+            reloaded_del
+                .load_persisted_state(&h.ctx.state_dir)
+                .expect("reload fabric after del rb");
+            assert_eq!(
+                reloaded_del.endpoint("dyn_upd_rb").map(|ep| ep.mcp_url),
+                Some("http://127.0.0.1:9403/mcp".to_string())
+            );
+            run_sqlite(
+                &db_path,
+                "DROP TRIGGER abort_tpl_upd; DROP TRIGGER abort_tpl_ins;",
+            );
+
+            // Delete endpoint error whose message contains "static" stays 500 persist_failed.
+            run_sqlite(
+                &db_path,
+                "CREATE TRIGGER abort_ep_del BEFORE DELETE ON fabric_endpoints BEGIN SELECT RAISE(ABORT, 'static_del_db_err'); END;",
+            );
+            let del_ep_fail = h
+                .client
+                .delete(format!("{}/v1/planes/dyn_upd_rb", h.base_url))
+                .header("x-api-key", "k-val")
+                .send()
+                .await
+                .expect("del ep fail");
+            assert_eq!(del_ep_fail.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let del_ep_fail_doc: Value = del_ep_fail.json().await.expect("del ep fail json");
+            assert_eq!(del_ep_fail_doc["error"], json!("persist_failed"));
+            assert!(
+                del_ep_fail_doc["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("static_del_db_err")
+            );
+            assert!(h.ctx.bindings.template("dyn_upd_rb").is_some());
+            assert!(h.ctx.execution_fabric.endpoint("dyn_upd_rb").is_some());
+            run_sqlite(&db_path, "DROP TRIGGER abort_ep_del;");
+            assert_no_legacy_json_files(&h.ctx.state_dir);
+        })
+        .await
+        .expect("wo_03_3_plane_put_validation_and_template_persist_rollback timed out");
+    }
+
+    #[tokio::test]
+    async fn wo_03_3_session_events_reload_failure_and_empty_truncation() {
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            let h = spawn_harness(
+                "k-ev-edge",
+                vec![live_session("sess-reload-fail", false)],
+                BTreeMap::new(),
+                None,
+            )
+            .await;
+
+            // 1) earliest_seq == 0 truncation notice when watermark exceeds since_seq with no rows left.
+            h.ctx
+                .book
+                .put(sample_branch("sess-trunc-empty", 1000, 1, "m", "TruncEmpty"));
+            for seq_idx in 1..=3u64 {
+                let seq = h.ctx.book.append_session_event(
+                    "sess-trunc-empty",
+                    SessionEventKind::PlaneToolExecution,
+                    None,
+                    None,
+                    None,
+                    None,
+                    format!("te-{seq_idx}"),
+                    None,
+                );
+                assert_eq!(seq, seq_idx);
+            }
+            let db_path = molten_core::store::StateDb::open(&h.ctx.state_dir)
+                .expect("open state db")
+                .path()
+                .to_path_buf();
+            run_sqlite(
+                &db_path,
+                "DELETE FROM session_events WHERE session_id = 'sess-trunc-empty';",
+            );
+            let (st_trunc, trunc_doc) = get_json(
+                &h,
+                "k-ev-edge",
+                "/v1/sessions/sess-trunc-empty/events?since_seq=0&limit=10",
+            )
+            .await;
+            assert_eq!(st_trunc, StatusCode::OK);
+            assert_eq!(trunc_doc["earliestSeq"], json!(0));
+            assert_eq!(trunc_doc["latestSeq"], json!(3));
+            assert_eq!(trunc_doc["truncated"], json!(true));
+            assert_eq!(trunc_doc["events"], json!([]));
+            assert!(
+                trunc_doc["truncationNotice"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("no retained events remain for since_seq=0 (latest_seq=3)"),
+                "unexpected truncationNotice: {trunc_doc}"
+            );
+
+            // 2) Reload failure after successful takeover append reports persist_failed with doNotRetry.
+            run_sqlite(
+                &db_path,
+                "CREATE TRIGGER abort_branch_ins BEFORE INSERT ON session_branches WHEN NEW.session_id = 'sess-reload-fail' BEGIN SELECT RAISE(ABORT, 'branch_fail'); END;
+                 CREATE TRIGGER drop_ev_after_ins AFTER INSERT ON session_events WHEN NEW.session_id = 'sess-reload-fail' BEGIN DELETE FROM session_events WHERE session_id = NEW.session_id; END;
+                 CREATE TRIGGER drop_wm_after_ins AFTER INSERT ON session_watermarks WHEN NEW.session_id = 'sess-reload-fail' BEGIN DELETE FROM session_watermarks WHERE session_id = NEW.session_id; END;
+                 CREATE TRIGGER drop_wm_after_upd AFTER UPDATE ON session_watermarks WHEN NEW.session_id = 'sess-reload-fail' BEGIN DELETE FROM session_watermarks WHERE session_id = NEW.session_id; END;",
+            );
+            let (st_reload, reload_doc) = get_json(
+                &h,
+                "k-ev-edge",
+                "/v1/sessions/sess-reload-fail/events?activate=true",
+            )
+            .await;
+            assert_eq!(st_reload, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(reload_doc["error"], json!("persist_failed"));
+            assert_eq!(reload_doc["executed"], json!(true));
+            assert_eq!(reload_doc["retryable"], json!(false));
+            assert_eq!(reload_doc["doNotRetry"], json!(true));
+            assert_eq!(reload_doc["sessionId"], json!("sess-reload-fail"));
+            assert!(
+                reload_doc["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("failed to reload event snapshot"),
+                "unexpected reload error doc: {reload_doc}"
+            );
+            run_sqlite(
+                &db_path,
+                "DROP TRIGGER abort_branch_ins;
+                 DROP TRIGGER drop_ev_after_ins;
+                 DROP TRIGGER drop_wm_after_ins;
+                 DROP TRIGGER drop_wm_after_upd;",
+            );
+        })
+        .await
+        .expect("wo_03_3_session_events_reload_failure_and_empty_truncation timed out");
+    }
+
+    #[tokio::test]
+    async fn wo_03_3_build_planes_list_pure_fabric_rows() {
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            let h = spawn_harness("k-pf", vec![], BTreeMap::new(), None).await;
+            h.ctx
+                .execution_fabric
+                .register_worker("ws_alpha", "w-alpha", vec![json!({ "name": "Probe" })])
+                .expect("register static plane worker");
+            h.ctx
+                .bindings
+                .upsert_template(&plane_spec(
+                    "dyn_tpl",
+                    "Dynamic tpl",
+                    "cwd",
+                    "/tmp/dyn-tpl-ws",
+                ))
+                .expect("upsert dynamic tpl");
+            h.ctx
+                .execution_fabric
+                .register_worker("dyn_tpl", "w-dyn", vec![json!({ "name": "Stat" })])
+                .expect("register dynamic plane worker");
+            h.ctx
+                .execution_fabric
+                .register_worker(
+                    "pure_fabric_w",
+                    "w-pf-1",
+                    vec![json!({ "name": "ReadFile" }), json!({ "name": "RunCmd" })],
+                )
+                .expect("register pure fabric worker");
+            h.ctx
+                .execution_fabric
+                .upsert_endpoint(PlaneEndpointSpec {
+                    plane_id: "pure_fabric_ep".to_string(),
+                    mcp_url: "harness://qoder//tmp/pure-fabric-ws".to_string(),
+                    ..Default::default()
+                })
+                .expect("upsert pure fabric endpoint");
+
+            let (st, doc) = get_json(&h, "k-pf", "/v1/planes").await;
+            assert_eq!(st, StatusCode::OK);
+            let rows = doc["planes"].as_array().expect("planes array");
+            let by_id: HashMap<&str, &Value> = rows
+                .iter()
+                .map(|p| (p["id"].as_str().unwrap(), p))
+                .collect();
+
+            assert_eq!(by_id["ws_alpha"]["source"], json!("static"));
+            assert_eq!(by_id["ws_alpha"]["description"], json!("Alpha plane"));
+            assert_eq!(by_id["ws_alpha"]["workers"], json!(1));
+            assert_eq!(by_id["ws_alpha"]["paramKeys"], json!(["env_tag"]));
+
+            assert_eq!(by_id["dyn_tpl"]["source"], json!("dynamic"));
+            assert_eq!(by_id["dyn_tpl"]["description"], json!("Dynamic tpl"));
+            assert_eq!(by_id["dyn_tpl"]["workers"], json!(1));
+            assert_eq!(by_id["dyn_tpl"]["paramKeys"], json!(["cwd"]));
+
+            let pf_w = by_id["pure_fabric_w"];
+            assert_eq!(pf_w["source"], json!("fabric"));
+            assert_eq!(pf_w["description"], json!(""));
+            assert_eq!(pf_w["workers"], json!(1));
+            assert_eq!(pf_w["connected"], json!(true));
+            assert_eq!(pf_w["hasEndpoint"], json!(false));
+            assert_eq!(pf_w["paramKeys"], json!([]));
+            assert_eq!(pf_w["tools"], json!(["ReadFile", "RunCmd"]));
+            assert_eq!(pf_w["harnessState"], json!("warm_idle"));
+            assert_eq!(pf_w["inflightCalls"], json!(0));
+            assert_eq!(pf_w["cachedToolCount"], json!(2));
+            assert_eq!(pf_w["endpointUrl"], Value::Null);
+            assert_eq!(pf_w["workspaceRoot"], Value::Null);
+
+            let pf_ep = by_id["pure_fabric_ep"];
+            assert_eq!(pf_ep["source"], json!("fabric"));
+            assert_eq!(pf_ep["description"], json!(""));
+            assert_eq!(pf_ep["workers"], json!(0));
+            assert_eq!(pf_ep["connected"], json!(true));
+            assert_eq!(pf_ep["hasEndpoint"], json!(true));
+            assert_eq!(pf_ep["paramKeys"], json!([]));
+            assert_eq!(pf_ep["tools"], json!([]));
+            assert_eq!(pf_ep["harnessState"], json!("cold"));
+            assert_eq!(pf_ep["inflightCalls"], json!(0));
+            assert_eq!(pf_ep["cachedToolCount"], json!(0));
+            assert_eq!(
+                pf_ep["endpointUrl"],
+                json!("harness://qoder//tmp/pure-fabric-ws")
+            );
+            assert_eq!(pf_ep["workspaceRoot"], json!("/tmp/pure-fabric-ws"));
+        })
+        .await
+        .expect("wo_03_3_build_planes_list_pure_fabric_rows timed out");
+    }
+
+    #[tokio::test]
+    async fn wo_03_3_3_fabric_active_calls_dedup_across_parent_and_child() {
+        let h = spawn_harness(
+            "k-fam",
+            vec![
+                live_session("sess-fam-parent", false),
+                live_session("sess-fam-child", true),
+            ],
+            BTreeMap::new(),
+            None,
+        )
+        .await;
+        h.ctx
+            .book
+            .put(sample_branch("sess-fam-parent", 1000, 1, "m", "FamParent"));
+        h.inspector
+            .set_parent_session("sess-fam-child", "sess-fam-parent");
+        h.ctx
+            .execution_fabric
+            .register_worker(
+                "fam_p",
+                "w-fam",
+                vec![
+                    json!({ "name": "AlphaRead" }),
+                    json!({ "name": "BetaRead" }),
+                ],
+            )
+            .expect("register fam worker");
+
+        let mut dispatch_tasks = Vec::new();
+        for (sid, tool) in [
+            ("sess-fam-parent", "AlphaRead"),
+            ("sess-fam-child", "AlphaRead"),
+            ("sess-fam-child", "BetaRead"),
+        ] {
+            let fabric = Arc::clone(&h.ctx.execution_fabric);
+            dispatch_tasks.push(tokio::spawn(async move {
+                fabric
+                    .dispatch_tool_call(
+                        "fam_p",
+                        sid,
+                        tool,
+                        json!({}),
+                        std::time::Duration::from_secs(3),
+                    )
+                    .await
+            }));
+        }
+
+        let mut pending_calls = Vec::new();
+        for _ in 0..3 {
+            let pending = h
+                .ctx
+                .execution_fabric
+                .poll_next_call("fam_p", "w-fam", std::time::Duration::from_secs(2))
+                .await
+                .expect("poll fam call")
+                .expect("pending fam call");
+            pending_calls.push(pending);
+        }
+
+        assert_eq!(
+            fabric_active_calls_for_session(&h.ctx, "sess-fam-parent"),
+            vec!["AlphaRead".to_string(), "BetaRead".to_string()]
+        );
+        let (st, doc) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            get_json(&h, "k-fam", "/v1/sessions/sess-fam-parent"),
+        )
+        .await
+        .expect("get fam parent timed out");
+        assert_eq!(st, StatusCode::OK, "{doc}");
+        assert_eq!(doc["phase"], json!("executing_remote"), "{doc}");
+        assert_eq!(
+            doc["activeCalls"],
+            json!(["AlphaRead", "BetaRead"]),
+            "{doc}"
+        );
+
+        for pending in pending_calls {
+            h.ctx
+                .execution_fabric
+                .complete_call(
+                    &pending.call_id,
+                    "w-fam",
+                    molten_mcp::fabric::FabricToolOutcome {
+                        content: vec![json!({ "type": "text", "text": "done" })],
+                        is_error: false,
+                    },
+                )
+                .expect("complete fam call");
+        }
+        for task in dispatch_tasks {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), task)
+                .await
+                .expect("fam dispatch join timed out")
+                .expect("fam dispatch join");
+        }
+    }
+
+    #[tokio::test]
+    async fn wo_03_3_3_session_events_ambiguous_activation_errors_and_live_only_persist() {
+        let h_amb = spawn_harness(
+            "k-ev-amb",
+            vec![live_session("sess-px", false)],
+            BTreeMap::new(),
+            None,
+        )
+        .await;
+        h_amb.ctx.book.put_subagent(
+            sample_branch("sess-px-1", 1000, 1, "m", "Sub 1"),
+            "ghost-parent",
+        );
+        h_amb.ctx.book.put_subagent(
+            sample_branch("sess-px-2", 1001, 1, "m", "Sub 2"),
+            "ghost-parent",
+        );
+        let (st_amb, amb_doc) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            get_json(&h_amb, "k-ev-amb", "/v1/sessions/latest/events"),
+        )
+        .await
+        .expect("ambiguous events timed out");
+        assert_eq!(st_amb, StatusCode::CONFLICT, "{amb_doc}");
+        assert_eq!(amb_doc["error"], json!("ambiguous_session_prefix"));
+        assert_eq!(amb_doc["prefix"], json!("sess-px"));
+        assert_eq!(amb_doc["candidates"], json!(["sess-px-1", "sess-px-2"]));
+        assert_eq!(amb_doc["message"], json!("ambiguous session prefix"));
+
+        let h_err = spawn_harness("k-ev-act-err", vec![], BTreeMap::new(), None).await;
+        h_err
+            .ctx
+            .book
+            .put(sample_branch("sess-ev-act-err", 1000, 1, "m", "ActErr"));
+        h_err
+            .inspector
+            .fail_activation("session not found: sess-ev-act-err");
+        let (st_nf, nf_doc) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            get_json(
+                &h_err,
+                "k-ev-act-err",
+                "/v1/sessions/sess-ev-act-err/events?activate=true",
+            ),
+        )
+        .await
+        .expect("events activation not found timed out");
+        assert_eq!(st_nf, StatusCode::NOT_FOUND, "{nf_doc}");
+        assert_eq!(nf_doc["error"], json!("activation_failed"));
+        assert_eq!(
+            nf_doc["message"],
+            json!("session not found: sess-ev-act-err")
+        );
+
+        h_err.inspector.fail_activation("inspector offline");
+        let (st_ise, ise_doc) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            get_json(
+                &h_err,
+                "k-ev-act-err",
+                "/v1/sessions/sess-ev-act-err/events?activate=true",
+            ),
+        )
+        .await
+        .expect("events activation internal error timed out");
+        assert_eq!(st_ise, StatusCode::INTERNAL_SERVER_ERROR, "{ise_doc}");
+        assert_eq!(ise_doc["error"], json!("activation_failed"));
+        assert_eq!(ise_doc["message"], json!("inspector offline"));
+
+        let h_live = spawn_harness(
+            "k-ev-live-act",
+            vec![live_session("sess-live-only-act", true)],
+            BTreeMap::new(),
+            None,
+        )
+        .await;
+        assert!(
+            h_live
+                .ctx
+                .book
+                .resolve_session_selector("sess-live-only-act")
+                .is_err()
+        );
+        let (st_live, live_doc) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            get_json(
+                &h_live,
+                "k-ev-live-act",
+                "/v1/sessions/sess-live-only-act/events?activate=true",
+            ),
+        )
+        .await
+        .expect("live-only activation timed out");
+        assert_eq!(st_live, StatusCode::OK, "{live_doc}");
+        assert_eq!(live_doc["sessionId"], json!("sess-live-only-act"));
+        assert_eq!(live_doc["activation"]["activated"], json!(true));
+        assert_eq!(live_doc["activation"]["preemptedInFlight"], json!(true));
+        assert_eq!(live_doc["activation"]["clearedPendingSuspend"], json!(2));
+        assert_eq!(live_doc["latestSeq"], json!(1));
+        assert_eq!(live_doc["events"].as_array().map(Vec::len), Some(1));
+        assert_eq!(live_doc["events"][0]["kind"], json!("session_preempted"));
+        let materialized = h_live
+            .ctx
+            .book
+            .resolve_session_selector("sess-live-only-act")
+            .expect("live-only activation must materialize branch record");
+        assert_eq!(materialized.session_id, "sess-live-only-act");
+        assert_eq!(
+            materialized.opening.as_deref(),
+            Some("Live sess-live-only-act")
+        );
+    }
+
+    #[tokio::test]
+    async fn wo_03_3_3_plane_and_workspace_error_and_template_only_lifecycle() {
+        let h = spawn_harness("k-pw-edge", vec![], BTreeMap::new(), None).await;
+        let timeout = std::time::Duration::from_secs(3);
+
+        let bad_plane_res = h
+            .client
+            .put(format!("{}/v1/planes/dyn_bad_json", h.base_url))
+            .header("x-api-key", "k-pw-edge")
+            .header("content-type", "application/json")
+            .timeout(timeout)
+            .body("{not-json")
+            .send()
+            .await
+            .expect("bad plane json put");
+        assert_eq!(bad_plane_res.status(), StatusCode::BAD_REQUEST);
+        let bad_plane_doc: Value = tokio::time::timeout(timeout, bad_plane_res.json())
+            .await
+            .expect("bad plane json timeout")
+            .expect("bad plane json body");
+        assert_eq!(bad_plane_doc["error"], json!("invalid_json"));
+        assert!(
+            bad_plane_doc["message"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("invalid JSON body:"),
+            "unexpected bad plane message: {bad_plane_doc}"
+        );
+
+        let tpl_only_res = h
+            .client
+            .put(format!("{}/v1/planes/dyn_tpl_only", h.base_url))
+            .header("x-api-key", "k-pw-edge")
+            .timeout(timeout)
+            .json(&json!({ "description": "Template only" }))
+            .send()
+            .await
+            .expect("template-only plane put");
+        assert_eq!(tpl_only_res.status(), StatusCode::OK);
+        let tpl_only_doc: Value = tokio::time::timeout(timeout, tpl_only_res.json())
+            .await
+            .expect("template-only json timeout")
+            .expect("template-only json body");
+        assert_eq!(tpl_only_doc["id"], json!("dyn_tpl_only"));
+        assert_eq!(tpl_only_doc["source"], json!("dynamic"));
+        assert_eq!(tpl_only_doc["description"], json!("Template only"));
+        assert_eq!(tpl_only_doc["upserted"], json!(true));
+        assert_eq!(tpl_only_doc["hasEndpoint"], json!(false));
+        assert_eq!(tpl_only_doc.get("endpointRegistered"), None);
+        assert_eq!(tpl_only_doc.get("workspaceHint"), None);
+        assert!(h.ctx.bindings.template("dyn_tpl_only").is_some());
+        assert!(h.ctx.execution_fabric.endpoint("dyn_tpl_only").is_none());
+
+        let del_tpl_only_res = h
+            .client
+            .delete(format!("{}/v1/planes/dyn_tpl_only", h.base_url))
+            .header("x-api-key", "k-pw-edge")
+            .timeout(timeout)
+            .send()
+            .await
+            .expect("template-only plane delete");
+        assert_eq!(del_tpl_only_res.status(), StatusCode::OK);
+        let del_tpl_only_doc: Value = tokio::time::timeout(timeout, del_tpl_only_res.json())
+            .await
+            .expect("delete template-only json timeout")
+            .expect("delete template-only json body");
+        assert_eq!(
+            del_tpl_only_doc,
+            json!({
+                "id": "dyn_tpl_only",
+                "deleted": true,
+                "templateDeleted": true,
+                "endpointDeleted": false,
+            })
+        );
+        assert!(h.ctx.bindings.template("dyn_tpl_only").is_none());
+
+        let bad_ws_json_res = h
+            .client
+            .put(format!("{}/v1/workspaces", h.base_url))
+            .header("x-api-key", "k-pw-edge")
+            .header("content-type", "application/json")
+            .timeout(timeout)
+            .body("{not-json")
+            .send()
+            .await
+            .expect("bad workspace json put");
+        assert_eq!(bad_ws_json_res.status(), StatusCode::BAD_REQUEST);
+        let bad_ws_json_doc: Value = tokio::time::timeout(timeout, bad_ws_json_res.json())
+            .await
+            .expect("bad workspace json timeout")
+            .expect("bad workspace json body");
+        assert_eq!(bad_ws_json_doc["error"], json!("invalid_json"));
+        assert!(
+            bad_ws_json_doc["message"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("invalid JSON body:"),
+            "unexpected bad workspace json message: {bad_ws_json_doc}"
+        );
+
+        let blank_ws_res = h
+            .client
+            .put(format!("{}/v1/workspaces", h.base_url))
+            .header("x-api-key", "k-pw-edge")
+            .timeout(timeout)
+            .json(&json!({ "workspace": "   ", "plane": "ws_alpha" }))
+            .send()
+            .await
+            .expect("blank workspace put");
+        assert_eq!(blank_ws_res.status(), StatusCode::BAD_REQUEST);
+        let blank_ws_doc: Value = tokio::time::timeout(timeout, blank_ws_res.json())
+            .await
+            .expect("blank workspace json timeout")
+            .expect("blank workspace json body");
+        assert_eq!(blank_ws_doc["error"], json!("invalid_workspace"));
+        assert_eq!(
+            blank_ws_doc["message"],
+            json!("workspace must be a non-empty path without control characters")
+        );
+    }
+
+    fn run_sqlite(db_path: &std::path::Path, sql: &str) {
+        let output = std::process::Command::new("sqlite3")
+            .arg(db_path)
+            .arg(sql)
+            .output()
+            .expect("run sqlite3 cli");
+        assert!(
+            output.status.success(),
+            "sqlite3 failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn assert_no_legacy_json_files(state_dir: &std::path::Path) {
+        for legacy in [
+            "dynamic_endpoints.json",
+            "session_events.json",
+            "sessions.json",
+        ] {
+            assert!(
+                !state_dir.join(legacy).exists(),
+                "legacy file should not exist: {}",
+                state_dir.join(legacy).display()
+            );
+        }
     }
 }

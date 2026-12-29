@@ -36,31 +36,40 @@ async-trait = "0.1"
 axum = "0.7"
 base64 = "0.22"
 bytes = "1"
+chacha20poly1305 = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 flate2 = "1.1"
+fs4 = { version = "0.12", default-features = false, features = ["sync"] }
 futures-util = "0.3"
 hex = "0.4"
 hmac = "0.12"
 http = "1"
 libc = "0.2"
+quick-xml = "0.37"
 rand = "0.8"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha1 = "0.10"
 sha2 = "0.10"
+ssh-key = { version = "0.6", default-features = false, features = ["ed25519", "p256", "p384", "rsa", "rand_core", "std"] }
 subtle = "2.6"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
 toml = "0.8"
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json", "std"] }
+url = "2.5"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [profile.release]
 opt-level = "z"
 strip = "symbols"
-lto = "thin"
+lto = true
 codegen-units = 1
