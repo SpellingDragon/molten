@@ -2242,6 +2242,7 @@ pub async fn start_server(
                     &exe_path,
                     extra_driver_env.clone(),
                     &mcp_pool,
+                    None,
                 )?;
             }
             UpstreamKind::GeminiApi => {
