@@ -226,6 +226,11 @@ fn extract_request_workspace(
         .or_else(|| fallback_workspace.and_then(|ws| normalize_workspace_path(&ws)))
 }
 
+fn rate_limit_model_label(raw: &str) -> String {
+    let tail = raw.rsplit('/').next().unwrap_or(raw).trim();
+    strip_effort_suffix(tail).0.to_string()
+}
+
 fn resolve_model_for_slot(
     slot: &BackendSlot,
     candidate: &str,
@@ -4322,15 +4327,25 @@ impl TurnEngine {
             _ => {
                 let msg = err.to_string();
                 if err.is_rate_limit() {
+                    let model_label = base
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(rate_limit_model_label)
+                        .unwrap_or_default();
                     backend.cool_down(&self.dir, 60_000, "rate_limited");
                     base.insert("status".into(), json!(429));
                     base.insert("err".into(), json!(msg));
+                    let quota_msg = if model_label.is_empty() {
+                        format!("upstream quota/rate limit: {msg}")
+                    } else {
+                        format!("upstream quota/rate limit ({model_label}): {msg}")
+                    };
                     self.logger.record(Value::Object(base));
                     if let Ok(mut s) = sink.lock() {
                         s.finish_error(
                             StatusCode::TOO_MANY_REQUESTS,
                             "rate_limit_error",
-                            &format!("upstream quota/rate limit: {msg}"),
+                            &quota_msg,
                             vec![("retry-after".into(), "60".into())],
                         );
                     }
@@ -4461,6 +4476,16 @@ impl TurnEngine {
         if self.backends.is_empty() {
             if let Some((rem_ms, reason)) = self.is_cooling_down() {
                 let wait_secs = ((rem_ms + 999) / 1000).max(1);
+                let model_label = body
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(rate_limit_model_label)
+                    .unwrap_or_default();
+                let cooling_msg = if model_label.is_empty() {
+                    format!("cooling down ({reason})")
+                } else {
+                    format!("cooling down ({reason}) for {model_label}")
+                };
                 self.logger.record(json!({
                     "rid": rid,
                     "model": body.get("model"),
@@ -4472,12 +4497,7 @@ impl TurnEngine {
                     HttpOutcome::Json {
                         status: StatusCode::TOO_MANY_REQUESTS,
                         headers: vec![("retry-after".into(), wait_secs.to_string())],
-                        body: format_error_body(
-                            protocol,
-                            429,
-                            "rate_limit_error",
-                            &format!("cooling down ({reason})"),
-                        ),
+                        body: format_error_body(protocol, 429, "rate_limit_error", &cooling_msg),
                     },
                     Vec::new(),
                 );
@@ -4576,6 +4596,15 @@ impl TurnEngine {
                 m = alt_m;
             } else if let Some((rem_ms, reason)) = backend_slot.is_cooling_down() {
                 let wait_secs = ((rem_ms + 999) / 1000).max(1);
+                let model_label = rate_limit_model_label(&requested_model);
+                let cooling_msg = if model_label.is_empty() {
+                    format!("backend {} cooling down ({reason})", backend_slot.id)
+                } else {
+                    format!(
+                        "backend {} cooling down ({reason}) for {model_label}",
+                        backend_slot.id
+                    )
+                };
                 self.logger.record(json!({
                     "rid": rid,
                     "backend": backend_slot.id,
@@ -4588,12 +4617,7 @@ impl TurnEngine {
                     HttpOutcome::Json {
                         status: StatusCode::TOO_MANY_REQUESTS,
                         headers: vec![("retry-after".into(), wait_secs.to_string())],
-                        body: format_error_body(
-                            protocol,
-                            429,
-                            "rate_limit_error",
-                            &format!("backend {} cooling down ({reason})", backend_slot.id),
-                        ),
+                        body: format_error_body(protocol, 429, "rate_limit_error", &cooling_msg),
                     },
                     Vec::new(),
                 );
@@ -7955,10 +7979,16 @@ impl TurnEngine {
                 .clamp(60_000, 7 * 24 * 3600 * 1000);
             self.cool_down(cool as i64, "rate_limited");
             let secs = cool.div_ceil(1000);
+            let model_label = rate_limit_model_label(model);
+            let quota_msg = if model_label.is_empty() {
+                format!("upstream quota/rate limit: {message}")
+            } else {
+                format!("upstream quota/rate limit ({model_label}): {message}")
+            };
             s.finish_error(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limit_error",
-                &format!("upstream quota/rate limit: {message}"),
+                &quota_msg,
                 vec![("retry-after".into(), secs.to_string())],
             );
         } else {
@@ -19332,5 +19362,19 @@ mod tests {
             assert_eq!(test_header(&hdr, MOLTEN_SESSION_HEADER), Some("sess-reg-2"));
             assert_eq!(engine.parent_session_for_subagent("sess-reg-2"), None);
         }
+    }
+
+    #[test]
+    fn rate_limit_model_label_normalizes_effort_and_prefix() {
+        assert_eq!(rate_limit_model_label("gpt-6.3-astra"), "gpt-6.3-astra");
+        assert_eq!(
+            rate_limit_model_label("gemini-4-neon-xhigh"),
+            "gemini-4-neon"
+        );
+        assert_eq!(
+            rate_limit_model_label("codex/gpt-6.3-astra-high"),
+            "gpt-6.3-astra"
+        );
+        assert_eq!(rate_limit_model_label("  gpt-6-luna  "), "gpt-6-luna");
     }
 }
