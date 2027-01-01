@@ -54,7 +54,7 @@ sequenceDiagram
   - `acp` 驱动在 `mcp_only = true` 下写入 `<state-dir>/workspace/.agents/hooks.json`，由 `molten hook-gate` 拦截 `PreToolUse` 并回连 `POST /internal/hook`，仅放行 `call_mcp_tool`、`mcp_*` 与路径反穿越校验通过的 `/antigravity-cli/mcp/<server>/<file>` schema 读取。
   - `dsh` 驱动（`dsh --profile acp`）在 `mcp_only = true` 下自动生成 `<state-dir>/dsh-molten.patch.yml` 禁用全部 15 个内置 `tool-*` 插件并写入 `<state-dir>/workspace/hooks.json`，同时启用按会话 1:1 绑定的回环 MCP 令牌池以兼容不携带每次调用 `_meta` 的 `tools/call`。
   - `claude-code` 驱动在命令行参数中强制注入 `--tools ""`、`--strict-mcp-config` 与 `--mcp-config <loopback.json>`，从进程启动层关闭全部原生工具。
-  - `codex` 驱动在命令行参数中强制注入 `--ignore-user-config`、`--strict-config` 与 14 项 `-c` 原生能力封锁覆盖，仅通过 `-c mcp_servers.*` 挂载 `molten mcp-stdio` 回环 MCP。
+  - `codex` 驱动保留本地 `config.toml` 加载（不传 `--ignore-user-config`/`--strict-config`），注入 29 项 `-c` 原生能力封锁覆盖、预置 `trusted_hash` 信任的 `PreToolUse` 门禁 hook（`molten hook-gate --dialect codex`）与 `mcp_servers.*` 回环 MCP 覆盖，仅放行回环 MCP 工具（`strict_mcp = false` 时放行所有 MCP 工具但仍拒原生工具）。
 - **MCP 就绪门禁与 LRU 子进程回收**：`mcp_only = true` 下发送首轮 `session/prompt` 前等待 `local_mcp` 完成 `tools/list` 就绪（超时可重试，耗尽返回 `503 Retry-After: 2`）；当活跃带 MCP 子进程的会话数超出 `max_live_mcp_sessions`（默认 `16`）时，按 LRU 主动关闭最久未用且非忙的 `local_mcp` 子进程，同时保留 `BranchBook` 与 `context/` 目录供后续 `session/load` 或 `session/resume` 热恢复。
 
 ## 3. 多后端隔离、分布式推理互联与首包前容灾（`BackendSlot` / `ReasoningSlotSpec`）

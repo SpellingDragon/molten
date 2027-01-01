@@ -12,11 +12,11 @@
   - 配置加载阶段若 `key` 为空白且未配置受信任 SSH 公钥，或在非回环 `host`（非 `localhost` / `127.x.x.x` / `::1`）上仍保留示例占位值 `CHANGE_ME` 且未配置 SSH 公钥，进程直接拒绝启动。`acp` 或 `dsh` 启用 `mcp_only = true` 时，若钩子文件（`hooks.json`）或原生插件禁用补丁（`dsh-molten.patch.yml`）写盘失败，同样阻断启动。
   - **统一非本地 SSH 公钥边界（Hub 与 `molten mcp-serve` 共用）**：只要满足任一条件——监听非回环地址、显式开启 `auth.require_ssh_auth = true` / `--require-ssh-auth`、TCP 对端 IP 非回环、或请求携带非回环 `X-Forwarded-For` / `Forwarded` / `X-Real-IP` 代理头（代理头仅能提权触发强鉴权，永不降权）——服务端一律拒绝静态 `key`（`401`），强制执行 `POST /v1/auth/ssh/challenge` -> 系统 `ssh-keygen -Y sign` -> `POST /v1/auth/ssh/verify`（`ssh-keygen -Y verify` 验签，零自研密码学、无需 SSH 隧道），签发短期标准 `Bearer molten_ssh_<hex>` 令牌（默认 `3600s`，缓存于 `0600` 权限的 `<state-dir>/ssh_tokens.json`）；调用 `molten auth remove-key` 删除公钥后，对应指纹下已签发的全部会话令牌立即吊销失效。
 - **回环内部端点与会话令牌隔离**：`POST /internal/mcp` 与 `POST /internal/hook` 强制校验连接来源 IP 必须为回环地址；回环 MCP 通道使用高熵随机令牌（`x-molten-mcp-token`）鉴权，并在多后端与无 `_meta` 客户端场景下实行按后端、按会话 1:1 令牌隔离，杜绝跨会话串流。
-- **三态上游原生工具封锁（执行权留客户端）**：
+- **各上游推理驱动原生工具封锁（执行权留客户端）**：
   - `acp` 驱动默认 `mcp_only = true`，通过静态自举的 `molten hook-gate` 校验 `PreToolUse` 事件：仅放行 `call_mcp_tool`、`mcp_*` 以及经路径规范化反穿越校验（拒绝 `..`、空字节、相对路径与目录尾斜杠）的 `/antigravity-cli/mcp/<server>/<file>` schema 读取，其余上游原生文件/Shell/子代理工具一律拒绝。
   - `dsh` 驱动（`dsh --profile acp`）默认 `mcp_only = true`，自动生成 `<state-dir>/dsh-molten.patch.yml` 禁用全部 15 个内置 `tool-*` 原生插件，并同步在隔离工作区写入 `workspace/hooks.json` 双重兜底。
   - `claude-code` 驱动默认启用 `--tools ""`、`--strict-mcp-config` 与 `--mcp-config <loopback.json>`，从 CLI 参数层彻底关闭原生工具集。
-  - `codex` 驱动默认启用 `--ignore-user-config`、`--strict-config` 与 `sandbox_mode="read-only"`、`approval_policy="never"`、`features.shell_tool=false` 等 14 项 `-c` 覆盖，仅经 `-c mcp_servers.*` 注入按会话绑定 `--session-id` 的回环 MCP（`--strict-config` 确保未来版本键名失效时报错退出而非静默放开）。
+  - `codex` 驱动默认保留本地 `config.toml`（不用 `--ignore-user-config`/`--strict-config`，保留 `memory`/`notify` 等配置），注入 `sandbox_mode="read-only"`、`approval_policy="never"`、`features.shell_tool=false`、`agents.enabled=false` 等 29 项 `-c` 覆盖，并注入带预置 `trusted_hash`（`hooks.state` 固定 session-flags key）的 `PreToolUse` hook 执行 `molten hook-gate --dialect codex`（`onFailure="block"`、超时 10s，hook 本地裁决失败关闭）。门禁精确匹配回环 MCP 前缀（`mcp__<server>__<非空工具名>`），拒绝原生工具与未授权 MCP（含 `read_mcp_resource`）；`strict_mcp = true` 时额外以 `enabled=false` 禁用 `CODEX_HOME/config.toml` 顶层非回环 MCP server。回环 MCP 经 `-c mcp_servers.*` 注入并按会话绑定 `--session-id`。
 - **控制标签防注入与防路由自环**：
   - 历史解析层对用户输入中的伪造控制标记（`<system-reminder>`、`<task-notification>`、`[context-block]`、`[omitted]`）执行转义，并对行首裸 `/` 插入 `U+200B` 防止触发上游 CLI 斜杠命令。
   - 多后端模型目录摄入自动剔除 `exclude_providers` 前缀族（`magpie`、`magpie-*`、`magpie_*`）与 `molten/*` 自引用条目，防止本地网关双向同步导致请求放大死循环。

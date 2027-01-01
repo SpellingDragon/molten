@@ -146,7 +146,7 @@ Looking for a specific multi-machine or multi-client workflow? Jump straight to 
 | **`dsh`** | `dsh --profile acp` (primary or co-hosted alongside `acp`) | `dsh` desktop login or `DEEPSEEK_API_KEY` | Auto-generated `dsh-molten.patch.yml` disabling all 15 built-in `tool-*` plugins + `hooks.json` |
 | **`claude-code`** | `claude` CLI (`stream-json` mode) | Existing `claude` CLI login or key | Launched with `--tools ""` and `--strict-mcp-config` pointing exclusively to `molten` loopback MCP |
 | **`gemini-api`** | Google Gemini `v1beta` HTTPS / SSE | `GEMINI_API_KEY` or `<state-dir>/api_key` | Direct stateless HTTPS API (no local CLI tools) |
-| **`codex`** | `codex exec --json` subprocess (`resume` continuation) | Existing `codex login` ChatGPT subscription (`CODEX_HOME/auth.json`) | `--ignore-user-config` + `--strict-config` with 14 `-c` lockdown overrides; loopback MCP only via `-c mcp_servers.*` |
+| **`codex`** | `codex exec --json` subprocess (`resume` continuation) | Existing `codex login` ChatGPT subscription (`CODEX_HOME/auth.json`) | Keeps local `config.toml` (no `--ignore-user-config`/`--strict-config`); 29 `-c` lockdown overrides + pre-trusted `PreToolUse` gate hook + `strict_mcp` user-MCP disable; loopback MCP via `-c mcp_servers.*` |
 
 ---
 

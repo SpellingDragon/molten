@@ -158,7 +158,9 @@ args = []
 # Optional isolated CODEX_HOME; defaults to $CODEX_HOME or ~/.codex (reuses `codex login` auth.json).
 # codex_home = "/path/to/codex-home"
 effort = "medium"
+# strict_mcp: disable top-level non-loopback MCP servers in CODEX_HOME/config.toml and only allow loopback MCP tools.
 strict_mcp = true
+# disable_native_tools: keep local config.toml loaded (memory/notify preserved) while locking native tools via -c overrides and a trusted PreToolUse gate hook.
 disable_native_tools = true
 mcp_tool_timeout_sec = 3600
 models = [

@@ -213,13 +213,13 @@ molten reasoning-worker --hub <url> --slot <id> [--kind <acp|dsh|claude-code|cod
 | 字段 | 默认值 | 说明 |
 |---|---|---|
 | `bin` | `"codex"` | Codex CLI 可执行文件路径或命令名 |
-| `args` | `[]` | 附加 CLI 参数（插入于 `exec --ignore-user-config --skip-git-repo-check --json` 与内置 `-c` 覆盖之间） |
-| `cwd` | `null` | 子进程工作目录（默认 `<state-dir>/workspace`；因固定传入 `--ignore-user-config --skip-git-repo-check`，非 git 目录亦可运行） |
+| `args` | `[]` | 附加 CLI 参数（插入于 `exec --skip-git-repo-check --json` 与内置 `-c` 覆盖之间） |
+| `cwd` | `null` | 子进程工作目录（默认 `<state-dir>/workspace`；因固定传入 `--skip-git-repo-check`，非 git 目录亦可运行） |
 | `env` | `{}` | 额外注入 `codex exec` 子进程的环境变量键值表（在继承环境之后合并） |
-| `codex_home` | `null` | 显式指定子进程 `CODEX_HOME`（默认沿用环境变量 `CODEX_HOME` 或 `~/.codex`，复用 `auth.json` 登录态） |
+| `codex_home` | `null` | 显式指定子进程 `CODEX_HOME`（默认沿用环境变量 `CODEX_HOME` 或 `~/.codex`，复用 `auth.json` 登录态、本地 `config.toml`、`memory`/`memories` 与 `notify` 配置） |
 | `effort` | `"medium"` | 默认思考档位（`none`、`minimal`、`low`、`medium`、`high`、`xhigh`；`off` 表示不传档位覆盖） |
-| `strict_mcp` | `true` | 用于 `BackendSlot` 控制面提示开关（对应槽位 `mcp_only` 标记） |
-| `disable_native_tools` | `true` | 是否开启 `--strict-config` 与 14 项原生工具/沙箱/联网封锁覆盖（详见 [DRIVERS.md](DRIVERS.md)） |
+| `strict_mcp` | `true` | 除对应槽位 `mcp_only` 标记外，同时控制 Codex MCP 隔离：`true` 时在 `-c` 中禁用 `CODEX_HOME/config.toml` 顶层非注入 MCP server 并让门禁只放行回环 server；`false` 时保留用户 MCP（门禁放行所有 `mcp__*`） |
+| `disable_native_tools` | `true` | 是否注入 29 项原生工具/沙箱/联网 `-c` 封锁覆盖与预置 `trusted_hash` 的 `PreToolUse` 门禁 hook（保留本地 `config.toml` 加载，不用 `--ignore-user-config`/`--strict-config`；详见 [DRIVERS.md](DRIVERS.md)） |
 | `mcp_tool_timeout_sec` | `3600` | 注入 `mcp_servers.<name>.tool_timeout_sec` 的秒数（须覆盖下游客户端执行工具的最大耗时，避免 Codex 侧提前中断挂起调用） |
 | `models` | `["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"]` | 暴露给 `/v1/models` 与路由匹配的模型清单 |
 | `capabilities` | `null` | 针对 `codex` 后端的能力覆写（`image_direct` 默认 `false`、`safe_shutdown` 默认 `true`） |

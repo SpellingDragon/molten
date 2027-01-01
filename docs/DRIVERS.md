@@ -10,7 +10,7 @@
 | `dsh` | `deepseek-harness`、`deepseek` | `dsh --profile acp` stdio JSON-RPC | 支持（`session/resume` + 按会话 1:1 令牌池） | `mcp_only = true` + `dsh-molten.patch.yml` 禁用 15 个 `tool-*` 插件 + `workspace/hooks.json` | 不支持 |
 | `claude-code` | `claude` | CLI `stream-json` | 支持（`--session-id` / `--resume` + 1:1 令牌池） | `--tools ""` + `--strict-mcp-config --mcp-config <loopback.json>` | 不支持 |
 | `gemini-api` | `apikey`、`gemini` | HTTPS `v1beta` REST / SSE | 不支持（无状态直连） | 无上游原生工具 | 返回 `404` |
-| `codex` | `openai-codex`、`codex-cli` | `codex exec --json` 子进程 JSONL（`resume` 续接） | 支持（持久化 `thread_id` + 按会话 `mcp-stdio` 令牌池） | `--ignore-user-config` + `--strict-config` + 14 项 `-c` 原生能力封锁覆盖 | 支持（`codex app-server` `account/rateLimits/read`） |
+| `codex` | `openai-codex`、`codex-cli` | `codex exec --json` 子进程 JSONL（`resume` 续接） | 支持（持久化 `thread_id` + 按会话 `mcp-stdio` 令牌池） | 保留本地 `config.toml`，29 项 `-c` 原生能力封锁覆盖 + 预置信任的 `PreToolUse` 门禁 hook + 非回环 MCP 禁用/拦截 | 支持（`codex app-server` `account/rateLimits/read`） |
 
 ## 2. `acp` 驱动（别名 `agy`）
 
@@ -104,27 +104,38 @@ claude -p \
 面向本机已通过 `codex login` 登录 ChatGPT 订阅（Plus / Pro 等）的 OpenAI Codex CLI，以无头 `codex exec --json` 子进程承载推理，复用 Codex 原生有状态 thread 与订阅额度，同时把全部宿主执行交还下游客户端：
 
 ```sh
-codex exec --ignore-user-config --skip-git-repo-check --json [--strict-config] \
-  [<codex.args> ...] [-c <lockdown_or_mcp_override> ...] [-m <model>] [-c model_reasoning_effort="<effort>"] \
+codex exec --skip-git-repo-check --json \
+  [<codex.args> ...] [-c <lockdown_mcp_and_hook_override> ...] [-m <model>] [-c model_reasoning_effort="<effort>"] \
   [resume <codex_thread_id> --all] -- -
 ```
 
-- **参数顺序与 stdin 投递**：所有 `-c`、`-m` 与 `--strict-config` 一律置于 `resume` 之前（Codex CLI 的全局 config 层只解析 `resume` 子命令之前的覆盖参数；`resume` 子命令本身不接受 `-s/--sandbox`，因此沙箱模式经 `-c sandbox_mode="read-only"` 注入）。末尾固定以 `-- -` 结尾，将本轮增量 prompt 从 stdin 写入并关闭管道。子进程默认工作目录取 `codex.cwd`，未配置时为 `<state-dir>/workspace`。
+- **参数顺序与 stdin 投递**：所有 `-c` 与 `-m` 一律置于 `resume` 之前（Codex CLI 的 session-flags 覆盖层只解析 `resume` 子命令之前的 `-c` 参数；`resume` 子命令本身不接受 `-s/--sandbox`，因此沙箱模式经 `-c sandbox_mode="read-only"` 注入）。末尾固定以 `-- -` 结尾，将本轮增量 prompt 从 stdin 写入并关闭管道。子进程默认工作目录取 `codex.cwd`，未配置时为 `<state-dir>/workspace`。
 
-### 原生工具封锁与 `CODEX_HOME` 隔离
+### 本地配置保留、原生工具封锁与 `CODEX_HOME`
 
-- **默认配置隔离**：固定传入 `--ignore-user-config` 跳过用户级 `config.toml`（例如 ChatGPT 桌面版托管生成的 `config.toml`）。由于 `--ignore-user-config` 同时使项目 trust 列表为空，项目目录下的 `.codex/config.toml` 默认处于 untrusted 状态不会被加载，从而阻断项目级 MCP 注入；驱动从不传入 `--trust` 或 `--worktree`。`auth.json` 登录态与 `models_cache.json` 仍从 `CODEX_HOME` 正常读取。
-- **`CODEX_HOME` 选择**：优先级为 `codex.codex_home` 配置项 > 环境变量 `CODEX_HOME` > 默认 `~/.codex`。默认复用用户 `codex login` 写入的 `auth.json`，不要求额外 API Key；若显式指定独立的 `codex_home`，需先在该目录下完成登录。
-- **14 项原生能力封锁（`disable_native_tools = true` 默认开启）**：同时注入 `--strict-config` 与以下 `-c` 覆盖（值为 TOML 字面量）：
-  - `approval_policy="never"`、`sandbox_mode="read-only"`、`web_search="disabled"`（`web_search` 为顶层字符串枚举）；
-  - 功能开关关闭：`features.shell_tool=false`、`features.unified_exec=false`、`features.view_image=false`、`features.code_mode=false`、`features.multi_agent=false`、`features.multi_agent_v2=false`、`features.goals=false`、`features.default_mode_request_user_input=false`、`features.apply_patch_freeform=false`；
-  - 工具表内结构体开关（仅允许覆盖布尔子字段 `.enabled`）：`tools.update_plan.enabled=false`、`tools.experimental_request_user_input.enabled=false`。
-- **为什么配合 `--strict-config`**：若未来 Codex 版本废弃、改名或更改上述任一配置键的类型，`--strict-config` 会使进程在配置加载阶段立即报错退出（fail-closed），而不是静默忽略未知键并重新放开原生 Shell 或写盘能力。
-- **剩余只读 MCP 内建项**：上述封锁后，Codex 工具表中仍保留 `list_mcp_resources`、`list_mcp_resource_templates`、`read_mcp_resource` 三个只读 MCP resource 查询入口；它们经回环 `mcp-stdio` 调用时命中未知方法错误（`-32601`）返回给模型，不会读取宿主文件或执行命令。文件读写、补丁、Shell、联网搜索、多代理与计划工具均已关闭。设为 `disable_native_tools = false` 时不传 `--strict-config` 与上述 14 项封锁（用于显式放开场景）。
+设计原则是「禁用控制面与执行面，保留本地配置」，与 `agy` 的 `mcp_only` 思路一致：用户 `config.toml` 中的模型偏好、`memory`/`memories` 记忆加载与配置、`notify` 通知钩子、`CODEX_HOME` 下的 `auth.json` 登录态、`models_cache.json` 等照常生效，不传入 `--ignore-user-config` 或 `--strict-config`。
+
+- **为什么不用 `--strict-config`**：`--strict-config` 会把 `config.toml` 中当前版本不认识的键直接判为错误并拒绝启动，保留本地配置加载时容易误伤用户的合法配置；控制面与执行面封锁改由「29 项 `-c` 配置硬关」与「可信 `PreToolUse` hook 兜底硬拒」双层组成，hook 对未在白名单内的工具调用一律输出 deny，不依赖配置键名在未来版本永远不变。
+- **`CODEX_HOME` 选择**：与 `codex exec` 子进程实际 env 覆盖顺序一致，优先级为 `codex.codex_home` > 进程 `extra_env` 的 `CODEX_HOME` > `codex.env` 的 `CODEX_HOME` > 父进程环境变量 `CODEX_HOME` > `~/.codex`。驱动按同一目录读取其 `config.toml` 顶层 `mcp_servers` 表来计算禁用项与同名冲突。默认复用用户 `codex login` 写入的 `auth.json`，不要求额外 API Key；若显式指定独立的 `codex_home`，需先在该目录下完成登录。
+- **29 项原生能力封锁（`disable_native_tools = true` 默认开启）**：注入以下 `-c` 覆盖（值为 TOML 字面量）：
+  - 审批与沙箱：`approval_policy="never"`、`sandbox_mode="read-only"`、`web_search="disabled"`（`web_search` 为顶层字符串枚举）；
+  - 功能开关关闭：`features.shell_tool=false`、`features.unified_exec=false`、`features.view_image=false`、`features.code_mode=false`、`features.multi_agent=false`、`features.multi_agent_v2=false`、`features.goals=false`、`features.default_mode_request_user_input=false`、`features.apply_patch_freeform=false`、`features.apps=false`、`features.plugins=false`、`features.remote_plugin=false`、`features.computer_use=false`、`features.browser_use=false`、`features.browser_use_external=false`、`features.in_app_browser=false`、`features.image_generation=false`、`features.sleep_tool=false`、`features.tool_suggest=false`、`features.memory_tool=false`、`features.web_search=false`、`features.standalone_web_search=false`、`features.request_permissions_tool=false`、`agents.enabled=false`；
+  - 工具表内结构体开关（仅覆盖布尔子字段 `.enabled`）：`tools.update_plan.enabled=false`、`tools.experimental_request_user_input.enabled=false`。
+  - **保留 `features.code_mode_host`**：不设 `features.code_mode_host=false`。部分模型（`tool_mode = CodeModeOnly`）会忽略 `features.code_mode=false` 并经 `functions.exec`（Code Mode）发起调用；Code Mode 宿主一旦关闭会直接报错导致回环 MCP 也无法调用。V8 Code Mode 沙盒本身无文件系统与网络权限，其内部嵌套 `tools.*` 调用同样汇入 Codex `ToolRouter` 并逐一触发 `PreToolUse` hook，由门禁统一裁决。`features.memory_tool=false` 只关闭本地记忆编辑工具，不影响 `memories` 记忆内容加载。
+- **可信 `PreToolUse` 门禁 hook（`disable_native_tools = true` 时注入）**：通过 session-flags 层 `-c` 注入两条覆盖：
+  - `hooks.PreToolUse`：`matcher="*"`，命令为 `'<molten 可执行文件>' hook-gate --dialect codex ...`（单引号 shell 转义；`<molten 可执行文件>` 取回环 `mcp-stdio` 条目的 `command`，缺省回退当前进程 `current_exe`），`timeout=10`，`onFailure="block"`（hook 异常或超时也阻断工具执行）。因为注入在 session-flags layer，其 Codex hook key 恒为 `/<session-flags>/config.toml:pre_tool_use:0:0`，与用户 `config.toml` 中未被信任的 `[[hooks.PreToolUse]]` 互不干扰。
+  - `hooks.state`：为上述固定 key 预写 `{ trusted_hash = "sha256:<hex>", enabled = true }`，使 Codex 启动即视该 hook 为已信任，无需 `--dangerously-bypass-hook-trust`。`trusted_hash` 按 Codex `NormalizedHookIdentity` 规范化 JSON（键序固定）的 SHA-256 计算，与注入的 `command` 字符串严格一致。
+  - **门禁放行规则**：`molten hook-gate --dialect codex` 在本地纯计算裁决，不回连 HTTP；`tool_name` 仅允许 MCP 工具且前缀精确匹配已放行 server（形如 `mcp__<name>__<tool>`，且 `<tool>` 非空，防止 `local_mcp_evil` 前缀穿透或裸 `mcp__local_mcp__`）。允许时输出 `{}`，拒绝时以退出码 `0` 输出 `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"..."}}`（不带顶层 `decision` 字段，符合 Codex 输出契约）。
+  - **MCP 资源内建项同样收口**：`list_mcp_resources`、`list_mcp_resource_templates`、`read_mcp_resource` 等内建工具名不以 `mcp__` 开头，会被门禁一并拒绝，不会触碰宿主文件或外部 MCP 资源。
+  - **项目层 MCP 的诚实边界**：Codex 对未信任项目的 `<cwd>/.codex/config.toml` 默认不加载；若用户在全局配置中显式信任了某项目，该项目层定义的 MCP server 可能仍被 Codex 拉起做工具列举，但其 `mcp__<server>__<tool>` 调用不在门禁白名单内会被拒绝执行。`disable_native_tools = false` 时不注入上述 29 项覆盖与门禁 hook（用于显式放开场景）。
 
 ### 回环 MCP 注入、工具挂起与恢复
 
-- **`-c mcp_servers` 注入**：驱动把 `SessionOpenOptions.mcp_servers` 中的每个 stdio 服务转为 `mcp_servers.<name>.command`、`args`、`env`（内联表）、`.enabled=true`、`.default_tools_approval_mode="approve"` 与 `.tool_timeout_sec=<mcp_tool_timeout_sec>` 覆盖项；服务器名含 `.` 等非字母数字字符时使用 TOML 双引号键段转义（如 `mcp_servers."foo.bar".command=...`）。
+- **`strict_mcp`（默认 `true`）控制非回环 MCP 可见性**：
+  - 为 `true` 时，驱动读取生效 `CODEX_HOME/config.toml` **顶层** `mcp_servers` 表中所有 table 类型条目，将不在本次注入名单中的 server 合并为一条 `-c mcp_servers={ "<name>" = { enabled = false }, ... }`（置于各回环 `mcp_servers.<name>.*` 覆盖之前）。只写该顶层表中已存在的名字是因为 Codex `-c` 对表做递归合并且无法删除继承字段：对不存在或仅在未加载项目层中定义的名字写 `{ enabled = false }` 会造出既无 `command` 又无 `url` 的条目，触发 Codex `invalid transport` 启动失败。禁用表与精确白名单门禁配合，确保非回环 MCP 既不连接也不被执行；此模式下门禁 hook 只追加各回环 server 的 `--allow-mcp-server '<name>'`。
+  - 为 `false` 时，不注入用户 MCP 禁用表，门禁 hook 改传 `--allow-all-mcp`：允许模型调用任何已连接的 `mcp__*` 工具（含用户 MCP），但只要 `disable_native_tools = true`，原生工具仍被门禁拒绝。
+- **`-c mcp_servers` 注入**：驱动把 `SessionOpenOptions.mcp_servers` 中的每个服务转为 `mcp_servers.<name>.command`、`args`、`env`（内联表）、`.enabled=true`、`.default_tools_approval_mode="approve"`、`.tool_timeout_sec=<mcp_tool_timeout_sec>` 与 `.omit_tools_from=["deferred"]`（让回环工具签名直接出现在 Code Mode `exec` 的显式工具声明区）覆盖项；服务器名含 `.` 等非字母数字字符时使用 TOML 双引号键段转义（如 `mcp_servers."foo.bar".command=...`）。
+  - **同名传输冲突自动改别名**：Codex 的 `-c` 递归合并无法清除用户同名 `[mcp_servers.<name>]` 中与本次传输互斥的字段（stdio 注入遇到用户同名 `url`/`http_headers` 等，或 http 注入遇到用户同名 `args`/`env` 等，都会触发 `url is not supported for stdio` 之类的配置错误）。检测到冲突或本次重名时，驱动为该注入分配 `<name>_molten`、`<name>_molten_2`……的全新别名（避开 `CODEX_HOME/config.toml` 已有名字），`mcp_servers` 注入与门禁 `--allow-mcp-server` 白名单同步使用该实际别名。
   - **自动补齐 `--session-id`**：当服务 `args` 未含 `--session-id` 时自动追加 `--session-id <molten_session_id>`，保证 `molten mcp-stdio` 上报的会话标识与 `engine` 在 `attach_session_mcp` 中绑定的 molten 会话 ID 一致，不会错配窗口。
   - **免审批与长超时**：`default_tools_approval_mode="approve"` 使 Codex 调用回环 MCP 时不弹交互审批；`mcp_tool_timeout_sec`（默认 `3600` 秒）覆盖 Codex 默认 MCP 超时，保证下游客户端执行工具耗时较长时挂起中的 MCP 调用不会提前超时断开。`mcp_ready_wait_ms` 固定为 `0`（Codex 在 `prompt` 阶段才拉起 `mcp-stdio`，不在 `new_session` 阶段预连 MCP）。
 
@@ -159,7 +170,7 @@ sequenceDiagram
 ### 模型、思考档位与 `usage` 对账
 
 - **模型目录**：`codex.models`（默认 `gpt-6.3-astra`、`gpt-6.2-astra`、`gpt-6.2-sol`、`gpt-6.1-terra`、`gpt-6.1-sol`、`gpt-6-astra`、`gpt-6-sol`、`gpt-6-luna`）作为静态目录经 `list_models` 与 `molten status` 暴露；`/v1/models` 中归属 `codex` 后端的模型（`owned_by = "openai"`）与 `gpt`/`codex` 前缀裸模型名、`codex/<model>` 显式前缀均路由到该后端。
-- **模型与档位解析**：`resolve_model_and_effort` 对传入模型串依次处理：剥离 `<backend>/` 前缀取尾段；优先解析 `@<effort>`；若尾段不在 `codex.models` 精确列表内则用 `strip_effort_suffix` 拆出 `-(none|minimal|low|medium|high|xhigh|max)` 后缀作为档位，否则保留完整尾段作为 `-m` 模型 slug 并使用 `codex.effort`（默认 `"medium"`）。档位白名单归一化：`off` 或空字符串表示不传 `model_reasoning_effort`，`max` 归一为 `xhigh`，其他未知档位字符串一律忽略并回退默认（Codex `--strict-config` 不会拦截未知字符串档位，需在驱动侧清洗）。
+- **模型与档位解析**：`resolve_model_and_effort` 对传入模型串依次处理：剥离 `<backend>/` 前缀取尾段；优先解析 `@<effort>`；若尾段不在 `codex.models` 精确列表内则用 `strip_effort_suffix` 拆出 `-(none|minimal|low|medium|high|xhigh|max)` 后缀作为档位，否则保留完整尾段作为 `-m` 模型 slug 并使用 `codex.effort`（默认 `"medium"`）。档位白名单归一化：`off` 或空字符串表示不传 `model_reasoning_effort`，`max` 归一为 `xhigh`，其他未知档位字符串一律忽略并回退默认（非法档位字符串若在驱动侧不清洗会导致 Codex 配置校验报错，故需在驱动侧归一化）。
 - **JSONL 事件口径**：
   - 仅消费 `item.completed`：`item.type = "agent_message"` 的正文追加到最终 `response`（同轮多条消息以 `\n\n` 连接）并以 `agent_message_chunk` 回调；`item.type = "reasoning"` 的文本以 `agent_thought_chunk` 回调。Codex 一手实现对 `AgentMessage` 与 `Reasoning` 仅在 `item.completed` 发出一次，不会与流式增量重复。
   - `item.completed` 内 `item.type = "error"` 是非致命条目警告（如模型元数据回退提示），直接忽略。

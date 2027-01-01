@@ -13,7 +13,7 @@ use chrono::{TimeZone, Utc};
 use clap::{Args, Parser, Subcommand};
 use molten_core::config::{FeaturesConfig, MoltenConfig, ReasoningSlotMode, UpstreamKind};
 use molten_core::context_store::{ContextStore, context_dir_for, utf8_safe_end};
-use molten_core::hook_gate::hook_decision;
+use molten_core::hook_gate::{codex_pre_tool_use_output, hook_decision};
 use molten_core::planes::{
     ExecutionPlaneSpec, PlaneRouteSource, SessionPlaneBindings, endpoint_workspace_hint,
     is_valid_http_mcp_url, is_valid_plane_id, normalize_workspace_path, planes_fingerprint,
@@ -287,6 +287,22 @@ struct PlaneMcpArgs {
 struct HookGateArgs {
     #[arg(long, help = "Loopback /internal/hook endpoint URL")]
     url: Option<String>,
+    #[arg(
+        long,
+        help = "Hook protocol dialect; 'codex' evaluates locally and emits Codex PreToolUse JSON"
+    )]
+    dialect: Option<String>,
+    #[arg(
+        long = "allow-mcp-server",
+        value_name = "NAME",
+        help = "MCP server name allowed by the Codex gate (repeatable)"
+    )]
+    allow_mcp_servers: Vec<String>,
+    #[arg(
+        long,
+        help = "Allow any MCP server (mcp__*) in Codex dialect while still blocking native tools"
+    )]
+    allow_all_mcp: bool,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -2352,11 +2368,36 @@ async fn cmd_doctor(args: DoctorArgs) -> Result<ExitCode, String> {
 }
 
 async fn cmd_hook_gate(args: HookGateArgs) -> ExitCode {
+    let codex_dialect = match args.dialect.as_deref() {
+        None => false,
+        Some("codex") => true,
+        Some(other) => {
+            eprintln!("unsupported hook-gate dialect: {other}");
+            return ExitCode::from(2);
+        }
+    };
+
     const MAX_HOOK_STDIN_BYTES: usize = 4 * 1024 * 1024;
     let mut buf = Vec::new();
     let read_res = io::stdin()
         .take((MAX_HOOK_STDIN_BYTES + 1) as u64)
         .read_to_end(&mut buf);
+
+    if codex_dialect {
+        let parsed = if read_res.is_ok() && buf.len() <= MAX_HOOK_STDIN_BYTES {
+            serde_json::from_slice::<Value>(&buf).ok()
+        } else {
+            None
+        };
+        let out = match parsed {
+            Some(value) => {
+                codex_pre_tool_use_output(&value, &args.allow_mcp_servers, args.allow_all_mcp)
+            }
+            None => codex_pre_tool_use_output(&Value::Null, &[], false),
+        };
+        println!("{out}");
+        return ExitCode::SUCCESS;
+    }
 
     if read_res.is_err() || buf.len() > MAX_HOOK_STDIN_BYTES {
         println!(

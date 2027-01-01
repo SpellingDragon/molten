@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::store::{ensure_dir_0700, write_json_atomic};
 
@@ -155,6 +156,104 @@ pub fn hook_decision(input: &Value) -> HookDecision {
     }
 }
 
+pub const CODEX_GATE_HOOK_TIMEOUT_SEC: u64 = 10;
+pub const CODEX_GATE_TRUST_KEY: &str = "/<session-flags>/config.toml:pre_tool_use:0:0";
+
+// Field declaration order must match Codex's canonical sorted-key JSON byte layout.
+#[derive(Serialize)]
+struct CodexHookIdentity<'a> {
+    event_name: &'static str,
+    hooks: [CodexHookHandler<'a>; 1],
+    matcher: &'static str,
+}
+
+#[derive(Serialize)]
+struct CodexHookHandler<'a> {
+    #[serde(rename = "async")]
+    is_async: bool,
+    command: &'a str,
+    #[serde(rename = "onFailure")]
+    on_failure: &'static str,
+    timeout: u64,
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+pub fn codex_pre_tool_use_trusted_hash(command: &str) -> String {
+    let identity = CodexHookIdentity {
+        event_name: "pre_tool_use",
+        hooks: [CodexHookHandler {
+            is_async: false,
+            command,
+            on_failure: "block",
+            timeout: CODEX_GATE_HOOK_TIMEOUT_SEC,
+            kind: "command",
+        }],
+        matcher: "*",
+    };
+    let bytes = serde_json::to_vec(&identity).expect("codex hook identity serializes");
+    format!("sha256:{}", hex::encode(Sha256::digest(&bytes)))
+}
+
+fn codex_mcp_prefixes(allowed_mcp_servers: &[String]) -> Vec<String> {
+    let mut prefixes: Vec<String> = allowed_mcp_servers
+        .iter()
+        .map(|s| s.trim().trim_end_matches('_'))
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("mcp__{s}__"))
+        .collect();
+    prefixes.sort();
+    prefixes.dedup();
+    prefixes
+}
+
+pub fn codex_pre_tool_use_output(
+    input: &Value,
+    allowed_mcp_servers: &[String],
+    allow_all_mcp: bool,
+) -> Value {
+    let name = input.get("tool_name").and_then(Value::as_str).unwrap_or("");
+    let prefixes = codex_mcp_prefixes(allowed_mcp_servers);
+    let allowed = if allow_all_mcp {
+        name.starts_with("mcp__") && name.len() > 4
+    } else {
+        prefixes
+            .iter()
+            .any(|p| name.starts_with(p.as_str()) && name.len() > p.len())
+    };
+    if allowed {
+        return json!({});
+    }
+
+    let shown = if name.is_empty() { "unknown" } else { name };
+    let reason = if allow_all_mcp {
+        format!(
+            "Native tool \"{shown}\" is disabled by the harness gate. Use the connected MCP tools (mcp__*) to perform host actions instead."
+        )
+    } else if prefixes.is_empty() {
+        format!(
+            "Tool \"{shown}\" is disabled by the harness MCP-only gate and no loopback MCP server is attached to this session. Do not call native tools; complete the task in plain text or report the missing capability."
+        )
+    } else {
+        let listed = prefixes
+            .iter()
+            .map(|p| format!("{p}*"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "Tool \"{shown}\" is disabled by the harness MCP-only gate. Perform host actions only via the attached harness MCP tools ({listed}); built-in native tools and other MCP servers are not allowed."
+        )
+    };
+
+    json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        }
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct McpOnlyWorkspace {
     pub workspace_dir: PathBuf,
@@ -213,4 +312,85 @@ pub fn prepare_mcp_only_workspace(
         workspace_dir,
         hooks_path,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_trusted_hash_matches_codex_normalized_identity_oracle() {
+        assert_eq!(
+            codex_pre_tool_use_trusted_hash("/bin/echo test-onfail"),
+            "sha256:385fb22efeefc56344895874933f9a7c9212153fbb0e955f12c2f09c37158824"
+        );
+        let a = codex_pre_tool_use_trusted_hash("/usr/local/bin/molten hook-gate 'a\"b'");
+        let b = codex_pre_tool_use_trusted_hash("/usr/local/bin/molten hook-gate 'a\"c'");
+        assert_ne!(a, b);
+        assert!(a.starts_with("sha256:") && a.len() == 71);
+    }
+
+    #[test]
+    fn codex_gate_only_allows_exact_mcp_prefixes() {
+        let allowed = vec!["local_mcp".to_string(), "team.srv".to_string()];
+        let allow = json!({"tool_name": "mcp__local_mcp__ping_local"});
+        assert_eq!(
+            codex_pre_tool_use_output(&allow, &allowed, false),
+            json!({})
+        );
+        assert_eq!(
+            codex_pre_tool_use_output(
+                &json!({"tool_name": "mcp__team.srv__read"}),
+                &allowed,
+                false
+            ),
+            json!({})
+        );
+
+        for bad in [
+            "mcp__local_mcp__",
+            "mcp__local_mcp_evil__ping",
+            "mcp__other__ping",
+            "apply_patch",
+            "exec_command",
+            "list_mcp_resources",
+            "read_mcp_resource",
+            "mcp__",
+            "",
+        ] {
+            let out = codex_pre_tool_use_output(&json!({"tool_name": bad}), &allowed, false);
+            assert_eq!(
+                out.pointer("/hookSpecificOutput/permissionDecision")
+                    .and_then(Value::as_str),
+                Some("deny"),
+                "expected deny for {bad}"
+            );
+            assert!(
+                out.pointer("/hookSpecificOutput/permissionDecisionReason")
+                    .and_then(Value::as_str)
+                    .is_some_and(|r| !r.is_empty())
+            );
+            assert!(out.get("decision").is_none());
+        }
+        assert_eq!(
+            codex_pre_tool_use_output(&Value::Null, &allowed, false)
+                .pointer("/hookSpecificOutput/permissionDecision")
+                .and_then(Value::as_str),
+            Some("deny")
+        );
+    }
+
+    #[test]
+    fn codex_gate_allow_all_mcp_still_blocks_native_tools() {
+        assert_eq!(
+            codex_pre_tool_use_output(&json!({"tool_name": "mcp__user_srv__run"}), &[], true),
+            json!({})
+        );
+        assert_eq!(
+            codex_pre_tool_use_output(&json!({"tool_name": "apply_patch"}), &[], true)
+                .pointer("/hookSpecificOutput/permissionDecision")
+                .and_then(Value::as_str),
+            Some("deny")
+        );
+    }
 }

@@ -146,7 +146,7 @@ providers:
 | **`dsh`** | `dsh --profile acp`（可独立运行或与 `acp` 同端口并存） | 复用 `dsh` 桌面账号登录态或 `DEEPSEEK_API_KEY` | 自动生成 `dsh-molten.patch.yml` 禁用全部 15 个内置 `tool-*` 插件并配合 `hooks.json` 双重锁定 |
 | **`claude-code`** | `claude` CLI（`stream-json` 模式） | 复用本机 `claude` 登录态或密钥 | 启动参数强制注入 `--tools ""` 与 `--strict-mcp-config`，仅挂载 `molten` 本地 MCP |
 | **`gemini-api`** | Google Gemini `v1beta` HTTPS / SSE | `GEMINI_API_KEY` 或 `<state-dir>/api_key` | 纯无状态 HTTPS 直连（无本地宿主工具） |
-| **`codex`** | `codex exec --json` 子进程（`resume` 续接） | 复用 `codex login` ChatGPT 订阅登录态（`CODEX_HOME/auth.json`） | `--ignore-user-config` + `--strict-config` 配合 14 项 `-c` 原生能力封锁覆盖，仅经 `-c mcp_servers.*` 挂载回环 MCP |
+| **`codex`** | `codex exec --json` 子进程（`resume` 续接） | 复用 `codex login` ChatGPT 订阅登录态（`CODEX_HOME/auth.json`） | 保留本地 `config.toml`（不用 `--ignore-user-config`/`--strict-config`），29 项 `-c` 封锁覆盖 + 预置信任的 `PreToolUse` 门禁 hook + `strict_mcp` 用户 MCP 禁用，经 `-c mcp_servers.*` 挂载回环 MCP |
 
 ---
 

@@ -594,12 +594,21 @@ async fn driver_contract_codex() {
     let codex_home = tmp.path().join("codex-home");
     fs::create_dir_all(&cwd).expect("mkdir workspace");
     fs::create_dir_all(&codex_home).expect("mkdir codex home");
+    fs::write(
+        codex_home.join("config.toml"),
+        "model_verbosity = \"high\"\n\
+         [mcp_servers.user_mcp]\n\
+         command = \"/usr/bin/true\"\n\
+         [mcp_servers.local_mcp]\n\
+         url = \"http://127.0.0.1:9/mcp\"\n",
+    )
+    .expect("write user codex config fixture");
     let log_path = state_dir.join("codex_calls.jsonl");
     let script_path = state_dir.join("fake_codex.py");
     fs::create_dir_all(&state_dir).expect("mkdir state dir");
 
     let script = r#"#!/usr/bin/env python3
-import json, os, sys, time
+import hashlib, json, os, re, sys, time
 
 log_path = os.environ["FAKE_CODEX_LOG"]
 argv = sys.argv[1:]
@@ -658,6 +667,7 @@ if argv and argv[0] == "app-server":
 
 prompt = sys.stdin.read()
 expect_lockdown = os.environ.get("FAKE_CODEX_EXPECT_LOCKDOWN", "1") == "1"
+expect_strict_mcp = os.environ.get("FAKE_CODEX_EXPECT_STRICT_MCP", "1") == "1"
 with open(log_path, "a", encoding="utf-8") as f:
     f.write(json.dumps({"argv": argv, "prompt": prompt, "codex_home": os.environ.get("CODEX_HOME")}) + "\n")
 
@@ -667,9 +677,12 @@ def fail(msg):
 
 if not argv or argv[0] != "exec":
     fail("expected exec subcommand as first arg")
-for flag in ["--ignore-user-config", "--skip-git-repo-check", "--json"]:
+for flag in ["--skip-git-repo-check", "--json"]:
     if flag not in argv:
         fail("missing flag " + flag)
+for forbidden_flag in ["--ignore-user-config", "--strict-config", "--dangerously-bypass-hook-trust"]:
+    if forbidden_flag in argv:
+        fail("config-isolating flag must not be used: " + forbidden_flag)
 if argv[-2:] != ["--", "-"]:
     fail("expected trailing -- - prompt sentinel")
 if prompt == "":
@@ -688,9 +701,20 @@ if has_resume:
         if a in ("-c", "-m", "--strict-config") and i > r_idx:
             fail("global override placed after resume: " + a)
 
+disable_maps = [v for v in c_vals if v.startswith("mcp_servers={")]
+if expect_strict_mcp:
+    expected_dis = 'mcp_servers={ "local_mcp" = { enabled = false }, "user_mcp" = { enabled = false } }'
+    if expected_dis not in c_vals:
+        fail("missing user mcp disable table in " + repr(c_vals))
+    dis_idx = argv.index(expected_dis)
+    harness_cmd_idx = next((i for i, a in enumerate(argv) if a.startswith("mcp_servers.harness.command=")), len(argv))
+    if dis_idx > harness_cmd_idx:
+        fail("disable table must precede mcp server injection")
+else:
+    if disable_maps:
+        fail("user mcp disable table present while strict_mcp=false")
+
 if expect_lockdown:
-    if "--strict-config" not in argv:
-        fail("missing --strict-config")
     required = [
         'approval_policy="never"', 'sandbox_mode="read-only"', 'web_search="disabled"',
         'features.shell_tool=false', 'features.unified_exec=false', 'features.view_image=false',
@@ -698,14 +722,56 @@ if expect_lockdown:
         'features.goals=false', 'features.default_mode_request_user_input=false',
         'features.apply_patch_freeform=false', 'tools.update_plan.enabled=false',
         'tools.experimental_request_user_input.enabled=false',
+        'agents.enabled=false', 'features.apps=false', 'features.plugins=false',
+        'features.remote_plugin=false', 'features.computer_use=false', 'features.browser_use=false',
+        'features.browser_use_external=false', 'features.in_app_browser=false',
+        'features.image_generation=false', 'features.sleep_tool=false', 'features.tool_suggest=false',
+        'features.memory_tool=false', 'features.web_search=false',
+        'features.standalone_web_search=false', 'features.request_permissions_tool=false',
     ]
     for req in required:
         if req not in c_vals:
             fail("missing lockdown override " + req)
+    if any(kv.startswith("features.code_mode_host=") for kv in c_vals):
+        fail("features.code_mode_host must not be disabled or overridden")
+    pre_hooks = [v for v in c_vals if v.startswith("hooks.PreToolUse=")]
+    state_hooks = [v for v in c_vals if v.startswith("hooks.state=")]
+    if len(pre_hooks) != 1 or len(state_hooks) != 1:
+        fail("expected exactly one PreToolUse hook and one hooks.state override")
+    if 'onFailure="block"' not in pre_hooks[0] or "timeout=10" not in pre_hooks[0]:
+        fail("hook must fail closed with timeout=10 and onFailure=block")
+    m = re.search(r'command="((?:[^"\\]|\\.)*)"', pre_hooks[0])
+    if not m:
+        fail("cannot extract hook command")
+    hook_cmd = json.loads('"' + m.group(1) + '"')
+    if " hook-gate --dialect codex" not in hook_cmd:
+        fail("hook command must invoke molten hook-gate codex dialect")
+    if expect_strict_mcp:
+        if "--allow-all-mcp" in hook_cmd or "--allow-mcp-server 'local_mcp'" in hook_cmd:
+            fail("strict_mcp hook command allowlist mismatch: " + hook_cmd)
+        if any(v.startswith("mcp_servers.local_mcp_molten.command=") for v in c_vals):
+            if "--allow-mcp-server 'local_mcp_molten'" not in hook_cmd:
+                fail("hook allowlist missing aliased loopback server: " + hook_cmd)
+    else:
+        if "--allow-all-mcp" not in hook_cmd or "--allow-mcp-server" in hook_cmd:
+            fail("non-strict hook command must pass --allow-all-mcp: " + hook_cmd)
+    identity = {
+        "event_name": "pre_tool_use",
+        "hooks": [{"async": False, "command": hook_cmd, "onFailure": "block", "timeout": 10, "type": "command"}],
+        "matcher": "*",
+    }
+    canonical = json.dumps(identity, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    expected_hash = "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    if ('trusted_hash = "' + expected_hash + '"') not in state_hooks[0]:
+        fail("hook trusted_hash mismatch in " + state_hooks[0])
+    if "/<session-flags>/config.toml:pre_tool_use:0:0" not in state_hooks[0] or "enabled = true" not in state_hooks[0]:
+        fail("hooks.state missing session-flags trust key or enabled=true")
 else:
     for kv in c_vals:
         if kv.startswith("features.shell_tool=") or kv.startswith("sandbox_mode="):
             fail("lockdown override present while disable_native_tools=false")
+        if kv.startswith("hooks.PreToolUse=") or kv.startswith("hooks.state="):
+            fail("gate hook present while disable_native_tools=false")
 
 mcp_cmds = [v for v in c_vals if v.startswith("mcp_servers.harness.command=")]
 if mcp_cmds:
@@ -713,6 +779,8 @@ if mcp_cmds:
         fail("missing MCP auto approval")
     if "mcp_servers.harness.tool_timeout_sec=3600" not in c_vals:
         fail("missing MCP tool_timeout_sec")
+    if 'mcp_servers.harness.omit_tools_from=["deferred"]' not in c_vals:
+        fail("missing MCP omit_tools_from deferred")
     args_entries = [v.split("=", 1)[1] for v in c_vals if v.startswith("mcp_servers.harness.args=")]
     mcp_args = json.loads(args_entries[0])
     if "--session-id" not in mcp_args:
@@ -721,6 +789,10 @@ if mcp_cmds:
         fail("--session-id missing value")
     if not any(v.startswith('mcp_servers."foo.bar".command=') for v in c_vals):
         fail("dotted server key not quoted")
+    if not any(v.startswith("mcp_servers.local_mcp_molten.command=") for v in c_vals):
+        fail("conflicting local_mcp server must be injected under fresh alias local_mcp_molten")
+    if any(v.startswith("mcp_servers.local_mcp.command=") for v in c_vals):
+        fail("conflicting local_mcp base name must not be overridden in place")
 
 def emit(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
@@ -794,6 +866,11 @@ emit({"type": "turn.completed", "usage": {"input_tokens": 1200, "cached_input_to
         }),
         json!({
             "name": "foo.bar",
+            "command": "/usr/local/bin/molten-test",
+            "args": ["mcp-stdio"]
+        }),
+        json!({
+            "name": "local_mcp",
             "command": "/usr/local/bin/molten-test",
             "args": ["mcp-stdio"]
         }),
@@ -1100,6 +1177,41 @@ emit({"type": "turn.completed", "usage": {"input_tokens": 1200, "cached_input_to
         .expect("unlocked prompt");
     assert_eq!(u_out.response, "Hello from codex");
 
+    let open_mcp_cfg = CodexDriverConfig {
+        strict_mcp: false,
+        disable_native_tools: true,
+        ..cfg.codex.clone()
+    };
+    let mut open_mcp_env = extra_env.clone();
+    open_mcp_env.insert("FAKE_CODEX_EXPECT_STRICT_MCP".to_string(), "0".to_string());
+    let open_mcp = CodexHarnessDriver::new(
+        &cfg,
+        &open_mcp_cfg,
+        state_dir.clone(),
+        cwd.clone(),
+        open_mcp_env,
+    );
+    let om_sess = open_mcp
+        .new_session(SessionOpenOptions {
+            mcp_servers: mcp_servers.clone(),
+            ..Default::default()
+        })
+        .await
+        .expect("open mcp session");
+    let om_out = open_mcp
+        .prompt(
+            &om_sess.session_id,
+            vec![PromptBlock::Text {
+                text: "Open user MCP, native gate on.".into(),
+            }],
+            10_000,
+            Box::new(|_| {}),
+        )
+        .await
+        .expect("open mcp prompt");
+    assert_eq!(om_out.response, "Hello from codex");
+    open_mcp.shutdown().await;
+
     let quota = driver.query_quota().await.expect("query_quota");
     assert_eq!(quota["rateLimits"]["primary"]["usedPercent"], 6);
     assert_eq!(
@@ -1173,4 +1285,117 @@ emit({"type": "turn.completed", "usage": {"input_tokens": 1200, "cached_input_to
     );
     restarted.shutdown().await;
     unlocked.shutdown().await;
+}
+
+#[test]
+fn codex_hook_gate_dialect_cli_decisions() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    fn run_gate(extra: &[&str], stdin_bytes: &[u8]) -> (bool, Value) {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_molten"))
+            .arg("hook-gate")
+            .arg("--dialect")
+            .arg("codex")
+            .args(extra)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn molten hook-gate");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(stdin_bytes)
+            .expect("write hook stdin");
+        let out = child.wait_with_output().expect("wait hook-gate");
+        let val: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "hook-gate stdout must be JSON ({e}): {:?}",
+                String::from_utf8_lossy(&out.stdout)
+            )
+        });
+        (out.status.success(), val)
+    }
+
+    let strict_args = [
+        "--allow-mcp-server",
+        "local_mcp",
+        "--allow-mcp-server",
+        "team.srv",
+    ];
+    for allowed_tool in ["mcp__local_mcp__ping", "mcp__team.srv__read"] {
+        let (ok, val) = run_gate(
+            &strict_args,
+            json!({"tool_name": allowed_tool}).to_string().as_bytes(),
+        );
+        assert!(ok);
+        assert_eq!(val, json!({}), "expected allow for {allowed_tool}");
+    }
+
+    for denied_tool in [
+        "mcp__local_mcp__",
+        "mcp__local_mcp_evil__ping",
+        "mcp__other__ping",
+        "apply_patch",
+        "exec_command",
+        "read_mcp_resource",
+        "list_mcp_resources",
+    ] {
+        let (ok, val) = run_gate(
+            &strict_args,
+            json!({"tool_name": denied_tool}).to_string().as_bytes(),
+        );
+        assert!(ok, "deny must exit 0 for Codex protocol");
+        assert_eq!(
+            val.pointer("/hookSpecificOutput/permissionDecision")
+                .and_then(Value::as_str),
+            Some("deny"),
+            "expected deny for {denied_tool}"
+        );
+        assert_eq!(
+            val.pointer("/hookSpecificOutput/hookEventName")
+                .and_then(Value::as_str),
+            Some("PreToolUse")
+        );
+        assert!(
+            val.pointer("/hookSpecificOutput/permissionDecisionReason")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+        );
+        assert!(val.get("decision").is_none());
+    }
+
+    let (ok, val) = run_gate(
+        &["--allow-all-mcp"],
+        br#"{"tool_name":"mcp__user_mcp__run"}"#,
+    );
+    assert!(ok);
+    assert_eq!(val, json!({}));
+    let (ok, val) = run_gate(&["--allow-all-mcp"], br#"{"tool_name":"apply_patch"}"#);
+    assert!(ok);
+    assert_eq!(
+        val.pointer("/hookSpecificOutput/permissionDecision")
+            .and_then(Value::as_str),
+        Some("deny")
+    );
+
+    let (ok, val) = run_gate(&strict_args, b"not-json");
+    assert!(ok);
+    assert_eq!(
+        val.pointer("/hookSpecificOutput/permissionDecision")
+            .and_then(Value::as_str),
+        Some("deny"),
+        "malformed stdin must fail closed"
+    );
+
+    let bad_dialect = Command::new(env!("CARGO_BIN_EXE_molten"))
+        .args(["hook-gate", "--dialect", "bogus"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("run bogus dialect");
+    assert!(!bad_dialect.success());
 }

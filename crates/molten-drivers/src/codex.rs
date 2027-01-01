@@ -8,7 +8,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use molten_core::config::{CapabilitySnapshot, CodexDriverConfig, MoltenConfig, UpstreamKind};
 use molten_core::history::PromptBlock;
-use molten_core::store::{ensure_dir_0700, write_json_atomic};
+use molten_core::hook_gate::{
+    CODEX_GATE_HOOK_TIMEOUT_SEC, CODEX_GATE_TRUST_KEY, codex_pre_tool_use_trusted_hash,
+};
+use molten_core::store::{ensure_dir_0700, home_dir, write_json_atomic};
 use molten_core::translate::{ModelEntry, UpstreamUsage, strip_effort_suffix};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -30,6 +33,10 @@ const QUOTA_RPC_TIMEOUT_SECS: u64 = 30;
 
 // Values are TOML literals. Struct-valued tables (update_plan, experimental_request_user_input)
 // only accept overrides on their boolean `.enabled` field, and web_search is a top-level enum.
+// Do not add features.code_mode_host=false: models with tool_mode=CodeModeOnly ignore
+// features.code_mode and route loopback calls through `functions.exec`, whose nested calls
+// pass through PreToolUse hooks while the V8 sandbox itself has no fs/network access.
+// features.memory_tool only disables the local memory-editing tool, not `memories` loading.
 const NATIVE_TOOL_LOCKDOWN: &[&str] = &[
     "approval_policy=\"never\"",
     "sandbox_mode=\"read-only\"",
@@ -45,7 +52,37 @@ const NATIVE_TOOL_LOCKDOWN: &[&str] = &[
     "features.apply_patch_freeform=false",
     "tools.update_plan.enabled=false",
     "tools.experimental_request_user_input.enabled=false",
+    "agents.enabled=false",
+    "features.apps=false",
+    "features.plugins=false",
+    "features.remote_plugin=false",
+    "features.computer_use=false",
+    "features.browser_use=false",
+    "features.browser_use_external=false",
+    "features.in_app_browser=false",
+    "features.image_generation=false",
+    "features.sleep_tool=false",
+    "features.tool_suggest=false",
+    "features.memory_tool=false",
+    "features.web_search=false",
+    "features.standalone_web_search=false",
+    "features.request_permissions_tool=false",
 ];
+
+// Mirrors Codex RawMcpServerConfig::try_from transport exclusivity checks: `-c` overrides merge
+// tables recursively and TOML has no null to clear an inherited conflicting field.
+const STDIO_FORBIDDEN_USER_FIELDS: &[&str] = &[
+    "url",
+    "bearer_token_env_var",
+    "bearer_token",
+    "http_headers_helper",
+    "http_headers",
+    "env_http_headers",
+    "oauth",
+    "oauth_resource",
+    "auth",
+];
+const HTTP_FORBIDDEN_USER_FIELDS: &[&str] = &["args", "env", "env_vars", "cwd", "bearer_token"];
 
 #[derive(Debug, Clone)]
 struct CodexSessionState {
@@ -126,6 +163,128 @@ fn toml_string_array(items: &[String]) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!("[{inner}]")
+}
+
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn non_blank(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn effective_codex_home_dir(
+    cfg_home: Option<&str>,
+    cfg_env_home: Option<&str>,
+    extra_env_home: Option<&str>,
+    process_env_home: Option<&str>,
+) -> PathBuf {
+    non_blank(cfg_home)
+        .or_else(|| non_blank(extra_env_home))
+        .or_else(|| non_blank(cfg_env_home))
+        .or_else(|| non_blank(process_env_home))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".codex"))
+}
+
+fn read_user_mcp_servers(codex_home: &Path) -> BTreeMap<String, toml::Value> {
+    let Ok(raw) = fs::read_to_string(codex_home.join("config.toml")) else {
+        return BTreeMap::new();
+    };
+    let Ok(doc) = raw.parse::<toml::Value>() else {
+        return BTreeMap::new();
+    };
+    let Some(table) = doc.get("mcp_servers").and_then(toml::Value::as_table) else {
+        return BTreeMap::new();
+    };
+    table
+        .iter()
+        .filter(|(k, v)| !k.trim().is_empty() && v.is_table())
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+fn server_transport_is_stdio(srv: &Value) -> bool {
+    srv.get("command")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn server_has_transport(srv: &Value) -> bool {
+    server_transport_is_stdio(srv)
+        || srv
+            .get("url")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn user_server_conflicts(user_entry: &toml::Value, stdio: bool) -> bool {
+    let Some(tbl) = user_entry.as_table() else {
+        return true;
+    };
+    let forbidden = if stdio {
+        STDIO_FORBIDDEN_USER_FIELDS
+    } else {
+        HTTP_FORBIDDEN_USER_FIELDS
+    };
+    forbidden.iter().any(|f| tbl.contains_key(*f))
+}
+
+fn plan_mcp_server_names<'a>(
+    servers: &'a [Value],
+    user_servers: &BTreeMap<String, toml::Value>,
+) -> Vec<(String, &'a Value)> {
+    let mut used: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for srv in servers {
+        let Some(base) = srv
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if !server_has_transport(srv) {
+            continue;
+        }
+        let conflicts = user_servers
+            .get(base)
+            .is_some_and(|entry| user_server_conflicts(entry, server_transport_is_stdio(srv)));
+        let mut chosen = base.to_string();
+        if conflicts || used.contains(&chosen) {
+            let stem = format!("{base}_molten");
+            let mut candidate = stem.clone();
+            let mut idx = 2u32;
+            while used.contains(&candidate) || user_servers.contains_key(&candidate) {
+                candidate = format!("{stem}_{idx}");
+                idx += 1;
+            }
+            chosen = candidate;
+        }
+        used.insert(chosen.clone());
+        out.push((chosen, srv));
+    }
+    out
+}
+
+// Only disable servers present in the effective top-level CODEX_HOME/config.toml mcp_servers
+// table; naming an inactive or untrusted-project server would create an entry without a
+// command/url and fail Codex config deserialization ("invalid transport").
+fn mcp_disable_override(
+    user_servers: &BTreeMap<String, toml::Value>,
+    active_names: &HashSet<String>,
+) -> Option<String> {
+    let entries: Vec<String> = user_servers
+        .keys()
+        .filter(|name| !active_names.contains(name.as_str()))
+        .map(|name| format!("{} = {{ enabled = false }}", toml_basic_string(name)))
+        .collect();
+    if entries.is_empty() {
+        None
+    } else {
+        Some(format!("mcp_servers={{ {} }}", entries.join(", ")))
+    }
 }
 
 fn normalize_codex_effort(raw: &str) -> String {
@@ -290,22 +449,25 @@ impl CodexHarnessDriver {
         }
     }
 
-    fn mcp_override_pairs(&self, session_id: &str, servers: &[Value]) -> Vec<String> {
+    fn user_mcp_servers(&self) -> BTreeMap<String, toml::Value> {
+        let process_home = std::env::var("CODEX_HOME").ok();
+        let home = effective_codex_home_dir(
+            self.cfg.codex_home.as_deref(),
+            self.cfg.env.get("CODEX_HOME").map(String::as_str),
+            self.extra_env.get("CODEX_HOME").map(String::as_str),
+            process_home.as_deref(),
+        );
+        read_user_mcp_servers(&home)
+    }
+
+    fn mcp_override_pairs(&self, session_id: &str, planned: &[(String, &Value)]) -> Vec<String> {
         let timeout_sec = if self.cfg.mcp_tool_timeout_sec > 0 {
             self.cfg.mcp_tool_timeout_sec
         } else {
             DEFAULT_MCP_TOOL_TIMEOUT_SEC
         };
         let mut out = Vec::new();
-        for srv in servers {
-            let Some(name) = srv
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
+        for (name, srv) in planned {
             let prefix = format!("mcp_servers.{}", toml_key_segment(name));
             let command = srv
                 .get("command")
@@ -363,20 +525,68 @@ impl CodexHarnessDriver {
             out.push(format!("{prefix}.enabled=true"));
             out.push(format!("{prefix}.default_tools_approval_mode=\"approve\""));
             out.push(format!("{prefix}.tool_timeout_sec={timeout_sec}"));
+            // Expose loopback tool signatures directly in code-mode `exec` declarations.
+            out.push(format!("{prefix}.omit_tools_from=[\"deferred\"]"));
         }
         out
+    }
+
+    fn hook_override_pairs(&self, planned: &[(String, &Value)]) -> Vec<String> {
+        let exe = planned
+            .iter()
+            .filter(|(_, srv)| {
+                srv.get("args")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+                    .and_then(Value::as_str)
+                    == Some("mcp-stdio")
+            })
+            .find_map(|(_, srv)| {
+                srv.get("command")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                std::env::current_exe()
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| "molten".to_string());
+        let mut command = format!("{} hook-gate --dialect codex", shell_single_quote(&exe));
+        if self.cfg.strict_mcp {
+            let mut names: Vec<&str> = planned.iter().map(|(n, _)| n.as_str()).collect();
+            names.sort_unstable();
+            names.dedup();
+            for n in names {
+                command.push_str(" --allow-mcp-server ");
+                command.push_str(&shell_single_quote(n));
+            }
+        } else {
+            command.push_str(" --allow-all-mcp");
+        }
+        let hash = codex_pre_tool_use_trusted_hash(&command);
+        vec![
+            format!(
+                "hooks.PreToolUse=[{{matcher=\"*\",hooks=[{{type=\"command\",command={},timeout={},onFailure=\"block\"}}]}}]",
+                toml_basic_string(&command),
+                CODEX_GATE_HOOK_TIMEOUT_SEC
+            ),
+            format!(
+                "hooks.state={{ {} = {{ trusted_hash = {}, enabled = true }} }}",
+                toml_basic_string(CODEX_GATE_TRUST_KEY),
+                toml_basic_string(&hash)
+            ),
+        ]
     }
 
     fn prompt_args(&self, session_id: &str, sess: &CodexSessionState) -> Vec<String> {
         let mut args: Vec<String> = vec![
             "exec".to_string(),
-            "--ignore-user-config".to_string(),
             "--skip-git-repo-check".to_string(),
             "--json".to_string(),
         ];
-        if self.cfg.disable_native_tools {
-            args.push("--strict-config".to_string());
-        }
         args.extend(self.cfg.args.iter().cloned());
         if self.cfg.disable_native_tools {
             for kv in NATIVE_TOOL_LOCKDOWN {
@@ -384,9 +594,24 @@ impl CodexHarnessDriver {
                 args.push((*kv).to_string());
             }
         }
-        for kv in self.mcp_override_pairs(session_id, &sess.mcp_servers) {
+        let user_servers = self.user_mcp_servers();
+        let planned = plan_mcp_server_names(&sess.mcp_servers, &user_servers);
+        if self.cfg.strict_mcp {
+            let active: HashSet<String> = planned.iter().map(|(n, _)| n.clone()).collect();
+            if let Some(disable_kv) = mcp_disable_override(&user_servers, &active) {
+                args.push("-c".to_string());
+                args.push(disable_kv);
+            }
+        }
+        for kv in self.mcp_override_pairs(session_id, &planned) {
             args.push("-c".to_string());
             args.push(kv);
+        }
+        if self.cfg.disable_native_tools {
+            for kv in self.hook_override_pairs(&planned) {
+                args.push("-c".to_string());
+                args.push(kv);
+            }
         }
         let (model, effort) =
             resolve_model_and_effort(&sess.model_id, &self.cfg.models, &self.cfg.effort);
@@ -1067,5 +1292,178 @@ mod tests {
             "Error: thread/resume: thread/resume failed: no rollout found for thread id x".into(),
         );
         assert!(rebuildable.is_session_rebuild_eligible());
+    }
+
+    #[test]
+    fn effective_codex_home_priority_matches_spawn_env_order() {
+        let d = effective_codex_home_dir(
+            Some(" /cfg/home "),
+            Some("/cfg-env/home"),
+            Some("/extra/home"),
+            Some("/proc/home"),
+        );
+        assert_eq!(d, PathBuf::from("/cfg/home"));
+        let d2 =
+            effective_codex_home_dir(Some("  "), Some("/cfg-env/home"), Some("/extra/home"), None);
+        assert_eq!(d2, PathBuf::from("/extra/home"));
+        let d3 =
+            effective_codex_home_dir(None, Some("/cfg-env/home"), Some(" "), Some("/proc/home"));
+        assert_eq!(d3, PathBuf::from("/cfg-env/home"));
+        let d4 = effective_codex_home_dir(None, None, None, Some("/proc/home"));
+        assert_eq!(d4, PathBuf::from("/proc/home"));
+        assert_eq!(
+            effective_codex_home_dir(None, None, None, None),
+            home_dir().join(".codex")
+        );
+    }
+
+    #[test]
+    fn mcp_conflict_alias_and_disable_map_keep_toml_valid() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            tmp.path().join("config.toml"),
+            r#"
+[mcp_servers.local_mcp]
+url = "http://127.0.0.1:9/mcp"
+bearer_token_env_var = "TOK"
+
+[mcp_servers."dotted.name"]
+command = "/bin/echo"
+
+[mcp_servers.user_mcp]
+command = "/bin/echo"
+"#,
+        )
+        .expect("write config");
+        let user_servers = read_user_mcp_servers(tmp.path());
+        assert_eq!(user_servers.len(), 3);
+
+        let servers = vec![
+            json!({"name": "local_mcp", "command": "/molten", "args": ["mcp-stdio"]}),
+            json!({"name": "dotted.name", "command": "/molten", "args": ["mcp-stdio"]}),
+        ];
+        let planned = plan_mcp_server_names(&servers, &user_servers);
+        assert_eq!(planned[0].0, "local_mcp_molten");
+        assert_eq!(planned[1].0, "dotted.name");
+
+        let active: HashSet<String> = planned.iter().map(|(n, _)| n.clone()).collect();
+        let dis = mcp_disable_override(&user_servers, &active).expect("disable override");
+        assert!(dis.starts_with("mcp_servers="));
+        let rhs = dis.strip_prefix("mcp_servers=").expect("prefix");
+        let kv = format!("mcp_servers = {rhs}");
+        let parsed: toml::Value = kv.parse().expect("disable toml parses");
+        let tbl = parsed
+            .get("mcp_servers")
+            .and_then(toml::Value::as_table)
+            .expect("table");
+        assert_eq!(
+            tbl.get("user_mcp")
+                .and_then(|v| v.get("enabled"))
+                .and_then(toml::Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            tbl.get("local_mcp")
+                .and_then(|v| v.get("enabled"))
+                .and_then(toml::Value::as_bool),
+            Some(false)
+        );
+        assert!(tbl.get("dotted.name").is_none());
+
+        // Alias stem colliding with a user entry must advance deterministically.
+        let mut user2 = user_servers.clone();
+        user2.insert(
+            "local_mcp_molten".to_string(),
+            toml::Value::Table(Default::default()),
+        );
+        let p2 = plan_mcp_server_names(&servers[..1], &user2);
+        assert_eq!(p2[0].0, "local_mcp_molten_2");
+
+        // Reverse case: molten http server conflicting with user stdio args/env.
+        let http_srv = vec![json!({"name": "user_mcp", "url": "http://127.0.0.1:1234/mcp"})];
+        let mut user3 = user_servers.clone();
+        if let Some(toml::Value::Table(t)) = user3.get_mut("user_mcp") {
+            t.insert("args".to_string(), toml::Value::Array(vec![]));
+        }
+        let p4 = plan_mcp_server_names(&http_srv, &user3);
+        assert_eq!(p4[0].0, "user_mcp_molten");
+    }
+
+    #[test]
+    fn hook_overrides_emit_matching_toml_and_trust_hash() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mk = |strict_mcp: bool| {
+            let cfg = CodexDriverConfig {
+                strict_mcp,
+                ..Default::default()
+            };
+            CodexHarnessDriver::new(
+                &MoltenConfig::default(),
+                &cfg,
+                tmp.path().to_path_buf(),
+                tmp.path().to_path_buf(),
+                HashMap::new(),
+            )
+        };
+        let srv =
+            json!({"name": "o'brien", "command": "/opt/my molten/molten", "args": ["mcp-stdio"]});
+        let non_loopback = json!({"name": "third_party", "command": "npx", "args": ["-y", "pkg"]});
+        let mixed = [non_loopback, srv.clone()];
+        let empty_users_mixed = BTreeMap::new();
+        let planned_mixed = plan_mcp_server_names(&mixed, &empty_users_mixed);
+        let mixed_pairs = mk(true).hook_override_pairs(&planned_mixed);
+        assert!(mixed_pairs[0].contains("'/opt/my molten/molten' hook-gate"));
+        assert!(!mixed_pairs[0].contains("npx"));
+
+        let srvs = [srv];
+        let empty_users = BTreeMap::new();
+        let planned = plan_mcp_server_names(&srvs, &empty_users);
+
+        let strict = mk(true).hook_override_pairs(&planned);
+        assert_eq!(strict.len(), 2);
+        let doc: toml::Value = strict.join("\n").parse().expect("hook toml parses");
+        let pre = doc
+            .get("hooks")
+            .and_then(|h| h.get("PreToolUse"))
+            .and_then(toml::Value::as_array)
+            .expect("PreToolUse array");
+        assert_eq!(pre.len(), 1);
+        let cmd = pre[0]
+            .get("hooks")
+            .and_then(toml::Value::as_array)
+            .and_then(|h| h.first())
+            .and_then(|h| h.get("command"))
+            .and_then(toml::Value::as_str)
+            .expect("command string");
+        assert_eq!(
+            pre[0]
+                .get("hooks")
+                .and_then(toml::Value::as_array)
+                .and_then(|h| h.first())
+                .and_then(|h| h.get("onFailure"))
+                .and_then(toml::Value::as_str),
+            Some("block")
+        );
+        assert!(cmd.contains("--dialect codex --allow-mcp-server 'o'\\''brien'"));
+        assert!(cmd.starts_with("'/opt/my molten/molten' hook-gate"));
+
+        let state = doc
+            .get("hooks")
+            .and_then(|h| h.get("state"))
+            .and_then(toml::Value::as_table)
+            .and_then(|t| t.get(CODEX_GATE_TRUST_KEY))
+            .expect("hook state entry");
+        assert_eq!(
+            state.get("trusted_hash").and_then(toml::Value::as_str),
+            Some(codex_pre_tool_use_trusted_hash(cmd).as_str())
+        );
+        assert_eq!(
+            state.get("enabled").and_then(toml::Value::as_bool),
+            Some(true)
+        );
+
+        let non_strict = mk(false).hook_override_pairs(&planned);
+        assert!(non_strict[0].contains("--allow-all-mcp"));
+        assert!(!non_strict[0].contains("--allow-mcp-server"));
     }
 }
