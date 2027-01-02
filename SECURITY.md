@@ -18,11 +18,11 @@
   - `claude-code` 驱动默认启用 `--tools ""`、`--strict-mcp-config` 与 `--mcp-config <loopback.json>`，从 CLI 参数层彻底关闭原生工具集。
   - `codex` 驱动默认保留本地 `config.toml`（不用 `--ignore-user-config`/`--strict-config`，保留 `memory`/`notify` 等配置），注入 `sandbox_mode="read-only"`、`approval_policy="never"`、`features.shell_tool=false`、`agents.enabled=false` 等 29 项 `-c` 覆盖，并注入带预置 `trusted_hash`（`hooks.state` 固定 session-flags key）的 `PreToolUse` hook 执行 `molten hook-gate --dialect codex`（`onFailure="block"`、超时 10s，hook 本地裁决失败关闭）。门禁精确匹配回环 MCP 前缀（`mcp__<server>__<非空工具名>`），拒绝原生工具与未授权 MCP（含 `read_mcp_resource`）；`strict_mcp = true` 时额外以 `enabled=false` 禁用 `CODEX_HOME/config.toml` 顶层非回环 MCP server。回环 MCP 经 `-c mcp_servers.*` 注入并按会话绑定 `--session-id`。
 - **控制标签防注入、模型路由隔离与防自环**：
-  - 历史解析层对用户输入中的伪造控制标记（`<system-reminder>`、`<task-notification>`、`[context-block]`、`[omitted]`）执行转义，并对行首裸 `/` 插入 `U+200B` 防止触发上游 CLI 斜杠命令。
-  - 多后端模型目录摄入自动剔除 `exclude_providers` 前缀族（`magpie`、`magpie-*`、`magpie_*`）与 `molten/*` 自引用条目，防止本地网关双向同步导致请求放大死循环；未命中任何已配置槽位的未知模型直接返回 `400 invalid_request_error`，绝不误泄漏至无关的外部 `gemini-api` 端点。
+  - 历史解析层的 `sanitize_single_line` 仅作用于单行预览/摘要字段，对命中的内部控制标签与上下文块/省略标记执行圆括号转义清洗，多行用户正文原样透传、不做全局标签替换（正文隔离依赖结构化消息构造与边界包裹），并对行首裸 `/` 插入 `U+200B` 防止触发上游 CLI 斜杠命令。
+  - 多后端模型目录摄入自动剔除 `exclude_providers` 前缀族（`magpie`、`magpie-*`、`magpie_*`）与 `molten/*` 自引用条目，防止本地网关双向同步导致请求放大死循环；非 Gemini 命名的未知模型在未命中槽位目录并经内联平面后缀重试与节流刷新后仍失败时直接返回 `400 invalid_request_error`，绝不泄漏至 `gemini-api`；已挂载 `gemini-api` 时，`gemini-*`/`gemini-api/` 前缀/`auto` 等 `is_gemini_api_routable_model` 范围内的模型可由 `gemini-api` 正常兜底。
 - **最小权限落盘、统一 SQLite 单真相与跨会话访问隔离**：
   - 状态目录（默认 `~/.config/molten`）按 `0700` 创建，核心状态集中落盘于 `0600` 权限的单一 SQLite WAL 数据库 `<state-dir>/state.db` 与 `0600` 权限的 `vault.key`、`config.toml`、`authorized_keys`，并由仓库 `.gitignore` 默认忽略防止运行态产物误提交。
-  - 外置上下文块（`context/`）、溢写输出（`spill/`）与 trace 快照在 Unix 平台上以原子写配合 `0600` 权限落盘，受文件数、总字节数与 TTL 定期回收约束。
+  - 外置上下文块（`context/`）、溢写输出（`spill/`）与 trace 快照在 Unix 平台上以原子写配合 `0600` 权限落盘，分别按各自策略回收：`spill/` 受 `24h` TTL（`spill_retention_hours`）、`500` 文件数与 `64 MiB` 总字节约束；`context/` 的 TTL（`context_orphan_hours` 默认 `1h`）仅清理孤儿目录，`200` 目录数 / `64 MiB` 上限约束冷目录；`traces/` 快照仅按 `max_entries`（默认 `200`）条数轮转，无总字节上限与 TTL。
   - `GET /v1/sessions/:session_id/context/:block_id` 对 `spill-*` 溢写块强制校验目标会话归属权（基于会话真实引用的溢写清单），跨会话或孤儿 `spill-*` 读取一律 fail-closed 返回 `404`。
 - **统一认证 MCP 总线与零信任执行面边界**：
   - `[features]` 四项核心能力（`multi_plane`、`syscall_interceptors`、`vault_redaction`、`distributed_fabric`）默认全开为 `true`（可显式配置 `false` 关闭）。
@@ -33,7 +33,7 @@
 - **单源、重启安全的 AEAD `$MOLTEN_VAULT` 盲态脱敏与已知局限**：
   - `TurnEngine`、`McpPoolManager` 与统一 `ControlMcpState` 共享唯一 `Arc<SessionVaultStore>` 与 `Arc<InterceptorChain>` 实例，消除跨路径裂脑。
   - `VaultSyscallInterceptor` 基于 9 类内置凭据规则与自定义线性 DFA 正则（编译状态机上限 `1 MiB`，防范正则回溯 DoS），将敏感文本置换为定长 `$MOLTEN_VAULT_<16-hex>` 句柄，并在以下全部落盘/转发路径生效：**写入 `spill/` 磁盘文件前、写入 `>32 KiB` 外置上下文块 `cb-*.txt` 前、以及故障转移/冷重建重放合成消息发往备用上游前**；子代理会话自动继承父会话 Vault 作用域，共享同一句柄池且删除子代理不会误清父会话句柄。
-  - 句柄映射使用 `ChaCha20-Poly1305` AEAD 配合 `0600` 权限 `<state-dir>/vault.key` 加密持久化于 `state.db`（`vault_handles` 表），中枢重启后仍可安全还原而不落盘明文；`molten_vault_status` 仅返回规则名与掩码 SHA-256 摘要，永不回流明文；遇到未知或已失效句柄时严格 fail-closed 拒绝外发。
+  - 句柄映射使用 `ChaCha20-Poly1305` AEAD 配合 `0600` 权限 `<state-dir>/vault.key` 加密持久化于 `state.db`（`vault_handles` 表），中枢重启后仍可安全还原而不落盘明文；`molten_vault_status` 返回 `ruleNames`、`sessionId`、`policy` 与 `handles`（每项含句柄名 `handle`、规则名 `rule` 与掩码摘要 `maskedDigest`），永不回流秘密明文；遇到未知或已失效句柄时严格 fail-closed 拒绝外发。
   - **已知局限**：脱敏仅针对 UTF-8 文本与 JSON 参数做确定性模式匹配，不覆盖图片/二进制流或未注册规则的非结构化自然语言秘密；若需隔离本地磁盘风险，务必妥善保护 `<state-dir>/vault.key` 与 `state.db` 的宿主用户权限。
 - **受控远程媒体抓取**：下游 `image_url` 远程抓取限制传输协议、MIME 白名单（`png`/`jpeg`/`gif`/`webp`）、连接超时与 `max_image_bytes` / `max_turn_media_bytes` 字节上限。
 
@@ -42,7 +42,7 @@
 可选的三阶段 trace 记录器（`[acp.trace]` 或 `MOLTEN_TRACE_DIR`）默认 `redact = false`，以便在本地复现复杂协议分叉时保留完整入站 HTTP 头、请求体、摘要链与出站 blocks。
 
 - 仅在受控本地排障期间临时开启 trace，排障结束后立即关闭并清理 `<state-dir>/traces/`。
-- 向公开 Issue 或 Pull Request 附加诊断材料前，必须先设置 `redact = true` 重新采集并人工复核；`redact = true` 会自动掩码鉴权头、`Bearer` / `molten_*` / `sk-*` / `AIza*` 令牌模式及内联 base64 媒体载荷。
+- 向公开 Issue 或 Pull Request 附加诊断材料前，必须先设置 `redact = true` 重新采集并人工复核；`redact = true` 会自动掩码敏感请求头（`Authorization`、`Proxy-Authorization`、`x-api-key`、`api-key`、`Cookie`、`Set-Cookie`、`x-bridge-mcp-token`、`x-molten-mcp-token`）、`Bearer <token>`、`sk-` 后接至少 12 位字符、`AIza` 后接至少 20 位字符的令牌模式及内联 base64 数据载荷；代码无专门匹配裸 `molten_*` 令牌的专属正则，非上述 Header/Bearer 位置出现的自定义 `molten_*` key 仍须人工复核。
 
 ## 漏洞报告
 

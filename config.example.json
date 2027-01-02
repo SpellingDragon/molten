@@ -53,14 +53,11 @@
     ],
     "excludeProviders": ["magpie"],
     "mcpOnly": true,
-    "mcpReadyRetries": 1,
-    "probeOnStart": false
+    "mcpReadyRetries": 1
   },
   "claude": {
     "bin": "claude",
     "args": [],
-    "effort": "high",
-    "ephemeralModel": "claude-haiku-4-5",
     "strictMcp": true,
     "disableNativeTools": true,
     "permissionMode": "bypassPermissions",

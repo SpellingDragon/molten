@@ -8,7 +8,7 @@
 flowchart LR
   Q["Qoder (~/.qoder/settings.json)"] -->|"Chat Completions (stream: true)"| G["Optional Gateway (magpie :3425)"]
   G -->|"127.0.0.1:8318/v1 (or :8319/v1)"| M["molten"]
-  M -->|"local_mcp + hook-gate / patch / --tools '' / --strict-config"| U["Upstream Runtime (acp / dsh / claude-code / codex)"]
+  M -->|"local_mcp + hook-gate / patch / --tools '' / claude --strict-mcp-config"| U["Upstream Runtime (acp / dsh / claude-code / codex / gemini-api)"]
 ```
 
 | 接入项 | 位置 / 配置说明 |
@@ -75,7 +75,7 @@ Qoder 场景需持续覆盖的核心断言：
 - C4：恢复快照无条件外置、输出 `=== Compaction boundary`、超 32 KiB 历史保尾外置。
 - C5：`tool_suspend -> tool_replay -> tool_resume` 完整状态转移与 `>8 KiB` 溢写小票诊断提取。
 - C6：`Read` 工具读图在 `image_direct = true / false` 下分别走 `tool_resume` 或 `tool_interrupt (why = tool-image)`。
-- C7：`Agent` 自动后台化、长 `Bash` 钳制至 `<= 120,000 ms` 且只读/编辑工具位于 `NON_BG_TOOLS` 白名单。
+- C7：`Agent`（schema 含 `run_in_background` 属性时）自动后台化；`Bash` 缺省/非正 `timeout` 补 `120,000 ms`，超 `120,000 ms` 且支持 `run_in_background` 时转后台执行（保留原 `timeout` 数值，不支持后台参数时原样透传）；只读/编辑工具位于 `NON_BG_TOOLS` 白名单。
 - C8：`tool_choice = "none"` 时 0 工具暴露且零幽灵 `cb-*` ID。
 - C9：单轮与多轮工具链每帧 `prompt_tokens > 0` 且终局对账累计精确等于上游真实用量。
 - C10：单进程 `acp` + `dsh` 双后端下切换模型触发 `why = "backend-switch"` 全量迁移且回环工具链不中断。

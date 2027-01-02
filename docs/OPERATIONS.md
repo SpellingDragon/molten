@@ -34,7 +34,7 @@ molten mcp-serve [--host <host>] [--port <port>] [--path <path>] (--mcp-stdio <c
 
 # 查询/管理统一会话、工作区路由与执行面状态（传入非本地 --hub 时自动走 SSH 公钥鉴权）
 molten state [--hub <url>] [--key <key>] [--ssh-key <path>] [--json]
-molten session <list|show|context|bind|unbind|delete> ... [--hub <url>] [--ssh-key <path>] [--json]
+molten session <list|show|context|activate|bind|unbind|delete> ... [--hub <url>] [--ssh-key <path>] [--json]
 molten workspace <list|bind|unbind> ... [--hub <url>] [--ssh-key <path>] [--json]
 molten plane list [--hub <url>] [--ssh-key <path>] [--json]
 
@@ -66,13 +66,13 @@ molten reasoning-worker --hub <url> --slot <id> [--kind <acp|dsh|claude-code|cod
 |---|---|---|---|
 | `MOLTEN_DIR` | `BRIDGE_DIR` | `~/.config/molten` | 状态目录（存放配置、`state.db`、`vault.key`、`authorized_keys`、外置块、溢写文件、补丁与日志） |
 | `MOLTEN_CONFIG` | `BRIDGE_CONFIG` | 自动发现 | 显式配置文件路径；缺省按 `<state-dir>/config.toml` -> `<state-dir>/config.json` 顺序查找 |
-| `MOLTEN_LOG` | `BRIDGE_LOG` | `<state-dir>/molten.log` | 主进程结构化 JSON 日志路径 |
+| `MOLTEN_LOG` | `BRIDGE_LOG` | 无效（生产未消费；主请求日志实际固定为 `<state-dir>/requests.jsonl`） | 读取这两个变量的 `default_log_file` 生产零调用；主进程请求日志固定写入 `<state-dir>/requests.jsonl` |
 | `MOLTEN_TRACE_DIR` | `BRIDGE_TRACE_DIR` | `<state-dir>/traces` | 设置为非空路径时启用三阶段 trace 快照落盘 |
 | `GEMINI_API_KEY` | - | 无 | `gemini-api` 驱动默认读取的 API Key 环境变量（可经 `gemini_api.api_key_env` 自定义） |
 | `CODEX_HOME` | - | `~/.codex` | `codex` 驱动查找 `auth.json` 登录态与 `models_cache.json` 的目录（优先级低于 `codex.codex_home`） |
-| `MOLTEN_FEATURE_MULTI_PLANE` | - | `true` | 覆盖 `features.multi_plane`（设为 `0/false/no/off` 可关闭北向多 `local_mcp_{plane}` 与南向执行面/会话控制工具） |
+| `MOLTEN_FEATURE_MULTI_PLANE` | - | `true` | 覆盖 `features.multi_plane`（设为 `0/false/no/off` 时 `/v1/models` 不再展开 `{model}@{plane}` 变体；不改变北向 `local_mcp`/`local_mcp_ro` 服务名，也不隐藏或禁用 17 项控制工具） |
 | `MOLTEN_FEATURE_SYSCALL_INTERCEPTORS` | - | `true` | 覆盖 `features.syscall_interceptors`（设为 `0/false/no/off` 可关闭跨执行面单源 `InterceptorChain` 双向钩子） |
-| `MOLTEN_FEATURE_VAULT_REDACTION` | - | `true` | 覆盖 `features.vault_redaction`（设为 `0/false/no/off` 可关闭 AEAD `$MOLTEN_VAULT_<16-hex>` 盲化还原与 Vault 控制工具） |
+| `MOLTEN_FEATURE_VAULT_REDACTION` | - | `true` | 覆盖 `features.vault_redaction`（设为 `0/false/no/off` 时关闭 AEAD `$MOLTEN_VAULT_<16-hex>` 自动盲化/还原管线与默认 vault store 创建；3 个 `molten_vault_*` 工具仍照常出现在 `tools/list` 并可调用，在无默认 vault store 时按运行时 fallback 行为工作） |
 | `MOLTEN_FEATURE_DISTRIBUTED_FABRIC` | - | `true` | 覆盖 `features.distributed_fabric`（设为 `0/false/no/off` 可关闭 `/v1/fabric/*` 四端执行面与推理面双向互联端点） |
 | `MOLTEN_REQUIRE_SSH_AUTH` | - | `false` | 覆盖 `auth.require_ssh_auth`（`1/true/yes/on` 即使本机回环也强制要求 SSH 公钥认证，适合前置 HTTPS 反向代理） |
 | `MOLTEN_SSH_KEY` | - | 自动发现 | 覆盖 `auth.ssh_key`（指定非本地客户端签名使用的 SSH 私钥或 `.pub` 路径；缺省自动发现 `ssh-agent` 与 `~/.ssh/id_ed25519` / `id_ecdsa` / `id_rsa`） |
@@ -84,12 +84,12 @@ molten reasoning-worker --hub <url> --slot <id> [--kind <acp|dsh|claude-code|cod
 
 ### 启动 Fail-Closed 校验
 
-服务启动与 `molten doctor` 通过 `validate_with_state_dir(Some(&state_dir))` 执行 fail-closed 校验，满足以下任一风险条件时直接拒绝启动并返回非零退出码：
-- `key` 去除首尾空白后为空字符串，且 `[auth]` 中未配置 `authorized_keys` / `authorized_keys_file` 且磁盘 `<state-dir>/authorized_keys` 不存在有效公钥（若已通过 `molten auth add-key` 写入 `<state-dir>/authorized_keys`，允许仅靠 SSH 公钥启动）。
-- `host` 绑定在非回环地址（非 `localhost`、`127.x.x.x`、`::1`）且 `key` 仍为示例占位值 `"CHANGE_ME"` 且未配置任何有效 SSH 公钥（仅绑定回环地址时允许 `"CHANGE_ME"` 并输出启动告警；非回环暴露时运行时还会强制要求 SSH 公钥认证，静态 `key` 一律拒绝）。
-- `acp` 驱动启用 `mcp_only = true` 时，`<state-dir>/workspace/.agents/hooks.json` 写入或权限设置失败。
-- `dsh` 驱动作为主后端或启用 `[dsh] enabled = true` 且 `mcp_only = true` 时，`<state-dir>/dsh-molten.patch.yml` 或 `<state-dir>/workspace/hooks.json` 写入失败。
-- `plane_endpoints`、`execution_planes`、`reasoning_slots` 或 `fallback_slots` 违反跨表引用完整性（如 `plane_id` 非法或未在已声明的 `execution_planes` 中定义、`reasoning_slots` ID 重复、`remote-peer` 缺少合法的 `http(s)://` `peer_url`、`fallback_slots` 自引用或指向不存在的槽位、`allowed_planes`/`default_planes` 引用未知平面）。
+服务启动（`router.rs:2007`）与 `molten doctor`（`main.rs:2000`）均调用 `validate_with_state_dir(Some(&state_dir))` 执行 fail-closed 校验；完整启动链路中的拒启/阻断点分布在三个阶段（满足任一条件即失败，注意并非全部在 `validate_with_state_dir` 内部）：
+- `key` 去除首尾空白后为空字符串，且 `[auth]` 中未配置 `authorized_keys` / `authorized_keys_file` 且磁盘 `<state-dir>/authorized_keys` 不存在有效公钥（若已通过 `molten auth add-key` 写入 `<state-dir>/authorized_keys`，允许仅靠 SSH 公钥启动）（在 `validate_with_state_dir` 中检查）。
+- `host` 绑定在非回环地址（非 `localhost`、`127.x.x.x`、`::1`）且 `key` 仍为示例占位值 `"CHANGE_ME"` 且未配置任何有效 SSH 公钥（仅绑定回环地址时允许 `"CHANGE_ME"` 并输出启动告警；非回环暴露时运行时还会强制要求 SSH 公钥认证，静态 `key` 一律拒绝）（在 `validate_with_state_dir` 中检查）。
+- `acp` 驱动启用 `mcp_only = true` 时，`<state-dir>/workspace/.agents/hooks.json` 写入或权限设置失败（发生在驱动实例化阶段，非 `validate_with_state_dir` 内部）。
+- `dsh` 驱动作为主后端或启用 `[dsh] enabled = true` 且 `mcp_only = true` 时，`<state-dir>/dsh-molten.patch.yml` 或 `<state-dir>/workspace/hooks.json` 写入失败（发生在驱动实例化阶段，非 `validate_with_state_dir` 内部）。
+- 跨表引用完整性（在配置解析 `parse_str` 阶段校验，非 `validate_with_state_dir`）：`plane_endpoints`、`execution_planes`、`reasoning_slots` 或 `fallback_slots` 违反跨表引用完整性（如 `plane_id` 非法或未在已声明的 `execution_planes` 中定义、`reasoning_slots` ID 重复、`remote-peer` 缺少合法的 `http(s)://` `peer_url`、`fallback_slots` 自引用或指向不存在的槽位、`default_plane`/`workspace_planes` 引用未声明平面）。注意 `allowed_planes`/`default_planes` 仅做 `check_plane_id` 格式正则校验，**不检查引用的平面是否已声明**，格式合法即通过。
 
 显式配置 `reasoning_slots` 时，本地（`local`）槽位的子进程就绪检查（`ensure_ready`）按槽位角色区分处理：首个槽位（主槽位）就绪失败仍会拒绝启动，错误消息附带槽位 `id`、`kind` 与 ACP 子进程退出状态/已排干的 stderr 尾部；非主槽位就绪失败不会阻断服务启动，而是将该槽位标记为 60 秒冷却（`/health` 中 `backends[*].cooling` 为 `true`，路由该槽位且无可用备用时的 429 冷却原因为 `startup_not_ready`），并在服务端 stderr 输出包含槽位 `id` 与详细原因的 `warning`。冷却期间路由与模型列表刷新会跳过该槽位（配置了 `fallback_slots` 的请求自动走备用槽位），冷却到期后下一次请求自动重试恢复。
 
@@ -142,7 +142,7 @@ molten reasoning-worker --hub <url> --slot <id> [--kind <acp|dsh|claude-code|cod
 | `interrupt_cancel_ms` | `1500` | `tool_interrupt` 等待在途工具收尾后发 `cancel` 的宽限时长（ms） |
 | `compaction_max_block_reads` | `8` | 只读压缩 MCP 单次允许分页读取的 `cb-*` 块上限 |
 | `sweep_every_minutes` | `60` | 后台定期归档与临时文件清理周期（分钟） |
-| `archive_after_days` | `30` | `BranchBook` 空闲分支迁入 `sessions.archive.gz` 的天数阈值 |
+| `archive_after_days` | `30` | `BranchBook` 空闲分支迁入 `state.db` 的 `session_archives` 表的天数阈值 |
 | `spill_retention_hours` | `24` | `spill/` 溢写文件保留时长（小时） |
 | `spill_max_files` | `500` | `spill/` 最大文件数 |
 | `spill_max_bytes` | `67108864`（64 MiB） | `spill/` 最大总字节数 |
@@ -306,7 +306,15 @@ models = ["gpt-6.3-astra", "gpt-6.2-sol"]
       "models": 6,
       "cooling": false,
       "mcpOnly": true,
-      "capabilities": { "image_direct": false, "safe_shutdown": true }
+      "capabilities": {
+        "imageDirect": false,
+        "safeShutdown": true,
+        "probed": false,
+        "source": "default",
+        "timedOut": false,
+        "fallback": { "imageDirect": true, "safeShutdown": false },
+        "reasons": { "imageDirect": "default_conservative", "safeShutdown": "default_conservative" }
+      }
     },
     {
       "id": "dsh",
@@ -315,7 +323,15 @@ models = ["gpt-6.3-astra", "gpt-6.2-sol"]
       "models": 4,
       "cooling": false,
       "mcpOnly": true,
-      "capabilities": { "image_direct": false, "safe_shutdown": true }
+      "capabilities": {
+        "imageDirect": false,
+        "safeShutdown": true,
+        "probed": false,
+        "source": "default",
+        "timedOut": false,
+        "fallback": { "imageDirect": true, "safeShutdown": false },
+        "reasons": { "imageDirect": "default_conservative", "safeShutdown": "default_conservative" }
+      }
     }
   ],
   "protocols": ["openai-chat", "openai-responses", "anthropic-messages"],
@@ -328,13 +344,15 @@ models = ["gpt-6.3-astra", "gpt-6.2-sol"]
     "distributedFabric": true
   },
   "executionPlanes": {
-    "enabled": true,
-    "allowedPlanes": null,
     "templates": [],
-    "bindings": []
+    "staticCount": 0,
+    "dynamicCount": 0,
+    "sessionBindings": 0,
+    "workspaceBindings": 0,
+    "liveBoundSessions": 0,
+    "defaultPlane": null
   },
   "interceptors": {
-    "enabled": true,
     "interceptors": 1,
     "calls": 0,
     "shortCircuits": 0,
@@ -360,7 +378,7 @@ models = ["gpt-6.3-astra", "gpt-6.2-sol"]
 
 ## 4. 结构化日志字典
 
-`<state-dir>/molten.log` 采用按行 JSON 记录，核心检索字段如下：
+`<state-dir>/requests.jsonl` 采用按行 JSON 记录（内置 `LOG_MAX_BYTES`/`LOG_KEEP` 轮转，不受 `MOLTEN_LOG`/`BRIDGE_LOG` 环境变量影响），核心检索字段如下：
 
 | 字段 | 常见取值与含义 |
 |---|---|
@@ -388,7 +406,7 @@ models = ["gpt-6.3-astra", "gpt-6.2-sol"]
 
 - **`424 Failed Dependency`（`upstream backend credential missing` / `upstream refused the account`）**：
   - 含义：目标后端未登录或缺少上游 API Key（例如 `dsh` 使用 `deepseek-official` 路由但运行环境中未设置 `DEEPSEEK_API_KEY`，或 `agy` 登录态失效）。
-  - 处置：在 `[dsh.env]` 或服务启动环境中补齐上游凭据；若本机 `dsh` 桌面端已登录 DeepSeek Account，可改用上文 `provider = "deepseek-account"` 与对应桌面端 `home`。也可重新登录对应上游 CLI；若触发了 `401`/`403` 600 秒保护冷却，修复凭据后可等待冷却自然到期或在停止服务后清理 `state.db` 中的 `backend_cooldowns` 记录立即恢复。
+  - 处置：在 `[dsh.env]` 或服务启动环境中补齐上游凭据；若本机 `dsh` 桌面端已登录 DeepSeek Account，可改用上文 `provider = "deepseek-account"` 与对应桌面端 `home`。也可重新登录对应上游 CLI；若触发了槽位保护冷却（无状态 `gemini-api` 路径 `401`/`403` 均冷却 `600s`；有状态路径无备槽可切时 `401` 冷却 `60s`、`403` 冷却 `600s`；failover 切备槽路径原槽冷却 `30s`），修复凭据后可等待冷却自然到期或在停止服务后清理 `state.db` 中的 `backend_cooldowns` 记录立即恢复。
 - **`503 Service Unavailable`（`Retry-After: 2`）**：
   - 含义：上游子进程首次拉起较慢，`local_mcp` 未在 `mcp_ready_wait_ms` 内完成 `tools/list` 握手。
   - 处置：冷启动机器可适当调大 `mcp_ready_wait_ms`（如 `5000`）或 `mcp_ready_retries`（如 `2`）。

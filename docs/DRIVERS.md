@@ -7,7 +7,7 @@
 | `upstream` 值 | 兼容别名 | 传输协议 | 有状态分支 / 回环 MCP | 原生工具封锁机制 | 配额查询 `/v1/quota` |
 |---|---|---|---|---|---|
 | `acp` | `agy` | ACP v1 stdio JSON-RPC | 支持（`session/load` + 共享 `_meta` 令牌池） | `mcp_only = true` + `.agents/hooks.json` + `molten hook-gate` | 支持（`agy` profile） |
-| `dsh` | `deepseek-harness`、`deepseek` | `dsh --profile acp` stdio JSON-RPC | 支持（`session/resume` + 按会话 1:1 令牌池） | `mcp_only = true` + `dsh-molten.patch.yml` 禁用 15 个 `tool-*` 插件 + `workspace/hooks.json` | 不支持 |
+| `dsh` | `deepseek-harness`、`deepseek` | `dsh --profile acp` stdio JSON-RPC | 支持（`session/resume` + 按会话 1:1 令牌池） | `mcp_only = true` + `dsh-molten.patch.yml` 禁用 15 个内置插件（14 个 `tool-*` + `mcp-resources`）并配置 `workspace/hooks.json` | 不支持 |
 | `claude-code` | `claude` | CLI `stream-json` | 支持（`--session-id` / `--resume` + 1:1 令牌池） | `--tools ""` + `--strict-mcp-config --mcp-config <loopback.json>` | 不支持 |
 | `gemini-api` | `apikey`、`gemini` | HTTPS `v1beta` REST / SSE | 不支持（无状态直连） | 无上游原生工具 | 返回 `404` |
 | `codex` | `openai-codex`、`codex-cli` | `codex exec --json` 子进程 JSONL（`resume` 续接） | 支持（`state.db` `driver_known_sessions` 持久化 `thread_id` + 按会话 `mcp-stdio` 令牌池） | 保留本地 `config.toml`，29 项 `-c` 原生能力封锁覆盖 + 预置信任的 `PreToolUse` 门禁 hook + 非回环 MCP 禁用/拦截 | 支持（`codex app-server` `account/rateLimits/read`） |
@@ -18,8 +18,8 @@
 
 ### Profile 与命令行构造
 
-- `profile` 缺省时：若 `upstream` 为 `"agy"` 或 `acp.bin` 可执行文件名包含 `"agy"`，自动推断为 `agy`；否则推断为 `generic`。
-- `subcommand` 缺省时：`agy` profile 自动附带子命令 `"acp"`，`generic` profile 不附加子命令（显式设置 `subcommand = ""` 可强制关闭）。
+- `profile` 缺省时：先判 `dsh`（`upstream` 为 `"dsh"`/`"deepseek-harness"`/`"deepseek_harness"`/`"deepseek"` 或可执行文件名等于 `dsh`）推断为 `dsh`；否则若 `upstream` 为 `"agy"` 或 `acp.bin` 可执行文件名包含 `"agy"`，推断为 `agy`；否则推断为 `generic`。
+- `subcommand` 缺省时：`agy` profile 自动附带子命令 `"acp"`，`dsh` 与 `generic` profile 均不附加子命令（显式设置 `subcommand = ""` 可强制关闭）。
 - `args` 默认 `["--dangerously-skip-permissions"]`；对接非 `agy` 的通用 ACP 运行时时应按目标 CLI 参数覆写。
 
 ### 会话生命周期、有界取消与进程组监管
@@ -27,7 +27,7 @@
 驱动通过长连接 stdio JSON-RPC 调用以下 ACP 方法：
 - `session/new`：新建上游会话并挂载 `local_mcp`（大型压缩旁路仅挂载只读 `local_mcp_ro`）。
 - `session/load`：进程重启或空闲 MCP 子进程被 LRU 回收后，按原 `session_id` 热恢复持久化会话。
-- `session/set_model`：按请求模型与思考档位动态切换模型。
+- `session/set_config_option` 或 `session/set_model`：当上游声明 `configOptions`（`uses_config_options` 为真）时优先经 `session/set_config_option` 按请求模型与思考档位动态切换模型，否则走 `session/set_model`。
 - `session/prompt`：投递经 32 KiB 预算裁剪与行首 `/` 零宽转义后的 `PromptBlock` 序列。
 - `session/cancel`：客户端断连、轮中打断（`tool_interrupt`）或历史回退（`rewind`）时取消在途推理（宽限时间由 `interrupt_cancel_ms` 控制，默认 `1,500 ms`）；驱动对 `session/cancel` 写通知与等待回收均施加 `2,000 ms` 有界超时（`CANCEL_NOTIFY_TIMEOUT_MS` / `CANCEL_GRACE_TIMEOUT_MS`），写帧中途发生连接异常时立即剔除损坏连接并经 `SpawnCleanupGuard` 防止泄漏孤儿子进程。
 - `session/close`：销毁 `ephemeral` 旁路会话或已废弃分支。
@@ -52,13 +52,13 @@ Unix 平台通过 `setsid` 将上游 CLI 放入独立进程组，超时或服务
 驱动构造子进程命令的顺序为：
 
 ```sh
-<dsh.bin> [<dsh.entry_script>] --profile <dsh.dsh_profile> [--patch <state-dir>/dsh-molten.patch.yml] [dsh.args...]
+<dsh.bin> [<dsh.entry_script>] --profile <dsh.dsh_profile> --patch <state-dir>/dsh-molten.patch.yml [dsh.args...]
 ```
 
-- 支持直接调用全局 `dsh` 二进制，或令 `bin = "node"` 并通过 `entry_script` 指定 `@deepseek-ai/dsh/lib/bin.js` 入口脚本。
+- 支持直接调用全局 `dsh` 二进制，或令 `bin = "node"` 并通过 `entry_script` 指定 `@deepseek-ai/dsh/lib/bin.js` 入口脚本。此外，服务启动装配阶段恒调用 `write_dsh_patch_file` 生成 `<state-dir>/dsh-molten.patch.yml`（写盘失败阻断驱动装配）并恒以 `--patch` 传入，生产不存在不带 `--patch` 的分支。
 - 默认注入环境变量 `DSH_PERMISSION_MODE=danger-full-access`（避免无头 stdio 子进程卡在交互式终端确认），可选通过 `dsh.home` 覆写 `DSH_HOME`，并合并 `dsh.env` 自定义环境变量。`provider` 支持 `deepseek-official`（官方 API Key 路由）与 `deepseek-account`（复用本机 `dsh` 桌面端已登录的 DeepSeek Account 凭据，无需 `DEEPSEEK_API_KEY`；配合 `home` 指向桌面端 `DSH_HOME`）。
 - **双层原生工具封锁（`mcp_only = true`）**：
-  1. 启动前在 `<state-dir>/dsh-molten.patch.yml` 原子生成 Cordis 补丁文件，显式禁用 `dsh` 内置的全部 15 个原生 `tool-*` 插件（文件读写、编辑、Shell、Glob/Grep、Web、子代理与工作流执行插件），并写入 `provider` 与 `default_model` 默认路由。
+  1. 启动前在 `<state-dir>/dsh-molten.patch.yml` 原子生成 Cordis 补丁文件，显式禁用 `dsh` 内置的全部 15 个原生插件——14 个 `tool-*` 插件（文件读写、编辑、Shell、Glob/Grep、Web、子代理与工作流执行插件）与第 15 个 `mcp-resources` 插件，并写入 `provider` 与 `default_model` 默认路由。
   2. 同时在隔离工作区写入 `<state-dir>/workspace/hooks.json`，挂载 `molten hook-gate` 作为纵深防御门禁。
 
 ### `configOptions` 模型/档位发现、防环过滤与会话回环
@@ -79,15 +79,19 @@ claude -p \
   --output-format stream-json \
   --verbose \
   --include-partial-messages \
-  --tools "" \
-  --strict-mcp-config \
-  --mcp-config <loopback.json> \
-  [--session-id <id> | --resume <id>]
+  [--permission-mode <mode>] \
+  [--tools ""] \
+  [--strict-mcp-config] \
+  [--mcp-config <loopback.json>] \
+  [--model <model>] \
+  [--session-id <id> | --resume <id>] \
+  [claude.args...]
 ```
 
 - **原生工具封锁**：默认 `disable_native_tools = true`（传入 `--tools ""`）且 `strict_mcp = true`（传入 `--strict-mcp-config` 仅加载每会话生成的 `<loopback.json>`），确保全部工具调用均经 `molten mcp-stdio` 回环至下游客户端。
-- **有状态续接、无竞态取消与中断恢复**：以 `session_started`（同步写入 `state.db` `driver_known_sessions` 表）追踪子进程落盘状态——新会话首次 `spawn` 传入 `--session-id <uuid>` 并在进程拉起后立即标记已启动；后续无论是常规续轮还是 `tool_interrupt` 取消后重入，一律切换为 `--resume <uuid>`，消除 `--session-id` 重复占用冲突。驱动内部以统一 `CancelState` 互斥锁协同 `prompt` 与 `cancel`，彻底消除子进程拉起前或拉起窗口内收到 `cancel` 时的竞态逃逸。若上游本地会话文件损坏导致单会话 RPC 失败，`TurnEngine` 在首包发出前自动于同槽位基于 `BranchBook` 历史与最新请求体静默重建一次新会话重试（不计入槽位级熔断冷却）。
+- **有状态续接、无竞态取消与中断恢复**：分离维护内存标记与数据库已知记录——新会话首次 `spawn` 传入 `--session-id <uuid>`，子进程拉起后立即在内存置 `session_started = true`（供取消/中断后转 `--resume` 重入，此处不写数据库）；首轮 prompt 成功完成后才调用 `record_known_session` 把会话 UUID 持久化到 `state.db` 的 `driver_known_sessions` 表，本轮失败则调用 `forget_known_session` 清除已知记录；后续无论是常规续轮还是 `tool_interrupt` 取消后重入，一律切换为 `--resume <uuid>`，消除 `--session-id` 重复占用冲突。驱动内部以统一 `CancelState` 互斥锁协同 `prompt` 与 `cancel`，彻底消除子进程拉起前或拉起窗口内收到 `cancel` 时的竞态逃逸。若上游本地会话文件损坏导致单会话 RPC 失败，`TurnEngine` 在首包发出前自动于同槽位基于 `BranchBook` 历史与最新请求体静默重建一次新会话重试（不计入槽位级熔断冷却）。
 - **默认参数**：`bin = "claude"`、`effort = "high"`、`ephemeral_model = "claude-haiku-4-5"`、`permission_mode = "bypassPermissions"`、`models = ["claude-sonnet-4-6", "claude-opus-4-7", "claude-haiku-4-5"]`。
+- 注：`claude` 下的 `effort` 字段当前不被 Claude Code CLI 驱动消费（不传推理档位参数）；`ephemeral_model` 写在 `[claude]` 下也不被旁路读取——旁路模型与档位统一由 `[acp].ephemeral_model` / `[acp].ephemeral_effort` 控制（`[dsh]` 下的 `ephemeral_*` 同理不生效）。
 
 ## 5. `gemini-api` 驱动（别名 `apikey` / `gemini`）
 
@@ -98,7 +102,7 @@ claude -p \
 - 严格防模型误漏：在多后端或槽位路由模式下，未命中其他后端目录的非 Gemini 未知模型绝不会兜底泄漏到 `gemini-api` 槽位。
 - 请求预算裁剪：先按 `max_contents`（默认 `200`）截断历史轮次，再按 `max_body_bytes`（默认 `4 MiB`）裁剪消息体（至少保留末尾 2 条），并按 `max_latest_images`（`4`）、`max_image_bytes`（`8 MiB`）、`max_turn_media_bytes`（`12 MiB`）限制内联与远程抓取图片体积。
 - Schema 清洗与思考预算：将下游 `tools[].function` 转换为 `functionDeclarations`（递归剥离 `$schema`、`additionalProperties`、`strict`）；将 `reasoning_effort` 在 `gemini-2.5` / `gemini-3` 系列上映射为 `thinkingConfig.thinkingBudget`（`low = 1024`、`medium = 8192`、`high = 24576`、`xhigh = 32768`）。
-- 停止原因映射：`STOP -> stop`、`MAX_TOKENS -> length`、`SAFETY` / `RECITATION` / `BLOCKLIST` / `PROHIBITED_CONTENT -> content_filter`。
+- 停止原因映射：当前按响应内容映射——含工具调用返回 `tool_calls`，非工具响应统一返回 `stop`；暂不读取上游 Gemini `candidates[].finishReason`，因此 `MAX_TOKENS -> length` 与 `SAFETY`/`RECITATION`/`BLOCKLIST`/`PROHIBITED_CONTENT -> content_filter` 映射当前不会发生。
 
 ## 6. `codex` 驱动（别名 `openai-codex` / `codex-cli`）
 
@@ -170,8 +174,8 @@ sequenceDiagram
 
 ### 模型、思考档位与 `usage` 对账
 
-- **模型目录**：`codex.models`（默认 `gpt-6.3-astra`、`gpt-6.2-astra`、`gpt-6.2-sol`、`gpt-6.1-terra`、`gpt-6.1-sol`、`gpt-6-astra`、`gpt-6-sol`、`gpt-6-luna`）作为静态目录经 `list_models` 与 `molten status` 暴露；`/v1/models` 中归属 `codex` 后端的模型（`owned_by = "openai"`）与 `gpt`/`codex` 前缀裸模型名、`codex/<model>` 显式前缀均路由到该后端。
-- **模型与档位解析**：`resolve_model_and_effort` 对传入模型串依次处理：剥离 `<backend>/` 前缀取尾段；优先解析 `@<effort>`；若尾段不在 `codex.models` 精确列表内则用 `strip_effort_suffix` 拆出 `-(none|minimal|low|medium|high|xhigh|max)` 后缀作为档位，否则保留完整尾段作为 `-m` 模型 slug 并使用 `codex.effort`（默认 `"medium"`）。档位白名单归一化：`off` 或空字符串表示不传 `model_reasoning_effort`，`max` 归一为 `xhigh`，其他未知档位字符串一律忽略并回退默认（非法档位字符串若在驱动侧不清洗会导致 Codex 配置校验报错，故需在驱动侧归一化）。
+- **模型目录**：`codex.models`（默认 `gpt-6.3-astra`、`gpt-6.2-astra`、`gpt-6.2-sol`、`gpt-6.1-terra`、`gpt-6.1-sol`、`gpt-6-astra`、`gpt-6-sol`、`gpt-6-luna`）作为静态目录经 `list_models` 与 `molten status` 暴露；`/v1/models` 中归属 `codex` 后端的模型带展示字段 `owned_by = "openai"`（仅供展示、不参与路由判定）；裸模型名（如 `gpt-*`）靠第二阶段规范化模型名在各槽位目录中匹配归属，`codex/<model>`（或 `codex:<model>`）显式前缀则按槽位 `id` 直接定位该槽位。
+- **模型与档位解析**：`resolve_model_and_effort` 对传入模型串依次处理：剥离 `<backend>/` 前缀取尾段；优先解析 `@<effort>`；若尾段不在 `codex.models` 精确列表内则用 `strip_effort_suffix` 拆出 `-(off|none|minimal|low|medium|high|xhigh|max)` 后缀作为档位，否则保留完整尾段作为 `-m` 模型 slug 并使用 `codex.effort`（默认 `"medium"`）。档位白名单归一化：`off` 或空字符串表示不传 `model_reasoning_effort`，`max` 归一为 `xhigh`，其他未知档位字符串一律忽略并回退默认（非法档位字符串若在驱动侧不清洗会导致 Codex 配置校验报错，故需在驱动侧归一化）。主链路注意：`TurnEngine::resolve_model_for_slot` 只在 `UpstreamKind::Dsh` 分支把 effort 后缀拼回 `m.id`（`engine.rs:246-251`），传给 Codex 驱动的 `sess.model_id` 已在路由阶段剥掉后缀（`codex.rs:725` 以 `&self.cfg.models, &self.cfg.effort` 调 `resolve_model_and_effort`），故 HTTP 主链路 Codex 推理档位最终由槽位配置 `[codex].effort`（默认 `"medium"`）决定，请求级 `-effort`/`@effort` 后缀不会透传到 Codex 驱动。
 - **JSONL 事件口径**：
   - 仅消费 `item.completed`：`item.type = "agent_message"` 的正文追加到最终 `response`（同轮多条消息以 `\n\n` 连接）并以 `agent_message_chunk` 回调；`item.type = "reasoning"` 的文本以 `agent_thought_chunk` 回调。Codex 一手实现对 `AgentMessage` 与 `Reasoning` 仅在 `item.completed` 发出一次，不会与流式增量重复。
   - `item.completed` 内 `item.type = "error"` 是非致命条目警告（如模型元数据回退提示），直接忽略。
@@ -179,7 +183,7 @@ sequenceDiagram
   - 错误分类：匹配到 `401` / 未登录（`Not logged in`）映射为 `UpstreamHttp { status: 401 }`，`403` 映射为 `403`，`429` / `rate limit` / `usage limit` / `quota` 映射为 `429`（触发 `is_rate_limit` 与首包前 `fallback_slots` 容灾），其余错误返回 `DriverError::Rpc`。
 - **`usage` 换算与双账本口径**：Codex `turn.completed.usage` 中 `input_tokens` 已包含 `cached_input_tokens`，驱动换算为 molten 净输入口径：`input_tokens = input_tokens - cached_input_tokens`、`cached_read_tokens = cached_input_tokens`、`output_tokens = output_tokens`、`thought_tokens = reasoning_output_tokens`、`total_tokens = Some(原始 input_tokens + output_tokens)`，供上游真实用量账本使用；下发给下游客户端的 `usage.prompt_tokens` 由 `window_usage` 按客户端单窗估算给出（满足 C9 单窗口径），并按上游缓存比例投影 `cached_tokens`。
 - **输出与多模态边界**：`codex exec --json` 按完成消息粒度输出（非逐 token 流式），下游流式请求收到的是按消息到达的 SSE chunk；Codex 内部与模型服务之间的传输协议对 `--json` 输出透明。当前驱动将输入中的 `PromptBlock::Image` 降级为文本占位 `[attached inline image: <mime_type>]`，`image_direct` 默认 `false`；非压缩旁路由 `TurnEngine` 通用旁路管线隔离处理。
-- **额度查询**：`query_quota` 启动官方 `codex app-server` 子进程（独立进程组，30 秒超时，并发读取并截尾 stderr 防管道阻塞），经纯换行分隔的 stdio JSON-RPC 依次发送 `initialize`、`initialized` 通知与 `account/rateLimits/read`，跳过 `account/rateLimits/updated` 等通知帧并解析 `id` 对应响应；由 Codex 自行刷新登录令牌与账号头，驱动不读取 `auth.json`。`quota_windows` 将 `rateLimitsByLimitId`（缺失时回退单桶 `rateLimits`）的 `primary`/`secondary` 投影为 `codex5h`、`codexWeekly` 等扁平原语窗口（`used` 为 `usedPercent / 100` 的 0..1 小数，`resetsAt` epoch 秒原样保留为 `reset`），双空或读取失败返回网关错误。
+- **额度查询**：`query_quota` 启动官方 `codex app-server` 子进程（独立进程组，30 秒超时，并发读取并截尾 stderr 防管道阻塞），经纯换行分隔的 stdio JSON-RPC 依次发送 `initialize`、`initialized` 通知与 `account/rateLimits/read`，跳过 `account/rateLimits/updated` 等通知帧并解析 `id` 对应响应；由 Codex 自行刷新登录令牌与账号头，驱动不读取 `auth.json`。`quota_windows` 将 `rateLimitsByLimitId`（缺失时回退单桶 `rateLimits`）的 `primary`/`secondary` 投影为 `codex5h`、`codexWeekly` 等扁平原语窗口（`used` 为 `usedPercent / 100` 的 0..1 小数，`resetsAt` epoch 秒原样保留为 `reset`），所有来源合并后窗口为空且存在读取错误时返回 `502`；双桶皆空但读取正常（无错误）时返回 `200` 与空对象 `{}`；部分来源读取失败但合并结果非空时仍返回 `200` 合并结果。
 
 ## 7. 单进程多后端并存、确定性路由与粘性容灾
 
@@ -188,20 +192,20 @@ sequenceDiagram
 ```mermaid
 flowchart LR
   IN["Request: model + X-Session-Id"] --> P{"auto / default or Explicit {backend}/{model}?"}
-  P -- "auto / default" --> PRIMARY["Primary BackendSlot"]
-  P -- "acp/*, dsh/*, claude/*, codex/*" --> TARGET["Select named BackendSlot"]
+  P -- "auto / default" --> PRIMARY["First resolvable BackendSlot (in slot order)"]
+  P -- "<slot_id>/* or <slot_id>:* (e.g. claude-code/*, codex/*)" --> TARGET["Select named BackendSlot"]
   P -- "Bare model (strip -YYYYMMDD & effort suffix)" --> CAT{"Match backend model catalog / same-family"}
   CAT -- "Matched slot" --> B_HIT["Matched BackendSlot"]
-  CAT -- "Unmatched (block leak to gemini-api)" --> B_FALL["Primary non-gemini-api slot or error"]
+  CAT -- "Unmatched in catalog" --> B_FALL["Refresh catalog / inline plane retry / gemini-api fallback if Gemini-routable and mounted / else 400"]
   PRIMARY & TARGET & B_HIT --> CHK{"Existing branch on healthy failover or other backend?"}
   CHK -- "Same backend or sticky healthy failover" --> CONT["continue (incremental turn)"]
   CHK -- "Explicit backend switch" --> SW["branch (why = backend-switch, full history replay)"]
 ```
 
 1. **模型路由优先级**：
-   - 占位名与显式前缀优先：`auto` / `default` 命中主槽位；`dsh/<model>`、`acp/<model>`、`claude/<model>`、`codex/<model>` 直接定位命名槽位。
-   - 规范化目录匹配次之：剥离 `-YYYYMMDD` 日期后缀与 `-(none|low|medium|high|xhigh|max)` 思考档位后缀，支持点号/连字符同家族透传（绝不做跨厂商档位猜测），在各 `BackendSlot` 已发现的模型表中查找归属后端。
-   - 防误漏保护：若各后端目录均未命中，仅允许回退交由非无状态 `gemini-api` 的主后端尝试刷新或报错，绝不将未知模型静默透传至 `gemini-api`。
+   - 占位名与显式前缀优先：`auto` / `default` 按 `self.backends` 槽位顺序解析首个可承接的槽位（而非固定唯一主槽位）；显式前缀匹配槽位 `id` 加 `/` 或 `:`（如 `<slot_id>/<model>`），其中 Claude Code 默认槽位 `id` 为 `claude-code`（应写 `claude-code/<model>` 而非 `claude/<model>`，后者落入第二阶段目录尾段匹配）、`codex` 默认槽位 `id` 为 `codex`，`acp`/`dsh` 取决于实际配置的槽位 `id`。
+   - 规范化目录匹配次之：剥离 `-YYYYMMDD` 日期后缀与 `-(off|none|minimal|low|medium|high|xhigh|max)` 思考档位后缀，支持点号/连字符同家族透传（绝不做跨厂商档位猜测），在各 `BackendSlot` 已发现的模型表中查找归属后端。
+   - 防误漏保护：若各后端目录均未命中，先重试内联平面后缀并在节流冷却允许时刷新模型目录后重解析；仍 `None` 时，仅当已挂载 `gemini-api` 且模型通过 `is_gemini_api_routable_model`（如 `gemini-*`、`gemini-api/` 前缀、`auto`/`default` 等）时才交由 `gemini-api` 兜底，其余非 Gemini 未知模型严格返回 `400`（`unknown model`），绝不透传至 `gemini-api`。
 2. **跨后端平滑迁移与健康备槽粘性**：若当前会话主动从 `acp` 切换模型为 `deepseek-flash`，`TurnEngine` 会销毁旧 `acp` 分支句柄，在 `dsh` 槽位开启新会话并注入完整规范化历史（`why = "backend-switch"`）；若会话因主槽冷却或首包前故障已容灾至健康的 `fallback_slots` 备槽，即使主槽冷却到期，同会话后续轮次仍粘滞于健康备槽，不反复来回重灌历史。
 3. **凭据缺失快速失败与冷却隔离**：若某后端缺少上游 API Key（如 `dsh` 未配置 `DEEPSEEK_API_KEY` 返回 `No API key` / `not authenticated`）或账号被上游 `401`/`403` 拒绝，`TurnEngine` 立即向客户端或前置网关返回 HTTP `424 Failed Dependency`（避免无意义重试等待），且 `state.db` 中的 `backend_cooldowns` 仅作用于故障后端槽位。
 

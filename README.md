@@ -1,6 +1,6 @@
 # ![molten](assets/readme/icon-36.png) molten
 
-**English** | [简体中文](README.zh-CN.md) | [Website](https://spellingdragon.github.io/molten/) | [User Guide & Recipes](docs/USER_GUIDE.md) | [Quick Start](#60-second-quick-start) | [Clients & Backends](#supported-clients--backends) | [How It Works](#core-mechanisms--opt-in-capabilities) | [Benchmarks](#benchmarks-564-live-runs) | [Comparison](#how-molten-compares) | [Docs](#documentation)
+**English** | [简体中文](README.zh-CN.md) | [Website](https://spellingdragon.github.io/molten/) | [User Guide & Recipes](docs/USER_GUIDE.md) | [Quick Start](#60-second-quick-start) | [Clients & Backends](#supported-clients--backends) | [How It Works](#core-mechanisms--default-on-capabilities) | [Benchmarks](#benchmarks-564-live-runs) | [Comparison](#how-molten-compares) | [Docs](#documentation)
 
 **A lightweight runtime kernel for AI agents (`< 15 MB` single Rust binary) — decoupling Control Surfaces, Native Reasoning Runtimes, and Tool Execution around one shared session memory and tool-call bus.**
 
@@ -29,14 +29,14 @@ At the same time, frontier agent capability is no longer shipped as a bare state
 1. **Shipped today in one `< 15 MB` binary — single-machine co-located OR four-end free topology**:
    - **Keep your client's tools & approvals while running native stateful CLIs**: Locks off the backend CLI's own disk and shell tools (`0 / 200` host escapes in adversarial tests) and routes tool calls over real MCP (`2–3 ms` local median latency).
    - **Stateful delta continuation (`30 KB -> ~200 B`) & zero-prefix live takeover**: Strips repeated chat history and volatile per-turn reminders into on-demand helper tools (`99%+` prompt-cache hit rates), pages `> 32 KiB` context and `> 8 KiB` outputs losslessly, and lets any second client across OpenAI <-> Anthropic dialects resume a live session by sending only `x-molten-session-id` + the new user turn.
-   - **Bidirectional 4-end fabric, pre-first-token failover & reversible secret vault**: Co-hosts or distributes `reasoning_slots` (`local` / `remote-peer` / `registered-peer` via `molten reasoning-worker`) with automatic `fallback_slots` failover before the first output chunk; bridges distributed `local_mcp_<env>` execution planes via `plane_endpoints` or outbound `molten plane-worker` (falling back to the control client when unmounted); and scrubs secrets into reversible `$MOLTEN_VAULT` handles before disk writes.
+   - **Bidirectional 4-end fabric, pre-first-token failover & reversible secret vault**: Co-hosts or distributes `reasoning_slots` (`local` / `remote-peer` / `registered-peer` via `molten reasoning-worker`) with automatic `fallback_slots` failover before the first output chunk; bridges distributed `local_mcp` execution planes via `plane_endpoints` or outbound `molten plane-worker` (falling back to the control client when unmounted); and scrubs secrets into reversible `$MOLTEN_VAULT` handles before disk writes.
 2. **Five architectural capabilities along this exact seam (Shipped Foundations & Next Horizons)**:
 
 ![From Monolithic Agents to Four-End Spatial Disaggregation](assets/readme/microkernel-vision.png)
 
 | Architectural Horizon | Shipped in `molten` Today | Next-Horizon Extension |
 | :--- | :--- | :--- |
-| **1. Four-End Spatial Disaggregation (Control, Session Hub, Reasoning & Zero-Key Execution)** | Standalone 4th-end hub or co-located deployment; `ExecutionPlaneSpec` + `local_mcp_<env>` + direct HTTP `plane_endpoints` + outbound `molten plane-worker` pure MCP bridge (unmounted planes fall back to control client; **zero LLM API keys on remote hosts, zero built-in remote shell executor**) | Multi-approver team RBAC policies and hardware-attested mTLS identity rotation across large-scale execution fleets |
+| **1. Four-End Spatial Disaggregation (Control, Session Hub, Reasoning & Zero-Key Execution)** | Standalone 4th-end hub or co-located deployment; `ExecutionPlaneSpec` + `local_mcp` + direct HTTP `plane_endpoints` + outbound `molten plane-worker` pure MCP bridge (unmounted planes fall back to control client; **zero LLM API keys on remote hosts, zero built-in remote shell executor**) | Multi-approver team RBAC policies and hardware-attested mTLS identity rotation across large-scale execution fleets |
 | **2. Heterogeneous Native-Runtime Fabric on Shared Memory** | Co-hosted and distributed `reasoning_slots` (`local`, `remote-peer`, and outbound `molten reasoning-worker`), isolated cooldown ledgers, live mid-session `backend-switch`, and pre-first-token `fallback_slots` failover | Concurrent multi-slot fan-out and synthesis within a single turn (architect, parallel fast patchers, and cross-family auditor working simultaneously over shared `cb-*` memory blocks) |
 | **3. Pre-Disk Cross-Model Verification & Deadlock Auto-Switch** | Bi-directional `SyscallInterceptor` pipeline across local and fabric execution planes (same-turn `ShortCircuit` bounce with zero client code changes) plus pre-first-token `fallback_slots` failover | Policy-driven pre-disk cross-family verifier for high-risk `Edit`/`Bash` calls and automatic backend switching on repeated identical test-failure fingerprints |
 | **4. `tmux`-Style Cross-Client Live Takeover & 1-Round Tail Sync** | Unified SQLite WAL kernel (`state.db` with incremental per-session `session_branches` UPSERT and unlimited monotonic `session_events`), **zero-history-prefix live takeover** via `x-molten-session-id` or multi-turn `/activate` across OpenAI <-> Anthropic dialects, 1-round tail-window `molten_session_sync`, and persistent `TaskLedger` | Conversation branch rewinds atomically lockstepped with `git` / Jujutsu (`jj`) workspace tree snapshots and pre-write concurrent line-conflict alerts |
@@ -62,7 +62,7 @@ curl -fsSL https://raw.githubusercontent.com/SpellingDragon/molten/main/scripts/
 molten connect qoder     # or: molten connect claude | molten connect dsh
 # Add `--mcp-only` to mount only the unified `/v1/mcp` bus while keeping your client's native LLM provider.
 
-molten doctor && molten up   # or: molten serve
+molten doctor && molten serve   # Gateway daemon only (molten up rewrites client config and launches a local plane-worker)
 ```
 
 ### 2. Client wiring details
@@ -71,7 +71,7 @@ molten doctor && molten up   # or: molten serve
 
 - **Claude Code**: writes top-level `mcpServers` to `~/.claude.json` and Anthropic env overrides to `~/.claude/settings.json` (`env`).
 - **Qoder Desktop**: writes `~/.qoder/settings.json` and `~/.qoder/mcp.json` (plus optional workspace `.mcp.json`).
-- **DeepSeek Harness (`dsh`)**: writes `~/.dsh/molten.patch.yml` and `~/.dsh/mcp.json`.
+- **DeepSeek Harness (`dsh`)**: writes `~/.dsh/settings.json` (`providers["molten"]`, omitted under `--mcp-only`), `~/.dsh/molten.patch.yml`, and `~/.dsh/mcp.json`.
 
 For manual or headless SDK wiring (replace `molten_CHANGE_ME` with your key in `~/.config/molten/config.toml`):
 
@@ -91,35 +91,64 @@ export OPENAI_API_KEY="molten_CHANGE_ME"
 codex -m gemini-3.1-pro-high
 ```
 
-**Qoder Desktop** (`~/.qoder/settings.json`, OpenAI Chat Completions API):
+**Qoder Desktop** (`~/.qoder/settings.json`, OpenAI Chat Completions API; `providers` block matches `molten connect qoder`, which also merges `mcpServers`):
 
 ```json
 {
-  "models": {
-    "customModels": [
-      {
-        "name": "molten / Gemini 3.1 Pro",
-        "model": "gemini-3.1-pro-high",
-        "protocol": "openai",
-        "baseUrl": "http://127.0.0.1:8318/v1",
-        "apiKey": "molten_CHANGE_ME"
-      }
-    ]
+  "providers": {
+    "qoder-custom-molten": {
+      "id": "qoder-custom-molten",
+      "displayName": "Molten",
+      "protocol": "openai",
+      "type": "openai-compatible",
+      "authType": "bearer",
+      "model": "gemini-3.1-pro-high",
+      "baseUrl": "http://127.0.0.1:8318/v1",
+      "apiKey": "molten_CHANGE_ME",
+      "models": [
+        {
+          "id": "gemini-3.1-pro-high",
+          "model": "gemini-3.1-pro-high",
+          "name": "gemini-3.1-pro-high",
+          "displayName": "gemini-3.1-pro-high",
+          "contextWindow": 128000,
+          "maxInputTokens": 128000,
+          "maxOutputTokens": 16384
+        }
+      ]
+    }
   }
 }
 ```
 
-**DeepSeek Harness (`dsh`)** (`~/.dsh/profiles/default/cordis.patch.yml`):
+**DeepSeek Harness (`dsh`)** (`~/.dsh/settings.json` `providers.molten` JSON block matching `molten connect dsh`; `~/.dsh/molten.patch.yml` is a Cordis patch, not a top-level `providers:` map):
 
-```yaml
-providers:
-  molten:
-    api: openai-completions
-    baseUrl: http://127.0.0.1:8318/v1
-    apiKey: molten_CHANGE_ME
-    models:
-      - id: gemini-3.1-pro-high
-      - id: claude-opus-4-6-thinking
+```json
+{
+  "providers": {
+    "molten": {
+      "id": "molten",
+      "displayName": "Molten",
+      "protocol": "openai",
+      "type": "openai-compatible",
+      "authType": "bearer",
+      "model": "gemini-3.1-pro-high",
+      "baseUrl": "http://127.0.0.1:8318/v1",
+      "apiKey": "molten_CHANGE_ME",
+      "models": [
+        {
+          "id": "gemini-3.1-pro-high",
+          "model": "gemini-3.1-pro-high",
+          "name": "gemini-3.1-pro-high",
+          "displayName": "gemini-3.1-pro-high",
+          "contextWindow": 128000,
+          "maxInputTokens": 128000,
+          "maxOutputTokens": 16384
+        }
+      ]
+    }
+  }
+}
 ```
 
 ### 3. Common Setups at a Glance (Step-by-Step Recipes)
@@ -152,7 +181,7 @@ Looking for a specific multi-machine or multi-client workflow? Jump straight to 
 | `upstream` Driver | Underlying Runtime | Auth Source | How Built-in Host Tools Are Physically Locked Off |
 | :--- | :--- | :--- | :--- |
 | **`acp`** (alias `agy`) | `agy acp` or any ACP v1 stdio CLI | Existing CLI login / OAuth | Empty isolated workspace + official `PreToolUse` `molten hook-gate` (`mcp_only = true`) |
-| **`dsh`** | `dsh --profile acp` (primary or co-hosted alongside `acp`) | `dsh` desktop login or `DEEPSEEK_API_KEY` | Auto-generated `dsh-molten.patch.yml` disabling all 15 built-in `tool-*` plugins + `hooks.json` |
+| **`dsh`** | `dsh --profile acp` (primary or co-hosted alongside `acp`) | `dsh` desktop login or `DEEPSEEK_API_KEY` | Auto-generated `dsh-molten.patch.yml` disabling 15 built-in plugins (14 `tool-*` plugins plus `mcp-resources`) + `hooks.json` |
 | **`claude-code`** | `claude` CLI (`stream-json` mode) | Existing `claude` CLI login or key | Launched with `--tools ""` and `--strict-mcp-config` pointing exclusively to `molten` loopback MCP |
 | **`gemini-api`** | Google Gemini `v1beta` HTTPS / SSE | `GEMINI_API_KEY` or `<state-dir>/api_key` | Direct stateless HTTPS API (no local CLI tools) |
 | **`codex`** | `codex exec --json` subprocess (`resume` continuation) | Existing `codex login` ChatGPT subscription (`CODEX_HOME/auth.json`) | Keeps local `config.toml` (no `--ignore-user-config`/`--strict-config`); 29 `-c` lockdown overrides + pre-trusted `PreToolUse` gate hook + `strict_mcp` user-MCP disable; loopback MCP via `-c mcp_servers.*` |
@@ -178,7 +207,7 @@ sequenceDiagram
     Backend-->>Client: Streamed reasoning & dual-ledger token settlement
 ```
 
-Advanced capabilities **default to `false`** for zero baseline overhead. Opt in via `~/.config/molten/config.toml` (or `MOLTEN_FEATURE_*` env vars):
+Advanced capabilities **default to `true`**. Customize or opt out via `~/.config/molten/config.toml` (or `MOLTEN_FEATURE_*` env vars):
 
 ```toml
 host = "127.0.0.1"
@@ -187,7 +216,7 @@ key = "molten_CHANGE_ME"
 upstream = "acp"
 
 [features]
-multi_plane = true              # Spawn clean local_mcp_<env> servers to route one toolset across environments
+multi_plane = true              # Control @plane model variant expansion in /v1/models (northbound MCP name stays local_mcp; pool routes across planes)
 syscall_interceptors = true     # Enable bi-directional tool call/result interceptor chain
 vault_redaction = true          # Scrub secrets into reversible $MOLTEN_VAULT_xxxx placeholders before disk writes
 distributed_fabric = true       # Enable /v1/fabric/* for 4-end execution & reasoning interconnection
@@ -268,8 +297,8 @@ Full reports & data: **[Benchmark Overview](docs/BENCHMARK_OVERVIEW.md)** ([中�
 
 - **Single machine + raw API key + one client**: If you hold a raw API key on one trusted machine and need no login-bound CLI runtimes, zero-key containers, secret redaction, or multi-backend failover, run your native CLI directly to skip `~0.1–0.5` cents and `2–4` extra discovery turns per task.
 - **Pure session & MCP routing — never a built-in remote shell daemon**: `molten` (including `molten mcp-serve` and `molten plane-worker`) embeds zero arbitrary shell or file executors. Execution tools always live in your attached control client or your chosen standard MCP server bridged via `plane_endpoints` / `molten plane-worker` (with unmounted planes falling back to the control client).
-- **Pre-first-token failover & next-turn plane activation**: `fallback_slots` replays onto backup reasoning slots only when a primary slot is cooling down or fails *before* emitting the first output chunk (never tearing mid-stream replies); mid-turn `molten_session_bind_planes` changes stage cleanly until the next turn's `session/load`.
-- **Pattern-based, RAM-only `$MOLTEN_VAULT`**: Scans UTF-8 text against 9 built-in formats + custom regexes (`<= 4,096` mappings/session in RAM, cleared on restart); does not inspect images/binaries or unpatterned prose secrets.
+- **Pre-first-token failover & immediate plane binding**: `fallback_slots` replays onto backup reasoning slots only when a primary slot is cooling down or fails *before* emitting the first output chunk (never tearing mid-stream replies); mid-turn `molten_session_bind_planes` updates bindings immediately (`immediate: true`, `stagedForReload: false`), with upstream MCP mounts aligned on subsequent session preparation/load.
+- **Pattern-based, AEAD-persisted `$MOLTEN_VAULT`**: Scans UTF-8 text against 9 built-in credential formats + custom regexes (single custom pattern length limit `4,096` bytes, not a handle count cap); handles are `$MOLTEN_VAULT_` plus 16 uppercase hex digits, encrypted with ChaCha20-Poly1305 AEAD into `state.db` (`vault_handles` table) under a `0600` `vault.key` and survive restarts (rehydration into a new session depends on session/scope keys); does not inspect images/binaries or unpatterned prose secrets.
 - **Loopback default & forced non-local SSH public-key auth**: Binds `127.0.0.1` by default (accepting local `key` or SSH tokens). Any non-local access (non-loopback bind host, `auth.require_ssh_auth = true`, non-loopback peer IP, or non-loopback `X-Forwarded-For` / `Forwarded` / `X-Real-IP` proxy headers) strictly rejects static keys (`401`) and requires GitHub-style SSH public-key auth (`molten auth add-key` + `ssh-keygen -Y` over HTTP/HTTPS; front public deployments with HTTPS reverse proxies for transport encryption, and keep vendor CLIs logged in on whichever node hosts each reasoning slot).
 
 ---

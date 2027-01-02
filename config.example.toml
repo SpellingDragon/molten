@@ -54,6 +54,7 @@ effort = "high"
 # Optional downgrade for non-compaction ephemeral side-channel requests (e.g. "low")
 # ephemeral_effort = "low"
 # ephemeral_model = "gemini-2.5-flash"
+# Applies to ephemeral side-channel requests across ALL backends: only [acp].ephemeral_effort and [acp].ephemeral_model are read (not [dsh] or [claude]).
 
 # Native tool lockdown via PreToolUse hook (molten hook-gate -> POST /internal/hook)
 mcp_only = true
@@ -110,8 +111,6 @@ dsh_profile = "acp"
 args = []
 # home = "/path/to/dsh-home"
 effort = "high"
-# ephemeral_effort = "low"
-# ephemeral_model = "deepseek-flash"
 provider = "deepseek-official"
 default_model = "deepseek-flash"
 models = [
@@ -120,11 +119,11 @@ models = [
 ]
 # Strip reverse-gateway provider families (`magpie`, `magpie-*`, `magpie_*`); `molten/*` is always stripped.
 exclude_providers = ["magpie"]
-# Generates `<state-dir>/dsh-molten.patch.yml` disabling all 15 built-in `tool-*` plugins + `workspace/hooks.json`.
+# Generates `<state-dir>/dsh-molten.patch.yml` disabling 15 built-in plugins (14 tool-* plugins plus mcp-resources) + `workspace/hooks.json`.
 mcp_only = true
 # mcp_ready_wait_ms = 3000
 mcp_ready_retries = 1
-probe_on_start = false
+# Startup capability probing is controlled by [acp].probe_on_start above; dsh.probe_on_start is not read at runtime.
 
 # [dsh.env]
 # DEEPSEEK_API_KEY = "CHANGE_ME"
@@ -137,8 +136,10 @@ probe_on_start = false
 bin = "claude"
 args = []
 # cwd = "/path/to/repo"
-effort = "high"
-ephemeral_model = "claude-haiku-4-5"
+# Note: Claude Code CLI does not consume `effort`, and ephemeral side-channel settings
+# are read only from [acp] (see [acp] above), so the keys below are left commented out.
+# effort = "high"
+# ephemeral_model = "claude-haiku-4-5"
 strict_mcp = true
 disable_native_tools = true
 permission_mode = "bypassPermissions"
@@ -202,8 +203,9 @@ syscall_interceptors = true
 vault_redaction = true
 distributed_fabric = true
 
-# Optional static execution plane templates (used with `features.multi_plane = true`).
-# Per-driver `default_planes = ["local"]` and `allowed_planes = ["local", "gpu_linux"]` may also be set on [acp], [dsh], or [claude].
+# Optional static execution plane templates (features.multi_plane only controls whether /v1/models expands @plane model variants).
+# To bind default/allowed planes to a reasoning slot, set `default_planes` / `allowed_planes` on [[reasoning_slots]] entries below.
+# The same keys on driver sections ([acp], [dsh], [claude], [codex]) are format-checked (check_plane_id) only and not consumed at runtime.
 # [[execution_planes]]
 # id = "gpu_linux"
 # description = "Remote CUDA build & test sandbox"

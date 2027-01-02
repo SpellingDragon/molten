@@ -8,7 +8,7 @@
 flowchart LR
   D["dsh CLI (interactive / headless / --session-id)"] -->|"openai-completions (cordis.patch.yml)"| G["Optional Gateway (magpie :3425)"]
   G -->|"127.0.0.1:8318/v1 (or :8319/v1)"| M["molten"]
-  M -->|"local_mcp + hook-gate / patch / --tools '' / --strict-config"| U["Upstream Runtime (acp / dsh --profile acp / claude-code / codex)"]
+  M -->|"local_mcp + hook-gate / Cordis patch / claude --strict-mcp-config"| U["Upstream Runtime (acp / dsh --profile acp / claude-code / codex / gemini-api)"]
 ```
 
 | 接入项 | 位置 / 配置说明 |
@@ -49,7 +49,7 @@ flowchart TD
 | 检查点摘要与压缩边界 | 将 `This is an automatically generated checkpoint condensing an earlier span of the conversation` 归类为 `compaction-summary`，输出 `=== Compaction boundary ===` 划分 `before-compaction` / `after-compaction`，并在预算内优先保活内联摘要 |
 | 尾随纯 `<system-reminder>` 锚定 | 将实时请求锚定在最后一条非纯 `<system-reminder>` 的真实 `user` 消息上，防止首轮在用户指令与尾随 `<available_skills>` 之间误插历史分隔符；超 32 KiB 时优先外置大体积技能目录而完整保留真实用户指令 |
 | `read_image` 工具读图分流 | 识别 `read_image` / `read_file` 与合成行 `Attached image(s) from tool result:`：`image_direct = true` 走 `tool_resume` 带图直通；`image_direct = false` 走 `tool_interrupt`（`why = "tool-image"`），绝不误判为普通 `queued-user` 打断 |
-| 长耗时工具 120s 护栏与白名单 | `async_tool_args` 自动将 `workflow` 置 `run_in_background: true`；将 `bash` / `pwsh` 缺省或 `> 120,000 ms` 的 `timeoutMs` 钳制为 `120,000 ms`；将 `job_output(wait: true)` 与 `wait_agent` 超限 `timeout_ms` 钳制为 `120,000 ms`；全部只读与编辑工具均受 `NON_BG_TOOLS` 白名单保护 |
+| 长耗时工具 120s 护栏与白名单 | `async_tool_args` 自动将 `workflow` 置 `run_in_background: true`；对 schema 含 `timeoutMs` 且入参 `run_in_background != true` 的 `bash` / `pwsh`，将缺省/非有限正数或 `> 120,000 ms` 的 `timeoutMs` 写为 `120,000 ms`（已传 `run_in_background: true` 不改动）；仅在 schema 含 `timeout_ms` 且入参已传 `timeout_ms` `> 120,000 ms` 时，将 `job_output`（且 `wait: true`）与 `wait_agent` 的 `timeout_ms` 设为 `120,000 ms`（缺省不补）；全部只读与编辑工具均受 `NON_BG_TOOLS` 白名单保护 |
 | `system` 增量更新与控制面拉取 | 会话中途变更 `system` 不破坏本体 `v=2` 轮次链，通过 `instructions_fp` 差量补发；剥离出的 `environment` / `memory` 与动态目录可由模型按需调用 `get_runtime_context` 与 `harness_control_plane` 获取 |
 | `tool_choice` 与零幽灵 `cb-*` | `"none"` 时清空全部客户端与内建 MCP 工具（0 工具），超预算历史仅输出 `[omitted ...]` 占位，零幽灵 `cb-*` 引用 |
 | 会话隔离、跨后端迁移与转义 | 复合作用域优先绑定 `x-deepseek-harness-session-id`；同一会话跨 `acp` / `dsh` 后端切换模型时自动执行 `why = "backend-switch"` 全量历史迁移；行首裸 `/` 经 `escape_leading_slash` 插入 `U+200B` |
@@ -73,7 +73,7 @@ cargo test -p molten --test contracts
 - C4：`CHECKPOINT_PREAMBLE` 生成 `=== Compaction boundary` 并优先保活内联，超 32 KiB 历史外置且尾随 `<system-reminder>` 不抢占真实用户请求。
 - C5：`bash` 工具 `tool_suspend -> tool_replay -> tool_resume` 与 `>8 KiB` 溢写小票。
 - C6：`read_image` 合成追问在 `image_direct = true / false` 两分支精确分流。
-- C7：`workflow` 自动后台化，`bash` / `pwsh` / `job_output` / `wait_agent` 超时钳制至 `<= 120,000 ms`，只读/编辑工具位于 `NON_BG_TOOLS`。
+- C7：`workflow`（schema 含 `run_in_background`）自动后台化；schema 含 `timeoutMs` 且未传 `run_in_background: true` 的 `bash` / `pwsh` 将缺省/非正/`>120,000 ms` 的 `timeoutMs` 写为 `120,000 ms`；`job_output`（仅 `wait: true` 时）与 `wait_agent` 仅在 schema 含 `timeout_ms` 且已传值超 `120,000 ms` 时钳至 `120,000 ms`（缺省不补）；只读/编辑工具位于 `NON_BG_TOOLS`。
 - C8：`tool_choice = "none"` 时 0 工具暴露且零幽灵 `cb-*`。
 - C9：单轮与工具链每帧 `prompt_tokens > 0` 且终局对账累计精确等于上游真实用量。
 - C10：作为上游副后端并存时，`dsh --profile acp` 无 `_meta` 回环工具调用、`ping` 心跳、防环过滤、跨后端 `backend-switch` 迁移及独立冷却隔离全部通过。
@@ -85,4 +85,4 @@ cargo test -p molten --test contracts
 | 协议字段映射 | `max_completion_tokens` 在有状态 CLI 驱动模式下不裁剪上游单次生成上限；实时工具结果除 `image_direct = true` 路径外仅回传文本/JSON 小票 |
 | 结构锚点演进 | 若后续 `dsh` 版本变更标题更新、压缩检查点、`timeline-report` 或 `auto-review` 的段首模板，需同步更新 `molten-core::anchors` 中的通用锚点 |
 | 显式会话键缺失 | 若人工剥离了 `x-deepseek-harness-session-id` / `x-session-id` / `prompt_cache_key` / `body.user` 且两窗口首条 `user` 字节完全相同，协议层无法区分两者 |
-| 空闲分支归档 | 超过 `archive_after_days`（默认 `30` 天）未活跃的主分支由后台 `sweep_runtime` 自动迁入 `sessions.archive.gz` |
+| 空闲分支归档 | 超过 `archive_after_days`（默认 `30` 天）未活跃的主分支由后台 `sweep_runtime` 自动压缩迁入 `state.db` 的 `session_archives` 表 |

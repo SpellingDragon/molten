@@ -516,7 +516,7 @@
             <div class="topo-code-side">
               <div class="wiring-code-top">
                 <span class="wiring-file-label"><span data-i18n="en">SSH Login &amp; Cross-Client Live Attach</span><span data-i18n="zh">跨机 SSH 登录与跨协议零前缀热接管</span></span>
-                <button type="button" class="copy-btn" data-copy-target="code-topo-takeover"><span class="copy-label">Copy</span></button>
+                <button type="button" class="copy-btn" data-copy-target="code-topo-takeover"><span class="copy-label"><span data-i18n="en">Copy</span><span data-i18n="zh">复制</span></span></button>
               </div>
               <pre><code id="code-topo-takeover"># 1. On Hub: trust your laptop &amp; mobile SSH public keys
 molten auth add-key ~/.ssh/id_ed25519.pub --label macbook
@@ -594,7 +594,7 @@ curl -N https://hub.example.com/v1/messages \
             <div class="topo-code-side">
               <div class="wiring-code-top">
                 <span class="wiring-file-label"><span data-i18n="en">Direct Standard <code>mcp-serve</code> or NAT <code>plane-worker</code></span><span data-i18n="zh">标准 <code>mcp-serve</code> 直连或内网 <code>plane-worker</code> 出站</span></span>
-                <button type="button" class="copy-btn" data-copy-target="code-topo-exec"><span class="copy-label">Copy</span></button>
+                <button type="button" class="copy-btn" data-copy-target="code-topo-exec"><span class="copy-label"><span data-i18n="en">Copy</span><span data-i18n="zh">复制</span></span></button>
               </div>
               <pre><code id="code-topo-exec"># Option A (Reachable GPU host): standard MCP + SSH auth
 molten auth add-key &lt;hub-host.pub&gt; --label hub
@@ -666,7 +666,7 @@ molten plane-worker --hub https://hub.example.com \
             <div class="topo-code-side">
               <div class="wiring-code-top">
                 <span class="wiring-file-label"><span data-i18n="en"><code>reasoning_slots</code> + Outbound <code>reasoning-worker</code></span><span data-i18n="zh">分布式推理槽位与首包前自动容灾</span></span>
-                <button type="button" class="copy-btn" data-copy-target="code-topo-reason"><span class="copy-label">Copy</span></button>
+                <button type="button" class="copy-btn" data-copy-target="code-topo-reason"><span class="copy-label"><span data-i18n="en">Copy</span><span data-i18n="zh">复制</span></span></button>
               </div>
               <pre><code id="code-topo-reason"># On 4th-End Hub config.toml ([features] default to true):
 
@@ -1047,7 +1047,7 @@ molten reasoning-worker --hub https://hub.example.com \
                 <line x1="192" y1="62" x2="246" y2="62" stroke="#fbbf24" stroke-width="2.2" class="flow-anim"/>
 
                 <rect x="248" y="32" width="224" height="60" rx="10" fill="#1d1608" stroke="#f59e0b" stroke-width="1.6"/>
-                <text x="360" y="57" text-anchor="middle" fill="#fde68a" font-family="SF Mono, Menlo, monospace" font-size="11.5" font-weight="700">$MOLTEN_VAULT_4c91e0</text>
+                <text x="360" y="57" text-anchor="middle" fill="#fde68a" font-family="SF Mono, Menlo, monospace" font-size="11.5" font-weight="700">$MOLTEN_VAULT_4C91E0A7B2D84F19</text>
                 <g font-family="-apple-system, BlinkMacSystemFont, Inter, PingFang SC, sans-serif" font-size="10.5">
                   <text data-i18n="en" x="360" y="77" text-anchor="middle" fill="#cbd5e1">Tokenized before spill &amp; cloud</text>
                   <text data-i18n="zh" x="360" y="77" text-anchor="middle" fill="#cbd5e1">写临时文件与上云前完成定长置换</text>
@@ -1145,7 +1145,7 @@ molten reasoning-worker --hub https://hub.example.com \
             <div class="wiring-code-wrap">
               <div class="wiring-code-top">
                 <span class="wiring-file-label">Anthropic Messages API</span>
-                <button type="button" class="copy-btn" data-copy-target="code-claude"><span class="copy-label">Copy</span></button>
+                <button type="button" class="copy-btn" data-copy-target="code-claude"><span class="copy-label"><span data-i18n="en">Copy</span><span data-i18n="zh">复制</span></span></button>
               </div>
               <pre><code id="code-claude"># One-command zero-401 wiring (writes ~/.claude.json + ~/.claude/settings.json env; add --mcp-only to keep provider):
 molten connect claude
@@ -1175,7 +1175,7 @@ claude --model gemini-3.1-pro-high</code></pre>
             <div class="wiring-code-wrap">
               <div class="wiring-code-top">
                 <span class="wiring-file-label">OpenAI Responses API</span>
-                <button type="button" class="copy-btn" data-copy-target="code-codex"><span class="copy-label">Copy</span></button>
+                <button type="button" class="copy-btn" data-copy-target="code-codex"><span class="copy-label"><span data-i18n="en">Copy</span><span data-i18n="zh">复制</span></span></button>
               </div>
               <pre><code id="code-codex">export OPENAI_BASE_URL="http://127.0.0.1:8318/v1"
 export OPENAI_API_KEY="molten_CHANGE_ME"
@@ -1201,7 +1201,7 @@ codex -m gemini-3.1-pro-high</code></pre>
             <div class="wiring-code-wrap">
               <div class="wiring-code-top">
                 <span class="wiring-file-label">~/.qoder/settings.json</span>
-                <button type="button" class="copy-btn" data-copy-target="code-qoder"><span class="copy-label">Copy</span></button>
+                <button type="button" class="copy-btn" data-copy-target="code-qoder"><span class="copy-label"><span data-i18n="en">Copy</span><span data-i18n="zh">复制</span></span></button>
               </div>
               <pre><code id="code-qoder">{
   "models": {
@@ -1237,7 +1237,7 @@ codex -m gemini-3.1-pro-high</code></pre>
             <div class="wiring-code-wrap">
               <div class="wiring-code-top">
                 <span class="wiring-file-label">~/.dsh/profiles/default/cordis.patch.yml</span>
-                <button type="button" class="copy-btn" data-copy-target="code-dsh"><span class="copy-label">Copy</span></button>
+                <button type="button" class="copy-btn" data-copy-target="code-dsh"><span class="copy-label"><span data-i18n="en">Copy</span><span data-i18n="zh">复制</span></span></button>
               </div>
               <pre><code id="code-dsh">providers:
   molten:
@@ -1268,7 +1268,7 @@ codex -m gemini-3.1-pro-high</code></pre>
             <div class="wiring-code-wrap">
               <div class="wiring-code-top">
                 <span class="wiring-file-label">~/.config/molten/config.toml</span>
-                <button type="button" class="copy-btn" data-copy-target="code-dual"><span class="copy-label">Copy</span></button>
+                <button type="button" class="copy-btn" data-copy-target="code-dual"><span class="copy-label"><span data-i18n="en">Copy</span><span data-i18n="zh">复制</span></span></button>
               </div>
               <pre><code id="code-dual">upstream = "acp"
 [acp]
@@ -1301,7 +1301,7 @@ mcp_only = true</code></pre>
             <div class="wiring-code-wrap">
               <div class="wiring-code-top">
                 <span class="wiring-file-label">~/.config/molten/config.toml</span>
-                <button type="button" class="copy-btn" data-copy-target="code-multiplane"><span class="copy-label">Copy</span></button>
+                <button type="button" class="copy-btn" data-copy-target="code-multiplane"><span class="copy-label"><span data-i18n="en">Copy</span><span data-i18n="zh">复制</span></span></button>
               </div>
               <pre><code id="code-multiplane"># All 4 [features] flags default to true (toggle any off explicitly if needed)
 [[execution_planes]]
@@ -1329,7 +1329,7 @@ params = { target = "gpu-dev-01", workdir = "/workspace/repo" }</code></pre>
             <div class="wiring-code-wrap">
               <div class="wiring-code-top">
                 <span class="wiring-file-label">4th-End Hub + Standard MCP + Outbound Workers</span>
-                <button type="button" class="copy-btn" data-copy-target="code-fabric"><span class="copy-label">Copy</span></button>
+                <button type="button" class="copy-btn" data-copy-target="code-fabric"><span class="copy-label"><span data-i18n="en">Copy</span><span data-i18n="zh">复制</span></span></button>
               </div>
               <pre><code id="code-fabric"># 1. Trust SSH public keys on Hub / execution host (static keys rejected non-locally)
 molten auth add-key ~/.ssh/id_ed25519.pub --label dev-laptop
@@ -1362,7 +1362,7 @@ molten auth login --hub https://hub.example.com</code></pre>
             <div class="wiring-code-wrap">
               <div class="wiring-code-top">
                 <span class="wiring-file-label">Parallel Worktree Terminals</span>
-                <button type="button" class="copy-btn" data-copy-target="code-orca"><span class="copy-label">Copy</span></button>
+                <button type="button" class="copy-btn" data-copy-target="code-orca"><span class="copy-label"><span data-i18n="en">Copy</span><span data-i18n="zh">复制</span></span></button>
               </div>
               <pre><code id="code-orca"># Worktree A: Architect via agy acp
 ANTHROPIC_BASE_URL="http://127.0.0.1:8318" claude --model gemini-3.1-pro-high
@@ -1935,8 +1935,8 @@ OPENAI_BASE_URL="http://127.0.0.1:8318/v1" codex -m deepseek-v4-pro</code></pre>
               <div class="code-card">
                 <div class="code-card-head"><span>Kernel &amp; Fabric Boundaries</span><span>1&ndash;3</span></div>
                 <pre><code>1. Never a remote shell daemon: mcp-serve &amp; plane-worker bridge standard MCP only; unmounted planes fall back to client.
-2. fallback_slots triggers only before the first output chunk and stays sticky on a healthy backup slot; mid-turn plane rebinds stage for next turn.
-3. AEAD $MOLTEN_VAULT (state.db + 0600 vault.key) scans UTF-8 regex matches across spill/, cb-*.txt &amp; failover replays (max 4,096/session; no images/binaries).</code></pre>
+2. fallback_slots triggers only before the first output chunk; sticky on a backup applies when no slot is explicitly pinned, the current backup stays in the failover chain and uncooled, and resolves the requested model; mid-turn plane rebinds update bindings immediately (immediate=true, stagedForReload=false), with upstream MCP mounts aligned on subsequent session preparation/load.
+3. AEAD $MOLTEN_VAULT (state.db + 0600 vault.key) scans UTF-8 regex matches across spill/, cb-*.txt &amp; failover replays (custom pattern length limit 4,096 bytes; no images/binaries).</code></pre>
               </div>
               <div class="code-card">
                 <div class="code-card-head"><span>$ molten doctor &amp;&amp; molten auth whoami</span><span>4&ndash;5</span></div>

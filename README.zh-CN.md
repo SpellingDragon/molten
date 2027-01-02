@@ -1,6 +1,6 @@
 # ![molten](assets/readme/icon-36.png) molten
 
-[English](README.md) | **简体中文** | [官方网站](https://spellingdragon.github.io/molten/?lang=zh) | [用户指南与食谱](docs/USER_GUIDE.zh-CN.md) | [60 秒快速上手](#60-秒快速上手) | [支持的客户端与后端](#支持的客户端与后端) | [核心机制](#核心机制与可选进阶能力) | [564 场实测](#564-场真机实测表现) | [同类项目对比](#与同类开源项目的定位对比) | [文档导航](#文档导航)
+[English](README.md) | **简体中文** | [官方网站](https://spellingdragon.github.io/molten/?lang=zh) | [用户指南与食谱](docs/USER_GUIDE.zh-CN.md) | [60 秒快速上手](#60-秒快速上手) | [支持的客户端与后端](#支持的客户端与后端) | [核心机制](#核心机制与默认开启能力) | [564 场实测](#564-场真机实测表现) | [同类项目对比](#与同类开源项目的定位对比) | [文档导航](#文档导航)
 
 **面向 AI Agent 的轻量运行时内核（`< 15 MB` 单一 Rust 二进制）——把焊死在单一窗口里的“控制界面 · 原生推理 · 工具执行”彻底拆开，围绕统一的会话记忆与工具调用总线自由组合。**
 
@@ -36,7 +36,7 @@
 
 | 系统级愿景 | `molten` 现已交付的真实内核能力 | 下一程高阶演进方向 |
 | :--- | :--- | :--- |
-| **1. 四端自由拓扑与执行面双向纯 MCP 互联** | 支持同机共驻或独立部署为**第四端会话中枢**；`ExecutionPlaneSpec` + `local_mcp_<env>` + `plane_endpoints` 直连 HTTP MCP + 内网零密钥主机 `molten plane-worker` 出站桥接（未挂载平面自动回退控制端；**远端零大模型 API Key，绝不内置远程命令执行器**） | 面向大规模集群的多审批人团队 RBAC 策略与硬件证明级 mTLS 节点身份轮换 |
+| **1. 四端自由拓扑与执行面双向纯 MCP 互联** | 支持同机共驻或独立部署为**第四端会话中枢**；`ExecutionPlaneSpec` + `local_mcp` + `plane_endpoints` 直连 HTTP MCP + 内网零密钥主机 `molten plane-worker` 出站桥接（未挂载平面自动回退控制端；**远端零大模型 API Key，绝不内置远程命令执行器**） | 面向大规模集群的多审批人团队 RBAC 策略与硬件证明级 mTLS 节点身份轮换 |
 | **2. 多专长模型在“各自原生循环”内跨网协同与容灾** | 单机共驻与跨机 `reasoning_slots`（`local` / `remote-peer` / `molten reasoning-worker` 出站注册）、独立限流冷却账本、同会话 `backend-switch` 热迁移以及首包前 `fallback_slots` 自动容灾重放 | 单回合内基于共享 `cb-*` 记忆块的多槽并发扇出与合流（规划模型、高吞吐改码模型与异构挑刺模型在同一轮内并行分工） |
 | **3. 落盘与弹窗前的总线级跨模型自检与卡死自动换脑** | 覆盖本机与分布式执行面的双向 `SyscallInterceptor` 拦截链（支持当轮直接原路打回 `ShortCircuit`）与首包前 `fallback_slots` 故障转移 | 可插拔的高危 `Edit`/`Bash` 写盘前异构快审策略，以及连续重复命中同一测试失败指纹时的自动换脑破局器 |
 | **4. `tmux` 式跨客户端零前缀热接管与一轮尾部追平** | 统一 SQLite WAL 内核（`state.db` 按会话增量 `UPSERT` `session_branches` 与无限单调 `session_events`）、凭 `x-molten-session-id` 或多轮窗口 `/activate` 跨 OpenAI <-> Anthropic 方言**零历史前缀热接管**、`molten_session_sync` 首拉尾部窗口一轮追平与持久化后台任务台账 | 对话分支回退与 `git` / Jujutsu（`jj`）工作树代码快照原子同步回滚，以及多分支并发修改同一文件行时的写盘前冲突预警 |
@@ -62,7 +62,7 @@ curl -fsSL https://raw.githubusercontent.com/SpellingDragon/molten/main/scripts/
 molten connect qoder     # 或：molten connect claude | molten connect dsh
 # 若仅想挂载统一 `/v1/mcp` 总线并保留客户端原有模型供应商，可追加 `--mcp-only`。
 
-molten doctor && molten up   # 或：molten serve
+molten doctor && molten serve   # 仅启动网关守护进程（molten up 会改写客户端配置并拉起本地 plane-worker）
 ```
 
 ### 2. 客户端接入落点与手动配置
@@ -71,7 +71,7 @@ molten doctor && molten up   # 或：molten serve
 
 - **Claude Code**：MCP 写入 `~/.claude.json` 顶层 `mcpServers`，Anthropic 环境变量写入 `~/.claude/settings.json` 的 `env`。
 - **Qoder Desktop**：写入 `~/.qoder/settings.json` 与 `~/.qoder/mcp.json`（可选同步工作区 `.mcp.json`）。
-- **DeepSeek Harness (`dsh`)**：写入 `~/.dsh/molten.patch.yml` 与 `~/.dsh/mcp.json`。
+- **DeepSeek Harness (`dsh`)**：写入 `~/.dsh/settings.json`（`providers["molten"]`，`--mcp-only` 时不写 provider）、`~/.dsh/molten.patch.yml` 与 `~/.dsh/mcp.json`。
 
 如需手工或无头 SDK 接入（将 `molten_CHANGE_ME` 替换为 `~/.config/molten/config.toml` 中的本地密钥）：
 
@@ -91,35 +91,64 @@ export OPENAI_API_KEY="molten_CHANGE_ME"
 codex -m gemini-3.1-pro-high
 ```
 
-**Qoder Desktop**（`~/.qoder/settings.json`，OpenAI Chat Completions 协议）：
+**Qoder Desktop**（`~/.qoder/settings.json`，OpenAI Chat Completions 协议；下方 `providers` 片段与 `molten connect qoder` 产物一致，`connect` 同时合并写入 `mcpServers`）：
 
 ```json
 {
-  "models": {
-    "customModels": [
-      {
-        "name": "molten / Gemini 3.1 Pro",
-        "model": "gemini-3.1-pro-high",
-        "protocol": "openai",
-        "baseUrl": "http://127.0.0.1:8318/v1",
-        "apiKey": "molten_CHANGE_ME"
-      }
-    ]
+  "providers": {
+    "qoder-custom-molten": {
+      "id": "qoder-custom-molten",
+      "displayName": "Molten",
+      "protocol": "openai",
+      "type": "openai-compatible",
+      "authType": "bearer",
+      "model": "gemini-3.1-pro-high",
+      "baseUrl": "http://127.0.0.1:8318/v1",
+      "apiKey": "molten_CHANGE_ME",
+      "models": [
+        {
+          "id": "gemini-3.1-pro-high",
+          "model": "gemini-3.1-pro-high",
+          "name": "gemini-3.1-pro-high",
+          "displayName": "gemini-3.1-pro-high",
+          "contextWindow": 128000,
+          "maxInputTokens": 128000,
+          "maxOutputTokens": 16384
+        }
+      ]
+    }
   }
 }
 ```
 
-**DeepSeek Harness (`dsh`)**（`~/.dsh/profiles/default/cordis.patch.yml`）：
+**DeepSeek Harness (`dsh`)**（`~/.dsh/settings.json` 中的 `providers.molten` JSON 片段，与 `molten connect dsh` 产物一致；`~/.dsh/molten.patch.yml` 是 Cordis 补丁而非顶层 `providers:` 字典）：
 
-```yaml
-providers:
-  molten:
-    api: openai-completions
-    baseUrl: http://127.0.0.1:8318/v1
-    apiKey: molten_CHANGE_ME
-    models:
-      - id: gemini-3.1-pro-high
-      - id: claude-opus-4-6-thinking
+```json
+{
+  "providers": {
+    "molten": {
+      "id": "molten",
+      "displayName": "Molten",
+      "protocol": "openai",
+      "type": "openai-compatible",
+      "authType": "bearer",
+      "model": "gemini-3.1-pro-high",
+      "baseUrl": "http://127.0.0.1:8318/v1",
+      "apiKey": "molten_CHANGE_ME",
+      "models": [
+        {
+          "id": "gemini-3.1-pro-high",
+          "model": "gemini-3.1-pro-high",
+          "name": "gemini-3.1-pro-high",
+          "displayName": "gemini-3.1-pro-high",
+          "contextWindow": 128000,
+          "maxInputTokens": 128000,
+          "maxOutputTokens": 16384
+        }
+      ]
+    }
+  }
+}
 ```
 
 ### 3. 常见进阶场景一屏速览（复制即用食谱）
@@ -152,7 +181,7 @@ providers:
 | `upstream` 驱动名 | 底层有状态运行时 | 登录态 / 凭据来源 | 如何物理锁死后端自带的改盘工具 |
 | :--- | :--- | :--- | :--- |
 | **`acp`**（别名 `agy`） | `agy acp` 或任意支持 ACP v1 stdio 的官方 CLI | 复用本机 CLI 既有 OAuth / 登录态 | 在空隔离目录启动，并通过官方 `PreToolUse` `molten hook-gate` 拦截全部自带工具（`mcp_only = true`） |
-| **`dsh`** | `dsh --profile acp`（可独立运行或与 `acp` 同端口并存） | 复用 `dsh` 桌面账号登录态或 `DEEPSEEK_API_KEY` | 自动生成 `dsh-molten.patch.yml` 禁用全部 15 个内置 `tool-*` 插件并配合 `hooks.json` 双重锁定 |
+| **`dsh`** | `dsh --profile acp`（可独立运行或与 `acp` 同端口并存） | 复用 `dsh` 桌面账号登录态或 `DEEPSEEK_API_KEY` | 自动生成 `dsh-molten.patch.yml` 禁用 15 个内置插件（14 个 `tool-*` 插件加 `mcp-resources`）并配合 `hooks.json` 双重锁定 |
 | **`claude-code`** | `claude` CLI（`stream-json` 模式） | 复用本机 `claude` 登录态或密钥 | 启动参数强制注入 `--tools ""` 与 `--strict-mcp-config`，仅挂载 `molten` 本地 MCP |
 | **`gemini-api`** | Google Gemini `v1beta` HTTPS / SSE | `GEMINI_API_KEY` 或 `<state-dir>/api_key` | 纯无状态 HTTPS 直连（无本地宿主工具） |
 | **`codex`** | `codex exec --json` 子进程（`resume` 续接） | 复用 `codex login` ChatGPT 订阅登录态（`CODEX_HOME/auth.json`） | 保留本地 `config.toml`（不用 `--ignore-user-config`/`--strict-config`），29 项 `-c` 封锁覆盖 + 预置信任的 `PreToolUse` 门禁 hook + `strict_mcp` 用户 MCP 禁用，经 `-c mcp_servers.*` 挂载回环 MCP |
@@ -178,7 +207,7 @@ sequenceDiagram
     Backend-->>Client: 流式返回推理结果与精确 Token 对账
 ```
 
-进阶开关**默认全部为 `false`**（默认行为零额外开销）。需要多后端共驻、多环境工具路由或可逆密钥脱敏时，在 `~/.config/molten/config.toml`（或 `MOLTEN_FEATURE_*` 环境变量）中按需开启：
+进阶开关**默认全部为 `true`**。如需调整或关闭多环境模型展开、工具拦截、可逆密钥脱敏或分布式互联，可在 `~/.config/molten/config.toml`（或 `MOLTEN_FEATURE_*` 环境变量）中显式覆盖：
 
 ```toml
 host = "127.0.0.1"
@@ -187,7 +216,7 @@ key = "molten_CHANGE_ME"
 upstream = "acp"
 
 [features]
-multi_plane = true              # 按会话派生多个 local_mcp_<环境名>，一套工具路由多套环境
+multi_plane = true              # 控制 /v1/models 是否展开 @plane 模型变体（北向 MCP 服务名恒为 local_mcp，池内多平面路由）
 syscall_interceptors = true     # 开启覆盖全环境的工具调用/返回双向拦截管线
 vault_redaction = true          # 开启写盘前 $MOLTEN_VAULT_xxxx 可逆密钥脱敏与参数自动还原
 distributed_fabric = true       # 开启 /v1/fabric/* 四端双向执行面与推理面自由互联
@@ -268,8 +297,8 @@ params = { target = "gpu-dev-01", workdir = "/workspace/repo" }
 
 - **单机 + 已有裸 API Key + 单一工具**：如果你在一台可信机器上已持有直接可用的 API Key，且不需要挂载其他有状态 CLI 登录态、零密钥容器隔离、密钥脱敏或多后端切换，直接运行原生 CLI 是最简单省钱的（省去每题 `0.1–0.5` 美分及 `2–4` 轮工具发现交互）。
 - **只管会话状态与标准 MCP 路由，绝不内置远程命令执行器**：`molten`（包括 `molten mcp-serve` 与 `molten plane-worker`）不内置任何远程 Shell 或文件执行器；实际工具始终由接入会话的控制客户端，或你在目标主机上自行选定并经 `plane_endpoints` / `molten plane-worker` 桥接的现成标准 MCP 服务承载（未在 Fabric 挂载的执行面自动回退控制客户端执行）。
-- **首包前容灾边界与下一轮环境生效**：`fallback_slots` 仅在主推理槽位处于冷却期或在**首个输出片段发出前**发生可转移故障时自动重放切换（绝不在半途截断撕裂流式输出）；回合中途调用 `molten_session_bind_planes` 改绑环境会自动暂存，待下一轮入口经 `session/load` 热重挂生效。
-- **基于正则模式与纯内存的 `$MOLTEN_VAULT`**：仅扫描 UTF-8 文本中的匹配规则（9 类内置凭据 + 自定义正则，单会话上限 `4,096` 条且重启即清空以杜绝落盘），不覆盖图片/二进制流或无固定格式特征的口语秘密。
+- **首包前容灾边界与即时环境绑定**：`fallback_slots` 仅在主推理槽位处于冷却期或在**首个输出片段发出前**发生可转移故障时自动重放切换（绝不在半途截断撕裂流式输出）；回合中途调用 `molten_session_bind_planes` 会立即更新会话绑定（`immediate: true`、`stagedForReload: false`），上游子进程的 MCP 挂载在后续会话准备/装载对齐时刷新。
+- **基于正则模式与 AEAD 加密落盘的 `$MOLTEN_VAULT`**：仅扫描 UTF-8 文本中的匹配规则（9 类内置凭据 + 自定义正则，单条自定义正则长度上限 `4,096` 字节而非句柄数量上限），句柄为 `$MOLTEN_VAULT_` 加 16 位大写十六进制，以 `ChaCha20-Poly1305` AEAD 加密持久化于 `state.db` 的 `vault_handles` 表（密钥为 `0600` 权限 `vault.key`），重启后持久保留（新会话还原取决于会话/作用域键），不覆盖图片/二进制流或无固定格式特征的口语秘密。
 - **默认回环监听与非本地强制 SSH 公钥鉴权**：默认绑定 `127.0.0.1`（接受本地 `key` 或 SSH 令牌）。所有非本地访问（非回环监听、开启 `auth.require_ssh_auth = true`、非回环对端 IP 或携带非回环 `X-Forwarded-For` / `Forwarded` / `X-Real-IP` 代理头）一律拒绝静态 `key`（`401`），强制通过 GitHub 风格 SSH 公钥认证（`molten auth add-key` + 系统 `ssh-keygen -Y`，走标准 HTTP/HTTPS，无需 SSH 隧道；跨公网建议前置 HTTPS 反向代理加密传输，并确保承载推理槽位的主机已登录对应官方 CLI）。
 
 ---

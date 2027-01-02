@@ -50,22 +50,23 @@
   }
 
   function copyText(text, btn) {
-    var lang = document.documentElement.getAttribute("data-lang") || "en";
+    var lang = document.documentElement.getAttribute("data-lang") === "zh" ? "zh" : "en";
     var labelEl = btn.querySelector(".copy-label");
-    var orig = labelEl ? labelEl.textContent : btn.textContent;
+    var targetEl = labelEl ? (labelEl.querySelector('[data-i18n="' + lang + '"]') || labelEl) : null;
+    var orig = targetEl ? targetEl.textContent : btn.textContent;
     var doneLabel = lang === "zh" ? "已复制" : "Copied";
 
     function markCopied() {
       btn.classList.add("copied");
-      if (labelEl) {
-        labelEl.textContent = doneLabel;
+      if (targetEl) {
+        targetEl.textContent = doneLabel;
       } else {
         btn.textContent = doneLabel;
       }
       window.setTimeout(function () {
         btn.classList.remove("copied");
-        if (labelEl) {
-          labelEl.textContent = orig;
+        if (targetEl) {
+          targetEl.textContent = orig;
         } else {
           btn.textContent = orig;
         }

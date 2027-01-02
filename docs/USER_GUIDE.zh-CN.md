@@ -14,7 +14,7 @@
 3. **工具执行**（在目标机器上读写文件、跑测试命令）。
 
 `molten` 作为一个不到 `15 MB`、内嵌单一 SQLite WAL 状态库（`state.db`）的运行时中枢夹在三者之间，让你像搭积木一样**自由组合这三端**：
-- 继续用 **Claude Code、Codex CLI、Qoder、`dsh`、Cursor 或 Cline** 做你的前端界面和权限审批——通过 `molten connect` 一次性接入统一单总线 `molten mcp`；
+- 继续用 **Claude Code、Codex CLI、Qoder、`dsh`、Cursor 或 Cline** 做你的前端界面和权限审批——通过 `molten connect` 一键把 Qoder、`dsh`、Claude Code 接入统一单总线 `molten mcp`；Codex CLI、Cursor、Cline 需手动将 OpenAI `BASE_URL` 指向 `http://127.0.0.1:8318/v1`（API Key 填网关密钥），并按需配置 MCP 后接入；
 - 把推理交给本机或远端算力机上已登录的**官方有状态 CLI**（`agy`、`dsh`、`claude`、`codex`）或 **Gemini API**，多轮对话每轮只发 `~200 B` 新增增量，不再每轮重传 30 KB 历史；
 - 让文件读写和命令执行既可以留在本地客户端，也可以安全跑在**零大模型 API Key、空闲时零驻留进程**的远端开发机或容器里，跨机访问统一走标准 HTTP/HTTPS 上的 **GitHub 风格 SSH 公钥认证**。
 
@@ -118,7 +118,7 @@ molten serve
   ```
 - **Cursor / Qoder / 任意 OpenAI 兼容客户端**：将 Base URL 设为 `http://127.0.0.1:8318/v1`，API Key 填 `molten_CHANGE_ME`。
 
-**验证**：在另一个终端执行 `molten status`，即可看到活跃会话分支与后端健康状态。
+**验证**：在另一个终端执行 `molten status` 查看网关运行模式（`mode`）与活跃会话分支（`live sessions`、`branches`）；查看各后端槽位列表与冷却详情请加 `--json` 并读取 `backends` 字段（或请求 `/health`）。
 
 ---
 
@@ -158,13 +158,13 @@ molten serve
     --workspace /workspace/project \
     --idle-timeout-secs 120
   ```
-- **方式 B — 远端有可达地址（直接暴露带 SSH 鉴权的标准 HTTP/HTTPS MCP）**：
+- **方式 B — 远端有可达地址（暴露带 SSH 鉴权的明文 HTTP MCP，HTTPS 需前置 TLS 反代）**：
   ```sh
   # 在 gpu_box 上执行：
   molten auth add-key /path/to/hub_id_ed25519.pub --label hub
   molten mcp-serve --host 0.0.0.0 --port 8320 --harness claude --workspace /workspace/project
   ```
-  随后在中枢 `config.toml` 增加 `[[plane_endpoints]]`（`plane_id = "gpu_box"`，`mcp_url = "https://gpu.example.com:8320/mcp"`）。
+  随后在中枢 `config.toml` 增加 `[[plane_endpoints]]`（`plane_id = "gpu_box"`，`mcp_url = "http://gpu.example.com:8320/mcp"`）。`mcp-serve` 进程内部不做 TLS 终止，直连时须用明文 `http://` 并依赖 SSH/Bearer 鉴权；若网络要求 `https://`，须在 `mcp-serve` 前方放置 TLS 反向代理（如 Caddy/Nginx）后填写反代的 `https://` 地址，或使用受信隧道。
 
 **第 3 步 — 客户端直接通过 URL 路径 `/p/gpu_box` 路由到远端环境（无需配置自定义请求头）**：
 
@@ -264,6 +264,8 @@ molten plane-worker --hub http://127.0.0.1:8318 --key molten_CHANGE_ME \
 
 **目标**：在 **Claude Code**（Anthropic 协议）里定位完 Bug 根因，直接从 **Codex CLI**、**Cursor** 或命令行脚本（OpenAI 协议）接管**同一个热会话**继续写测试，无需重发任何历史消息。
 
+有状态会话响应会返回 `x-molten-session-id`（以及非空时的 `x-molten-backend-slot`；无状态 `gemini-api` 直连/兜底、`/health`、模型列表与早退参数/鉴权错误响应不保证携带），供客户端保存会话标识并续接同一热会话（也可随时执行 `molten session list` 查看活跃会话）。
+
 - **在任何只支持配置 `BASE_URL` 的客户端里通过 URL 路径 `/s/<选择器>` 直接接管**：
   ```sh
   # "latest" 自动匹配最近活跃会话，也可填会话 UUID 前缀：
@@ -309,8 +311,8 @@ kind = "dsh"
 `molten` 在内核里自动为你兜底两件事（`[features]` 默认全开）：
 1. **单会话静默自愈与健康备槽粘性容灾**：
    - 若某个本地推理子进程在中断后续跑偶发退出或会话状态损坏，`molten` **不会**误把整条推理槽位打进全局冷却，而是在首个输出片段发出前，从 `state.db` 历史与最新请求体**在同槽位静默重建一次新会话重试**，对上游控制端完全透明；
-   - 只有**真正的槽位级故障**（限流 `429`、订阅额度/Credit 用尽、`401`/`403` 鉴权失败、进程无法启动或连续 3 次网络超时）才会触发槽位冷却，并将转录经 `$MOLTEN_VAULT` 脱敏后重放至 `backup_slot`；
-   - 会话切换至健康的 `backup_slot` 后将**保持槽位粘性**，即便 `primary_slot` 冷却到期也不会强行倒切，避免反复重建上下文。
+   - 存在健康可切备槽（已配置 `fallback_slots`）且首包未发出（非工具挂起态）时：单次命中 `is_failover_eligible()`（Timeout/Spawn/401/403/408/429/5xx 等）即切换至 `backup_slot` 并将原槽冷却 `30s`（`FAILOVER_COOLDOWN_MS`），重放转录在 `features.vault_redaction` 开启时经 `$MOLTEN_VAULT` 脱敏；无备槽可切时：`429` 限流单次即冷却 `60s` 并返回 `429`（不做 failover），`401` 单次冷却 `60s` 返回 `424`，`403` 单次冷却 `600s` 返回 `424`，而 `Timeout` 走 `record_failure` 累计连续达到 `>=3` 次才冷却 `60s`（Timeout 当次返回 `504`）；
+   - 会话切换至健康的 `backup_slot` 后，在请求未显式指定槽位前缀、当前绑定备槽仍位于本轮解析槽位的 failover 链上且未冷却、且该备槽能经 `resolve_model_for_slot` 解析当前请求模型（无 `fallback_model_for_slot` 兜底）的前提下**保持槽位粘性**（继续留在备槽），即便 `primary_slot` 冷却到期也不会自动倒回；不满足上述条件时则切到本轮解析出的槽位，避免反复重建上下文。
 2. **重启安全、父子代理共享的可逆 AEAD `$MOLTEN_VAULT`**：
    - 传统单向脱敏把密钥替换成 `<REDACTED>` 后，模型下一步编辑文件极易把 `<REDACTED>` 字面量写回代码里导致配置损坏；
    - `molten` 在工具输出写 `spill/`、超 32 KiB 外置块写 `cb-*.txt` 以及容灾重放前，将 9 类常见凭据（AWS、GitHub、OpenAI/Anthropic Key、JWT、私钥块、Bearer Token 及自定义正则）置换为定长 `$MOLTEN_VAULT_<16位十六进制>` 句柄；
@@ -334,7 +336,7 @@ kind = "dsh"
 
 ### 快速选型建议
 - **选 LiteLLM 或 OpenRouter**：当你需要用一个 API Key 统一管理上百家无状态云端大模型、做团队预算控制和费用统计时。*（你也可以让上游 CLI 走 LiteLLM，同时用 `molten` 管会话记忆与远端零密钥执行。）*
-- **选 Docker MCP Toolkit**：当你需要一键拉起容器化的第三方 MCP 服务（数据库、浏览器、GitHub 等）时。*（可直接执行 `molten plane-worker --mcp-stdio docker mcp gateway run` 把 Docker MCP 工具箱无缝接入 `molten` 执行平面！）*
+- **选 Docker MCP Toolkit**：当你需要一键拉起容器化的第三方 MCP 服务（数据库、浏览器、GitHub 等）时。*（可直接执行 `molten plane-worker --hub http://127.0.0.1:8318 --plane gpu_box --mcp-stdio docker mcp gateway run` 把 Docker MCP 工具箱无缝接入 `molten` 执行平面！其中 `--hub` 与 `--plane` 均为必填参数；本机 loopback 示例如上，非本机 Hub 地址走 SSH 公钥/Bearer 鉴权。）*
 - **选 Orca**：当你需要图形化界面同时盯着十几个 Git Worktree 并行改代码时。*（把 Orca 里的 Agent 指向 `molten`，即可去掉 `--yolo` 裸奔风险并获得跨分支 `$MOLTEN_VAULT` 密钥保护。）*
 - **直接用原生 CLI**：如果你只在一台个人电脑上用单一 API Key 和单一客户端写代码，不需要跨客户端接力、有状态 CLI 混搭、远端零密钥执行或密钥脱敏，直接用原生 CLI 最简单直接。
 
@@ -346,26 +348,26 @@ kind = "dsh"
 
 ```sh
 molten doctor                          # 自检配置文件权限、SSH 公钥就绪度与后端 CLI 可执行文件
-molten status                          # 查看在线后端槽位、冷却状态与活跃会话分支数
+molten status                          # 查看运行模式与活跃会话分支（冷却状态加 --json 查看 backends）
 molten state                           # 一屏查看全局会话、工作区路由绑定、执行平面与模型清单
 molten session list                    # 列出当前活跃与持久化的会话 ID
-molten session show latest             # 查看最近活跃会话绑定的模型、后端槽位、执行面与轮数
-molten plane list                      # 查看已连接的执行平面及缓存的工具数量
+molten session show latest             # 查看最近活跃会话绑定的模型、后端槽位、执行面、条目数 items 与最新序号 latestSeq
+molten plane list                      # 查看已连接的执行平面（缓存工具数需加 --json 查看 cachedToolCount）
 molten workspace bind /repo gpu_box    # 将 /repo 工作区的请求自动路由至 gpu_box 执行平面
 molten auth whoami --hub https://...   # 验证当前机器对远端中枢的 SSH 公钥认证身份
 ```
 
 ### 常见问题排查（FAQ）
 
-**Q1：收到 `429 Too Many Requests (cooling down: rate_limited)` 和 `502 Bad Gateway` 有什么区别？**
-- **`429 cooling down (rate_limited)`**：上游模型账号确实触发了速率限制或订阅额度（Credit / Usage Limit）耗尽。`molten` 会在 `state.db`（`backend_cooldowns` 表）中将该槽位保护性冷却 60 秒（若配置了 `fallback_slots` 会自动切到健康备用槽位并保持粘性）。此时可切换模型或等待额度恢复。
-- **`502 upstream harness failed`**：单次请求在同槽位自动静默重建会话重试 1 次后仍失败。这类单会话异常**不会**污染槽位冷却计数，不影响其他会话或你的下一次请求。
+**Q1：收到 `429 Too Many Requests`（`backend <id> cooling down (rate_limited)`）和 `502 Bad Gateway` 有什么区别？**
+- **`429 cooling down (rate_limited)`**：上游模型账号确实触发了速率限制或订阅额度（Credit / Usage Limit）耗尽。`molten` 会在 `state.db`（`backend_cooldowns` 表）中将该槽位按路径保护性冷却（限流 `60s`、failover 切换 `30s`、`403` 或 `gemini-api` `401`/`403` 为 `600s`，有状态无备槽 `401` 为 `60s`）（若配置了 `fallback_slots` 会自动切到健康备用槽位并保持粘性）。此时可切换模型或等待额度恢复。
+- **`502 upstream harness failed`**：单次请求在同槽位自动静默重建会话重试 1 次后仍失败。非槽位级会话异常**不计入**冷却计数；但 `Timeout` 或 `is_slot_fault()` 类槽位失败会经 `record_failure` 累计，连续达到阈值（`>=3` 次）后仍会冷却该槽位。
 
 **Q2：收到 `424 Failed Dependency` 怎么处理？**
 - 说明承载推理槽位的机器上对应 CLI 尚未登录，或缺少上游 API Key（如 `GEMINI_API_KEY` 或未执行 `claude login`）。在推理机补齐登录态后，等待 `state.db` 中对应槽位的保护冷却到期（或在停服后清理 `backend_cooldowns` 记录）即可立即恢复。
 
 **Q3：跨机 SSH 公钥认证需要开 SSH 端口转发或隧道吗？**
-- 完全不需要。就像向 GitHub 添加公钥一样，在服务端执行 `molten auth add-key ~/.ssh/id_ed25519.pub` 即可。所有 `molten` 子命令（`plane-worker`、`reasoning-worker`、`mcp`、`connect`、`auth login`）连接非本机地址时，都会经纯 Rust `ssh-key` 进程内完成 SSHSIG 挑战签名（仅硬件 `sk-*`/加密私钥/`ssh-agent` 回退系统 `ssh-keygen -Y sign`），并通过普通 HTTP/HTTPS 换取 `Bearer` 令牌（`molten_ssh_<hex>`，默认 `token_ttl_secs = 0` 持久有效，删除公钥即刻吊销）；非本机流量会自动拒绝静态密钥（`401`）。
+- 完全不需要。就像向 GitHub 添加公钥一样，在服务端执行 `molten auth add-key ~/.ssh/id_ed25519.pub` 即可。`plane-worker`、`reasoning-worker`、`mcp`（连接远端平面时）及 `auth login` 在连接非本机 Hub 地址时，都会经纯 Rust `ssh-key` 进程内完成 SSHSIG 挑战签名（仅硬件 `sk-*`/加密私钥/`ssh-agent` 回退系统 `ssh-keygen -Y sign`），并通过普通 HTTP/HTTPS 换取 `Bearer` 令牌（`molten_ssh_<hex>`，默认 `token_ttl_secs = 0` 持久有效，删除公钥即刻吊销）；非本机流量会自动拒绝静态密钥（`401`）。
 
 **Q4：为什么 `molten plane-worker --harness` 空闲时看不到后台 CLI 进程？**
 - 这是专门设计的按需冷唤醒机制（`COLD_ZERO_PROC`）。首次探活后，`molten` 会将工具 Schema 缓存到 `<state-dir>/harness-catalog/`，让控制客户端启动瞬间就能看到完整工具表，而远端机器无需常驻庞大的 Node/Electron 进程；只有真正执行工具时才唤醒进程，空闲超过 `--idle-timeout-secs`（默认 60 秒）后自动清理进程组回到 0 进程。

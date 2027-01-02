@@ -14,7 +14,7 @@ Normally, an AI coding tool locks three things into one window:
 3. **Tool Execution** (reading files and running shell commands on a machine).
 
 `molten` sits between them as a tiny local or remote runtime hub backed by a single embedded SQLite WAL database (`state.db`) so you can **mix and match all three freely**:
-- Keep **Claude Code, Codex CLI, Qoder, `dsh`, Cursor, or Cline** as your frontend and approval UI — wired once via `molten connect` onto the single unified `molten mcp` bus.
+- Keep **Claude Code, Codex CLI, Qoder, `dsh`, Cursor, or Cline** as your frontend and approval UI: `molten connect` auto-wires **Qoder, `dsh`, and Claude Code** onto the single unified `molten mcp` bus; **Codex CLI, Cursor, and Cline** connect manually by pointing their OpenAI Base URL at `http://127.0.0.1:8318/v1` (API key = gateway key) and configuring MCP as needed.
 - Route reasoning to **official login-backed stateful CLIs** (`agy`, `dsh`, `claude`, `codex`) or **Gemini API**, sending only ~200 B incremental deltas per turn instead of re-uploading 30 KB of chat history.
 - Execute workspace tools locally in your client, or remotely on **zero-API-key servers and containers** that sleep at **0 processes** when idle and authenticate via **GitHub-style SSH public keys** over standard HTTP/HTTPS.
 
@@ -118,7 +118,7 @@ Point your client at `http://127.0.0.1:8318` (use the `key` generated in `~/.con
   ```
 - **Cursor / OpenAI-compatible IDEs**: Set Base URL to `http://127.0.0.1:8318/v1` and API Key to `molten_CHANGE_ME`.
 
-**Verify**: Run `molten status` in another terminal — you will see your active session branch and `0` host escapes.
+**Verify**: Run `molten status` in another terminal to see gateway mode and active session branches (`mode`, `live sessions`, `branches`); pass `--json` and inspect `backends` (or query `/health`) for backend cooling details.
 
 ---
 
@@ -158,13 +158,13 @@ molten serve
     --workspace /workspace/project \
     --idle-timeout-secs 120
   ```
-- **Option B — Remote box has a reachable IP/domain (exposes standard HTTPS-ready MCP)**:
+- **Option B — Remote box has a reachable IP/domain (plain-HTTP MCP endpoint, SSH/Bearer authenticated)**:
   ```sh
   # On gpu_box:
   molten auth add-key /path/to/hub_id_ed25519.pub --label hub
   molten mcp-serve --host 0.0.0.0 --port 8320 --harness claude --workspace /workspace/project
   ```
-  Then add `[[plane_endpoints]]` (`plane_id = "gpu_box"`, `mcp_url = "https://gpu.example.com:8320/mcp"`) to the Hub's `config.toml`.
+  Then add `[[plane_endpoints]]` (`plane_id = "gpu_box"`, `mcp_url = "http://gpu.example.com:8320/mcp"`) to the Hub's `config.toml`. `mcp-serve` serves plain HTTP (no TLS termination inside the process) and authenticates non-local peers via SSH/Bearer. For an `https://` `mcp_url`, place a TLS-terminating reverse proxy (e.g. Caddy/Nginx) in front of `mcp-serve` and point `mcp_url` at the proxy HTTPS address (or use a trusted tunnel).
 
 **Step 3 — Route any client to `gpu_box` via URL path (zero custom header setup required)**:
 
@@ -264,7 +264,7 @@ Point `A`'s model endpoint at `http://127.0.0.1:8318/p/target_repo/v1` (OpenAI) 
 
 **Goal**: Start debugging in **Claude Code** (Anthropic protocol), then seamlessly attach from **Codex CLI**, **Cursor**, or a shell script (OpenAI protocol) without losing context or re-sending prior messages.
 
-Every `molten` response includes `x-molten-session-id` (and you can list active sessions anytime with `molten session list`).
+Stateful session responses include `x-molten-session-id` (and `x-molten-backend-slot` when non-empty); stateless `gemini-api` direct/fallback responses, `/health`/model listings, and early error responses do not carry it. You can list active sessions anytime with `molten session list`.
 
 - **From any CLI/IDE that only lets you set `BASE_URL` (URL-path takeover via `/s/<selector>`)**:
   ```sh
@@ -311,8 +311,8 @@ kind = "dsh"
 What `molten` does automatically under the hood (all `[features]` enabled by default):
 1. **Single-Session Self-Healing & Sticky Slot Failover**:
    - If a local CLI subprocess exits unexpectedly or loses a single session after an interrupt, `molten` **does not** trip a global slot cooldown — before the first output chunk is sent, it silently rebuilds a fresh session on the **same slot** from its `state.db` transcript and retries once.
-   - Only **true slot-level faults** (rate limits, subscription credit/usage limits, `401`/`403` auth errors, binary spawn failures, or 3 consecutive timeouts) put `primary_slot` into cooldown and fail over to `backup_slot` (redacting the replayed transcript through Vault first).
-   - Once a session has failed over to a healthy `backup_slot`, it **stays sticky** on `backup_slot` even after `primary_slot`'s cooldown expires, preserving warm upstream context instead of thrashing back and forth.
+   - With healthy `fallback_slots` configured and available, a single `is_failover_eligible` failure (Timeout/Spawn/401/403/408/429/5xx, etc.) before the first output chunk fails over to `backup_slot` and cools the primary slot for `30s` (`FAILOVER_COOLDOWN_MS`), replaying a redacted transcript when `features.vault_redaction` is enabled. With no backup slot available to switch to: `429` rate limits cool for `60s` (returns `429`), `401` cools for `60s` (returns `424`), and `403` cools for `600s` (returns `424`); Timeout/`is_slot_fault()` failures accumulate via `record_failure` and cool for `60s` only after `>=3` consecutive failures (Timeout returns `504` on that failure), with no failover on this path. Non-slot session-level faults do not count toward slot cooldown.
+   - Once a session has failed over to a healthy `backup_slot`, it **stays sticky** on that bound backup slot (keeps `backup_slot` instead of reverting) even after `primary_slot`'s cooldown expires **provided** the request did not explicitly specify a slot prefix, the bound backup slot remains in the failover chain of the resolved slot and is not cooling down, and `resolve_model_for_slot` resolves the requested model on it (no `fallback_model_for_slot` fallback); otherwise the session switches to this turn's resolved slot, avoiding blind thrashing.
 2. **Restart-Safe AEAD `$MOLTEN_VAULT` Redaction**:
    - Traditional `<REDACTED>` filters break coding agents when the model writes literal `<REDACTED>` back into config files.
    - `molten` replaces 9 built-in secret formats (AWS, GitHub, OpenAI/Anthropic keys, JWTs, PEM blocks, Bearer tokens, plus custom regexes) with fixed-width `$MOLTEN_VAULT_<16-hex>` handles before writing `spill/` files, `> 32 KiB` `cb-*.txt` context blocks, or failover replay prompts.
@@ -336,7 +336,7 @@ What `molten` does automatically under the hood (all `[features]` enabled by def
 
 ### Quick Decision Guide
 - **Choose LiteLLM or OpenRouter** when you want one API key, centralized team billing, and spend analytics across 100+ stateless cloud LLM providers. *(You can also point a backend CLI or client through LiteLLM while using `molten` for session memory and remote plane execution.)*
-- **Choose Docker MCP Toolkit** when you want one-click containerized third-party MCP servers (Postgres, GitHub, Brave Search, Playwright). *(You can bridge Docker MCP Gateway directly into `molten` via `molten plane-worker --mcp-stdio docker mcp gateway run`!)*
+- **Choose Docker MCP Toolkit** when you want one-click containerized third-party MCP servers (Postgres, GitHub, Brave Search, Playwright). *(You can bridge Docker MCP Gateway directly into `molten` via `molten plane-worker --hub http://127.0.0.1:8318 --plane gpu_box --mcp-stdio docker mcp gateway run` — `--hub` and `--plane` are required; non-local Hub URLs authenticate with SSH keys.)*
 - **Choose Orca** when you want a visual desktop/mobile GUI managing dozens of parallel Git worktrees. *(Point Orca's agents at `molten` to eliminate `--yolo` risks and share `$MOLTEN_VAULT` protection across worktrees.)*
 - **Choose a native CLI directly** when you work on one trusted machine with a single API key and don't need cross-client handoff, login-backed CLI bridging, remote zero-key execution, or secret vaulting.
 
@@ -348,26 +348,26 @@ What `molten` does automatically under the hood (all `[features]` enabled by def
 
 ```sh
 molten doctor                          # Check config permissions, SSH keys, and backend CLI binaries
-molten status                          # Show running backends, cooling status, and active session count
+molten status                          # Show gateway mode, live sessions, and branches (use --json for backends/cooling)
 molten state                           # Unified snapshot of sessions, workspace bindings, planes, and models
 molten session list                    # List active/persisted sessions and their IDs
-molten session show latest             # Inspect a session's model, backend slot, plane, and turn count
-molten plane list                      # Check registered execution planes and cached tool counts
+molten session show latest             # Inspect a session's model, backend slot, plane, items, and latestSeq
+molten plane list                      # Check registered execution planes (cached tool counts via --json: cachedToolCount)
 molten workspace bind /repo gpu_box    # Automatically route requests from /repo to execution plane gpu_box
 molten auth whoami --hub https://...   # Verify your SSH public-key identity against a remote Hub
 ```
 
 ### Frequently Asked Questions
 
-**Q1: Why did I get `429 Too Many Requests (cooling down: rate_limited)` vs. `502 Bad Gateway`?**
-- **`429 cooling down (rate_limited)`**: Your upstream model account genuinely hit a rate limit or subscription credit/usage limit. `molten` puts that specific slot into a 60-second cooldown in `state.db` (`backend_cooldowns`) and automatically routes new turns to healthy `fallback_slots` (staying sticky on the backup slot while healthy). Switch models/slots or wait for quota reset.
-- **`502 upstream harness failed`**: A single request failed on the upstream CLI even after `molten`'s automatic 1x same-slot session rebuild. Single-session crashes **do not** trigger slot cooldowns, so other sessions and your next retry remain unaffected.
+**Q1: Why did I get `429 Too Many Requests` (`backend <id> cooling down (rate_limited)`) vs. `502 Bad Gateway`?**
+- **`429 cooling down (rate_limited)`**: Your upstream model account genuinely hit a rate limit or subscription credit/usage limit. `molten` puts that specific slot into a cooldown (`60s` for rate limits or stateful no-backup `401`, `30s` on failover switch, `600s` for `403` or `gemini-api` `401`/`403` rejects) in `state.db` (`backend_cooldowns`) and automatically routes new turns to healthy `fallback_slots` (staying sticky on the backup slot while healthy). Switch models/slots or wait for quota reset.
+- **`502 upstream harness failed`**: A single request failed on the upstream CLI even after `molten`'s automatic 1x same-slot session rebuild. Non-slot session-level faults do not count toward slot cooldown; Timeout or `is_slot_fault()` failures do accumulate via `record_failure` and still cool the slot for `60s` once consecutive failures reach the threshold (`>=3`).
 
 **Q2: Why did I get `424 Failed Dependency`?**
 - The backend CLI on your reasoning host is not logged in or is missing its upstream API key (for example `GEMINI_API_KEY` or `claude login`). Log in on the reasoning host and either wait for the slot cooldown in `state.db` (`backend_cooldowns`) to expire or clear that slot's cooldown entry after stopping the hub.
 
 **Q3: How does SSH public-key authentication work without SSH tunnels?**
-- Just like `gh` or Git over SSH keys: you register `.pub` keys on the server with `molten auth add-key ~/.ssh/id_ed25519.pub`. When any `molten` CLI (`plane-worker`, `reasoning-worker`, `mcp`, `connect`, `auth login`) connects to a non-local URL, it signs a one-time challenge locally (in-process pure-Rust `ssh-key` SSHSIG for unencrypted keys, falling back to system `ssh-keygen -Y sign` only for `sk-*`/encrypted/agent keys) and exchanges it over standard HTTP/HTTPS for a Bearer token (`molten_ssh_<hex>`). By default (`token_ttl_secs = 0`) the token stays valid until the public key is revoked via `molten auth remove-key`. Static keys from `config.toml` are automatically rejected (`401`) on all non-local connections.
+- Just like `gh` or Git over SSH keys: you register `.pub` keys on the server with `molten auth add-key ~/.ssh/id_ed25519.pub`. When `plane-worker`, `reasoning-worker`, `mcp` (connecting to a remote plane), or `auth login` connects to a non-local Hub URL, it signs a one-time challenge locally (in-process pure-Rust `ssh-key` SSHSIG for unencrypted keys, falling back to system `ssh-keygen -Y sign` only for `sk-*`/encrypted/agent keys) and exchanges it over standard HTTP/HTTPS for a Bearer token (`molten_ssh_<hex>`). By default (`token_ttl_secs = 0`) the token stays valid until the public key is revoked via `molten auth remove-key`. Static keys from `config.toml` are automatically rejected (`401`) on all non-local connections.
 
 **Q4: Why does `molten plane-worker --harness` show 0 background harness processes when idle?**
 - By design (`COLD_ZERO_PROC`). After the first wake, `molten` caches the harness's MCP tool schemas under `<state-dir>/harness-catalog/` so control clients see all tools immediately at startup without keeping a heavy Node/Electron CLI resident in RAM. When a tool call arrives, `molten` wakes the CLI, runs the tool, keeps it warm for `--idle-timeout-secs` (default `60s`), and then cleanly reaps the process group back to zero.
