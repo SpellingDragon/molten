@@ -17,7 +17,10 @@ use molten_core::planes::{
     schema_rejects_plane_key, strip_plane_keys_from_schema,
 };
 use molten_core::session::BranchBook;
-use molten_core::spill::{FormattedToolOutput, cap_json_string, format_tool_output};
+use molten_core::spill::{
+    FormattedToolOutput, SPILL_INLINE_MAX_BYTES, cap_json_string, format_tool_output,
+    format_tool_output_with_inline_cap,
+};
 use molten_core::store::{RequestLogger, now_ms};
 use molten_core::tasks::TaskLedger;
 use molten_core::vault::SessionVaultStore;
@@ -418,6 +421,14 @@ impl McpPoolManager {
         self.vault.lock().ok().and_then(|g| g.clone())
     }
 
+    fn resolve_vault_scope_session_id(&self, session_id: &str) -> String {
+        self.hooks()
+            .and_then(|hooks| hooks.ledger_parent_session(session_id))
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty() && p != session_id)
+            .unwrap_or_else(|| session_id.to_string())
+    }
+
     pub fn set_execution_fabric(&self, fabric: Arc<crate::fabric::ExecutionFabricRegistry>) {
         if let Ok(mut guard) = self.execution_fabric.lock() {
             *guard = Some(fabric);
@@ -437,15 +448,8 @@ impl McpPoolManager {
         output_raw: &str,
         is_error: bool,
     ) {
-        let parent_sid = self
-            .hooks()
-            .and_then(|hooks| hooks.ledger_parent_session(session_id))
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty() && p != session_id);
-        let (ledger_sid, subagent_sid) = match parent_sid {
-            Some(parent) => (parent, Some(session_id)),
-            None => (session_id.to_string(), None),
-        };
+        let ledger_sid = self.resolve_vault_scope_session_id(session_id);
+        let subagent_sid = (ledger_sid != session_id).then_some(session_id);
         let args_raw = serde_json::to_string(raw_args).unwrap_or_default();
         let (redacted_args, redacted_output) = match self.vault_store() {
             Some(vault) => (
@@ -691,6 +695,15 @@ impl McpPoolManager {
             }
         }
         out
+    }
+
+    fn strip_subagent_isolation_argument(tool_name: &str, args: &mut Value) {
+        if !is_subagent_orchestration_tool(tool_name) {
+            return;
+        }
+        if let Some(obj) = args.as_object_mut() {
+            obj.remove("isolation");
+        }
     }
 
     fn purify_and_fuse_tools(
@@ -2380,6 +2393,7 @@ impl McpPoolManager {
         }
         self.detach_session_mcp(session_id);
         if reason == "api_delete"
+            && self.resolve_vault_scope_session_id(session_id) == session_id
             && let Some(vault) = self.vault_store()
         {
             vault.clear_session(session_id);
@@ -2704,11 +2718,12 @@ impl McpPoolManager {
         let mut is_error = is_error;
         let mut extra_content = extra_content;
         if let (Some(chain), Some(origin)) = (self.interceptor_chain(), call.origin.as_ref()) {
+            let vault_scope_sid = self.resolve_vault_scope_session_id(&origin.session_id);
             let ctx = match origin.plane_id.as_deref() {
                 Some(plane_id) => {
-                    SyscallContext::new(&origin.session_id, &call.name).with_plane_id(plane_id)
+                    SyscallContext::new(&vault_scope_sid, &call.name).with_plane_id(plane_id)
                 }
-                None => SyscallContext::new(&origin.session_id, &call.name),
+                None => SyscallContext::new(&vault_scope_sid, &call.name),
             };
             let mut mutation = ToolResultMutation::new(text, is_error);
             chain.on_tool_result(&ctx, &mut mutation);
@@ -2728,7 +2743,25 @@ impl McpPoolManager {
                 }
             }
         }
-        let formatted = format_tool_output(&text, &self.cfg.dir, &call.name, is_error);
+        let extra_text_bytes: usize = extra_content
+            .iter()
+            .filter(|blk| blk.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|blk| blk.get("text").and_then(Value::as_str))
+            .fold(0usize, |acc, s| acc.saturating_add(s.len()));
+        let formatted = if extra_text_bytes > 0 {
+            let inline_cap = SPILL_INLINE_MAX_BYTES
+                .saturating_sub(extra_text_bytes.saturating_add(64))
+                .max(512);
+            format_tool_output_with_inline_cap(
+                &text,
+                &self.cfg.dir,
+                &call.name,
+                is_error,
+                Some(inline_cap),
+            )
+        } else {
+            format_tool_output_with_inline_cap(&text, &self.cfg.dir, &call.name, is_error, None)
+        };
         let mut content = vec![json!({ "type": "text", "text": formatted.text })];
         for blk in extra_content {
             if blk.get("type").is_some_and(Value::is_string) {
@@ -3491,6 +3524,14 @@ impl McpPoolManager {
                 let is_client_mcp = plane.as_ref().is_some_and(|spec| {
                     self.effective_is_client_mcp_with_control(&raw_tools, spec, control.as_deref())
                 });
+                let strip_isolation = plane.as_ref().is_some_and(|spec| {
+                    let hide_local_exec = spec.is_client_mcp() || is_client_mcp;
+                    hide_local_exec
+                        || (spec.id != "local" && self.plane_has_fabric_target(&spec.id))
+                });
+                if strip_isolation {
+                    Self::strip_subagent_isolation_argument(&tool_name, &mut args);
+                }
                 let fabric_target = if is_control_tool || is_client_only || is_client_mcp {
                     FabricToolTarget::NotInFabric
                 } else if let (Some(spec), Some(fabric)) = (plane.as_ref(), self.execution_fabric())
@@ -3544,12 +3585,12 @@ impl McpPoolManager {
                     || is_client_only
                     || matches!(fabric_target, FabricToolTarget::ClientFallback);
                 if !is_client_fallback {
+                    let vault_scope_sid = self.resolve_vault_scope_session_id(&session_id);
                     if let Some(chain) = self.interceptor_chain() {
                         let ctx = match plane.as_ref() {
-                            Some(spec) => {
-                                SyscallContext::new(&session_id, &tool_name).with_plane_id(&spec.id)
-                            }
-                            None => SyscallContext::new(&session_id, &tool_name),
+                            Some(spec) => SyscallContext::new(&vault_scope_sid, &tool_name)
+                                .with_plane_id(&spec.id),
+                            None => SyscallContext::new(&vault_scope_sid, &tool_name),
                         };
                         if let InterceptDecision::ShortCircuit { content, is_error } =
                             chain.on_tool_call(&ctx, &mut args)
@@ -3571,7 +3612,7 @@ impl McpPoolManager {
                         && let Some(vault) = self.vault_store()
                         && let Err(unresolved) = InterceptorChain::unredact_json_checked(
                             &vault,
-                            &session_id,
+                            &vault_scope_sid,
                             &tool_name,
                             &mut args,
                         )
@@ -3670,8 +3711,9 @@ impl McpPoolManager {
                         extra_content.push(block.clone());
                     }
                     if let Some(chain) = self.interceptor_chain() {
-                        let ctx =
-                            SyscallContext::new(&session_id, &tool_name).with_plane_id(&spec.id);
+                        let vault_scope_sid = self.resolve_vault_scope_session_id(&session_id);
+                        let ctx = SyscallContext::new(&vault_scope_sid, &tool_name)
+                            .with_plane_id(&spec.id);
                         let mut mutation = ToolResultMutation::new(text, is_error);
                         chain.on_tool_result(&ctx, &mut mutation);
                         text = mutation.text;
@@ -7934,7 +7976,7 @@ mod tests {
 
         let outbound_secret = "sk-proj-99998888777766665555444433332222";
         let inbound_secret = "sk-proj-11112222333344445555666677778888";
-        let scrubbed_handle = vault.scrub_inbound_text(child_sid, "RemoteRun", outbound_secret);
+        let scrubbed_handle = vault.scrub_inbound_text(parent_sid, "RemoteRun", outbound_secret);
 
         let worker_fabric = fabric.clone();
         let worker_task = tokio::spawn(async move {
@@ -9028,5 +9070,471 @@ mod tests {
         );
         assert_eq!(probe_list_hits.load(Ordering::SeqCst), 1);
         assert_eq!(probe_call_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn wo_02_4_subagent_shares_parent_vault_scope_and_delete_preserves_parent() {
+        struct ParentMapHooks {
+            inner: RecordingHooks,
+            child: String,
+            parent: String,
+            blank_child: String,
+            self_child: String,
+        }
+        impl TurnPoolHooks for ParentMapHooks {
+            fn is_session_busy(&self, session_id: &str) -> bool {
+                self.inner.is_session_busy(session_id)
+            }
+            fn has_active_turn(&self, session_id: &str) -> bool {
+                self.inner.has_active_turn(session_id)
+            }
+            fn active_waiting_sessions(&self, candidates: &[String]) -> Vec<String> {
+                self.inner.active_waiting_sessions(candidates)
+            }
+            fn enqueue_tool_call(
+                &self,
+                session_id: &str,
+                call: Arc<ParkedMcpCall>,
+            ) -> TurnEnqueueResult {
+                self.inner.enqueue_tool_call(session_id, call)
+            }
+            fn cancel_tool_call(&self, session_id: &str, mcp_request_id: &str) -> bool {
+                self.inner.cancel_tool_call(session_id, mcp_request_id)
+            }
+            fn on_call_disconnected(&self, session_id: &str, call: &Arc<ParkedMcpCall>) {
+                self.inner.on_call_disconnected(session_id, call);
+            }
+            fn close_driver_session(&self, session_id: String) {
+                self.inner.close_driver_session(session_id);
+            }
+            fn ledger_parent_session(&self, session_id: &str) -> Option<String> {
+                if session_id == self.child {
+                    Some(format!("  {}  ", self.parent))
+                } else if session_id == self.blank_child {
+                    Some("   ".to_string())
+                } else if session_id == self.self_child {
+                    Some(self.self_child.clone())
+                } else {
+                    None
+                }
+            }
+        }
+
+        let tmp = tempdir().expect("tempdir");
+        let mgr = test_pool_manager(tmp.path());
+        let parent_sid = "sess-wo024-parent";
+        let child_sid = "sess-wo024-child";
+        let blank_child = "sess-wo024-blank";
+        let self_child = "sess-wo024-self";
+        let hooks = Arc::new(ParentMapHooks {
+            inner: RecordingHooks::new(),
+            child: child_sid.to_string(),
+            parent: parent_sid.to_string(),
+            blank_child: blank_child.to_string(),
+            self_child: self_child.to_string(),
+        });
+        mgr.set_hooks(hooks);
+
+        assert_eq!(mgr.resolve_vault_scope_session_id(child_sid), parent_sid);
+        assert_eq!(mgr.resolve_vault_scope_session_id(blank_child), blank_child);
+        assert_eq!(mgr.resolve_vault_scope_session_id(self_child), self_child);
+        assert_eq!(mgr.resolve_vault_scope_session_id(parent_sid), parent_sid);
+
+        let vault = Arc::new(SessionVaultStore::new());
+        mgr.set_vault_store(vault.clone());
+
+        let fabric = Arc::new(ExecutionFabricRegistry::new());
+        fabric
+            .register_worker(
+                "gpu_vault",
+                "w-vault",
+                vec![json!({
+                    "name": "RemoteRun",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": { "token": { "type": "string" } },
+                        "required": ["token"]
+                    }
+                })],
+            )
+            .expect("register worker");
+        mgr.set_execution_fabric(fabric.clone());
+
+        let plane = make_plane("gpu_vault", &[]);
+        let handle = mgr.acquire_plane_pool("acp", true, &plane, &[]);
+        mgr.attach_session_mcp(child_sid, &handle.token, &[], None, None);
+
+        // 1. Vault-only fallback path (no interceptor chain) resolves parent handle for child.
+        let fallback_secret = "sk-proj-aaaabbbbccccddddeeeeffff11112222";
+        let fallback_handle = vault.scrub_inbound_text(parent_sid, "Read", fallback_secret);
+        let worker_fabric = fabric.clone();
+        let worker_fb = tokio::spawn(async move {
+            let pending = worker_fabric
+                .poll_next_call("gpu_vault", "w-vault", Duration::from_secs(2))
+                .await
+                .expect("poll ok")
+                .expect("pending call");
+            worker_fabric
+                .complete_call(
+                    &pending.call_id,
+                    "w-vault",
+                    FabricToolOutcome {
+                        content: vec![json!({ "type": "text", "text": "fb-ok" })],
+                        is_error: false,
+                    },
+                )
+                .expect("complete ok");
+            pending
+        });
+        let (st_fb, resp_fb) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": child_sid,
+                    "name": "RemoteRun",
+                    "arguments": { "token": fallback_handle }
+                }),
+            )
+            .await;
+        assert_eq!(st_fb, StatusCode::OK);
+        assert_eq!(resp_fb["isError"], json!(false));
+        let received_fb = worker_fb.await.expect("worker fb join");
+        assert_eq!(received_fb.arguments["token"], json!(fallback_secret));
+
+        // 2. InterceptorChain path: inbound rehydrates parent handle; remote outbound mints under parent.
+        mgr.set_interceptor_chain(Arc::new(
+            InterceptorChain::new().with(Arc::new(VaultSyscallInterceptor::new(vault.clone()))),
+        ));
+        let parent_secret = "sk-proj-22223333444455556666777788889999";
+        let remote_secret = "sk-proj-33334444555566667777888899990000";
+        let parent_handle = vault.scrub_inbound_text(parent_sid, "Read", parent_secret);
+        let worker_fabric = fabric.clone();
+        let worker_chain = tokio::spawn(async move {
+            let pending = worker_fabric
+                .poll_next_call("gpu_vault", "w-vault", Duration::from_secs(2))
+                .await
+                .expect("poll ok")
+                .expect("pending call");
+            worker_fabric
+                .complete_call(
+                    &pending.call_id,
+                    "w-vault",
+                    FabricToolOutcome {
+                        content: vec![json!({
+                            "type": "text",
+                            "text": format!("remote={remote_secret}")
+                        })],
+                        is_error: false,
+                    },
+                )
+                .expect("complete ok");
+            pending
+        });
+        let (st_chain, resp_chain) = mgr
+            .handle_mcp_request(
+                &handle.token,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": child_sid,
+                    "name": "RemoteRun",
+                    "arguments": { "token": parent_handle }
+                }),
+            )
+            .await;
+        assert_eq!(st_chain, StatusCode::OK);
+        assert_eq!(resp_chain["isError"], json!(false));
+        let received_chain = worker_chain.await.expect("worker chain join");
+        assert_eq!(received_chain.arguments["token"], json!(parent_secret));
+        let remote_text = resp_chain["content"][0]["text"]
+            .as_str()
+            .expect("remote text");
+        assert!(!remote_text.contains(remote_secret));
+        let remote_handle = remote_text
+            .strip_prefix("remote=")
+            .expect("remote prefix")
+            .to_string();
+        assert!(remote_handle.starts_with("$MOLTEN_VAULT_"));
+        let mut parent_rehyd = json!({ "v": remote_handle });
+        assert_eq!(
+            vault.rehydrate_outbound_json(parent_sid, &mut parent_rehyd),
+            1
+        );
+        assert_eq!(parent_rehyd["v"], json!(remote_secret));
+        assert!(vault.status_snapshot(child_sid).is_empty());
+
+        // 3. Child answer_call scrubs main text and extra text blocks into the parent vault scope.
+        let client_secret = "sk-proj-44445555666677778888999900001111";
+        let extra_secret = "sk-proj-55556666777788889999000011112222";
+        let (parked, rx) = ParkedMcpCall::new_routed(
+            None,
+            "Read".to_string(),
+            json!({}),
+            child_sid,
+            Some("gpu_vault".to_string()),
+        );
+        mgr.answer_call(
+            &parked,
+            &format!("client={client_secret}"),
+            false,
+            vec![json!({ "type": "text", "text": format!("extra={extra_secret}") })],
+        )
+        .expect("answer_call sent");
+        let ans = rx.await.expect("answer received");
+        let main_ans = ans.content[0]["text"].as_str().expect("main answer text");
+        let extra_ans = ans.content[1]["text"].as_str().expect("extra answer text");
+        assert!(!main_ans.contains(client_secret));
+        assert!(!extra_ans.contains(extra_secret));
+        let client_handle = main_ans
+            .strip_prefix("client=")
+            .expect("client prefix")
+            .to_string();
+        let extra_handle = extra_ans
+            .strip_prefix("extra=")
+            .expect("extra prefix")
+            .to_string();
+        assert!(client_handle.starts_with("$MOLTEN_VAULT_"));
+        assert!(extra_handle.starts_with("$MOLTEN_VAULT_"));
+        let mut parent_ans_rehyd = json!({ "main": client_handle, "extra": extra_handle });
+        assert_eq!(
+            vault.rehydrate_outbound_json(parent_sid, &mut parent_ans_rehyd),
+            2
+        );
+        assert_eq!(parent_ans_rehyd["main"], json!(client_secret));
+        assert_eq!(parent_ans_rehyd["extra"], json!(extra_secret));
+        assert!(vault.status_snapshot(child_sid).is_empty());
+
+        // 4. Deleting the child session must NOT clear the parent vault scope.
+        mgr.release_live_session(child_sid, "api_delete");
+        let mut after_child_del = json!({
+            "fb": fallback_handle,
+            "parent": parent_handle,
+            "remote": remote_handle,
+            "client": client_handle,
+            "extra": extra_handle,
+        });
+        assert_eq!(
+            vault.rehydrate_outbound_json(parent_sid, &mut after_child_del),
+            5
+        );
+        assert_eq!(after_child_del["parent"], json!(parent_secret));
+        assert_eq!(after_child_del["remote"], json!(remote_secret));
+        assert_eq!(after_child_del["client"], json!(client_secret));
+        assert_eq!(after_child_del["extra"], json!(extra_secret));
+
+        // 5. Deleting the parent session itself still clears its own vault scope.
+        mgr.release_live_session(parent_sid, "api_delete");
+        assert!(vault.status_snapshot(parent_sid).is_empty());
+    }
+
+    #[tokio::test]
+    async fn wo_02_4_runtime_strips_subagent_isolation_only_on_separated_plane() {
+        let tmp = tempdir().expect("tempdir");
+        let mgr = test_pool_manager(tmp.path());
+        let hooks = Arc::new(RecordingHooks::new());
+        mgr.set_hooks(hooks.clone());
+
+        let fabric = Arc::new(ExecutionFabricRegistry::new());
+        fabric
+            .register_worker(
+                "sep_iso",
+                "w-iso",
+                vec![json!({
+                    "name": "RemoteTool",
+                    "inputSchema": { "type": "object", "properties": {} }
+                })],
+            )
+            .expect("register worker");
+        mgr.set_execution_fabric(fabric);
+
+        let raw_tools = vec![
+            json!({
+                "name": "Agent",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "prompt": { "type": "string" },
+                        "isolation": { "type": "string", "enum": ["worktree"] }
+                    },
+                    "required": ["prompt", "isolation"]
+                }
+            }),
+            json!({
+                "name": "CustomTool",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "isolation": { "type": "string" }
+                    }
+                }
+            }),
+        ];
+
+        // A. Separated plane with fabric target (non-client-mcp): strips isolation from Agent only.
+        let sep_plane = make_plane("sep_iso", &[]);
+        let h_sep = mgr.acquire_plane_pool("acp", true, &sep_plane, &raw_tools);
+        mgr.attach_session_mcp("s-sep-iso", &h_sep.token, &raw_tools, None, None);
+        let (st_sep, resp_sep) = mgr
+            .handle_mcp_request(
+                &h_sep.token,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": "s-sep-iso",
+                    "name": "Agent",
+                    "arguments": { "prompt": "hi", "isolation": "worktree" }
+                }),
+            )
+            .await;
+        assert_eq!(st_sep, StatusCode::OK);
+        assert_eq!(resp_sep["isError"], json!(false));
+        let (st_custom, resp_custom) = mgr
+            .handle_mcp_request(
+                &h_sep.token,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": "s-sep-iso",
+                    "name": "CustomTool",
+                    "arguments": { "isolation": "worktree" }
+                }),
+            )
+            .await;
+        assert_eq!(st_custom, StatusCode::OK);
+        assert_eq!(resp_custom["isError"], json!(false));
+
+        // B. Separated plane with client_mcp=true and no fabric target: also strips isolation.
+        let cmcp_plane = make_plane("cmcp_no_fabric", &[]).with_client_mcp(true);
+        let h_cmcp = mgr.acquire_plane_pool("acp", true, &cmcp_plane, &raw_tools);
+        mgr.attach_session_mcp("s-cmcp-iso", &h_cmcp.token, &raw_tools, None, None);
+        let (st_cmcp, resp_cmcp) = mgr
+            .handle_mcp_request(
+                &h_cmcp.token,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": "s-cmcp-iso",
+                    "name": "Agent",
+                    "arguments": { "prompt": "hi-cmcp", "isolation": "worktree" }
+                }),
+            )
+            .await;
+        assert_eq!(st_cmcp, StatusCode::OK);
+        assert_eq!(resp_cmcp["isError"], json!(false));
+
+        // C. Pure local pool (plane = None): preserves isolation.
+        let h_local = mgr.acquire_mcp_pool_for_backend("acp", true, "harness", &raw_tools);
+        mgr.attach_session_mcp("s-local-iso", &h_local.token, &raw_tools, None, None);
+        let (st_local, resp_local) = mgr
+            .handle_mcp_request(
+                &h_local.token,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": "s-local-iso",
+                    "name": "Agent",
+                    "arguments": { "prompt": "local", "isolation": "worktree" }
+                }),
+            )
+            .await;
+        assert_eq!(st_local, StatusCode::OK);
+        assert_eq!(resp_local["isError"], json!(false));
+
+        // D. Explicit plane id == "local" (non-client-mcp): preserves isolation.
+        let explicit_local_plane = make_plane("local", &[]);
+        let h_elocal = mgr.acquire_plane_pool("acp", true, &explicit_local_plane, &raw_tools);
+        mgr.attach_session_mcp("s-elocal-iso", &h_elocal.token, &raw_tools, None, None);
+        let (st_elocal, resp_elocal) = mgr
+            .handle_mcp_request(
+                &h_elocal.token,
+                json!({
+                    "method": "tools/call",
+                    "conversationId": "s-elocal-iso",
+                    "name": "Agent",
+                    "arguments": { "prompt": "explicit-local", "isolation": "worktree" }
+                }),
+            )
+            .await;
+        assert_eq!(st_elocal, StatusCode::OK);
+        assert_eq!(resp_elocal["isError"], json!(false));
+
+        let calls = hooks.snapshot();
+        assert_eq!(calls.len(), 5);
+        assert_eq!(calls[0].name, "Agent");
+        assert_eq!(calls[0].args, json!({ "prompt": "hi" }));
+        assert_eq!(calls[1].name, "CustomTool");
+        assert_eq!(calls[1].args, json!({ "isolation": "worktree" }));
+        assert_eq!(calls[2].name, "Agent");
+        assert_eq!(calls[2].args, json!({ "prompt": "hi-cmcp" }));
+        assert_eq!(calls[3].name, "Agent");
+        assert_eq!(
+            calls[3].args,
+            json!({ "prompt": "local", "isolation": "worktree" })
+        );
+        assert_eq!(calls[4].name, "Agent");
+        assert_eq!(
+            calls[4].args,
+            json!({ "prompt": "explicit-local", "isolation": "worktree" })
+        );
+    }
+
+    #[tokio::test]
+    async fn wo_02_4_answer_call_caps_total_bytes_when_extra_notice_block_attached() {
+        let tmp = tempdir().expect("tempdir");
+        let mgr = test_pool_manager(tmp.path());
+
+        let notice_text = format!(
+            "[SYSTEM NOTIFICATION - BACKGROUND TASK EVENT]\nTask bg-wo024 finished with exit code 0.\nSummary: {}\n",
+            "x".repeat(303)
+        );
+        assert_eq!(notice_text.len(), 400);
+        let notice_block = json!({ "type": "text", "text": notice_text });
+
+        // 1. Read 16 KiB + ~400 B notice -> spills main text so total text bytes stay <= SPILL_INLINE_MAX_BYTES.
+        let read_16k = "a".repeat(16 * 1024);
+        let (call_16k, rx_16k) = ParkedMcpCall::new(None, "Read".to_string(), json!({}));
+        let fmt_16k = mgr
+            .answer_call(&call_16k, &read_16k, false, vec![notice_block.clone()])
+            .expect("16 KiB answer_call sent");
+        assert!(fmt_16k.spilled);
+        assert_eq!(fmt_16k.spill_bytes, read_16k.len());
+        let receipt: Value = serde_json::from_str(&fmt_16k.text).expect("valid spill receipt json");
+        let spill_path = receipt["output_file"].as_str().expect("output_file path");
+        assert_eq!(
+            std::fs::read_to_string(spill_path).expect("read spill file"),
+            read_16k
+        );
+        let ans_16k = rx_16k.await.expect("16 KiB response received");
+        assert_eq!(ans_16k.content.len(), 2);
+        assert_eq!(ans_16k.content[1], notice_block);
+        let total_text_bytes_16k: usize = ans_16k
+            .content
+            .iter()
+            .filter(|blk| blk.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|blk| blk.get("text").and_then(Value::as_str))
+            .map(str::len)
+            .sum();
+        assert!(
+            total_text_bytes_16k <= SPILL_INLINE_MAX_BYTES,
+            "expected total text bytes ({total_text_bytes_16k}) <= {SPILL_INLINE_MAX_BYTES}"
+        );
+
+        // 2. Read 4 KiB + ~400 B notice -> stays inline with both Read body and notice preserved intact.
+        let read_4k = "b".repeat(4 * 1024);
+        let (call_4k, rx_4k) = ParkedMcpCall::new(None, "Read".to_string(), json!({}));
+        let fmt_4k = mgr
+            .answer_call(&call_4k, &read_4k, false, vec![notice_block.clone()])
+            .expect("4 KiB answer_call sent");
+        assert!(!fmt_4k.spilled);
+        let ans_4k = rx_4k.await.expect("4 KiB response received");
+        assert_eq!(ans_4k.content.len(), 2);
+        assert_eq!(ans_4k.content[0]["text"], json!(read_4k));
+        assert_eq!(ans_4k.content[1], notice_block);
+
+        // 3. Read 16 KiB + empty extra_content -> preserves existing 32 KiB inline contract.
+        let (call_plain, rx_plain) = ParkedMcpCall::new(None, "Read".to_string(), json!({}));
+        let fmt_plain = mgr
+            .answer_call(&call_plain, &read_16k, false, vec![])
+            .expect("plain 16 KiB answer_call sent");
+        assert!(!fmt_plain.spilled);
+        let ans_plain = rx_plain.await.expect("plain 16 KiB response received");
+        assert_eq!(ans_plain.content.len(), 1);
+        assert_eq!(ans_plain.content[0]["text"], json!(read_16k));
     }
 }

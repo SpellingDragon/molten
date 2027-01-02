@@ -1,6 +1,6 @@
 # Qoder 接入说明
 
-本文描述 Qoder 经 `molten`（可本机直连或经 `magpie` 等前置聚合网关转发）接入单后端或单进程双后端（`acp` + `dsh --profile acp`、`claude-code`、`gemini-api`）有状态推理运行时的协议特征、处理链路与结构化校准点。
+本文描述 Qoder 经 `molten`（可本机直连或经 `magpie` 等前置聚合网关转发）接入单后端或单进程多后端（`acp`、`dsh --profile acp`、`claude-code`、`gemini-api`、`codex`）有状态推理运行时的协议特征、处理链路与结构化校准点。
 
 ## 1. 接入方式
 
@@ -8,7 +8,7 @@
 flowchart LR
   Q["Qoder (~/.qoder/settings.json)"] -->|"Chat Completions (stream: true)"| G["Optional Gateway (magpie :3425)"]
   G -->|"127.0.0.1:8318/v1 (or :8319/v1)"| M["molten"]
-  M -->|"local_mcp + hook-gate / patch / --tools ''"| U["Upstream Runtime (acp / dsh / claude-code)"]
+  M -->|"local_mcp + hook-gate / patch / --tools '' / --strict-config"| U["Upstream Runtime (acp / dsh / claude-code / codex)"]
 ```
 
 | 接入项 | 位置 / 配置说明 |
@@ -36,7 +36,7 @@ flowchart TD
   Q["Qoder Inbound Request"] --> T{"Header / Head 1-2 Paragraph Anchor Match"}
   T -- "session-title / suggestion / skill-suggestion / session-recap / compaction" --> E["Ephemeral session (read-only local_mcp_ro for large compaction) -> discard"]
   T -- "Sub-agent dialogue" --> S["New branch (why = new) with MCP readiness guard"]
-  T -- "Main dialogue" --> M1["1. Ingest task-notification into tasks.json"]
+  T -- "Main dialogue" --> M1["1. Ingest task-notification into state.db (tasks)"]
   M1 --> M2["2. Balanced volatile stripping (incl. historical skills) -> runtime slot + v=2 chain"]
   M2 --> M3["3. Resolve BranchBook: tool_resume / tool_interrupt / rewind / continue / replay / backend-switch"]
   M3 --> M4["4. Unconditional restored-snapshot externalization + 32 KiB tail guard + 8 KiB spill/ ticket"]
@@ -49,7 +49,7 @@ flowchart TD
 |---|---|
 | 压缩窗口与历史技能外置 | 全历史位置中已消费的技能快照无条件归为 `before-compaction`，恢复文件快照无视 32 KiB 门槛无条件外置；压缩分叉识别段首 `This message is an internal compaction instruction` 与 `CRITICAL: Respond with text only.` 多行列表指令并仅挂载只读 `local_mcp_ro.get_context_block` |
 | 并行聚合窗与 `>8 KiB` 溢写 | 自适应 `50 ms` 上限 / `25 ms` 静默滑窗合并同轮并发工具调用；`<= 8,192 B` 结果直接内联，`> 8,192 B` 原子写入 `spill/spill-<hash>.txt` 并返回含 `total_lines`、`omitted_lines`、中段失败 `diagnostics`、`head` 与 `tail` 的有界 JSON 小票 |
-| 轮中发言与当轮任务通知 | 解挂请求夹带真实新 `user` 文本/图片时触发 `tool_interrupt`；仅夹带纯 `<task-notification>` 时不打断当前工具链，随首个存活工具结果附带独立有界通知块当轮单次送达（记 `resumed_notices`） |
+| 轮中发言与当轮任务通知 | 解挂请求夹带真实新 `user` 文本/图片时触发 `tool_interrupt`；仅夹带纯 `<task-notification>`（包括宿主拼接在 `role: "tool"` 尾部的 `<system-reminder>` 任务通知块，同时保留 `PostToolUse` 提醒且对源码字面量零误判）时不打断当前工具链，自动剥离入库 `state.db` (`tasks`) 与 `tn-*.txt`，优先附载于最小清洁输出的存活工具结果且以 `<= 8 KiB` 整包安全预算防上游截断外置，当轮单次送达（记 `resumed_notices`） |
 | 历史回退、断连回放与孤儿取消 | 历史前缀分叉自动终结旧挂起轮（`superseded by rewind`）；客户端断连但上游已完成时全文落盘 `context/<sessionId>/kept-reply.txt` 供单次无损 `replay` 并四路径即清；上游主动取消全部待决工具调用时记 `tool_orphan` |
 | 跨天续接与 `get_runtime_context` | `runtime` 槽保留首轮基线与最新 `# Environment update`；多模态短哈希入链杜绝同文案换图碰撞；提取到 `environment` / `memory` 且 `tool_choice != "none"` 时注入 `get_runtime_context` 按需读取指引 |
 | 就绪门禁、跨后端迁移与 LRU | `mcp_only = true` 下等待 `local_mcp` 完成 `tools/list` 就绪（耗尽重试返 `503 Retry-After: 2`）；跨后端切换模型自动以 `why = "backend-switch"` 重建目标后端完整上下文；闲置超 `max_live_mcp_sessions`（默认 `16`）的非忙池按 LRU 优雅退出 |

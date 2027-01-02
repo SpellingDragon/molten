@@ -10,7 +10,7 @@
 | `dsh` | `deepseek-harness`、`deepseek` | `dsh --profile acp` stdio JSON-RPC | 支持（`session/resume` + 按会话 1:1 令牌池） | `mcp_only = true` + `dsh-molten.patch.yml` 禁用 15 个 `tool-*` 插件 + `workspace/hooks.json` | 不支持 |
 | `claude-code` | `claude` | CLI `stream-json` | 支持（`--session-id` / `--resume` + 1:1 令牌池） | `--tools ""` + `--strict-mcp-config --mcp-config <loopback.json>` | 不支持 |
 | `gemini-api` | `apikey`、`gemini` | HTTPS `v1beta` REST / SSE | 不支持（无状态直连） | 无上游原生工具 | 返回 `404` |
-| `codex` | `openai-codex`、`codex-cli` | `codex exec --json` 子进程 JSONL（`resume` 续接） | 支持（持久化 `thread_id` + 按会话 `mcp-stdio` 令牌池） | 保留本地 `config.toml`，29 项 `-c` 原生能力封锁覆盖 + 预置信任的 `PreToolUse` 门禁 hook + 非回环 MCP 禁用/拦截 | 支持（`codex app-server` `account/rateLimits/read`） |
+| `codex` | `openai-codex`、`codex-cli` | `codex exec --json` 子进程 JSONL（`resume` 续接） | 支持（`state.db` `driver_known_sessions` 持久化 `thread_id` + 按会话 `mcp-stdio` 令牌池） | 保留本地 `config.toml`，29 项 `-c` 原生能力封锁覆盖 + 预置信任的 `PreToolUse` 门禁 hook + 非回环 MCP 禁用/拦截 | 支持（`codex app-server` `account/rateLimits/read`） |
 
 ## 2. `acp` 驱动（别名 `agy`）
 
@@ -22,14 +22,14 @@
 - `subcommand` 缺省时：`agy` profile 自动附带子命令 `"acp"`，`generic` profile 不附加子命令（显式设置 `subcommand = ""` 可强制关闭）。
 - `args` 默认 `["--dangerously-skip-permissions"]`；对接非 `agy` 的通用 ACP 运行时时应按目标 CLI 参数覆写。
 
-### 会话生命周期与进程组监管
+### 会话生命周期、有界取消与进程组监管
 
 驱动通过长连接 stdio JSON-RPC 调用以下 ACP 方法：
 - `session/new`：新建上游会话并挂载 `local_mcp`（大型压缩旁路仅挂载只读 `local_mcp_ro`）。
 - `session/load`：进程重启或空闲 MCP 子进程被 LRU 回收后，按原 `session_id` 热恢复持久化会话。
 - `session/set_model`：按请求模型与思考档位动态切换模型。
 - `session/prompt`：投递经 32 KiB 预算裁剪与行首 `/` 零宽转义后的 `PromptBlock` 序列。
-- `session/cancel`：客户端断连、轮中打断（`tool_interrupt`）或历史回退（`rewind`）时取消在途推理（宽限时间由 `interrupt_cancel_ms` 控制，默认 `1,500 ms`）。
+- `session/cancel`：客户端断连、轮中打断（`tool_interrupt`）或历史回退（`rewind`）时取消在途推理（宽限时间由 `interrupt_cancel_ms` 控制，默认 `1,500 ms`）；驱动对 `session/cancel` 写通知与等待回收均施加 `2,000 ms` 有界超时（`CANCEL_NOTIFY_TIMEOUT_MS` / `CANCEL_GRACE_TIMEOUT_MS`），写帧中途发生连接异常时立即剔除损坏连接并经 `SpawnCleanupGuard` 防止泄漏孤儿子进程。
 - `session/close`：销毁 `ephemeral` 旁路会话或已废弃分支。
 
 Unix 平台通过 `setsid` 将上游 CLI 放入独立进程组，超时或服务退出时按 `SIGTERM -> 宽限等待 -> SIGKILL` 完整回收整棵子进程树。`mcp_only = true` 时：
@@ -86,7 +86,7 @@ claude -p \
 ```
 
 - **原生工具封锁**：默认 `disable_native_tools = true`（传入 `--tools ""`）且 `strict_mcp = true`（传入 `--strict-mcp-config` 仅加载每会话生成的 `<loopback.json>`），确保全部工具调用均经 `molten mcp-stdio` 回环至下游客户端。
-- **有状态续接与中断恢复**：以 `session_started` 追踪子进程落盘状态——新会话首次 `spawn` 传入 `--session-id <uuid>` 并在进程拉起后立即标记已启动；后续无论是常规续轮还是 `tool_interrupt` 取消后重入，一律切换为 `--resume <uuid>`，消除 `--session-id` 重复占用冲突。若上游本地会话文件损坏导致单会话 RPC 失败，`TurnEngine` 在首包发出前自动于同槽位基于 `BranchBook` 历史与最新请求体静默重建一次新会话重试（不计入槽位级熔断冷却）。
+- **有状态续接、无竞态取消与中断恢复**：以 `session_started`（同步写入 `state.db` `driver_known_sessions` 表）追踪子进程落盘状态——新会话首次 `spawn` 传入 `--session-id <uuid>` 并在进程拉起后立即标记已启动；后续无论是常规续轮还是 `tool_interrupt` 取消后重入，一律切换为 `--resume <uuid>`，消除 `--session-id` 重复占用冲突。驱动内部以统一 `CancelState` 互斥锁协同 `prompt` 与 `cancel`，彻底消除子进程拉起前或拉起窗口内收到 `cancel` 时的竞态逃逸。若上游本地会话文件损坏导致单会话 RPC 失败，`TurnEngine` 在首包发出前自动于同槽位基于 `BranchBook` 历史与最新请求体静默重建一次新会话重试（不计入槽位级熔断冷却）。
 - **默认参数**：`bin = "claude"`、`effort = "high"`、`ephemeral_model = "claude-haiku-4-5"`、`permission_mode = "bypassPermissions"`、`models = ["claude-sonnet-4-6", "claude-opus-4-7", "claude-haiku-4-5"]`。
 
 ## 5. `gemini-api` 驱动（别名 `apikey` / `gemini`）
@@ -95,6 +95,7 @@ claude -p \
 
 - 非流式请求调用 `generateContent`，流式请求调用 `streamGenerateContent?alt=sse`。
 - 无状态直连模式：不维护 `BranchBook`、不派生 `local_mcp`、不写 `context/` 外置块与任务台账；`GET /v1/quota` 固定返回 `404`。
+- 严格防模型误漏：在多后端或槽位路由模式下，未命中其他后端目录的非 Gemini 未知模型绝不会兜底泄漏到 `gemini-api` 槽位。
 - 请求预算裁剪：先按 `max_contents`（默认 `200`）截断历史轮次，再按 `max_body_bytes`（默认 `4 MiB`）裁剪消息体（至少保留末尾 2 条），并按 `max_latest_images`（`4`）、`max_image_bytes`（`8 MiB`）、`max_turn_media_bytes`（`12 MiB`）限制内联与远程抓取图片体积。
 - Schema 清洗与思考预算：将下游 `tools[].function` 转换为 `functionDeclarations`（递归剥离 `$schema`、`additionalProperties`、`strict`）；将 `reasoning_effort` 在 `gemini-2.5` / `gemini-3` 系列上映射为 `thinkingConfig.thinkingBudget`（`low = 1024`、`medium = 8192`、`high = 24576`、`xhigh = 32768`）。
 - 停止原因映射：`STOP -> stop`、`MAX_TOKENS -> length`、`SAFETY` / `RECITATION` / `BLOCKLIST` / `PROHIBITED_CONTENT -> content_filter`。
@@ -148,7 +149,7 @@ sequenceDiagram
   participant S as molten mcp-stdio
   C->>E: Turn 1 (user prompt + tools)
   E->>X: spawn codex exec --json (stdin prompt)
-  X-->>E: thread.started (persist thread_id)
+  X-->>E: thread.started (persist thread_id in state.db)
   X->>S: MCP tools/call (function_call)
   S->>E: POST /internal/mcp (blocks on oneshot)
   E-->>C: tool_suspend (tool_calls, SSE ends)
@@ -159,13 +160,13 @@ sequenceDiagram
   E-->>C: Final text and settled usage
 ```
 
-### 有状态会话、`resume` 自愈与热恢复
+### 有状态会话、`resume` 自愈、无竞态取消与热恢复
 
-- **线程映射持久化**：`new_session` 生成新的 molten `session_id`（UUID），不在本地伪造上游状态；首次 `prompt` 收到 `thread.started` 事件时立即将 `molten_session_id -> codex_thread_id` 原子写入 `<state-dir>/codex-known-sessions.json`（目录 `0700`、文件 `0600`）。首轮中途挂起工具或 molten 进程重启后映射均已落盘。
+- **线程映射持久化（按 `slot_id` 隔离）**：`new_session` 生成新的 molten `session_id`（UUID），不在本地伪造上游状态；首次 `prompt` 收到 `thread.started` 事件时立即将 `molten_session_id -> codex_thread_id`（`external_id`）按当前槽位 `slot_id` 事务写入单一 SQLite WAL `state.db` 的 `driver_known_sessions` 表（不再生成独立 JSON 侧文件）。首轮中途挂起工具或 molten 进程重启后映射均已落盘，且多个 Codex 槽位间互不覆盖。
 - **续轮与重放**：后续 `prompt` 检测到该会话已有 `thread_id` 时追加 `resume <codex_thread_id> --all`，仅发送规范化后的本轮增量文本。
-- **`load_session` 与跨实例恢复**：`load_session(sid)` 要求持久化映射中存在 `sid` 的 `thread_id`，命中则恢复内存会话态并返回同一个 `session_id`；未命中返回 `DriverError::Rpc`。`TurnEngine` 在会话非 live 时先尝试 `load_session`，失败后自动回退 `new_session` 并基于 `BranchBook` 全量重放历史。
-- **缺失 rollout 自愈**：续轮若上游报错包含 `no rollout found` / `rollout not found` / `thread not found` 等（Codex 本地 rollout 文件已被清理），驱动先调用 `forget_thread_id` 删除并落盘该映射，再返回非槽位故障的 `DriverError::Rpc`（满足 `is_session_rebuild_eligible`），由 `TurnEngine` 在首包前自动改用 `new_session` 全量重建一次，避免卡死在失效 thread 上。
-- **关闭语义**：`close_session` 只清理内存会话态与临时池引用，保留 `thread_ids` 持久化映射以供后续恢复；`clean_saved_session` 同时删除持久化映射；`cancel` 记录取消标记并对子进程组发送 `SIGTERM -> 宽限 -> SIGKILL`，`prompt` 检测到本次调用被取消时返回 `Ok(PromptOutcome { stop_reason: Some("cancelled"), ... })`（对应 Codex `TurnStatus::Interrupted` 直接关闭进程、不发 `turn.completed`/`turn.failed` 的行为）。
+- **`load_session` 与跨实例恢复**：`load_session(sid)` 要求 `driver_known_sessions` 中存在该 `sid` 的 `external_id` 映射，命中则恢复内存会话态并返回同一个 `session_id`；未命中返回 `DriverError::Rpc`。`TurnEngine` 在会话非 live 时先尝试 `load_session`，失败后自动回退 `new_session` 并基于 `BranchBook` 全量重放历史。
+- **缺失 rollout 自愈**：续轮若上游报错包含 `no rollout found` / `rollout not found` / `thread not found` 等（Codex 本地 rollout 文件已被清理），驱动先调用 `forget_thread_id` 从 `state.db` 删除该映射，再返回非槽位故障的 `DriverError::Rpc`（满足 `is_session_rebuild_eligible`），由 `TurnEngine` 在首包前自动改用 `new_session` 全量重建一次，避免卡死在失效 thread 上。
+- **关闭与无竞态取消语义**：`close_session` 只清理内存会话态与临时池引用，保留 `driver_known_sessions` 持久化映射以供后续恢复；`clean_saved_session` 同时删除持久化映射；`cancel` 与 `prompt` 通过统一 `CancelState` 互斥锁协同，无论在子进程拉起前还是拉起窗口内触发取消，均可靠标记取消并对子进程组发送 `SIGTERM -> 宽限 -> SIGKILL`，`prompt` 检测到本次调用被取消时返回 `Ok(PromptOutcome { stop_reason: Some("cancelled"), ... })`（对应 Codex `TurnStatus::Interrupted` 直接关闭进程、不发 `turn.completed`/`turn.failed` 的行为）。
 
 ### 模型、思考档位与 `usage` 对账
 
@@ -180,38 +181,39 @@ sequenceDiagram
 - **输出与多模态边界**：`codex exec --json` 按完成消息粒度输出（非逐 token 流式），下游流式请求收到的是按消息到达的 SSE chunk；Codex 内部与模型服务之间的传输协议对 `--json` 输出透明。当前驱动将输入中的 `PromptBlock::Image` 降级为文本占位 `[attached inline image: <mime_type>]`，`image_direct` 默认 `false`；非压缩旁路由 `TurnEngine` 通用旁路管线隔离处理。
 - **额度查询**：`query_quota` 启动官方 `codex app-server` 子进程（独立进程组，30 秒超时，并发读取并截尾 stderr 防管道阻塞），经纯换行分隔的 stdio JSON-RPC 依次发送 `initialize`、`initialized` 通知与 `account/rateLimits/read`，跳过 `account/rateLimits/updated` 等通知帧并解析 `id` 对应响应；由 Codex 自行刷新登录令牌与账号头，驱动不读取 `auth.json`。`quota_windows` 将 `rateLimitsByLimitId`（缺失时回退单桶 `rateLimits`）的 `primary`/`secondary` 投影为 `codex5h`、`codexWeekly` 等扁平原语窗口（`used` 为 `usedPercent / 100` 的 0..1 小数，`resetsAt` epoch 秒原样保留为 `reset`），双空或读取失败返回网关错误。
 
-## 7. 单进程双后端并存与跨后端迁移
+## 7. 单进程多后端并存、确定性路由与粘性容灾
 
-当 `upstream = "acp"` 且 `[dsh] enabled = true` 时，`molten` 同时挂载 `acp`（主后端）与 `dsh`（副后端）两个 `BackendSlot`：
+当 `upstream = "acp"` 且 `[dsh] enabled = true`（或配置多条 `[[reasoning_slots]]`）时，`molten` 同时挂载多个隔离的 `BackendSlot`：
 
 ```mermaid
 flowchart LR
-  IN["Request: model + X-Session-Id"] --> P{"Explicit {backend}/{model}?"}
-  P -- "acp/* or dsh/*" --> TARGET["Select named BackendSlot"]
-  P -- "Bare model (with optional effort suffix)" --> CAT{"Match backend model catalog"}
-  CAT -- "Matched dsh model" --> B_DSH["BackendSlot: dsh"]
-  CAT -- "Matched acp model or fallback" --> B_ACP["BackendSlot: acp (primary)"]
-  TARGET --> CHK{"Existing branch on other backend?"}
-  B_DSH & B_ACP --> CHK
-  CHK -- "Same backend" --> CONT["continue (incremental turn)"]
-  CHK -- "Different backend" --> SW["branch (why = backend-switch, full history replay)"]
+  IN["Request: model + X-Session-Id"] --> P{"auto / default or Explicit {backend}/{model}?"}
+  P -- "auto / default" --> PRIMARY["Primary BackendSlot"]
+  P -- "acp/*, dsh/*, claude/*, codex/*" --> TARGET["Select named BackendSlot"]
+  P -- "Bare model (strip -YYYYMMDD & effort suffix)" --> CAT{"Match backend model catalog / same-family"}
+  CAT -- "Matched slot" --> B_HIT["Matched BackendSlot"]
+  CAT -- "Unmatched (block leak to gemini-api)" --> B_FALL["Primary non-gemini-api slot or error"]
+  PRIMARY & TARGET & B_HIT --> CHK{"Existing branch on healthy failover or other backend?"}
+  CHK -- "Same backend or sticky healthy failover" --> CONT["continue (incremental turn)"]
+  CHK -- "Explicit backend switch" --> SW["branch (why = backend-switch, full history replay)"]
 ```
 
 1. **模型路由优先级**：
-   - 显式前缀优先：`dsh/<model>`（如 `dsh/deepseek-flash`、`dsh/deepseek-v4-pro-max`）路由至 `dsh` 槽位；`acp/<model>`（如 `acp/gemini-2.5-pro-high`）路由至 `acp` 槽位。
-   - 目录匹配次之：剥离档位后缀 `-(none|low|medium|high|xhigh|max)` 后在各 `BackendSlot` 已发现的模型表中查找归属后端。
-   - 未知模型兜底：若各后端目录均未命中，回退交由主后端（`primary = true`）尝试刷新或报错。
-2. **跨后端平滑迁移（`why = "backend-switch"`）**：若当前会话此前在 `acp` 建立了活跃分支，下一轮用户将模型切换为 `deepseek-flash`，`TurnEngine` 会主动销毁旧 `acp` 分支句柄，在 `dsh` 槽位开启新会话并注入完整规范化历史，新生成的 `BranchRecord` 更新 `backend = Some("dsh")`。
-3. **凭据缺失快速失败与冷却隔离**：若某后端缺少上游 API Key（如 `dsh` 未配置 `DEEPSEEK_API_KEY` 返回 `No API key` / `not authenticated`）或账号被上游 `401`/`403` 拒绝，`TurnEngine` 立即向客户端或前置网关返回 HTTP `424 Failed Dependency`（避免无意义重试等待），且冷却状态仅作用于故障后端槽位。
+   - 占位名与显式前缀优先：`auto` / `default` 命中主槽位；`dsh/<model>`、`acp/<model>`、`claude/<model>`、`codex/<model>` 直接定位命名槽位。
+   - 规范化目录匹配次之：剥离 `-YYYYMMDD` 日期后缀与 `-(none|low|medium|high|xhigh|max)` 思考档位后缀，支持点号/连字符同家族透传（绝不做跨厂商档位猜测），在各 `BackendSlot` 已发现的模型表中查找归属后端。
+   - 防误漏保护：若各后端目录均未命中，仅允许回退交由非无状态 `gemini-api` 的主后端尝试刷新或报错，绝不将未知模型静默透传至 `gemini-api`。
+2. **跨后端平滑迁移与健康备槽粘性**：若当前会话主动从 `acp` 切换模型为 `deepseek-flash`，`TurnEngine` 会销毁旧 `acp` 分支句柄，在 `dsh` 槽位开启新会话并注入完整规范化历史（`why = "backend-switch"`）；若会话因主槽冷却或首包前故障已容灾至健康的 `fallback_slots` 备槽，即使主槽冷却到期，同会话后续轮次仍粘滞于健康备槽，不反复来回重灌历史。
+3. **凭据缺失快速失败与冷却隔离**：若某后端缺少上游 API Key（如 `dsh` 未配置 `DEEPSEEK_API_KEY` 返回 `No API key` / `not authenticated`）或账号被上游 `401`/`403` 拒绝，`TurnEngine` 立即向客户端或前置网关返回 HTTP `424 Failed Dependency`（避免无意义重试等待），且 `state.db` 中的 `backend_cooldowns` 仅作用于故障后端槽位。
 
 ## 8. 扩展新 `ReasoningDriver`
 
 1. 在 `crates/molten-core/src/config.rs` 的 `UpstreamKind` 与 `MoltenConfig` 中增加驱动枚举值、别名解析、配置结构体及 `validate` 校验。
 2. 在 `crates/molten-drivers` 新建模块实现 `ReasoningDriver` trait：
    - 遵守工作区 `unsafe_code = "deny"`（仅 `molten-drivers` 内部 Unix 进程组信号模块 `proc_group` 受控封装 `setsid`/`kill`）。
+   - 若需要跨重启保存上游会话/线程映射，统一写入 `StateDb::driver_known_sessions`（按 `slot_id` 隔离），禁止新增独立 JSON 侧文件。
    - 若支持 `features.multi_plane` 多执行面热改绑，优先实现 `session/load` / `session/resume` 重挂新 `mcpServers` 列表（不支持热加载的 CLI 驱动如 `claude-code` 由 `TurnEngine` 自动回退为规范化历史重放），并在驱动配置结构中接入 `default_planes` 与 `allowed_planes` 校验。
    - 若上游运行时具备原生宿主工具，必须实现默认开启的封锁策略（参数禁用、补丁禁用或 `PreToolUse` 钩子门禁）。
-   - 根据上游 MCP 客户端是否在每次调用透传 `_meta`，正确设置 `uses_per_session_mcp_pool()`。
+   - 根据上游 MCP 客户端是否在每次调用透传 `_meta`，正确设置 `uses_per_session_mcp_pool()`；实现无竞态的 `cancel` 路径与有界超时。
    - 准确上报能力快照（`image_direct`、`safe_shutdown`）与终局真实 token 用量（支撑 C6 与 C9）。
 3. 在 `molten-server` 注册 `BackendSlot` 构造逻辑，并在 `molten-cli` 的 `doctor` 与 `status` 中加入二进制或凭据自检项。
 4. 在 `crates/molten-cli/tests/driver_contracts.rs` 编写离线伪上游契约测试，覆盖会话创建、跨轮续接、流式增量、取消、`424`/`502` 错误映射及回环 MCP 工具挂起恢复，并在 `crates/molten-cli/tests/ci_guards.rs` 的 `DRIVER_SPECS` 与 `exhaustive_driver_probe` 登记驱动规范名、别名、文档、`doctor` 检查项与测试锚点。

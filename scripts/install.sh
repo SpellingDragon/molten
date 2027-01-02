@@ -169,9 +169,9 @@ main() {
     esac
 
     printf '\nNext steps:\n'
-    printf '  molten set-key --generate-gateway-key\n'
+    printf '  molten connect qoder   # or: claude | dsh (add --mcp-only to keep your native model provider)\n'
     printf '  molten doctor\n'
-    printf '  molten serve\n'
+    printf '  molten up              # or: molten serve\n'
 }
 
 main "$@"

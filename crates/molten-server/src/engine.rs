@@ -14,10 +14,11 @@ use molten_core::anchors::{
 use molten_core::config::{CapabilitySnapshot, MoltenConfig, UpstreamKind};
 use molten_core::context_store::ContextStore;
 use molten_core::history::{
-    BuiltTurn, MediaBudgets, TurnBuildOptions, body_messages, build_turn, chain_of,
-    client_session_of, conversation_scope, extract_context_blocks, extract_workspace_dir,
-    fingerprints, has_real_user_text, legacy_chain_of, opening_of, runtime_of, split_runtime,
-    text_fp,
+    BuiltTurn, ExtractedBlock, MediaBudgets, TurnBuildOptions, body_messages, build_turn, chain_of,
+    client_session_of, conversation_scope, digest16, extract_context_blocks,
+    extract_trailing_tool_graft_token, extract_trailing_tool_task_notifications,
+    extract_workspace_dir, fingerprints, has_real_user_text, legacy_chain_of, opening_of,
+    runtime_of, split_runtime, text_fp,
 };
 use molten_core::planes::{
     ExecutionPlaneSpec, MOLTEN_ACTIVATE_HEADER, MOLTEN_PLANES_HEADER, MOLTEN_PLANES_JSON_HEADER,
@@ -31,8 +32,8 @@ use molten_core::protocol::{
     format_non_stream_tool_calls,
 };
 use molten_core::session::{
-    BranchBook, BranchRecord, MOLTEN_SESSION_HEADER, SessionEventKind, SessionSelectorError,
-    is_valid_attach_session_id,
+    BranchBook, BranchRecord, MOLTEN_SESSION_HEADER, PendingSessionEvent, SessionEventKind,
+    SessionSelectorError, SessionTurnCommit, is_valid_attach_session_id,
 };
 use molten_core::spill::cleanup_spill_files;
 use molten_core::store::{
@@ -47,7 +48,7 @@ use molten_core::translate::{
 use molten_core::vault::SessionVaultStore;
 use molten_drivers::gemini_api::{GeminiApiClient, convert_openai_to_gemini, extract_gemini_chunk};
 use molten_drivers::{DriverError, PromptOutcome, ReasoningDriver, SessionOpenOptions};
-use molten_mcp::interceptor::InterceptorChain;
+use molten_mcp::interceptor::{InterceptorChain, VaultSyscallInterceptor};
 use molten_mcp::pool::{
     McpPoolManager, ParkedMcpCall, PoolHandle, RuntimeSlot, TurnEnqueueResult, TurnPoolHooks,
 };
@@ -891,6 +892,39 @@ struct ResumedNotice {
     summary: String,
 }
 
+fn resumed_notice_from_block(blk: &ExtractedBlock) -> Option<ResumedNotice> {
+    if blk.kind != "task-notice" || blk.block_id.is_empty() {
+        return None;
+    }
+    let parsed = parse_task_notification(&blk.raw);
+    let sum = parsed
+        .as_ref()
+        .map(|p| clean_single_line(&p.summary))
+        .unwrap_or_default();
+    Some(ResumedNotice {
+        pointer: format!("[task-notification block={}]", blk.block_id),
+        block_id: blk.block_id.clone(),
+        task_id: parsed
+            .as_ref()
+            .map(|p| clean_single_line(&p.task_id))
+            .filter(|s| !s.is_empty()),
+        agent_id: parsed
+            .as_ref()
+            .and_then(|p| p.agent_id.as_deref())
+            .map(clean_single_line)
+            .filter(|s| !s.is_empty()),
+        status: parsed
+            .as_ref()
+            .map(|p| clean_single_line(&p.status))
+            .filter(|s| !s.is_empty()),
+        summary: if sum.is_empty() {
+            String::new()
+        } else {
+            utf8_truncate(&sum, RESUMED_NOTICE_SUMMARY_MAX_BYTES, "…")
+        },
+    })
+}
+
 fn extract_resumed_notices(
     messages: &[Value],
     from_turn_items: usize,
@@ -906,39 +940,16 @@ fn extract_resumed_notices(
         let raw = tool_text(m.get("content").unwrap_or(&Value::Null));
         let split = split_runtime(&raw);
         for blk in &split.blocks {
-            if blk.kind != "task-notice" || blk.block_id.is_empty() {
+            if blk.kind != "task-notice"
+                || blk.block_id.is_empty()
+                || delivered_ids.contains(&blk.block_id)
+                || !seen.insert(blk.block_id.clone())
+            {
                 continue;
             }
-            if delivered_ids.contains(&blk.block_id) || !seen.insert(blk.block_id.clone()) {
-                continue;
+            if let Some(notice) = resumed_notice_from_block(blk) {
+                out.push(notice);
             }
-            let parsed = parse_task_notification(&blk.raw);
-            let sum = parsed
-                .as_ref()
-                .map(|p| clean_single_line(&p.summary))
-                .unwrap_or_default();
-            out.push(ResumedNotice {
-                pointer: format!("[task-notification block={}]", blk.block_id),
-                block_id: blk.block_id.clone(),
-                task_id: parsed
-                    .as_ref()
-                    .map(|p| clean_single_line(&p.task_id))
-                    .filter(|s| !s.is_empty()),
-                agent_id: parsed
-                    .as_ref()
-                    .and_then(|p| p.agent_id.as_deref())
-                    .map(clean_single_line)
-                    .filter(|s| !s.is_empty()),
-                status: parsed
-                    .as_ref()
-                    .map(|p| clean_single_line(&p.status))
-                    .filter(|s| !s.is_empty()),
-                summary: if sum.is_empty() {
-                    String::new()
-                } else {
-                    utf8_truncate(&sum, RESUMED_NOTICE_SUMMARY_MAX_BYTES, "…")
-                },
-            });
         }
         for caps in ptr_re.captures_iter(&split.body) {
             let bid = caps[1].to_string();
@@ -1545,10 +1556,19 @@ impl TurnEngine {
     ) -> Arc<Self> {
         let saved_cd = load_cooldown_from_db(&dir, true, "");
         let default_vault = cfg.features.vault_redaction.then(|| {
-            Arc::new(
-                SessionVaultStore::with_state_dir(&dir)
-                    .unwrap_or_else(|_| SessionVaultStore::new()),
-            )
+            let built = if !dir.as_os_str().is_empty() {
+                SessionVaultStore::with_state_dir(&dir).unwrap_or_else(|_| SessionVaultStore::new())
+            } else {
+                SessionVaultStore::new()
+            };
+            Arc::new(built)
+        });
+        let default_interceptor_chain = cfg.features.syscall_interceptors.then(|| {
+            let mut chain = InterceptorChain::new();
+            if let Some(vault) = default_vault.as_ref() {
+                chain = chain.with(Arc::new(VaultSyscallInterceptor::new(vault.clone())));
+            }
+            Arc::new(chain)
         });
 
         let mut initial_sess_backends = HashMap::new();
@@ -1574,7 +1594,7 @@ impl TurnEngine {
             logger,
             plane_bindings: Mutex::new(None),
             vault_store: Mutex::new(default_vault.clone()),
-            interceptor_chain: Mutex::new(None),
+            interceptor_chain: Mutex::new(default_interceptor_chain.clone()),
             ssh_auth: Mutex::new(None),
             opening_summaries: Mutex::new(HashMap::new()),
             shutting_down: AtomicBool::new(false),
@@ -1603,6 +1623,9 @@ impl TurnEngine {
             if let Some(vault) = default_vault {
                 pool.set_vault_store(vault);
             }
+            if let Some(chain) = default_interceptor_chain {
+                pool.set_interceptor_chain(chain);
+            }
         }
         engine
     }
@@ -1618,7 +1641,13 @@ impl TurnEngine {
             *guard = Some(vault.clone());
         }
         if let Some(pool) = &self.mcp_pool {
-            pool.set_vault_store(vault);
+            pool.set_vault_store(vault.clone());
+        }
+        if self.cfg.features.syscall_interceptors {
+            let chain = Arc::new(
+                InterceptorChain::new().with(Arc::new(VaultSyscallInterceptor::new(vault))),
+            );
+            self.set_interceptor_chain(chain);
         }
     }
 
@@ -1629,6 +1658,10 @@ impl TurnEngine {
         if let Some(pool) = &self.mcp_pool {
             pool.set_interceptor_chain(chain);
         }
+    }
+
+    pub fn interceptor_chain(&self) -> Option<Arc<InterceptorChain>> {
+        self.interceptor_chain.lock().ok().and_then(|g| g.clone())
     }
 
     pub fn set_ssh_auth(&self, verifier: Arc<molten_core::ssh_auth::SshAuthVerifier>) {
@@ -1751,6 +1784,7 @@ impl TurnEngine {
         client_sess: &str,
         client_session_fp: &str,
         scope: &str,
+        raw_scope: &str,
     ) -> Option<(String, BranchRecord)> {
         let mut seen: HashSet<&str> = HashSet::new();
         let candidates = [
@@ -1758,6 +1792,7 @@ impl TurnEngine {
             Some(client_sess.trim()),
             Some(client_session_fp.trim()),
             Some(scope.trim()),
+            Some(raw_scope.trim()),
         ];
         for cand in candidates.into_iter().flatten() {
             if cand.is_empty() || !seen.insert(cand) {
@@ -1768,6 +1803,42 @@ impl TurnEngine {
             }
         }
         None
+    }
+
+    fn bind_conv_graft(
+        &self,
+        conv_graft_key: &str,
+        target_sid: &str,
+        opening_hint: &str,
+        scope: &str,
+        raw_scope: &str,
+    ) {
+        if !conv_graft_key.is_empty() {
+            if !self.book.all().iter().any(|b| b.session_id == target_sid) {
+                let _ = self
+                    .book
+                    .ensure_external_session(Some(target_sid), opening_hint);
+            }
+            let _ = self
+                .book
+                .bind_client_scope_to_session(conv_graft_key, target_sid);
+        }
+        if let Ok(mut by_scope) = self.turns_by_scope.lock() {
+            for key in [scope, raw_scope] {
+                if key.is_empty() {
+                    continue;
+                }
+                let mismatch = by_scope.get(key).is_some_and(|turn| {
+                    turn.inner
+                        .lock()
+                        .map(|inner| inner.session_id != target_sid)
+                        .unwrap_or(false)
+                });
+                if mismatch {
+                    by_scope.remove(key);
+                }
+            }
+        }
     }
 
     fn parent_session_for_subagent_internal(&self, session_id: &str) -> Option<String> {
@@ -1956,17 +2027,32 @@ impl TurnEngine {
         None
     }
 
-    fn scrub_transcript_value(vault: &SessionVaultStore, session_id: &str, value: &mut Value) {
+    fn effective_vault_session_id(&self, session_id: &str) -> String {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return String::new();
+        }
+        self.parent_session_for_subagent_internal(sid)
+            .filter(|parent| !parent.trim().is_empty() && parent != sid)
+            .unwrap_or_else(|| sid.to_string())
+    }
+
+    fn scrub_replay_value(
+        vault: &SessionVaultStore,
+        session_id: &str,
+        tool_name: &str,
+        value: &mut Value,
+    ) {
         match value {
             Value::String(text) => {
-                let scrubbed = vault.scrub_inbound_text(session_id, "session_transcript", text);
+                let scrubbed = vault.scrub_inbound_text(session_id, tool_name, text);
                 if scrubbed != *text {
                     *text = scrubbed;
                 }
             }
             Value::Array(items) => {
                 for item in items {
-                    Self::scrub_transcript_value(vault, session_id, item);
+                    Self::scrub_replay_value(vault, session_id, tool_name, item);
                 }
             }
             Value::Object(map) => {
@@ -1977,16 +2063,39 @@ impl TurnEngine {
                     ) {
                         continue;
                     }
-                    Self::scrub_transcript_value(vault, session_id, val);
+                    Self::scrub_replay_value(vault, session_id, tool_name, val);
                 }
             }
             _ => {}
         }
     }
 
+    fn scrub_transcript_value(vault: &SessionVaultStore, session_id: &str, value: &mut Value) {
+        Self::scrub_replay_value(vault, session_id, "session_transcript", value);
+    }
+
+    fn scrub_replay_body(&self, session_id: &str, tool_name: &str, mut body: Value) -> Value {
+        let Some(vault) = self.vault_store() else {
+            return body;
+        };
+        let scope_sid = self.effective_vault_session_id(session_id);
+        if scope_sid.is_empty() {
+            return body;
+        }
+        if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+            for msg in messages {
+                Self::scrub_replay_value(&vault, &scope_sid, tool_name, msg);
+            }
+        }
+        body
+    }
+
     fn scrub_and_truncate_summary(&self, session_id: &str, tool_name: &str, raw: &str) -> String {
         let scrubbed = match self.vault_store() {
-            Some(vault) => vault.scrub_inbound_text(session_id, tool_name, raw),
+            Some(vault) => {
+                let scope_sid = self.effective_vault_session_id(session_id);
+                vault.scrub_inbound_text(&scope_sid, tool_name, raw)
+            }
             None => raw.to_string(),
         };
         let collapsed = scrubbed
@@ -2321,7 +2430,7 @@ impl TurnEngine {
     }
 
     fn interceptor_chain_opt(&self) -> Option<Arc<InterceptorChain>> {
-        self.interceptor_chain.lock().ok().and_then(|g| g.clone())
+        self.interceptor_chain()
     }
 
     fn plane_templates_with_hints(
@@ -2709,41 +2818,97 @@ impl TurnEngine {
         }
     }
 
+    fn model_has_explicit_slot_prefix(&self, requested: &str) -> bool {
+        let trimmed = requested.trim();
+        let stripped = trimmed.strip_prefix("molten/").unwrap_or(trimmed);
+        self.backends.iter().any(|slot| {
+            let slash_prefix = format!("{}/", slot.id);
+            let colon_prefix = format!("{}:", slot.id);
+            stripped.starts_with(&slash_prefix) || stripped.starts_with(&colon_prefix)
+        })
+    }
+
+    fn is_gemini_api_routable_model(&self, requested: &str) -> bool {
+        let trimmed = requested.trim();
+        let stripped = trimmed.strip_prefix("molten/").unwrap_or(trimmed);
+        let stripped_lower = stripped.to_ascii_lowercase();
+        let tail = stripped.rsplit('/').next().unwrap_or(stripped).trim();
+        let lower = tail.to_ascii_lowercase();
+        if lower.is_empty() {
+            return false;
+        }
+        if lower == "gemini"
+            || lower.starts_with("gemini-")
+            || lower.starts_with("gemini_")
+            || stripped_lower.starts_with("gemini-api/")
+            || stripped_lower.starts_with("gemini_api/")
+        {
+            return true;
+        }
+        if self.models.lock().ok().is_some_and(|g| {
+            g.iter().any(|entry| {
+                entry.id.eq_ignore_ascii_case(tail) || entry.id.eq_ignore_ascii_case(stripped)
+            })
+        }) {
+            return true;
+        }
+        matches!(lower.as_str(), "auto" | "default")
+            && self
+                .backends
+                .first()
+                .is_some_and(|slot| slot.driver.kind() == UpstreamKind::GeminiApi)
+    }
+
     pub fn resolve_backend_model(
         &self,
         requested: &str,
         explicit_effort: Option<&str>,
     ) -> Option<(Arc<BackendSlot>, ResolvedModel)> {
         let trimmed = requested.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        let stripped = trimmed.strip_prefix("molten/").unwrap_or(trimmed);
-        for slot in &self.backends {
-            let slash_prefix = format!("{}/", slot.id);
-            let colon_prefix = format!("{}:", slot.id);
-            if let Some(rest) = stripped
-                .strip_prefix(&slash_prefix)
-                .or_else(|| stripped.strip_prefix(&colon_prefix))
-            {
-                return resolve_model_for_slot(slot, rest, explicit_effort)
-                    .map(|m| (slot.clone(), m));
+        let is_implicit_auto = trimmed.is_empty();
+        let stripped = if is_implicit_auto {
+            "auto"
+        } else {
+            trimmed.strip_prefix("molten/").unwrap_or(trimmed)
+        };
+        let is_auto_alias = |cand: &str| {
+            let tail = cand.rsplit('/').next().unwrap_or(cand).trim();
+            let lower = tail.to_ascii_lowercase();
+            let (base, _) = strip_effort_suffix(&lower);
+            matches!(base, "auto" | "default")
+        };
+        if !is_implicit_auto {
+            for slot in &self.backends {
+                let slash_prefix = format!("{}/", slot.id);
+                let colon_prefix = format!("{}:", slot.id);
+                if let Some(rest) = stripped
+                    .strip_prefix(&slash_prefix)
+                    .or_else(|| stripped.strip_prefix(&colon_prefix))
+                {
+                    let cand = if rest.trim().is_empty() { "auto" } else { rest };
+                    return resolve_model_for_slot(slot, cand, explicit_effort)
+                        .or_else(|| {
+                            is_auto_alias(cand)
+                                .then(|| fallback_model_for_slot(slot))
+                                .flatten()
+                        })
+                        .map(|m| (slot.clone(), m));
+                }
             }
         }
         for slot in &self.backends {
-            if let Some(m) = resolve_model_for_slot(slot, stripped, explicit_effort) {
+            if let Some(m) = resolve_model_for_slot(slot, stripped, explicit_effort).or_else(|| {
+                is_auto_alias(stripped)
+                    .then(|| fallback_model_for_slot(slot))
+                    .flatten()
+            }) {
                 return Some((slot.clone(), m));
             }
         }
         None
     }
 
-    fn resolve_failover_candidates(
-        &self,
-        primary: &Arc<BackendSlot>,
-        requested_model: &str,
-        explicit_effort: Option<&str>,
-    ) -> Vec<(Arc<BackendSlot>, ResolvedModel)> {
+    fn failover_chain_slots(&self, primary: &BackendSlot) -> Vec<Arc<BackendSlot>> {
         let mut out = Vec::new();
         let mut visited: HashSet<String> = HashSet::new();
         visited.insert(primary.id.clone());
@@ -2760,6 +2925,19 @@ impl TurnEngine {
                     queue.push_back(next.clone());
                 }
             }
+            out.push(slot);
+        }
+        out
+    }
+
+    fn resolve_failover_candidates(
+        &self,
+        primary: &Arc<BackendSlot>,
+        requested_model: &str,
+        explicit_effort: Option<&str>,
+    ) -> Vec<(Arc<BackendSlot>, ResolvedModel)> {
+        let mut out = Vec::new();
+        for slot in self.failover_chain_slots(primary) {
             if slot.is_cooling_down().is_some() {
                 continue;
             }
@@ -2994,6 +3172,13 @@ impl TurnEngine {
             return FailoverSwitchOutcome::Exhausted;
         }
         failed_slot.cool_down(&self.dir, FAILOVER_COOLDOWN_MS, failed_err.kind_str());
+        let synthesized =
+            synthesize_full_body_from_transcript(body, prior_transcript, zero_prefix_attach);
+        let full_body = if !old_session_id.is_empty() {
+            self.scrub_replay_body(old_session_id, "failover_replay", synthesized)
+        } else {
+            synthesized
+        };
         let vault_staging =
             (!old_session_id.is_empty()).then(|| self.stage_session_vault(old_session_id));
         if !old_session_id.is_empty() {
@@ -3002,8 +3187,6 @@ impl TurnEngine {
             }
             mcp_pool.release_live_session(old_session_id, "failover");
         }
-        let full_body =
-            synthesize_full_body_from_transcript(body, prior_transcript, zero_prefix_attach);
         for (alt_slot, alt_model) in candidates.by_ref() {
             let alt_cp = control_plane_for(&full_body, alt_slot.mcp_only);
             let alt_turn = build_turn(
@@ -3785,6 +3968,7 @@ impl TurnEngine {
             }
 
             if aborted_flag.load(Ordering::Acquire) {
+                driver.cancel(&sid);
                 if let Ok(mut b) = self.busy_sessions.lock() {
                     b.remove(&sid);
                 }
@@ -3801,6 +3985,7 @@ impl TurnEngine {
                     .wait_for_mcp_ready(&handle.token, ready_wait_ms, aborted_flag)
                     .await;
                 if aborted || aborted_flag.load(Ordering::Acquire) {
+                    driver.cancel(&sid);
                     if let Ok(mut b) = self.busy_sessions.lock() {
                         b.remove(&sid);
                     }
@@ -3866,6 +4051,19 @@ impl TurnEngine {
                 return Err(e);
             }
 
+            if aborted_flag.load(Ordering::Acquire) {
+                driver.cancel(&sid);
+                if let Ok(mut b) = self.busy_sessions.lock() {
+                    b.remove(&sid);
+                }
+                if resume_sid.is_some() {
+                    mcp_pool.release_live_session(&sid, "client_gone");
+                } else {
+                    self.discard_session(sid);
+                }
+                return Err(DriverError::ClientGone);
+            }
+
             mcp_pool.evict_idle_mcp_sessions();
             return Ok(sid);
         }
@@ -3888,7 +4086,7 @@ impl TurnEngine {
         t0: i64,
         primary_model: ResolvedModel,
         kind: &str,
-        client_aborted: Arc<AtomicBool>,
+        client_abort: Arc<ClientAbort>,
     ) -> HttpOutcome {
         let driver = backend.driver.clone();
         let mcp_pool = self.mcp_pool.as_ref().unwrap().clone();
@@ -3997,7 +4195,7 @@ impl TurnEngine {
                 return;
             }
 
-            if client_aborted.load(Ordering::Acquire) {
+            if client_abort.is_aborted() {
                 base.insert("status".into(), json!(499));
                 base.insert("ms".into(), json!(now_ms() - t0));
                 base.insert("err".into(), json!("client_gone"));
@@ -4017,12 +4215,28 @@ impl TurnEngine {
                 if backend.get_models().is_empty() && !s.models.is_empty() {
                     backend.set_models(s.models);
                 }
+                if client_abort.is_aborted() {
+                    driver.cancel(&sid);
+                    if let Ok(mut b) = this.busy_sessions.lock() {
+                        b.remove(&sid);
+                    }
+                    this.discard_session(sid);
+                    return Err(DriverError::ClientGone);
+                }
                 if let Err(e) = driver.set_model(&sid, &eph_model.id).await {
                     if let Ok(mut b) = this.busy_sessions.lock() {
                         b.remove(&sid);
                     }
                     this.discard_session(sid);
                     return Err(e);
+                }
+                if client_abort.is_aborted() {
+                    driver.cancel(&sid);
+                    if let Ok(mut b) = this.busy_sessions.lock() {
+                        b.remove(&sid);
+                    }
+                    this.discard_session(sid);
+                    return Err(DriverError::ClientGone);
                 }
                 Ok::<String, DriverError>(sid)
             };
@@ -4063,62 +4277,104 @@ impl TurnEngine {
                             Some(this.cfg.acp.compaction_max_block_reads),
                         );
                         mcp_pool.release_pending_attach(&pool.token);
-
-                        let ready_wait_ms = backend.mcp_ready_wait_ms;
-                        let mut preload_timed_out = false;
-                        if ready_wait_ms > 0 && mcp_pool.get_pool_held_fp(&pool.token).is_none() {
-                            let (ready, _, _) = mcp_pool
-                                .wait_for_mcp_ready(&pool.token, ready_wait_ms, &client_aborted)
-                                .await;
-                            if !ready || mcp_pool.get_pool_held_fp(&pool.token).is_none() {
-                                preload_timed_out = true;
-                            }
-                        }
-
-                        if preload_timed_out {
+                        if client_abort.is_aborted() {
+                            driver.cancel(&sid);
                             if let Ok(mut b) = this.busy_sessions.lock() {
                                 b.remove(&sid);
                             }
-                            this.discard_session(sid.clone());
-                            this.logger.record(json!({
-                                "rid": rid,
-                                "model": eph_model.id,
-                                "how": "compaction_mcp_fallback",
-                                "status": 0,
-                                "session": sid,
-                                "wait_ms": ready_wait_ms,
-                                "compaction_mcp_fallback": true,
-                            }));
-                            turn = build_turn(
-                                &body,
-                                &TurnBuildOptions {
-                                    first: true,
-                                    start: 0,
-                                    include_assistant: true,
-                                    control_plane: String::new(),
-                                    context_block_available: false,
-                                    use_compaction_budget: true,
-                                    ..Default::default()
-                                },
-                                &budgets,
-                            )
-                            .await;
-                            base = build_base(&turn, true);
-                            open_inline.await
+                            this.discard_session(sid);
+                            Err(DriverError::ClientGone)
                         } else {
-                            let _ = this.context_store.persist_context_blocks(
-                                &sid,
-                                &turn.extracted_blocks,
-                                &rid,
-                            );
-                            match driver.set_model(&sid, &eph_model.id).await {
-                                Ok(()) => Ok(sid),
-                                Err(e) => {
+                            let ready_wait_ms = backend.mcp_ready_wait_ms;
+                            let mut preload_timed_out = false;
+                            if ready_wait_ms > 0 && mcp_pool.get_pool_held_fp(&pool.token).is_none()
+                            {
+                                let (ready, _, _) = mcp_pool
+                                    .wait_for_mcp_ready(
+                                        &pool.token,
+                                        ready_wait_ms,
+                                        &client_abort.flag,
+                                    )
+                                    .await;
+                                if client_abort.is_aborted() {
+                                    driver.cancel(&sid);
                                     if let Ok(mut b) = this.busy_sessions.lock() {
                                         b.remove(&sid);
                                     }
                                     this.discard_session(sid);
-                                    Err(e)
+                                    return this.handle_driver_failure(
+                                        &backend,
+                                        &sink,
+                                        &DriverError::ClientGone,
+                                        base,
+                                        t0,
+                                    );
+                                }
+                                if !ready || mcp_pool.get_pool_held_fp(&pool.token).is_none() {
+                                    preload_timed_out = true;
+                                }
+                            }
+
+                            if preload_timed_out {
+                                if let Ok(mut b) = this.busy_sessions.lock() {
+                                    b.remove(&sid);
+                                }
+                                this.discard_session(sid.clone());
+                                this.logger.record(json!({
+                                    "rid": rid,
+                                    "model": eph_model.id,
+                                    "how": "compaction_mcp_fallback",
+                                    "status": 0,
+                                    "session": sid,
+                                    "wait_ms": ready_wait_ms,
+                                    "compaction_mcp_fallback": true,
+                                }));
+                                turn = build_turn(
+                                    &body,
+                                    &TurnBuildOptions {
+                                        first: true,
+                                        start: 0,
+                                        include_assistant: true,
+                                        control_plane: String::new(),
+                                        context_block_available: false,
+                                        use_compaction_budget: true,
+                                        ..Default::default()
+                                    },
+                                    &budgets,
+                                )
+                                .await;
+                                base = build_base(&turn, true);
+                                open_inline.await
+                            } else {
+                                let vault = this.vault_store();
+                                let vault_scope_sid = this.effective_vault_session_id(&sid);
+                                let _ = this.context_store.persist_context_blocks_with_vault(
+                                    &sid,
+                                    &turn.extracted_blocks,
+                                    &rid,
+                                    vault.as_deref(),
+                                    Some(&vault_scope_sid),
+                                );
+                                match driver.set_model(&sid, &eph_model.id).await {
+                                    Ok(()) => {
+                                        if client_abort.is_aborted() {
+                                            driver.cancel(&sid);
+                                            if let Ok(mut b) = this.busy_sessions.lock() {
+                                                b.remove(&sid);
+                                            }
+                                            this.discard_session(sid);
+                                            Err(DriverError::ClientGone)
+                                        } else {
+                                            Ok(sid)
+                                        }
+                                    }
+                                    Err(e) => {
+                                        if let Ok(mut b) = this.busy_sessions.lock() {
+                                            b.remove(&sid);
+                                        }
+                                        this.discard_session(sid);
+                                        Err(e)
+                                    }
                                 }
                             }
                         }
@@ -4164,15 +4420,18 @@ impl TurnEngine {
             let acc = Arc::new(Mutex::new((String::new(), String::new(), String::new())));
             let acc_cb = acc.clone();
             let sink_cb = sink.clone();
-            let aborted_cb = client_aborted.clone();
+            let aborted_cb = client_abort.flag.clone();
             spawn_sse_keepalive(
                 &sink,
                 SSE_KEEPALIVE_INTERVAL,
                 SSE_FIRST_PAYLOAD_KEEPALIVE_DELAY,
-                Some(KeepaliveAbort::Flag(client_aborted.clone())),
+                Some(KeepaliveAbort::Client(client_abort.clone())),
             );
-            let prompt_res = driver
-                .prompt(
+            let prompt_res = if client_abort.is_aborted() {
+                driver.cancel(&sid);
+                Err(DriverError::ClientGone)
+            } else {
+                let mut prompt_fut = std::pin::pin!(driver.prompt(
                     &sid,
                     turn.blocks,
                     0,
@@ -4197,8 +4456,17 @@ impl TurnEngine {
                             }
                         }
                     }),
-                )
-                .await;
+                ));
+                let abort_notified = client_abort.notify.notified();
+                tokio::pin!(abort_notified);
+                tokio::select! {
+                    res = &mut prompt_fut => res,
+                    _ = &mut abort_notified => {
+                        driver.cancel(&sid);
+                        Err(DriverError::ClientGone)
+                    }
+                }
+            };
 
             if let Ok(mut b) = this.busy_sessions.lock() {
                 b.remove(&sid);
@@ -4213,7 +4481,7 @@ impl TurnEngine {
                     if text.is_empty() && !result.response.is_empty() {
                         text = result.response;
                     }
-                    if client_aborted.load(Ordering::Acquire) {
+                    if client_abort.is_aborted() {
                         base.insert("status".into(), json!(499));
                         base.insert("ms".into(), json!(now_ms() - t0));
                         base.insert("err".into(), json!("client_gone"));
@@ -4554,7 +4822,7 @@ impl TurnEngine {
             }
         }
         let Some((mut backend_slot, mut m)) = resolved else {
-            if self.gemini_api.is_some() {
+            if self.gemini_api.is_some() && self.is_gemini_api_routable_model(&requested_model) {
                 return (
                     self.handle_gemini_api_request(
                         protocol,
@@ -4701,13 +4969,14 @@ impl TurnEngine {
                     t0,
                     m,
                     eph_kind,
-                    client_abort.flag.clone(),
+                    client_abort.clone(),
                 )
                 .await,
                 Vec::new(),
             );
         }
 
+        let raw_opening = opening_of(&messages);
         let activate_header = header_value(&headers, MOLTEN_ACTIVATE_HEADER).is_some_and(|value| {
             matches!(
                 value.trim().to_ascii_lowercase().as_str(),
@@ -4715,6 +4984,8 @@ impl TurnEngine {
             )
         });
         let mut activate_requested = activate_header;
+        let mut activate_trigger: Option<&'static str> =
+            activate_header.then_some("explicit_header");
         if let Some(idx) = messages
             .iter()
             .rposition(|msg| msg.get("role").and_then(Value::as_str) == Some("user"))
@@ -4722,6 +4993,9 @@ impl TurnEngine {
             let mut updated = messages[idx].clone();
             if strip_inline_activate_message(&mut updated).is_some() {
                 activate_requested = true;
+                if activate_trigger.is_none() {
+                    activate_trigger = Some("inline_directive");
+                }
                 if let Some(arr) = body.get_mut("messages").and_then(Value::as_array_mut)
                     && let Some(slot) = arr.get_mut(idx)
                 {
@@ -4737,78 +5011,220 @@ impl TurnEngine {
         } else {
             text_fp(&client_sess)
         };
+        let raw_scope = conversation_scope(&raw_opening, &client_session_fp);
         let opening = opening_of(&messages);
         let scope = conversation_scope(&opening, &client_session_fp);
+        let conv_graft_key = if !raw_scope.is_empty() {
+            raw_scope.as_str()
+        } else {
+            client_session_fp.as_str()
+        };
         let dialogue_count = body_messages(&messages).len();
         let fps = fingerprints(&messages);
         let chain = chain_of(&fps);
+
+        if let Some(tok) = extract_trailing_tool_graft_token(&messages)
+            && let Some(target_sid) = self.book.consume_graft_token(&tok)
+        {
+            self.bind_conv_graft(
+                conv_graft_key,
+                &target_sid,
+                &raw_opening,
+                &scope,
+                &raw_scope,
+            );
+            if explicit_session_id.is_none() && conv_graft_key.is_empty() {
+                explicit_session_id = Some(target_sid);
+            }
+        }
+
+        let mut detached_parent_sid: Option<String> = None;
         if activate_requested {
             let had_explicit_session = explicit_session_id.is_some();
             let was_explicit_latest = explicit_session_id
                 .as_deref()
                 .is_some_and(|s| s.trim().eq_ignore_ascii_case("latest"));
-            let target_sel: String = if let Some(sel) = explicit_session_id.clone() {
-                sel
-            } else if let Some(active_sid) = self
-                .turns_by_scope
-                .lock()
-                .ok()
-                .and_then(|by_scope| by_scope.get(&scope).cloned())
+            let trigger = activate_trigger.unwrap_or("explicit_header");
+            let initiator_scope = digest16(&raw_scope);
+            let scope_active_turn = self.turns_by_scope.lock().ok().and_then(|by_scope| {
+                by_scope
+                    .get(&scope)
+                    .or_else(|| {
+                        if raw_scope != scope {
+                            by_scope.get(&raw_scope)
+                        } else {
+                            None
+                        }
+                    })
+                    .cloned()
+            });
+            let scope_active_sid = scope_active_turn
+                .as_ref()
                 .and_then(|turn| turn.inner.lock().ok().map(|inner| inner.session_id.clone()))
-                .filter(|sid| !sid.trim().is_empty())
-            {
-                active_sid
-            } else if let Some((_, graft)) =
-                self.lookup_grafted_branch(&headers, &client_sess, &client_session_fp, &scope)
-            {
-                graft.session_id
-            } else {
-                let legacy_chain = legacy_chain_of(&messages);
-                self.book
-                    .resolve(
-                        &chain,
-                        &legacy_chain,
-                        &client_session_fp,
-                        |sid| {
-                            self.active_turns
-                                .lock()
+                .filter(|sid| !sid.trim().is_empty());
+            let grafted_hit = self.lookup_grafted_branch(
+                &headers,
+                &client_sess,
+                &client_session_fp,
+                &scope,
+                &raw_scope,
+            );
+
+            let mut suppressed_as_subagent = false;
+            if !had_explicit_session {
+                let mut candidates: Vec<(String, Arc<ActiveTurn>)> = Vec::new();
+                if let (Some(sid), Some(turn)) =
+                    (scope_active_sid.as_ref(), scope_active_turn.as_ref())
+                {
+                    candidates.push((sid.clone(), turn.clone()));
+                }
+                if let Some((_, graft)) = grafted_hit.as_ref()
+                    && !candidates.iter().any(|(sid, _)| sid == &graft.session_id)
+                    && let Some(pair) = self
+                        .find_active_turn_for_selector(&graft.session_id)
+                        .or_else(|| {
+                            self.resolve_branch_selector(&graft.session_id)
                                 .ok()
-                                .and_then(|at| {
-                                    at.get(sid).and_then(|t| {
-                                        t.inner.lock().ok().map(|i| i.client_session_fp.clone())
-                                    })
-                                })
-                                .filter(|s| !s.is_empty())
-                                .or_else(|| {
-                                    self.busy_owners
+                                .and_then(|b| {
+                                    self.active_turns
                                         .lock()
                                         .ok()
-                                        .and_then(|bo| bo.get(sid).cloned())
+                                        .and_then(|at| at.get(&b.session_id).cloned())
+                                        .map(|act| (b.session_id, act))
                                 })
-                                .unwrap_or_default()
-                        },
-                        |sid| {
-                            self.busy_sessions
-                                .lock()
-                                .map(|b| b.contains(sid))
-                                .unwrap_or(false)
-                        },
-                    )
-                    .map(|b| b.session_id)
-                    .unwrap_or_else(|| "latest".to_string())
-            };
-            if let Ok(outcome) = self.activate_session(&target_sel)
-                && ((!had_explicit_session && dialogue_count <= 1) || was_explicit_latest)
-            {
-                explicit_session_id = Some(outcome.session_id);
+                        })
+                {
+                    candidates.push(pair);
+                }
+                if let Some((parent_sid, _)) = candidates.into_iter().find(|(_, act)| {
+                    should_detach_as_subagent(act, &messages, &chain, dialogue_count)
+                }) {
+                    self.logger.record(json!({
+                        "rid": rid,
+                        "event": "activate_ignored_subagent",
+                        "triggerSource": trigger,
+                        "initiatorScope": initiator_scope,
+                        "parentSessionId": parent_sid,
+                        "explicitTarget": false,
+                    }));
+                    detached_parent_sid = Some(parent_sid);
+                    explicit_session_id = None;
+                    activate_requested = false;
+                    suppressed_as_subagent = true;
+                }
+            }
+
+            if !suppressed_as_subagent {
+                let target_sel: Option<String> = if let Some(sel) = explicit_session_id.clone() {
+                    Some(sel)
+                } else if let Some(active_sid) = scope_active_sid {
+                    Some(active_sid)
+                } else if let Some((_, graft)) = grafted_hit {
+                    Some(graft.session_id)
+                } else {
+                    let legacy_chain = legacy_chain_of(&messages);
+                    self.book
+                        .resolve(
+                            &chain,
+                            &legacy_chain,
+                            &client_session_fp,
+                            |sid| {
+                                self.active_turns
+                                    .lock()
+                                    .ok()
+                                    .and_then(|at| {
+                                        at.get(sid).and_then(|t| {
+                                            t.inner.lock().ok().map(|i| i.client_session_fp.clone())
+                                        })
+                                    })
+                                    .filter(|s| !s.is_empty())
+                                    .or_else(|| {
+                                        self.busy_owners
+                                            .lock()
+                                            .ok()
+                                            .and_then(|bo| bo.get(sid).cloned())
+                                    })
+                                    .unwrap_or_default()
+                            },
+                            |sid| {
+                                self.busy_sessions
+                                    .lock()
+                                    .map(|b| b.contains(sid))
+                                    .unwrap_or(false)
+                            },
+                        )
+                        .map(|b| b.session_id)
+                };
+                match target_sel {
+                    Some(sel) => {
+                        if let Ok(outcome) = self.activate_session(&sel) {
+                            if !had_explicit_session || was_explicit_latest {
+                                explicit_session_id = Some(outcome.session_id.clone());
+                            }
+                            self.bind_conv_graft(
+                                conv_graft_key,
+                                &outcome.session_id,
+                                &raw_opening,
+                                &scope,
+                                &raw_scope,
+                            );
+                            let audit_payload = json!({
+                                "initiatorScope": initiator_scope,
+                                "targetSessionId": outcome.session_id,
+                                "triggerSource": trigger,
+                                "explicitTarget": had_explicit_session,
+                                "preemptedInFlight": outcome.preempted_in_flight,
+                                "clearedPendingSuspend": outcome.cleared_pending_suspend,
+                            });
+                            self.logger.record(json!({
+                                "rid": rid,
+                                "event": "session_preempted",
+                                "initiatorScope": initiator_scope,
+                                "targetSessionId": outcome.session_id,
+                                "triggerSource": trigger,
+                                "explicitTarget": had_explicit_session,
+                                "preemptedInFlight": outcome.preempted_in_flight,
+                                "clearedPendingSuspend": outcome.cleared_pending_suspend,
+                            }));
+                            let _ = self.book.append_session_event(
+                                &outcome.session_id,
+                                SessionEventKind::SessionPreempted,
+                                None,
+                                None,
+                                None,
+                                None,
+                                format!(
+                                    "session preempted via {trigger} (in_flight={}, cleared_suspend={})",
+                                    outcome.preempted_in_flight, outcome.cleared_pending_suspend
+                                ),
+                                Some(audit_payload),
+                            );
+                        }
+                    }
+                    None => {
+                        self.logger.record(json!({
+                            "rid": rid,
+                            "event": "activate_ignored_no_target",
+                            "triggerSource": trigger,
+                            "initiatorScope": initiator_scope,
+                            "explicitTarget": false,
+                        }));
+                    }
+                }
             }
         }
-        let mut detached_parent_sid: Option<String> = None;
         let candidate_parent_sel = explicit_session_id.clone().or_else(|| {
-            self.lookup_grafted_branch(&headers, &client_sess, &client_session_fp, &scope)
-                .map(|(_, graft)| graft.session_id)
+            self.lookup_grafted_branch(
+                &headers,
+                &client_sess,
+                &client_session_fp,
+                &scope,
+                &raw_scope,
+            )
+            .map(|(_, graft)| graft.session_id)
         });
         if !activate_requested
+            && detached_parent_sid.is_none()
             && let Some(sel) = candidate_parent_sel.as_deref()
             && let Some((parent_sid, parent_act)) =
                 self.find_active_turn_for_selector(sel).or_else(|| {
@@ -4837,6 +5253,7 @@ impl TurnEngine {
                         &client_sess,
                         &client_session_fp,
                         &scope,
+                        &raw_scope,
                     )
                 {
                     format!("attach:{}", graft.session_id)
@@ -4908,6 +5325,7 @@ impl TurnEngine {
             t0,
             m,
             opening,
+            raw_scope,
             gate_key,
             gate_token,
             client_session_fp,
@@ -4925,7 +5343,7 @@ impl TurnEngine {
     #[allow(clippy::too_many_arguments)]
     async fn handle_stateful_turn(
         self: &Arc<Self>,
-        backend_slot: Arc<BackendSlot>,
+        mut backend_slot: Arc<BackendSlot>,
         protocol: DownstreamProtocol,
         method: &str,
         url_path: &str,
@@ -4934,8 +5352,9 @@ impl TurnEngine {
         messages: Vec<Value>,
         rid: String,
         t0: i64,
-        m: ResolvedModel,
+        mut m: ResolvedModel,
         opening: String,
+        raw_scope: String,
         gate_key: String,
         gate_token: u64,
         client_session_fp: String,
@@ -4949,7 +5368,7 @@ impl TurnEngine {
     ) -> (HttpOutcome, Vec<(String, String)>) {
         let driver = backend_slot.driver.clone();
         let mcp_pool = self.mcp_pool.as_ref().unwrap().clone();
-        let mcp_only = backend_slot.mcp_only;
+        let mut mcp_only = backend_slot.mcp_only;
         let stream = body.get("stream").and_then(Value::as_bool) == Some(true);
         let created = now_ms() / 1000;
         let shown = body
@@ -5066,7 +5485,13 @@ impl TurnEngine {
                     other => other,
                 };
                 let grafted = if detached_parent_sid.is_none() {
-                    self.lookup_grafted_branch(&headers, &client_sess, &client_session_fp, &scope)
+                    self.lookup_grafted_branch(
+                        &headers,
+                        &client_sess,
+                        &client_session_fp,
+                        &scope,
+                        &raw_scope,
+                    )
                 } else {
                     None
                 };
@@ -5074,11 +5499,7 @@ impl TurnEngine {
                     (Some(found), Some((g_scope, graft)))
                         if found.session_id != graft.session_id =>
                     {
-                        if found.items > graft.items && found.turn_items.unwrap_or(0) > 1 {
-                            Ok((Some(found), None))
-                        } else {
-                            check_graft_busy(graft, g_scope)
-                        }
+                        check_graft_busy(graft, g_scope)
                     }
                     (Some(found), Some((g_scope, _))) => Ok((Some(found), Some(g_scope))),
                     (Some(found), None) => Ok((Some(found), None)),
@@ -5249,35 +5670,46 @@ impl TurnEngine {
             max_turn_media_bytes: self.cfg.max_turn_media_bytes,
         };
 
-        let find_active = |br: &Option<BranchRecord>| -> Option<Arc<ActiveTurn>> {
-            if let Some(sid) = explicit_active_sid.as_deref().or(explicit_sid.as_deref())
-                && let Some(t) = self
-                    .active_turns
+        let find_active =
+            |br: &Option<BranchRecord>, graft_scope: &Option<String>| -> Option<Arc<ActiveTurn>> {
+                if let Some(sid) = explicit_active_sid.as_deref().or(explicit_sid.as_deref())
+                    && let Some(t) = self
+                        .active_turns
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(sid).cloned())
+                {
+                    return Some(t);
+                }
+                if let Some(b) = br
+                    && let Some(t) = self
+                        .active_turns
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&b.session_id).cloned())
+                {
+                    return Some(t);
+                }
+                if explicit_sid.is_some() || graft_scope.is_some() {
+                    return None;
+                }
+                let act = self
+                    .turns_by_scope
                     .lock()
                     .ok()
-                    .and_then(|m| m.get(sid).cloned())
-            {
-                return Some(t);
-            }
-            if let Some(b) = br
-                && let Some(t) = self
-                    .active_turns
-                    .lock()
-                    .ok()
-                    .and_then(|m| m.get(&b.session_id).cloned())
-            {
-                return Some(t);
-            }
-            if explicit_sid.is_some() {
-                return None;
-            }
-            self.turns_by_scope
-                .lock()
-                .ok()
-                .and_then(|m| m.get(&scope).cloned())
-        };
+                    .and_then(|m| m.get(&scope).cloned())?;
+                if detached_parent_sid.as_deref().is_some_and(|parent_sid| {
+                    act.inner
+                        .lock()
+                        .map(|inner| inner.session_id == parent_sid)
+                        .unwrap_or(false)
+                }) {
+                    return None;
+                }
+                Some(act)
+            };
 
-        let mut active = find_active(&branch);
+        let mut active = find_active(&branch, &matched_graft_scope);
         if let Some(act) = &active {
             let wait_abort = act
                 .inner
@@ -5297,7 +5729,7 @@ impl TurnEngine {
                     branch = None;
                     matched_graft_scope = None;
                 }
-                active = find_active(&branch);
+                active = find_active(&branch, &matched_graft_scope);
             }
         }
 
@@ -5381,10 +5813,14 @@ impl TurnEngine {
                             let sid = inner.session_id.clone();
                             mcp_pool.touch_session_activity(&sid);
                             if !entry_blocks.is_empty() {
-                                let _ = self.context_store.persist_context_blocks(
+                                let vault = self.vault_store();
+                                let vault_scope_sid = self.effective_vault_session_id(&sid);
+                                let _ = self.context_store.persist_context_blocks_with_vault(
                                     &sid,
                                     &entry_blocks,
                                     &rid,
+                                    vault.as_deref(),
+                                    Some(&vault_scope_sid),
                                 );
                             }
                             let resume_workspace = extract_request_workspace(
@@ -5448,7 +5884,7 @@ impl TurnEngine {
                                             )
                                     })
                                     .collect();
-                            let resumed_notices = extract_resumed_notices(
+                            let mut resumed_notices = extract_resumed_notices(
                                 &messages,
                                 req_turn_items,
                                 &inner.delivered_notice_ids,
@@ -5577,14 +6013,12 @@ impl TurnEngine {
                                 });
                             }
 
-                            let notice_blk = if inner.interrupt.is_none() {
-                                format_resumed_notice_block(&resumed_notices)
-                            } else {
-                                None
-                            };
-                            let mut notice_delivered = false;
-
-                            for (c_idx, call) in susp_taken.calls.iter().enumerate() {
+                            let mut seen_notice_ids: HashSet<String> =
+                                resumed_notices.iter().map(|n| n.block_id.clone()).collect();
+                            let mut all_tool_notice_blocks: Vec<ExtractedBlock> = Vec::new();
+                            let mut prepared_results: Vec<(String, bool)> =
+                                Vec::with_capacity(susp_taken.calls.len());
+                            for call in &susp_taken.calls {
                                 let msg_opt = results
                                     .iter()
                                     .find(|x| {
@@ -5600,9 +6034,57 @@ impl TurnEngine {
                                         .and_then(|x| x.get("is_error"))
                                         .and_then(Value::as_bool)
                                         == Some(true);
+                                let (clean_raw_res, tool_notice_blocks) =
+                                    extract_trailing_tool_task_notifications(&raw_res);
+                                if !tool_notice_blocks.is_empty() {
+                                    for blk in &tool_notice_blocks {
+                                        if let Some(notice) = resumed_notice_from_block(blk)
+                                            && !inner
+                                                .delivered_notice_ids
+                                                .contains(&notice.block_id)
+                                            && seen_notice_ids.insert(notice.block_id.clone())
+                                        {
+                                            resumed_notices.push(notice);
+                                        }
+                                    }
+                                    all_tool_notice_blocks.extend(tool_notice_blocks);
+                                }
+                                prepared_results.push((clean_raw_res, is_err));
+                            }
+                            if !all_tool_notice_blocks.is_empty() {
+                                self.task_ledger
+                                    .ingest_blocks(&all_tool_notice_blocks, Some(&sid));
+                            }
+
+                            let notice_blk = if inner.interrupt.is_none() {
+                                format_resumed_notice_block(&resumed_notices)
+                            } else {
+                                None
+                            };
+                            let preferred_notice_idx = notice_blk.as_ref().and_then(|_| {
+                                susp_taken
+                                    .calls
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, call)| call.is_live())
+                                    .min_by_key(|(idx, _)| prepared_results[*idx].0.len())
+                                    .map(|(idx, _)| idx)
+                            });
+                            let mut dispatch_order: Vec<usize> =
+                                (0..susp_taken.calls.len()).collect();
+                            if let Some(pref_idx) = preferred_notice_idx {
+                                dispatch_order.retain(|&idx| idx != pref_idx);
+                                dispatch_order.insert(0, pref_idx);
+                            }
+                            let mut notice_delivered = false;
+
+                            for c_idx in dispatch_order {
+                                let call = &susp_taken.calls[c_idx];
+                                let (clean_raw_res, is_err) = &prepared_results[c_idx];
+                                let is_err = *is_err;
                                 if !is_err {
                                     self.task_ledger.register_handle(
-                                        &raw_res,
+                                        clean_raw_res,
                                         Some(&call.openai_id),
                                         Some(&sid),
                                         &call.name,
@@ -5622,7 +6104,7 @@ impl TurnEngine {
                                     extra_blks.push(nb.clone());
                                 }
                                 let formatted =
-                                    mcp_pool.answer_call(call, &raw_res, is_err, extra_blks);
+                                    mcp_pool.answer_call(call, clean_raw_res, is_err, extra_blks);
                                 if let Some(fmt) = &formatted
                                     && fmt.spilled
                                 {
@@ -5638,25 +6120,26 @@ impl TurnEngine {
                                         is_error: is_err,
                                         summary: formatted
                                             .map(|f| f.text)
-                                            .unwrap_or_else(|| raw_res.clone()),
+                                            .unwrap_or_else(|| clean_raw_res.clone()),
                                     });
                                 }
                             }
 
-                            if inner.interrupt.is_none() {
-                                if !resumed_notices.is_empty() {
-                                    if notice_delivered {
-                                        for n in &resumed_notices {
-                                            inner.delivered_notice_ids.insert(n.block_id.clone());
-                                        }
-                                    } else {
-                                        for n in &resumed_notices {
-                                            if !inner.deferred_notices.contains(&n.pointer) {
-                                                inner.deferred_notices.push(n.pointer.clone());
-                                            }
+                            if !resumed_notices.is_empty() {
+                                if notice_delivered {
+                                    for n in &resumed_notices {
+                                        inner.delivered_notice_ids.insert(n.block_id.clone());
+                                    }
+                                } else {
+                                    for n in &resumed_notices {
+                                        if !inner.deferred_notices.contains(&n.pointer) {
+                                            inner.deferred_notices.push(n.pointer.clone());
                                         }
                                     }
                                 }
+                            }
+
+                            if inner.interrupt.is_none() {
                                 let mut log_m = Map::new();
                                 log_m.insert("rid".into(), json!(rid));
                                 log_m.insert("model".into(), json!(m.id));
@@ -5830,6 +6313,7 @@ impl TurnEngine {
             && branch.is_some()
             && !prefix_anchor_matches;
 
+        let explicit_slot_requested = self.model_has_explicit_slot_prefix(&requested_model);
         let mut superseded_branch: Option<BranchRecord> = None;
         let mut switched_backend = false;
         if let Some(prev_b) = &branch {
@@ -5840,8 +6324,25 @@ impl TurnEngine {
                     .unwrap_or("acp")
             });
             if prev_bid != backend_slot.id {
-                superseded_branch = branch.take();
-                switched_backend = true;
+                let sticky_failover = (!explicit_slot_requested)
+                    .then(|| {
+                        self.failover_chain_slots(&backend_slot)
+                            .into_iter()
+                            .find(|slot| slot.id == prev_bid && slot.is_cooling_down().is_none())
+                    })
+                    .flatten()
+                    .and_then(|slot| {
+                        resolve_model_for_slot(&slot, &requested_model, explicit_effort.as_deref())
+                            .map(|sticky_m| (slot, sticky_m))
+                    });
+                if let Some((sticky_slot, sticky_m)) = sticky_failover {
+                    backend_slot = sticky_slot;
+                    m = sticky_m;
+                    mcp_only = backend_slot.mcp_only;
+                } else {
+                    superseded_branch = branch.take();
+                    switched_backend = true;
+                }
             }
         }
         let same_point = !zero_prefix_attach
@@ -6083,7 +6584,17 @@ impl TurnEngine {
         let turn_body = if branch.is_some() {
             body.clone()
         } else {
-            synthesize_full_body_from_transcript(&body, &prior_transcript, zero_prefix_attach)
+            let synthesized =
+                synthesize_full_body_from_transcript(&body, &prior_transcript, zero_prefix_attach);
+            if let Some(replay_sid) = superseded_branch
+                .as_ref()
+                .map(|b| b.session_id.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                self.scrub_replay_body(replay_sid, "failover_replay", synthesized)
+            } else {
+                synthesized
+            }
         };
         let turn = build_turn(
             &turn_body,
@@ -6430,6 +6941,14 @@ impl TurnEngine {
                                 )
                                 .await
                                 .map_err(SetupErr::Driver)?;
+                            if active_for_task.aborted_flag.load(Ordering::Acquire) {
+                                driver.cancel(&session_id);
+                                if let Ok(mut bs) = this.busy_sessions.lock() {
+                                    bs.remove(&session_id);
+                                }
+                                this.discard_session(session_id.clone());
+                                return Err(SetupErr::Driver(DriverError::ClientGone));
+                            }
                             if let Some(sup_sid) = superseded_branch
                                 .as_ref()
                                 .map(|b| b.session_id.as_str())
@@ -6479,6 +6998,14 @@ impl TurnEngine {
                                 .await
                             {
                                 Ok(loaded_sid) => {
+                                    if active_for_task.aborted_flag.load(Ordering::Acquire) {
+                                        driver.cancel(&loaded_sid);
+                                        if let Ok(mut bs) = this.busy_sessions.lock() {
+                                            bs.remove(&loaded_sid);
+                                        }
+                                        mcp_pool.release_live_session(&loaded_sid, "client_gone");
+                                        return Err(SetupErr::Driver(DriverError::ClientGone));
+                                    }
                                     if loaded_sid != prev_sid {
                                         if let Err(msg) = this.migrate_session_events_or_err(
                                             &prev_sid,
@@ -6518,16 +7045,17 @@ impl TurnEngine {
                                     return Err(SetupErr::Driver(DriverError::ClientGone));
                                 }
                                 Err(_) => {
-                                    let vault_staging = format!("{session_id}::vault-stage");
-                                    if let Some(vault) = this.vault_store() {
-                                        vault.migrate_session(&session_id, &vault_staging);
-                                    }
-                                    mcp_pool.release_live_session(&session_id, "resume_rebuild");
-                                    let rebuild_body = synthesize_full_body_from_transcript(
-                                        &body,
-                                        &prior_transcript,
-                                        zero_prefix_attach,
+                                    let rebuild_body = this.scrub_replay_body(
+                                        &session_id,
+                                        "failover_replay",
+                                        synthesize_full_body_from_transcript(
+                                            &body,
+                                            &prior_transcript,
+                                            zero_prefix_attach,
+                                        ),
                                     );
+                                    let vault_staging = this.stage_session_vault(&session_id);
+                                    mcp_pool.release_live_session(&session_id, "resume_rebuild");
                                     turn = build_turn(
                                         &rebuild_body,
                                         &TurnBuildOptions {
@@ -6569,6 +7097,15 @@ impl TurnEngine {
                                             return Err(SetupErr::Driver(err));
                                         }
                                     };
+                                    if active_for_task.aborted_flag.load(Ordering::Acquire) {
+                                        driver.cancel(&new_sid);
+                                        if let Ok(mut bs) = this.busy_sessions.lock() {
+                                            bs.remove(&new_sid);
+                                        }
+                                        this.move_staged_session_vault(&vault_staging, &prev_sid);
+                                        this.discard_session(new_sid);
+                                        return Err(SetupErr::Driver(DriverError::ClientGone));
+                                    }
                                     if new_sid != prev_sid {
                                         if let Err(msg) = this.migrate_session_events_or_err(
                                             &prev_sid,
@@ -6879,9 +7416,16 @@ impl TurnEngine {
                 } else {
                     &turn.extracted_blocks
                 };
+                let vault_for_ctx = this.vault_store();
+                let vault_scope_sid = this.effective_vault_session_id(&session_id);
                 if let Some((_, written_bytes)) =
-                    this.context_store
-                        .persist_context_blocks(&session_id, blocks_to_persist, &rid)
+                    this.context_store.persist_context_blocks_with_vault(
+                        &session_id,
+                        blocks_to_persist,
+                        &rid,
+                        vault_for_ctx.as_deref(),
+                        Some(&vault_scope_sid),
+                    )
                     && this.context_store.should_trigger_cleanup(written_bytes)
                 {
                     let pinned = this.pinned_sessions();
@@ -6968,6 +7512,21 @@ impl TurnEngine {
                 }
                 if let Ok(mut a) = acc.lock() {
                     *a = (String::new(), String::new(), 0, Vec::new());
+                }
+
+                if active_for_task.aborted_flag.load(Ordering::Acquire) {
+                    driver.cancel(&session_id);
+                    let b = active_for_task.inner.lock().unwrap().base_log.clone();
+                    this.discard_failed_turn_session(session_id, &active_for_task);
+                    finish_turn(&this, &active_for_task);
+                    this.handle_driver_failure(
+                        &backend_slot,
+                        &sink,
+                        &DriverError::ClientGone,
+                        b,
+                        t0,
+                    );
+                    return;
                 }
 
                 let mut prompt_blocks = std::mem::take(&mut turn.blocks);
@@ -7072,10 +7631,14 @@ impl TurnEngine {
                     )
                     .await;
 
-                    let _ = this.context_store.persist_context_blocks(
+                    let vault_for_extra = this.vault_store();
+                    let vault_scope_sid = this.effective_vault_session_id(&session_id);
+                    let _ = this.context_store.persist_context_blocks_with_vault(
                         &session_id,
                         &extra_turn.extracted_blocks,
                         &intr.rid,
+                        vault_for_extra.as_deref(),
+                        Some(&vault_scope_sid),
                     );
                     if let Ok(mut a) = acc.lock() {
                         *a = (String::new(), String::new(), 0, Vec::new());
@@ -7191,10 +7754,14 @@ impl TurnEngine {
                                     .then(|| mcp_pool.session_target_plane(&old_sid))
                                     .flatten()
                                     .or_else(|| active_target_plane.clone());
-                                let rebuild_body = synthesize_full_body_from_transcript(
-                                    &latest_body,
-                                    &prior_transcript,
-                                    zero_prefix_attach,
+                                let rebuild_body = this.scrub_replay_body(
+                                    &old_sid,
+                                    "failover_replay",
+                                    synthesize_full_body_from_transcript(
+                                        &latest_body,
+                                        &prior_transcript,
+                                        zero_prefix_attach,
+                                    ),
                                 );
                                 let rebuild_messages = rebuild_body
                                     .get("messages")
@@ -7245,6 +7812,29 @@ impl TurnEngine {
                                         .await
                                     {
                                         Ok(new_sid) => {
+                                            if active_for_task.aborted_flag.load(Ordering::Acquire)
+                                            {
+                                                driver.cancel(&new_sid);
+                                                if let Ok(mut bs) = this.busy_sessions.lock() {
+                                                    bs.remove(&new_sid);
+                                                }
+                                                this.discard_session(new_sid);
+                                                let b = active_for_task
+                                                    .inner
+                                                    .lock()
+                                                    .unwrap()
+                                                    .base_log
+                                                    .clone();
+                                                finish_turn(&this, &active_for_task);
+                                                this.handle_driver_failure(
+                                                    &backend_slot,
+                                                    &cur_sink,
+                                                    &DriverError::ClientGone,
+                                                    b,
+                                                    t0,
+                                                );
+                                                return;
+                                            }
                                             this.logger.record(json!({
                                                 "rid": cur_rid,
                                                 "backend": backend_slot.id,
@@ -7600,8 +8190,15 @@ impl TurnEngine {
                 }
             }
 
+            let vault_opt = this.vault_store();
+            let vault_scope_sid = this.effective_vault_session_id(&session_id);
             if cur_aborted {
-                this.context_store.write_kept_reply(&session_id, &text);
+                this.context_store.write_kept_reply_with_vault(
+                    &session_id,
+                    &text,
+                    vault_opt.as_deref(),
+                    Some(&vault_scope_sid),
+                );
             } else {
                 this.context_store.delete_kept_reply(&session_id);
             }
@@ -7618,10 +8215,9 @@ impl TurnEngine {
             }
 
             mcp_pool.touch_session_activity(&session_id);
-            let vault_opt = this.vault_store();
             let reply_preview: String = match &vault_opt {
                 Some(vault) => vault
-                    .scrub_inbound_text(&session_id, "session_branch_reply", &text)
+                    .scrub_inbound_text(&vault_scope_sid, "session_branch_reply", &text)
                     .chars()
                     .take(8000)
                     .collect(),
@@ -7647,10 +8243,9 @@ impl TurnEngine {
                 merge_transcript_messages(&prior_transcript, &turn_dialogue, zero_prefix_attach);
             if let Some(vault) = &vault_opt {
                 for msg in &mut merged_transcript {
-                    Self::scrub_transcript_value(vault, &session_id, msg);
+                    Self::scrub_transcript_value(vault, &vault_scope_sid, msg);
                 }
             }
-            this.book.record_transcript(&session_id, &merged_transcript);
             let branch_turn_items = latest_turn_items;
             let subagent_parent = effective_parent_sid
                 .clone()
@@ -7676,9 +8271,45 @@ impl TurnEngine {
                 deferred_notices: (!def_notices.is_empty()).then_some(def_notices),
                 archived_at: None,
             };
-            match subagent_parent.as_deref() {
-                Some(parent_sid) => this.book.put_subagent(branch_record, parent_sid),
-                None => this.book.put(branch_record),
+            let should_emit_assistant_event = !cur_aborted && !text.trim().is_empty();
+            let assistant_plane_id = should_emit_assistant_event.then(|| {
+                mcp_pool
+                    .session_target_plane(&session_id)
+                    .map(|p| p.id)
+                    .or_else(|| active_target_plane.as_ref().map(|p| p.id.clone()))
+            });
+            let pending_assistant_event = if subagent_parent.is_none()
+                && should_emit_assistant_event
+            {
+                Some(PendingSessionEvent {
+                    kind: SessionEventKind::AssistantTurn,
+                    plane_id: assistant_plane_id.clone().flatten(),
+                    tool_name: None,
+                    is_error: None,
+                    subagent_session_id: None,
+                    summary: this.scrub_and_truncate_summary(&session_id, "session_event", &text),
+                    payload: Some(json!({ "rounds": rounds, "tools": tools_count })),
+                })
+            } else {
+                None
+            };
+            if let Err(err) = this.book.commit_session_turn(
+                &session_id,
+                SessionTurnCommit {
+                    branch: Some(branch_record),
+                    parent_session_id: subagent_parent.clone(),
+                    transcript: (!merged_transcript.is_empty()).then_some(merged_transcript),
+                    workspace: None,
+                    event: pending_assistant_event,
+                },
+            ) {
+                this.logger.record(json!({
+                    "rid": rid,
+                    "how": "session_turn_commit_failed",
+                    "status": 500,
+                    "session": session_id,
+                    "err": err.to_string(),
+                }));
             }
             if subagent_parent.is_none()
                 && let Some(g_scope) = matched_graft_scope.as_deref()
@@ -7689,15 +8320,11 @@ impl TurnEngine {
             {
                 let _ = this.book.bind_client_scope_to_session(g_scope, &session_id);
             }
-            if !cur_aborted && !text.trim().is_empty() {
-                let plane_id = mcp_pool
-                    .session_target_plane(&session_id)
-                    .map(|p| p.id)
-                    .or_else(|| active_target_plane.as_ref().map(|p| p.id.clone()));
+            if subagent_parent.is_some() && should_emit_assistant_event {
                 this.record_session_ledger_event(
                     &session_id,
                     SessionEventKind::AssistantTurn,
-                    plane_id,
+                    assistant_plane_id.flatten(),
                     None,
                     &text,
                     Some(json!({ "rounds": rounds, "tools": tools_count })),
@@ -11938,7 +12565,7 @@ mod tests {
             .await;
         spatiotemporal_03_4_run_activation_case(
             "sess-act-tag",
-            "继续任务 <molten-activate/>",
+            &format!("<{}-{}/>\n继续任务", "molten", "activate"),
             false,
         )
         .await;
@@ -12952,7 +13579,7 @@ mod tests {
             .bind_client_scope_to_session(&fp, "sess-fp-src")
             .expect("bind fp graft");
 
-        // Continuing the longer exact branch stays on sess-fp-longer.
+        // EB-05: explicit graft fp -> sess-fp-src monotonically overrides longer exact branch.
         let (sc, _, hc) = wo_03_2_send_chat_with_body(
             &engine,
             longer_headers.clone(),
@@ -12973,10 +13600,7 @@ mod tests {
         .await;
         assert_eq!(sc, StatusCode::OK);
         assert_eq!(recv_timed(&mut started, "started 3").await, Some(3));
-        assert_eq!(
-            test_header(&hc, MOLTEN_SESSION_HEADER),
-            Some("sess-fp-longer")
-        );
+        assert_eq!(test_header(&hc, MOLTEN_SESSION_HEADER), Some("sess-fp-src"));
 
         // A fresh zero-prefix request from mobile-b-id attaches to grafted sess-fp-src.
         let (sg, _, hg) = wo_03_2_send_chat_with_body(
@@ -12994,6 +13618,28 @@ mod tests {
         assert_eq!(sg, StatusCode::OK);
         assert_eq!(recv_timed(&mut started, "started 4").await, Some(4));
         assert_eq!(test_header(&hg, MOLTEN_SESSION_HEADER), Some("sess-fp-src"));
+
+        // A window with a different x-session-id remains strictly isolated.
+        let mut other_headers = BTreeMap::new();
+        other_headers.insert("x-session-id".to_string(), "other-device-id".to_string());
+        let (so, _, ho) = wo_03_2_send_chat_with_body(
+            &engine,
+            other_headers,
+            json!({
+                "model": "mock-model",
+                "stream": false,
+                "messages": [{"role": "user", "content": "other-window-open"}]
+            }),
+            ClientAbort::new(),
+            "rid-fp-other-window",
+        )
+        .await;
+        assert_eq!(so, StatusCode::OK);
+        assert_eq!(recv_timed(&mut started, "started 5").await, Some(5));
+        assert_eq!(
+            test_header(&ho, MOLTEN_SESSION_HEADER),
+            Some("sess-fp-rebuilt")
+        );
     }
 
     #[tokio::test]
@@ -16140,12 +16786,13 @@ mod tests {
 
     #[tokio::test]
     async fn wo_03_4_vault_redaction_auto_mounts_persistent_store_across_restart() {
-        // Default vault_redaction=false must not auto-mount a vault or create vault.key.
+        // Explicit vault_redaction=false must not auto-mount a vault or create vault.key.
         let tmp_off = TempDir::new().expect("tempdir off");
         let dir_off = tmp_off.path();
         let (driver_off, _) = ScriptedDriver::new(&["sess-vault-off"], 0, false);
-        let (engine_off, _) =
-            spatiotemporal_03_4_make_engine(dir_off, MoltenConfig::default(), driver_off);
+        let mut cfg_off = MoltenConfig::default();
+        cfg_off.features.vault_redaction = false;
+        let (engine_off, _) = spatiotemporal_03_4_make_engine(dir_off, cfg_off, driver_off);
         assert!(engine_off.vault_store().is_none());
         assert!(
             !dir_off
@@ -16153,11 +16800,11 @@ mod tests {
                 .exists()
         );
 
-        // vault_redaction=true auto-mounts SessionVaultStore::with_state_dir(&dir).
+        // Default vault_redaction=true auto-mounts SessionVaultStore::with_state_dir(&dir).
         let tmp = TempDir::new().expect("tempdir on");
         let dir = tmp.path();
-        let mut cfg = MoltenConfig::default();
-        cfg.features.vault_redaction = true;
+        let cfg = MoltenConfig::default();
+        assert!(cfg.features.vault_redaction);
         let secret = "sk-persist-vault-0123456789abcdef9999";
 
         let (driver1, _) = ScriptedDriver::new(&["sess-vault-persist"], 0, false);
@@ -17693,13 +18340,13 @@ mod tests {
             "  hdr-scope  ".to_string(),
         );
         let (matched_scope, matched_rec) = engine
-            .lookup_grafted_branch(&headers, "client-fallback", "", "")
+            .lookup_grafted_branch(&headers, "client-fallback", "", "", "")
             .expect("header graft match");
         assert_eq!(matched_scope, "hdr-scope");
         assert_eq!(matched_rec.session_id, "sess-hdr-target");
 
         let (fallback_scope, fallback_rec) = engine
-            .lookup_grafted_branch(&BTreeMap::new(), "client-fallback", "", "")
+            .lookup_grafted_branch(&BTreeMap::new(), "client-fallback", "", "", "")
             .expect("fallback graft match");
         assert_eq!(fallback_scope, "client-fallback");
         assert_eq!(fallback_rec.session_id, "sess-client-target");
@@ -17901,7 +18548,9 @@ mod tests {
     #[test]
     fn wo_03_4_summary_truncation_exact_boundary_and_vault_none() {
         let (driver, _rx) = ScriptedDriver::new(&[], 0, false);
-        let (_tmp, engine, _pool) = make_wo_03_2_engine(MoltenConfig::default(), driver);
+        let mut cfg = MoltenConfig::default();
+        cfg.features.vault_redaction = false;
+        let (_tmp, engine, _pool) = make_wo_03_2_engine(cfg, driver);
         assert!(engine.vault_store().is_none());
 
         let exact = "a".repeat(240);
@@ -18278,11 +18927,14 @@ mod tests {
             );
         }
 
-        // Subcase B: implicit activate attaches when dialogue_count <= 1 and opens fresh when > 1.
+        // Subcase B (EB-06): implicit activate without target or history match never preempts unrelated latest.
         {
             let tmp = TempDir::new().expect("tempdir");
             let (driver, _rx, _rel) = FlexibleTestDriver::new(
-                vec![Ok("sess-boundary-fresh".to_string())],
+                vec![
+                    Ok("sess-boundary-fresh-1".to_string()),
+                    Ok("sess-boundary-fresh-2".to_string()),
+                ],
                 vec![Ok("sess-boundary-latest".to_string())],
                 Vec::new(),
                 &[],
@@ -18315,7 +18967,7 @@ mod tests {
             assert_eq!(s1, StatusCode::OK, "b1={b1}");
             assert_eq!(
                 test_header(&h1, MOLTEN_SESSION_HEADER),
-                Some("sess-boundary-latest")
+                Some("sess-boundary-fresh-1")
             );
 
             let mut hdr2 = BTreeMap::new();
@@ -18339,7 +18991,7 @@ mod tests {
             assert_eq!(s2, StatusCode::OK, "b2={b2}");
             assert_eq!(
                 test_header(&h2, MOLTEN_SESSION_HEADER),
-                Some("sess-boundary-fresh")
+                Some("sess-boundary-fresh-2")
             );
         }
     }
@@ -18423,15 +19075,15 @@ mod tests {
             );
         }
 
-        // Subcases B, C, D: longer exact beats graft without rebinding; shorter exact defers to
-        // graft busy check; subagent backend switch keeps graft scope unchanged.
+        // Subcases B, C, D (EB-05): explicit graft monotonically beats longer exact branch and
+        // goes through check_graft_busy; subagent backend switch keeps graft scope unchanged.
         {
             let tmp = TempDir::new().expect("tempdir");
             let (d1, _rx1, _rel1) =
                 FlexibleTestDriver::new(Vec::new(), Vec::new(), Vec::new(), &[]);
             let (d2, mut rx2, mut rel2) = FlexibleTestDriver::new(
                 vec![
-                    Ok("sess-exact-long-v2".to_string()),
+                    Ok("sess-graft-short-v2".to_string()),
                     Ok("sess-sub-graft-new".to_string()),
                 ],
                 Vec::new(),
@@ -18446,7 +19098,7 @@ mod tests {
                 Vec::new(),
             );
 
-            // Subcase B: found.items > graft.items && found.turn_items > 1 -> Ok((Some(found), None)).
+            // Subcase B (EB-05): graft wins monotonically over longer exact branch (busy -> 409, idle -> graft).
             let p_u1 = json!({"role": "user", "content": "prec-u1"});
             let p_a1 = json!({"role": "assistant", "content": "prec-a1"});
             let p_u2 = json!({"role": "user", "content": "prec-u2"});
@@ -18481,6 +19133,31 @@ mod tests {
                 MOLTEN_CLIENT_SCOPE_HEADER.to_string(),
                 "scope-prec-a".to_string(),
             );
+            engine
+                .busy_sessions
+                .lock()
+                .unwrap()
+                .insert("sess-graft-short".to_string());
+            let (sb_busy, bb_busy, _) = wo_03_2_send_chat_with_body(
+                &engine,
+                hdr_b.clone(),
+                json!({
+                    "model": "slot2/mock-model",
+                    "stream": false,
+                    "messages": [p_u1.clone(), p_a1.clone(), p_u2.clone(), p_u3.clone()]
+                }),
+                ClientAbort::new(),
+                "rid-prec-long-busy",
+            )
+            .await;
+            assert_eq!(sb_busy, StatusCode::CONFLICT, "bb_busy={bb_busy}");
+            assert_eq!(bb_busy["error"]["code"], json!("session_busy"));
+            engine
+                .busy_sessions
+                .lock()
+                .unwrap()
+                .remove("sess-graft-short");
+
             let (sb, bb, hb) = wo_03_2_send_chat_with_body(
                 &engine,
                 hdr_b,
@@ -18496,14 +19173,21 @@ mod tests {
             assert_eq!(sb, StatusCode::OK, "bb={bb}");
             assert_eq!(
                 test_header(&hb, MOLTEN_SESSION_HEADER),
-                Some("sess-exact-long-v2")
+                Some("sess-graft-short-v2")
             );
             assert_eq!(
                 engine
                     .book
                     .grafted_session_for_scope("scope-prec-a")
                     .map(|b| b.session_id),
-                Some("sess-graft-short".to_string())
+                Some("sess-graft-short-v2".to_string())
+            );
+            assert!(
+                engine
+                    .book
+                    .resolve_session_selector("sess-exact-long")
+                    .is_ok(),
+                "longer exact branch must remain untouched"
             );
             assert_eq!(recv_timed(&mut rx2, "prec-long prompt").await, Some(1));
 
@@ -19376,5 +20060,3492 @@ mod tests {
             "gpt-6.3-astra"
         );
         assert_eq!(rate_limit_model_label("  gpt-6-luna  "), "gpt-6-luna");
+    }
+
+    struct Wo031RecordingDriver {
+        new_ids: Mutex<VecDeque<String>>,
+        models: Vec<ModelEntry>,
+        prompt_outcome: Mutex<Option<Result<PromptOutcome, DriverError>>>,
+        prompt_calls: AtomicUsize,
+        prompt_texts: Mutex<Vec<String>>,
+        cancel_calls: Mutex<Vec<String>>,
+        set_model_gate: Option<(
+            mpsc::UnboundedSender<String>,
+            Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        )>,
+        prompt_gate: Option<(
+            mpsc::UnboundedSender<String>,
+            Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        )>,
+    }
+
+    impl Wo031RecordingDriver {
+        fn new(
+            ids: &[&str],
+            models: Vec<ModelEntry>,
+            outcome: Result<PromptOutcome, DriverError>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                new_ids: Mutex::new(ids.iter().map(|s| (*s).to_string()).collect()),
+                models,
+                prompt_outcome: Mutex::new(Some(outcome)),
+                prompt_calls: AtomicUsize::new(0),
+                prompt_texts: Mutex::new(Vec::new()),
+                cancel_calls: Mutex::new(Vec::new()),
+                set_model_gate: None,
+                prompt_gate: None,
+            })
+        }
+
+        fn with_set_model_gate(
+            id: &str,
+            models: Vec<ModelEntry>,
+        ) -> (
+            Arc<Self>,
+            mpsc::UnboundedReceiver<String>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            let (stx, srx) = mpsc::unbounded_channel();
+            let (rtx, rrx) = tokio::sync::oneshot::channel();
+            let drv = Arc::new(Self {
+                new_ids: Mutex::new(VecDeque::from([id.to_string()])),
+                models,
+                prompt_outcome: Mutex::new(Some(Ok(PromptOutcome {
+                    response: "unexpected-prompt".to_string(),
+                    stop_reason: Some("end_turn".to_string()),
+                    usage: None,
+                    image_direct_supported: None,
+                }))),
+                prompt_calls: AtomicUsize::new(0),
+                prompt_texts: Mutex::new(Vec::new()),
+                cancel_calls: Mutex::new(Vec::new()),
+                set_model_gate: Some((stx, Mutex::new(Some(rrx)))),
+                prompt_gate: None,
+            });
+            (drv, srx, rtx)
+        }
+
+        fn with_prompt_gate(
+            id: &str,
+            models: Vec<ModelEntry>,
+        ) -> (
+            Arc<Self>,
+            mpsc::UnboundedReceiver<String>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            let (stx, srx) = mpsc::unbounded_channel();
+            let (rtx, rrx) = tokio::sync::oneshot::channel();
+            let drv = Arc::new(Self {
+                new_ids: Mutex::new(VecDeque::from([id.to_string()])),
+                models,
+                prompt_outcome: Mutex::new(Some(Ok(PromptOutcome {
+                    response: "late-response".to_string(),
+                    stop_reason: Some("end_turn".to_string()),
+                    usage: None,
+                    image_direct_supported: None,
+                }))),
+                prompt_calls: AtomicUsize::new(0),
+                prompt_texts: Mutex::new(Vec::new()),
+                cancel_calls: Mutex::new(Vec::new()),
+                set_model_gate: None,
+                prompt_gate: Some((stx, Mutex::new(Some(rrx)))),
+            });
+            (drv, srx, rtx)
+        }
+    }
+
+    impl ReasoningDriver for Wo031RecordingDriver {
+        fn kind(&self) -> UpstreamKind {
+            UpstreamKind::Acp
+        }
+
+        fn display_name(&self) -> &'static str {
+            "wo031"
+        }
+
+        fn capabilities(&self) -> CapabilitySnapshot {
+            CapabilitySnapshot::from_overrides(&[])
+        }
+
+        fn set_capabilities(&self, _snapshot: CapabilitySnapshot) {}
+
+        fn list_models<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<ModelEntry>, DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            let models = self.models.clone();
+            Box::pin(async move { Ok(models) })
+        }
+
+        fn new_session<'life0, 'async_trait>(
+            &'life0 self,
+            _opts: SessionOpenOptions,
+        ) -> Pin<Box<dyn Future<Output = Result<OpenedSession, DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            let sid = self
+                .new_ids
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| "sess-wo031-default".to_string());
+            let models = self.models.clone();
+            Box::pin(async move {
+                Ok(OpenedSession {
+                    session_id: sid,
+                    models,
+                })
+            })
+        }
+
+        fn load_session<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            session_id: &'life1 str,
+            _opts: SessionOpenOptions,
+        ) -> Pin<Box<dyn Future<Output = Result<OpenedSession, DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let sid = session_id.to_string();
+            let models = self.models.clone();
+            Box::pin(async move {
+                Ok(OpenedSession {
+                    session_id: sid,
+                    models,
+                })
+            })
+        }
+
+        fn set_model<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            session_id: &'life1 str,
+            _model: &'life2 str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            let sid = session_id.to_string();
+            let gate = self
+                .set_model_gate
+                .as_ref()
+                .and_then(|(tx, rx_m)| rx_m.lock().unwrap().take().map(|rx| (tx.clone(), rx)));
+            Box::pin(async move {
+                if let Some((tx, rx)) = gate {
+                    let _ = tx.send(sid);
+                    let _ = rx.await;
+                }
+                Ok(())
+            })
+        }
+
+        fn prompt<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            session_id: &'life1 str,
+            blocks: Vec<PromptBlock>,
+            _timeout_ms: u64,
+            _on_update: UpdateCallback,
+        ) -> Pin<Box<dyn Future<Output = Result<PromptOutcome, DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.prompt_calls.fetch_add(1, Ordering::SeqCst);
+            let joined = blocks
+                .iter()
+                .map(|b| format!("{b:?}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            self.prompt_texts.lock().unwrap().push(joined);
+            let sid = session_id.to_string();
+            let gate = self
+                .prompt_gate
+                .as_ref()
+                .and_then(|(tx, rx_m)| rx_m.lock().unwrap().take().map(|rx| (tx.clone(), rx)));
+            let outcome = self
+                .prompt_outcome
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| {
+                    Ok(PromptOutcome {
+                        response: "ok".to_string(),
+                        stop_reason: Some("end_turn".to_string()),
+                        usage: None,
+                        image_direct_supported: None,
+                    })
+                });
+            Box::pin(async move {
+                if let Some((tx, rx)) = gate {
+                    let _ = tx.send(sid);
+                    let _ = rx.await;
+                }
+                outcome
+            })
+        }
+
+        fn cancel(&self, session_id: &str) {
+            self.cancel_calls
+                .lock()
+                .unwrap()
+                .push(session_id.to_string());
+        }
+
+        fn close_session<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _session_id: &'life1 str,
+            _timeout_ms: u64,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {})
+        }
+
+        fn shutdown<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {})
+        }
+    }
+
+    #[test]
+    fn wo_03_1_default_vault_and_interceptor_chain_stay_synchronized() {
+        let tmp = TempDir::new().expect("tempdir");
+        let (driver, _) = ScriptedDriver::new(&[], 0, false);
+        let cfg = MoltenConfig::default();
+        assert!(cfg.features.vault_redaction);
+        assert!(cfg.features.syscall_interceptors);
+        let (engine, _pool) = spatiotemporal_03_4_make_engine(tmp.path(), cfg, driver);
+
+        let vault1 = engine.vault_store().expect("default vault mounted");
+        let chain1 = engine
+            .interceptor_chain()
+            .expect("default interceptor chain mounted");
+        let secret1 = "sk-wo031-default-0123456789abcdef";
+        let handle1 = vault1.scrub_inbound_text("sess-sync", "read_file", secret1);
+        assert_ne!(handle1, secret1);
+        let ctx = molten_mcp::interceptor::SyscallContext::new("sess-sync", "write_file");
+        let mut args1 = json!({"content": handle1});
+        assert!(matches!(
+            chain1.on_tool_call(&ctx, &mut args1),
+            molten_mcp::interceptor::InterceptDecision::Proceed
+        ));
+        assert_eq!(args1["content"], json!(secret1));
+
+        let stale_secret = "sk-wo031-stale-0123456789abcdef0000";
+        let stale_handle = vault1.scrub_inbound_text("sess-sync", "read_file", stale_secret);
+        let vault2 = Arc::new(SessionVaultStore::new());
+        let secret2 = "sk-wo031-replaced-0123456789abcdef";
+        let handle2 = vault2.scrub_inbound_text("sess-sync", "read_file", secret2);
+        assert_ne!(stale_handle, handle2);
+        engine.set_vault_store(vault2.clone());
+        let chain2 = engine
+            .interceptor_chain()
+            .expect("refreshed interceptor chain");
+        let mut args2 = json!({"content": handle2});
+        assert!(matches!(
+            chain2.on_tool_call(&ctx, &mut args2),
+            molten_mcp::interceptor::InterceptDecision::Proceed
+        ));
+        assert_eq!(args2["content"], json!(secret2));
+        let mut stale_args = json!({"content": stale_handle});
+        assert!(matches!(
+            chain2.on_tool_call(&ctx, &mut stale_args),
+            molten_mcp::interceptor::InterceptDecision::ShortCircuit { is_error: true, .. }
+        ));
+
+        let custom_chain = Arc::new(InterceptorChain::new());
+        engine.set_interceptor_chain(custom_chain.clone());
+        let got_custom = engine.interceptor_chain().expect("custom chain");
+        assert!(Arc::ptr_eq(&got_custom, &custom_chain));
+        assert!(got_custom.is_empty());
+    }
+
+    #[tokio::test]
+    async fn wo_03_1_subagent_vault_scope_external_block_kept_reply_and_failover_replay_redaction()
+    {
+        let tmp = TempDir::new().expect("tempdir");
+        let d1 = Wo031RecordingDriver::new(
+            &["sess-fail-old"],
+            spatiotemporal_03_4_models(),
+            Err(DriverError::Timeout("upstream timeout".to_string())),
+        );
+        let d2 = Wo031RecordingDriver::new(
+            &["sess-fail-new"],
+            spatiotemporal_03_4_models(),
+            Ok(PromptOutcome {
+                response: "recovered".to_string(),
+                stop_reason: Some("end_turn".to_string()),
+                usage: None,
+                image_direct_supported: None,
+            }),
+        );
+        let (engine, _pool, _slot1) = make_wo_03_4_two_slot_engine(
+            tmp.path(),
+            MoltenConfig::default(),
+            d1,
+            d2.clone(),
+            vec!["slot2".to_string()],
+        );
+        let vault = engine.vault_store().expect("vault enabled");
+        engine.record_subagent_parent("child-sid", "parent-sid");
+        assert_eq!(engine.effective_vault_session_id("child-sid"), "parent-sid");
+        assert_eq!(
+            engine.effective_vault_session_id("parent-sid"),
+            "parent-sid"
+        );
+
+        let block_secret = "sk-wo031-block-0123456789abcdef1234";
+        let kept_secret = "sk-wo031-kept-0123456789abcdef5678";
+        let big_body = format!("prefix {} {}", block_secret, "x".repeat(40_000));
+        let blk = molten_core::history::ExtractedBlock {
+            block_id: "cb-wo031".to_string(),
+            kind: "tool-result".to_string(),
+            scope: Some("tool".to_string()),
+            label: Some("big-output".to_string()),
+            bytes: big_body.len(),
+            raw: big_body,
+        };
+        let scope_sid = engine.effective_vault_session_id("child-sid");
+        assert!(
+            engine
+                .context_store
+                .persist_context_blocks_with_vault(
+                    "child-sid",
+                    &[blk],
+                    "rid-blk",
+                    Some(&*vault),
+                    Some(&scope_sid),
+                )
+                .is_some()
+        );
+        let blk_path = molten_core::context_store::context_dir_for(tmp.path(), "child-sid")
+            .expect("ctx dir")
+            .join("cb-wo031.txt");
+        let stored_block_text = std::fs::read_to_string(&blk_path).expect("stored block file");
+        assert!(!stored_block_text.contains(block_secret));
+        assert!(stored_block_text.contains("$MOLTEN_VAULT_"));
+        let mut blk_payload = json!({"content": stored_block_text});
+        assert_eq!(
+            vault.rehydrate_outbound_json("parent-sid", &mut blk_payload),
+            1
+        );
+        assert!(
+            blk_payload["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains(block_secret)
+        );
+
+        assert!(engine.context_store.write_kept_reply_with_vault(
+            "child-sid",
+            &format!("partial {kept_secret}"),
+            Some(&*vault),
+            Some(&scope_sid),
+        ));
+        let stored_kept = engine
+            .context_store
+            .read_kept_reply("child-sid")
+            .expect("stored kept reply");
+        assert!(!stored_kept.contains(kept_secret));
+        let mut kept_payload = json!({"content": stored_kept});
+        assert_eq!(
+            vault.rehydrate_outbound_json("parent-sid", &mut kept_payload),
+            1
+        );
+        assert!(
+            kept_payload["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains(kept_secret)
+        );
+
+        // Failover replay scrubs plaintext secrets before sending to the backup slot.
+        let replay_secret = "sk-wo031-replay-0123456789abcdef4321";
+        let prior_msgs = vec![
+            json!({"role": "user", "content": format!("seed {replay_secret}")}),
+            json!({"role": "assistant", "content": "ack"}),
+        ];
+        engine.book.record_transcript("sess-fail-old", &prior_msgs);
+        let ch = chain_of(&fingerprints(&prior_msgs))
+            .last()
+            .cloned()
+            .unwrap_or_default();
+        engine.book.put(make_branch_for_test(
+            "sess-fail-old",
+            "slot1",
+            2,
+            2,
+            ch,
+            100,
+        ));
+        let (st, body, hdr) = wo_03_2_send_chat_with_body(
+            &engine,
+            BTreeMap::new(),
+            json!({
+                "model": "mock-model",
+                "stream": false,
+                "messages": [
+                    prior_msgs[0].clone(),
+                    prior_msgs[1].clone(),
+                    {"role": "user", "content": format!("follow {replay_secret}")}
+                ]
+            }),
+            ClientAbort::new(),
+            "rid-wo031-failover-scrub",
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "body={body}");
+        assert_eq!(
+            test_header(&hdr, MOLTEN_SESSION_HEADER),
+            Some("sess-fail-new")
+        );
+        let sent_to_backup = d2.prompt_texts.lock().unwrap().join("\n");
+        assert!(
+            !sent_to_backup.contains(replay_secret),
+            "plaintext secret leaked to failover backup: {sent_to_backup}"
+        );
+        assert!(
+            sent_to_backup.contains("$MOLTEN_VAULT_"),
+            "sent={sent_to_backup}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wo_03_1_multi_turn_activate_reclaims_existing_session() {
+        let tmp = TempDir::new().expect("tempdir");
+        let (driver, _rx, _rel) = FlexibleTestDriver::new(
+            vec![Ok("sess-orphan-new".to_string())],
+            vec![Ok("sess-multi-reclaim".to_string())],
+            Vec::new(),
+            &[],
+        );
+        let (engine, _pool) =
+            spatiotemporal_03_4_make_engine(tmp.path(), MoltenConfig::default(), driver);
+        engine.book.put(make_branch_for_test(
+            "sess-multi-reclaim",
+            "acp",
+            3,
+            3,
+            "older-chain".to_string(),
+            500,
+        ));
+        let multi_msgs = json!([
+            {"role": "user", "content": "turn-1"},
+            {"role": "assistant", "content": "reply-1"},
+            {"role": "user", "content": "turn-2"}
+        ]);
+
+        // EB-06: implicit activate without target or history match must NOT reclaim unrelated older-chain.
+        let mut implicit_hdr = BTreeMap::new();
+        implicit_hdr.insert(MOLTEN_ACTIVATE_HEADER.to_string(), "true".to_string());
+        let (st_imp, body_imp, resp_imp) = wo_03_2_send_chat_with_body(
+            &engine,
+            implicit_hdr,
+            json!({
+                "model": "mock-model",
+                "stream": false,
+                "messages": multi_msgs.clone()
+            }),
+            ClientAbort::new(),
+            "rid-wo031-multi-activate-implicit",
+        )
+        .await;
+        assert_eq!(st_imp, StatusCode::OK, "body={body_imp}");
+        assert_eq!(
+            test_header(&resp_imp, MOLTEN_SESSION_HEADER),
+            Some("sess-orphan-new")
+        );
+
+        // Explicit x-molten-session-id reclaims the target session accurately.
+        let mut explicit_hdr = BTreeMap::new();
+        explicit_hdr.insert(MOLTEN_ACTIVATE_HEADER.to_string(), "true".to_string());
+        explicit_hdr.insert(
+            MOLTEN_SESSION_HEADER.to_string(),
+            "sess-multi-reclaim".to_string(),
+        );
+        let (st, body, resp_hdr) = wo_03_2_send_chat_with_body(
+            &engine,
+            explicit_hdr,
+            json!({
+                "model": "mock-model",
+                "stream": false,
+                "messages": multi_msgs
+            }),
+            ClientAbort::new(),
+            "rid-wo031-multi-activate",
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "body={body}");
+        assert_eq!(
+            test_header(&resp_hdr, MOLTEN_SESSION_HEADER),
+            Some("sess-multi-reclaim")
+        );
+    }
+
+    #[tokio::test]
+    async fn wo_03_1_abort_during_open_stateful_session_and_ephemeral_prompt_cancels_upstream() {
+        // Subcase A: abort triggered while open_stateful_session finishes set_model cancels and skips prompt.
+        {
+            let tmp = TempDir::new().expect("tempdir");
+            let (drv, mut started_rx, release_tx) = Wo031RecordingDriver::with_set_model_gate(
+                "sess-abort-open",
+                spatiotemporal_03_4_models(),
+            );
+            let (engine, _pool) =
+                spatiotemporal_03_4_make_engine(tmp.path(), MoltenConfig::default(), drv.clone());
+            let abort = ClientAbort::new();
+            let abort_req = abort.clone();
+            let eng = engine.clone();
+            let task = tokio::spawn(async move {
+                wo_03_2_send_chat_with_body(
+                    &eng,
+                    BTreeMap::new(),
+                    json!({
+                        "model": "mock-model",
+                        "stream": false,
+                        "messages": [{"role": "user", "content": "abort-me-open"}]
+                    }),
+                    abort_req,
+                    "rid-wo031-abort-open",
+                )
+                .await
+            });
+            assert_eq!(
+                recv_timed(&mut started_rx, "set_model entered").await,
+                Some("sess-abort-open".to_string())
+            );
+            abort.abort();
+            let _ = release_tx.send(());
+            let _ = await_timed(task, "abort-open finished").await;
+            assert_eq!(drv.prompt_calls.load(Ordering::SeqCst), 0);
+            assert!(
+                drv.cancel_calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s == "sess-abort-open")
+            );
+        }
+
+        // Subcase B: abort triggered while handle_ephemeral waits on driver.prompt immediately cancels upstream.
+        {
+            let tmp = TempDir::new().expect("tempdir");
+            let (drv, mut started_rx, release_tx) = Wo031RecordingDriver::with_prompt_gate(
+                "sess-abort-eph",
+                spatiotemporal_03_4_models(),
+            );
+            let (engine, _pool) =
+                spatiotemporal_03_4_make_engine(tmp.path(), MoltenConfig::default(), drv.clone());
+            let abort = ClientAbort::new();
+            let abort_req = abort.clone();
+            let eng = engine.clone();
+            let task = tokio::spawn(async move {
+                let mut hdr = BTreeMap::new();
+                hdr.insert("x-deepseek-harness-compact".to_string(), "1".to_string());
+                wo_03_2_send_chat_with_body(
+                    &eng,
+                    hdr,
+                    json!({
+                        "model": "mock-model",
+                        "stream": false,
+                        "messages": [{"role": "user", "content": "summarize this"}]
+                    }),
+                    abort_req,
+                    "rid-wo031-abort-eph",
+                )
+                .await
+            });
+            assert_eq!(
+                recv_timed(&mut started_rx, "ephemeral prompt entered").await,
+                Some("sess-abort-eph".to_string())
+            );
+            abort.abort();
+            let _ = await_timed(task, "abort-eph exited without waiting for upstream").await;
+            assert!(
+                drv.cancel_calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s == "sess-abort-eph")
+            );
+            let log_text =
+                std::fs::read_to_string(engine.logger.log_path()).expect("read request log");
+            let entry: Value = log_text
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .find(|v| v.get("rid").and_then(Value::as_str) == Some("rid-wo031-abort-eph"))
+                .expect("ephemeral abort log entry");
+            assert_eq!(entry.get("how").and_then(Value::as_str), Some("ephemeral"));
+            assert_eq!(entry.get("why").and_then(Value::as_str), Some("compaction"));
+            assert_eq!(entry.get("status").and_then(Value::as_i64), Some(499));
+            drop(release_tx);
+        }
+    }
+
+    #[tokio::test]
+    async fn wo_03_1_model_routing_auto_date_gemini_guard_and_sticky_failover() {
+        let tmp = TempDir::new().expect("tempdir");
+        let dir = tmp.path();
+        let dated_models = vec![
+            ModelEntry {
+                id: "claude-sonnet-4-5-high".to_string(),
+                name: "Claude Sonnet 4.5".to_string(),
+            },
+            ModelEntry {
+                id: "claude-sonnet-4-5-low".to_string(),
+                name: "Claude Sonnet 4.5 Low".to_string(),
+            },
+        ];
+        let d1 = Wo031RecordingDriver::new(
+            &["sess-s1-a", "sess-s1-return"],
+            dated_models.clone(),
+            Ok(PromptOutcome {
+                response: "from-slot1".to_string(),
+                stop_reason: Some("end_turn".to_string()),
+                usage: None,
+                image_direct_supported: None,
+            }),
+        );
+        let d2 = Wo031RecordingDriver::new(
+            &["sess-s2-sticky"],
+            dated_models.clone(),
+            Ok(PromptOutcome {
+                response: "from-slot2".to_string(),
+                stop_reason: Some("end_turn".to_string()),
+                usage: None,
+                image_direct_supported: None,
+            }),
+        );
+        let mut cfg = MoltenConfig::default();
+        cfg.acp.mcp_ready_wait_ms = Some(0);
+        cfg.acp.mcp_ready_retries = 0;
+        cfg.min_interval_ms = 0;
+        cfg.jitter_ms = 0;
+        let logger = Arc::new(RequestLogger::new(dir));
+        let book = Arc::new(BranchBook::new(dir));
+        let task_ledger = Arc::new(TaskLedger::new(dir));
+        let context_store = Arc::new(ContextStore::new(dir, None, None, None));
+        let mcp_pool = McpPoolManager::new(
+            McpPoolManagerConfig {
+                dir: dir.to_path_buf(),
+                exe_path: PathBuf::from("molten"),
+                max_live_mcp_sessions: 16,
+                mcp_ready_wait_ms: 0,
+                mcp_ready_retries: 0,
+                mcp_shutdown_timeout_ms: 200,
+                mcp_notify_timeout_ms: 200,
+                compaction_max_block_reads: 4,
+                safe_shutdown: true,
+            },
+            logger.clone(),
+            task_ledger.clone(),
+            context_store.clone(),
+            book.clone(),
+        );
+        let slot1 = BackendSlot::from_named_driver(
+            "slot1",
+            &cfg,
+            dir,
+            d1.clone(),
+            true,
+            vec!["slot2".to_string()],
+            None,
+            None,
+        );
+        slot1.set_models(dated_models.clone());
+        let slot2 = BackendSlot::from_named_driver(
+            "slot2",
+            &cfg,
+            dir,
+            d2.clone(),
+            false,
+            Vec::new(),
+            None,
+            None,
+        );
+        slot2.set_models(dated_models);
+        let gemini_client = GeminiApiClient::new(
+            "http://127.0.0.1:9".to_string(),
+            "test-key".to_string(),
+            1000,
+        );
+        let engine = TurnEngine::new_with_slots(
+            cfg,
+            dir.to_path_buf(),
+            vec![slot1.clone(), slot2.clone()],
+            Some(gemini_client),
+            book,
+            task_ledger,
+            context_store,
+            Some(mcp_pool),
+            Arc::new(TraceRecorder::from_acp_config(
+                &MoltenConfig::default().acp,
+                dir,
+            )),
+            logger,
+        );
+
+        assert_eq!(
+            engine
+                .resolve_backend_model("auto", None)
+                .map(|(s, m)| (s.id.clone(), m.id)),
+            Some(("slot1".to_string(), "claude-sonnet-4-5-high".to_string()))
+        );
+        assert_eq!(
+            engine
+                .resolve_backend_model("default", None)
+                .map(|(s, m)| (s.id.clone(), m.id)),
+            Some(("slot1".to_string(), "claude-sonnet-4-5-high".to_string()))
+        );
+        assert_eq!(
+            engine
+                .resolve_backend_model("", None)
+                .map(|(s, m)| (s.id.clone(), m.id)),
+            Some(("slot1".to_string(), "claude-sonnet-4-5-high".to_string()))
+        );
+        assert_eq!(
+            engine
+                .resolve_backend_model("claude-sonnet-4-5-20250929", None)
+                .map(|(s, m)| (s.id.clone(), m.id)),
+            Some(("slot1".to_string(), "claude-sonnet-4-5-high".to_string()))
+        );
+        assert!(engine.is_gemini_api_routable_model("gemini-2.5-pro"));
+        assert!(engine.is_gemini_api_routable_model("gemini-api/custom-gem"));
+        assert!(!engine.is_gemini_api_routable_model("auto"));
+        assert!(!engine.is_gemini_api_routable_model("unknown-foo-model"));
+        assert!(!engine.is_gemini_api_routable_model("claude-nonexistent-99"));
+
+        for bad in ["unknown-foo-model", "claude-nonexistent-99"] {
+            let (st, body, _) = wo_03_2_send_chat_with_body(
+                &engine,
+                BTreeMap::new(),
+                json!({
+                    "model": bad,
+                    "stream": false,
+                    "messages": [{"role": "user", "content": "hi"}]
+                }),
+                ClientAbort::new(),
+                "rid-wo031-bad-model",
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "model={bad}, body={body}");
+        }
+
+        // Sticky failover: slot1 cools down -> turn 1 lands on slot2 -> slot1 recovers -> turn 2 stays on slot2.
+        slot1.cool_down(dir, 60_000, "timeout");
+        let m1 = json!({"role": "user", "content": "sticky-1"});
+        let (s1, b1, h1) = wo_03_2_send_chat_with_body(
+            &engine,
+            BTreeMap::new(),
+            json!({
+                "model": "claude-sonnet-4-5",
+                "stream": false,
+                "messages": [m1.clone()]
+            }),
+            ClientAbort::new(),
+            "rid-wo031-sticky-1",
+        )
+        .await;
+        assert_eq!(s1, StatusCode::OK, "b1={b1}");
+        assert_eq!(
+            test_header(&h1, MOLTEN_SESSION_HEADER),
+            Some("sess-s2-sticky")
+        );
+        assert_eq!(test_header(&h1, MOLTEN_BACKEND_SLOT_HEADER), Some("slot2"));
+
+        if let Ok(mut g) = slot1.cooldown.lock() {
+            *g = (0, String::new());
+        }
+        assert!(slot1.is_cooling_down().is_none());
+        let (s2, b2, h2) = wo_03_2_send_chat_with_body(
+            &engine,
+            BTreeMap::new(),
+            json!({
+                "model": "claude-sonnet-4-5",
+                "stream": false,
+                "messages": [
+                    m1.clone(),
+                    {"role": "assistant", "content": "from-slot2"},
+                    {"role": "user", "content": "sticky-2"}
+                ]
+            }),
+            ClientAbort::new(),
+            "rid-wo031-sticky-2",
+        )
+        .await;
+        assert_eq!(s2, StatusCode::OK, "b2={b2}");
+        assert_eq!(
+            test_header(&h2, MOLTEN_SESSION_HEADER),
+            Some("sess-s2-sticky")
+        );
+        assert_eq!(test_header(&h2, MOLTEN_BACKEND_SLOT_HEADER), Some("slot2"));
+        assert_eq!(d1.prompt_calls.load(Ordering::SeqCst), 0);
+
+        // Explicit slot prefix overrides stickiness and switches back to slot1.
+        let (s3, b3, h3) = wo_03_2_send_chat_with_body(
+            &engine,
+            BTreeMap::new(),
+            json!({
+                "model": "slot1/claude-sonnet-4-5",
+                "stream": false,
+                "messages": [
+                    m1,
+                    {"role": "assistant", "content": "from-slot2"},
+                    {"role": "user", "content": "sticky-2"},
+                    {"role": "assistant", "content": "from-slot2"},
+                    {"role": "user", "content": "explicit-back"}
+                ]
+            }),
+            ClientAbort::new(),
+            "rid-wo031-sticky-3",
+        )
+        .await;
+        assert_eq!(s3, StatusCode::OK, "b3={b3}");
+        assert_eq!(test_header(&h3, MOLTEN_BACKEND_SLOT_HEADER), Some("slot1"));
+        assert_eq!(d1.prompt_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn wo_03_1_terminal_commit_persists_branch_transcript_and_event_atomically() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db_path = state_db_path(tmp.path());
+        let (driver, _) = ScriptedDriver::new(&["sess-atomic-ok", "sess-atomic-fail"], 0, false);
+        let (engine, _pool) =
+            spatiotemporal_03_4_make_engine(tmp.path(), MoltenConfig::default(), driver);
+
+        let (s1, b1, _) = wo_03_2_send_chat_with_body(
+            &engine,
+            BTreeMap::new(),
+            json!({
+                "model": "mock-model",
+                "stream": false,
+                "messages": [{"role": "user", "content": "atomic-hello"}]
+            }),
+            ClientAbort::new(),
+            "rid-wo031-atomic-1",
+        )
+        .await;
+        assert_eq!(s1, StatusCode::OK, "b1={b1}");
+        assert!(
+            engine
+                .book
+                .all()
+                .iter()
+                .any(|b| b.session_id == "sess-atomic-ok")
+        );
+        assert!(!engine.book.session_transcript("sess-atomic-ok").is_empty());
+        let evs = engine
+            .book
+            .sync_session_events("sess-atomic-ok", 0, 10)
+            .expect("sync ok events");
+        assert!(
+            evs.events
+                .iter()
+                .any(|e| e.kind == SessionEventKind::UserTurn)
+        );
+        assert!(
+            evs.events
+                .iter()
+                .any(|e| e.kind == SessionEventKind::AssistantTurn)
+        );
+
+        run_sqlite3_stmt(
+            &db_path,
+            "CREATE TRIGGER abort_assistant_ev BEFORE INSERT ON session_events WHEN NEW.kind = 'assistant_turn' BEGIN SELECT RAISE(ABORT, 'assistant_ev_fail'); END;",
+        );
+        let (s2, b2, _) = wo_03_2_send_chat_with_body(
+            &engine,
+            BTreeMap::new(),
+            json!({
+                "model": "mock-model",
+                "stream": false,
+                "messages": [{"role": "user", "content": "atomic-rollback"}]
+            }),
+            ClientAbort::new(),
+            "rid-wo031-atomic-2",
+        )
+        .await;
+        assert_eq!(s2, StatusCode::OK, "b2={b2}");
+        assert!(
+            !engine
+                .book
+                .all()
+                .iter()
+                .any(|b| b.session_id == "sess-atomic-fail"),
+            "branch must roll back with failed assistant_turn event"
+        );
+        assert!(
+            engine
+                .book
+                .session_transcript("sess-atomic-fail")
+                .is_empty(),
+            "transcript must roll back with failed assistant_turn event"
+        );
+        run_sqlite3_stmt(&db_path, "DROP TRIGGER abort_assistant_ev;");
+    }
+
+    #[tokio::test]
+    async fn wo_03_1_tool_resume_strips_trailing_tool_task_notices_ingests_and_routes_to_smallest_call()
+     {
+        let four_line_reminder = |xml: &str| {
+            format!(
+                "<system-reminder>\n[SYSTEM NOTIFICATION - NOT USER INPUT]\nThis is an automated background-task event, NOT a message from the user.\nDo NOT interpret this as user acknowledgement, confirmation, or response to any pending question.\nNo human input has been received; continue only if needed.\n{xml}\n</system-reminder>"
+            )
+        };
+        let make_lines = |min_bytes: usize| {
+            let mut body = String::new();
+            let mut line = 1usize;
+            while body.len() < min_bytes {
+                body.push_str(&format!(
+                    "{line}\tpub fn sample_{line}() {{ /* read payload */ }}\n"
+                ));
+                line += 1;
+            }
+            body.trim_end().to_string()
+        };
+        let hdr_for = |sid: &str| {
+            let mut hdr = BTreeMap::new();
+            hdr.insert(MOLTEN_SESSION_HEADER.to_string(), sid.to_string());
+            hdr
+        };
+
+        // 1) 4 KiB Read + 4-line preamble 10 KiB <task-notification>.
+        {
+            let sid = "sess-wo031-tn-read";
+            let (driver, mut started_rx, mut releases) = MultiGateDriver::new(&[sid], &[1]);
+            let tmp = TempDir::new().expect("tempdir");
+            let (engine, _pool) =
+                spatiotemporal_03_4_make_engine(tmp.path(), MoltenConfig::default(), driver);
+
+            let engine_bg = engine.clone();
+            let first_run = tokio::spawn(async move {
+                wo_03_2_send_chat_with_body(
+                    &engine_bg,
+                    BTreeMap::new(),
+                    json!({
+                        "model": "mock-model",
+                        "stream": false,
+                        "messages": [{"role": "user", "content": "start read with trailing notice"}]
+                    }),
+                    ClientAbort::new(),
+                    "rid-wo031-tn-read-1",
+                )
+                .await
+            });
+            assert_eq!(
+                recv_timed(&mut started_rx, "tn read started 1").await,
+                Some(1)
+            );
+            let turn = spatiotemporal_03_4_wait_active_turn(&engine, sid).await;
+            let (parked, parked_rx) = ParkedMcpCall::new(
+                Some("req-wo031-tn-read".to_string()),
+                "Read".to_string(),
+                json!({"file_path": "/tmp/sample.rs"}),
+            );
+            let openai_id = parked.openai_id.clone();
+            turn.inner.lock().unwrap().pending.push(parked);
+            engine.suspend_turn(&turn);
+            let (fs, fb, _) = tokio::time::timeout(Duration::from_secs(5), first_run)
+                .await
+                .expect("read suspend timeout")
+                .expect("read suspend join");
+            assert_eq!(fs, StatusCode::OK, "fb={fb}");
+
+            let read_4k = make_lines(4096);
+            assert!(read_4k.len() >= 4096 && read_4k.len() < 4600);
+            let padding = "x".repeat(10_240);
+            let tn_xml = format!(
+                "<task-notification><task-id>task-read-10k</task-id><status>completed</status><summary>read done {padding}</summary></task-notification>"
+            );
+            assert!(tn_xml.len() > 10_240);
+            let raw_tool = format!("{read_4k}\n\n{}\n", four_line_reminder(&tn_xml));
+            let (_, expected_blks) = extract_trailing_tool_task_notifications(&raw_tool);
+            assert_eq!(expected_blks.len(), 1);
+            let block_id = expected_blks[0].block_id.clone();
+
+            let engine_res = engine.clone();
+            let hdr = hdr_for(sid);
+            let resume_run = tokio::spawn(async move {
+                wo_03_2_send_chat_with_body(
+                    &engine_res,
+                    hdr,
+                    json!({
+                        "model": "mock-model",
+                        "stream": false,
+                        "messages": [
+                            {"role": "user", "content": "start read with trailing notice"},
+                            {"role": "assistant", "content": ""},
+                            {"role": "tool", "tool_call_id": openai_id, "content": raw_tool}
+                        ]
+                    }),
+                    ClientAbort::new(),
+                    "rid-wo031-tn-read-2",
+                )
+                .await
+            });
+            let resp = tokio::time::timeout(Duration::from_secs(5), parked_rx)
+                .await
+                .expect("read parked resp timeout")
+                .expect("read parked resp rx");
+            assert!(!resp.is_error);
+            assert_eq!(resp.content.len(), 2, "content={:?}", resp.content);
+            let main_text = resp.content[0]["text"].as_str().unwrap_or("");
+            let notice_text = resp.content[1]["text"].as_str().unwrap_or("");
+            assert_eq!(main_text, read_4k);
+            assert!(
+                notice_text.contains("[SYSTEM NOTIFICATION - BACKGROUND TASK EVENT]"),
+                "notice_text={notice_text}"
+            );
+            assert!(notice_text.contains("task_id=task-read-10k"));
+            assert!(notice_text.contains("status=completed"));
+            assert!(notice_text.contains(&format!("[task-notification block={block_id}]")));
+            assert!(
+                main_text.len() + notice_text.len() <= 8192,
+                "total bytes={} > 8192",
+                main_text.len() + notice_text.len()
+            );
+
+            let rec = engine
+                .task_ledger
+                .find("task-read-10k")
+                .expect("task-read-10k ledger record");
+            assert_eq!(rec.status, "completed");
+            let ctx_file = molten_core::context_store::context_dir_for(tmp.path(), sid)
+                .expect("context dir")
+                .join(format!("{block_id}.txt"));
+            assert!(ctx_file.exists(), "missing {}", ctx_file.display());
+            let ctx_read = engine
+                .context_store
+                .read_context_block_response(sid, &json!({"block_id": block_id}));
+            assert!(!ctx_read.is_error, "ctx_read={}", ctx_read.text);
+            assert!(ctx_read.text.contains("task-read-10k"));
+            assert!(
+                turn.inner
+                    .lock()
+                    .unwrap()
+                    .delivered_notice_ids
+                    .contains(&block_id)
+            );
+
+            if let Some(tx) = releases.remove(&1) {
+                let _ = tx.send(());
+            }
+            let (rs, rb, _) = tokio::time::timeout(Duration::from_secs(5), resume_run)
+                .await
+                .expect("read resume timeout")
+                .expect("read resume join");
+            assert_eq!(rs, StatusCode::OK, "rb={rb}");
+        }
+
+        // 2) Concurrent 16 KiB Read (with trailing notice) + 120 B Grep -> notice goes to Grep.
+        {
+            let sid = "sess-wo031-tn-conc";
+            let (driver, mut started_rx, mut releases) = MultiGateDriver::new(&[sid], &[1]);
+            let tmp = TempDir::new().expect("tempdir");
+            let (engine, _pool) =
+                spatiotemporal_03_4_make_engine(tmp.path(), MoltenConfig::default(), driver);
+
+            let engine_bg = engine.clone();
+            let first_run = tokio::spawn(async move {
+                wo_03_2_send_chat_with_body(
+                    &engine_bg,
+                    BTreeMap::new(),
+                    json!({
+                        "model": "mock-model",
+                        "stream": false,
+                        "messages": [{"role": "user", "content": "start concurrent read and grep"}]
+                    }),
+                    ClientAbort::new(),
+                    "rid-wo031-tn-conc-1",
+                )
+                .await
+            });
+            assert_eq!(
+                recv_timed(&mut started_rx, "tn conc started 1").await,
+                Some(1)
+            );
+            let turn = spatiotemporal_03_4_wait_active_turn(&engine, sid).await;
+            let (read_call, read_rx) = ParkedMcpCall::new(
+                Some("req-wo031-tn-c-read".to_string()),
+                "Read".to_string(),
+                json!({"file_path": "/tmp/big.rs"}),
+            );
+            let (grep_call, grep_rx) = ParkedMcpCall::new(
+                Some("req-wo031-tn-c-grep".to_string()),
+                "Grep".to_string(),
+                json!({"pattern": "needle"}),
+            );
+            let read_id = read_call.openai_id.clone();
+            let grep_id = grep_call.openai_id.clone();
+            {
+                let mut inner = turn.inner.lock().unwrap();
+                inner.pending.push(read_call);
+                inner.pending.push(grep_call);
+            }
+            engine.suspend_turn(&turn);
+            let (fs, fb, _) = tokio::time::timeout(Duration::from_secs(5), first_run)
+                .await
+                .expect("conc suspend timeout")
+                .expect("conc suspend join");
+            assert_eq!(fs, StatusCode::OK, "fb={fb}");
+
+            let read_16k = make_lines(16_384);
+            assert!(read_16k.len() >= 16_384 && read_16k.len() < 17_000);
+            let grep_120 = "g".repeat(120);
+            let tn_xml = "<task-notification><task-id>task-conc-2</task-id><status>completed</status><summary>conc done</summary></task-notification>";
+            let raw_read = format!("{read_16k}\n\n{}\n", four_line_reminder(tn_xml));
+
+            let engine_res = engine.clone();
+            let hdr = hdr_for(sid);
+            let grep_120_payload = grep_120.clone();
+            let resume_run = tokio::spawn(async move {
+                wo_03_2_send_chat_with_body(
+                    &engine_res,
+                    hdr,
+                    json!({
+                        "model": "mock-model",
+                        "stream": false,
+                        "messages": [
+                            {"role": "user", "content": "start concurrent read and grep"},
+                            {"role": "assistant", "content": ""},
+                            {"role": "tool", "tool_call_id": read_id, "content": raw_read},
+                            {"role": "tool", "tool_call_id": grep_id, "content": grep_120_payload}
+                        ]
+                    }),
+                    ClientAbort::new(),
+                    "rid-wo031-tn-conc-2",
+                )
+                .await
+            });
+            let read_resp = tokio::time::timeout(Duration::from_secs(5), read_rx)
+                .await
+                .expect("conc read resp timeout")
+                .expect("conc read resp rx");
+            let grep_resp = tokio::time::timeout(Duration::from_secs(5), grep_rx)
+                .await
+                .expect("conc grep resp timeout")
+                .expect("conc grep resp rx");
+            assert_eq!(read_resp.content.len(), 1, "read={:?}", read_resp.content);
+            assert_eq!(
+                read_resp.content[0]["text"].as_str(),
+                Some(read_16k.as_str())
+            );
+            assert_eq!(grep_resp.content.len(), 2, "grep={:?}", grep_resp.content);
+            let grep_main = grep_resp.content[0]["text"].as_str().unwrap_or("");
+            let grep_notice = grep_resp.content[1]["text"].as_str().unwrap_or("");
+            assert_eq!(grep_main, grep_120);
+            assert!(
+                grep_notice.contains("[SYSTEM NOTIFICATION - BACKGROUND TASK EVENT]")
+                    && grep_notice.contains("task_id=task-conc-2"),
+                "grep_notice={grep_notice}"
+            );
+            assert!(
+                grep_main.len() + grep_notice.len() < 2048,
+                "grep total bytes={}",
+                grep_main.len() + grep_notice.len()
+            );
+            assert_eq!(
+                engine.task_ledger.find("task-conc-2").map(|r| r.status),
+                Some("completed".to_string())
+            );
+
+            if let Some(tx) = releases.remove(&1) {
+                let _ = tx.send(());
+            }
+            let (rs, rb, _) = tokio::time::timeout(Duration::from_secs(5), resume_run)
+                .await
+                .expect("conc resume timeout")
+                .expect("conc resume join");
+            assert_eq!(rs, StatusCode::OK, "rb={rb}");
+        }
+
+        // 3) Agent launch handle with trailing completed task notification.
+        {
+            let sid = "sess-wo031-tn-agent";
+            let (driver, mut started_rx, mut releases) = MultiGateDriver::new(&[sid], &[1]);
+            let tmp = TempDir::new().expect("tempdir");
+            let (engine, _pool) =
+                spatiotemporal_03_4_make_engine(tmp.path(), MoltenConfig::default(), driver);
+            let agent_out_path = tmp.path().join("agent-task-789.output");
+            std::fs::write(&agent_out_path, "agent boot\n").expect("write agent output");
+
+            let engine_bg = engine.clone();
+            let first_run = tokio::spawn(async move {
+                wo_03_2_send_chat_with_body(
+                    &engine_bg,
+                    BTreeMap::new(),
+                    json!({
+                        "model": "mock-model",
+                        "stream": false,
+                        "messages": [{"role": "user", "content": "launch background agent"}]
+                    }),
+                    ClientAbort::new(),
+                    "rid-wo031-tn-agent-1",
+                )
+                .await
+            });
+            assert_eq!(
+                recv_timed(&mut started_rx, "tn agent started 1").await,
+                Some(1)
+            );
+            let turn = spatiotemporal_03_4_wait_active_turn(&engine, sid).await;
+            let (agent_call, agent_rx) = ParkedMcpCall::new(
+                Some("req-wo031-tn-agent".to_string()),
+                "Agent".to_string(),
+                json!({"prompt": "work"}),
+            );
+            let agent_id_call = agent_call.openai_id.clone();
+            turn.inner.lock().unwrap().pending.push(agent_call);
+            engine.suspend_turn(&turn);
+            let (fs, fb, _) = tokio::time::timeout(Duration::from_secs(5), first_run)
+                .await
+                .expect("agent suspend timeout")
+                .expect("agent suspend join");
+            assert_eq!(fs, StatusCode::OK, "fb={fb}");
+
+            let agent_handle = format!(
+                "Async agent launched successfully.\nagentId: agent-sub-789 (internal ID)\noutput_file: {}",
+                agent_out_path.display()
+            );
+            let tn_done = "<task-notification><task-id>task-done-456</task-id><status>completed</status><summary>prior done</summary></task-notification>";
+            let raw_agent = format!("{agent_handle}\n\n{}\n", four_line_reminder(tn_done));
+
+            let engine_res = engine.clone();
+            let hdr = hdr_for(sid);
+            let resume_run = tokio::spawn(async move {
+                wo_03_2_send_chat_with_body(
+                    &engine_res,
+                    hdr,
+                    json!({
+                        "model": "mock-model",
+                        "stream": false,
+                        "messages": [
+                            {"role": "user", "content": "launch background agent"},
+                            {"role": "assistant", "content": ""},
+                            {"role": "tool", "tool_call_id": agent_id_call, "content": raw_agent}
+                        ]
+                    }),
+                    ClientAbort::new(),
+                    "rid-wo031-tn-agent-2",
+                )
+                .await
+            });
+            let resp = tokio::time::timeout(Duration::from_secs(5), agent_rx)
+                .await
+                .expect("agent resp timeout")
+                .expect("agent resp rx");
+            assert!(!resp.is_error);
+            assert_eq!(resp.content.len(), 2, "agent={:?}", resp.content);
+            let handle_json: Value =
+                serde_json::from_str(resp.content[0]["text"].as_str().unwrap_or(""))
+                    .expect("agent handle json");
+            assert_eq!(handle_json["status"], json!("running"));
+            assert_eq!(handle_json["kind"], json!("agent"));
+            assert_eq!(handle_json["task_id"], json!("agent-task-789"));
+            assert_eq!(handle_json["agent_id"], json!("agent-sub-789"));
+            let notice_text = resp.content[1]["text"].as_str().unwrap_or("");
+            assert!(
+                notice_text.contains("[SYSTEM NOTIFICATION - BACKGROUND TASK EVENT]")
+                    && notice_text.contains("task_id=task-done-456")
+                    && notice_text.contains("status=completed"),
+                "notice_text={notice_text}"
+            );
+
+            let agent_rec = engine
+                .task_ledger
+                .find("agent-task-789")
+                .expect("agent-task-789 ledger record");
+            assert_eq!(agent_rec.status, "running");
+            assert_eq!(agent_rec.kind, "agent");
+            assert_eq!(agent_rec.agent_id.as_deref(), Some("agent-sub-789"));
+            let done_rec = engine
+                .task_ledger
+                .find("task-done-456")
+                .expect("task-done-456 ledger record");
+            assert_eq!(done_rec.status, "completed");
+
+            if let Some(tx) = releases.remove(&1) {
+                let _ = tx.send(());
+            }
+            let (rs, rb, _) = tokio::time::timeout(Duration::from_secs(5), resume_run)
+                .await
+                .expect("agent resume timeout")
+                .expect("agent resume join");
+            assert_eq!(rs, StatusCode::OK, "rb={rb}");
+        }
+
+        // 4) queued-user interrupt during tool_resume keeps trailing tool notice in ledger and deferred_notices.
+        {
+            let sid = "sess-wo031-tn-intr";
+            let (driver, mut started_rx, mut releases) = MultiGateDriver::new(&[sid], &[1, 2]);
+            let tmp = TempDir::new().expect("tempdir");
+            let (engine, _pool) =
+                spatiotemporal_03_4_make_engine(tmp.path(), MoltenConfig::default(), driver);
+
+            let engine_bg = engine.clone();
+            let first_run = tokio::spawn(async move {
+                wo_03_2_send_chat_with_body(
+                    &engine_bg,
+                    BTreeMap::new(),
+                    json!({
+                        "model": "mock-model",
+                        "stream": false,
+                        "messages": [{"role": "user", "content": "start interrupt with notice"}]
+                    }),
+                    ClientAbort::new(),
+                    "rid-wo031-tn-intr-1",
+                )
+                .await
+            });
+            assert_eq!(
+                recv_timed(&mut started_rx, "tn intr started 1").await,
+                Some(1)
+            );
+            let turn = spatiotemporal_03_4_wait_active_turn(&engine, sid).await;
+            let (parked, parked_rx) = ParkedMcpCall::new(
+                Some("req-wo031-tn-intr".to_string()),
+                "Read".to_string(),
+                json!({"file_path": "/tmp/intr.rs"}),
+            );
+            let openai_id = parked.openai_id.clone();
+            turn.inner.lock().unwrap().pending.push(parked);
+            engine.suspend_turn(&turn);
+            let (fs, fb, _) = tokio::time::timeout(Duration::from_secs(5), first_run)
+                .await
+                .expect("intr suspend timeout")
+                .expect("intr suspend join");
+            assert_eq!(fs, StatusCode::OK, "fb={fb}");
+
+            let tn_intr = "<task-notification><task-id>task-intr-999</task-id><status>completed</status><summary>intr done</summary></task-notification>";
+            let raw_tool = format!("clean intr output\n\n{}\n", four_line_reminder(tn_intr));
+            let (_, expected_blks) = extract_trailing_tool_task_notifications(&raw_tool);
+            assert_eq!(expected_blks.len(), 1);
+            let block_id = expected_blks[0].block_id.clone();
+            let pointer = format!("[task-notification block={block_id}]");
+
+            let engine_res = engine.clone();
+            let hdr = hdr_for(sid);
+            let resume_run = tokio::spawn(async move {
+                wo_03_2_send_chat_with_body(
+                    &engine_res,
+                    hdr,
+                    json!({
+                        "model": "mock-model",
+                        "stream": false,
+                        "messages": [
+                            {"role": "user", "content": "start interrupt with notice"},
+                            {"role": "assistant", "content": ""},
+                            {"role": "tool", "tool_call_id": openai_id, "content": raw_tool},
+                            {"role": "user", "content": "queued follow-up interrupts turn"}
+                        ]
+                    }),
+                    ClientAbort::new(),
+                    "rid-wo031-tn-intr-2",
+                )
+                .await
+            });
+            let resp = tokio::time::timeout(Duration::from_secs(5), parked_rx)
+                .await
+                .expect("intr resp timeout")
+                .expect("intr resp rx");
+            assert!(!resp.is_error);
+            assert_eq!(resp.content.len(), 1, "intr={:?}", resp.content);
+            assert_eq!(resp.content[0]["text"].as_str(), Some("clean intr output"));
+            assert_eq!(
+                engine.task_ledger.find("task-intr-999").map(|r| r.status),
+                Some("completed".to_string())
+            );
+            let ctx_file = molten_core::context_store::context_dir_for(tmp.path(), sid)
+                .expect("intr context dir")
+                .join(format!("{block_id}.txt"));
+            assert!(ctx_file.exists(), "missing {}", ctx_file.display());
+            {
+                let inner = turn.inner.lock().unwrap();
+                assert!(inner.interrupt.is_some(), "expected queued-user interrupt");
+                assert!(
+                    inner.deferred_notices.contains(&pointer),
+                    "deferred_notices={:?}",
+                    inner.deferred_notices
+                );
+                assert!(
+                    !inner.delivered_notice_ids.contains(&block_id),
+                    "delivered_notice_ids={:?}",
+                    inner.delivered_notice_ids
+                );
+            }
+
+            if let Some(tx) = releases.remove(&1) {
+                let _ = tx.send(());
+            }
+            if let Some(tx) = releases.remove(&2) {
+                let _ = tx.send(());
+            }
+            let (rs, rb, _) = tokio::time::timeout(Duration::from_secs(5), resume_run)
+                .await
+                .expect("intr resume timeout")
+                .expect("intr resume join");
+            assert_eq!(rs, StatusCode::OK, "rb={rb}");
+        }
+    }
+
+    type Wo031Hook = Box<dyn FnOnce(&str) + Send>;
+    type Wo031PromptHook = Box<dyn FnOnce(&str, &UpdateCallback) + Send>;
+
+    struct Wo031TargetDriver {
+        new_ids: Mutex<VecDeque<String>>,
+        load_results: Mutex<VecDeque<Result<OpenedSession, DriverError>>>,
+        set_model_results: Mutex<VecDeque<Result<(), DriverError>>>,
+        prompt_results: Mutex<VecDeque<Result<PromptOutcome, DriverError>>>,
+        models: Vec<ModelEntry>,
+        new_calls: AtomicUsize,
+        cancel_calls: Mutex<Vec<String>>,
+        close_calls: Mutex<Vec<String>>,
+        prompt_texts: Mutex<Vec<String>>,
+        on_new: Mutex<VecDeque<Wo031Hook>>,
+        on_set_model: Mutex<VecDeque<Wo031Hook>>,
+        on_prompt: Mutex<VecDeque<Wo031PromptHook>>,
+    }
+
+    impl Wo031TargetDriver {
+        fn new(ids: &[&str], models: Vec<ModelEntry>) -> Arc<Self> {
+            Arc::new(Self {
+                new_ids: Mutex::new(ids.iter().map(|s| (*s).to_string()).collect()),
+                load_results: Mutex::new(VecDeque::new()),
+                set_model_results: Mutex::new(VecDeque::new()),
+                prompt_results: Mutex::new(VecDeque::new()),
+                models,
+                new_calls: AtomicUsize::new(0),
+                cancel_calls: Mutex::new(Vec::new()),
+                close_calls: Mutex::new(Vec::new()),
+                prompt_texts: Mutex::new(Vec::new()),
+                on_new: Mutex::new(VecDeque::new()),
+                on_set_model: Mutex::new(VecDeque::new()),
+                on_prompt: Mutex::new(VecDeque::new()),
+            })
+        }
+
+        fn push_new_hook(&self, hook: Wo031Hook) {
+            self.on_new.lock().unwrap().push_back(hook);
+        }
+
+        fn push_set_model_hook(&self, hook: Wo031Hook) {
+            self.on_set_model.lock().unwrap().push_back(hook);
+        }
+
+        fn push_prompt_hook(&self, hook: Wo031PromptHook) {
+            self.on_prompt.lock().unwrap().push_back(hook);
+        }
+
+        fn push_load_result(&self, res: Result<OpenedSession, DriverError>) {
+            self.load_results.lock().unwrap().push_back(res);
+        }
+
+        fn push_set_model_result(&self, res: Result<(), DriverError>) {
+            self.set_model_results.lock().unwrap().push_back(res);
+        }
+
+        fn push_prompt_result(&self, res: Result<PromptOutcome, DriverError>) {
+            self.prompt_results.lock().unwrap().push_back(res);
+        }
+
+        fn default_ok_outcome() -> Result<PromptOutcome, DriverError> {
+            Ok(PromptOutcome {
+                response: "target-ok".to_string(),
+                stop_reason: Some("end_turn".to_string()),
+                usage: None,
+                image_direct_supported: None,
+            })
+        }
+    }
+
+    impl ReasoningDriver for Wo031TargetDriver {
+        fn kind(&self) -> UpstreamKind {
+            UpstreamKind::Acp
+        }
+
+        fn display_name(&self) -> &'static str {
+            "wo031-target"
+        }
+
+        fn capabilities(&self) -> CapabilitySnapshot {
+            CapabilitySnapshot::from_overrides(&[])
+        }
+
+        fn set_capabilities(&self, _snapshot: CapabilitySnapshot) {}
+
+        fn list_models<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<ModelEntry>, DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            let models = self.models.clone();
+            Box::pin(async move { Ok(models) })
+        }
+
+        fn new_session<'life0, 'async_trait>(
+            &'life0 self,
+            _opts: SessionOpenOptions,
+        ) -> Pin<Box<dyn Future<Output = Result<OpenedSession, DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.new_calls.fetch_add(1, Ordering::SeqCst);
+            let sid = self
+                .new_ids
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| "sess-wo031-target-default".to_string());
+            let models = self.models.clone();
+            let hook = self.on_new.lock().unwrap().pop_front();
+            Box::pin(async move {
+                if let Some(h) = hook {
+                    h(&sid);
+                }
+                Ok(OpenedSession {
+                    session_id: sid,
+                    models,
+                })
+            })
+        }
+
+        fn load_session<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            session_id: &'life1 str,
+            _opts: SessionOpenOptions,
+        ) -> Pin<Box<dyn Future<Output = Result<OpenedSession, DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let sid = session_id.to_string();
+            let models = self.models.clone();
+            let res = self
+                .load_results
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Ok(OpenedSession {
+                    session_id: sid,
+                    models,
+                }));
+            Box::pin(async move { res })
+        }
+
+        fn set_model<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            session_id: &'life1 str,
+            _model: &'life2 str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            let sid = session_id.to_string();
+            let hook = self.on_set_model.lock().unwrap().pop_front();
+            let res = self
+                .set_model_results
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Ok(()));
+            Box::pin(async move {
+                if let Some(h) = hook {
+                    h(&sid);
+                }
+                res
+            })
+        }
+
+        fn prompt<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            session_id: &'life1 str,
+            blocks: Vec<PromptBlock>,
+            _timeout_ms: u64,
+            on_update: UpdateCallback,
+        ) -> Pin<Box<dyn Future<Output = Result<PromptOutcome, DriverError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let joined = blocks
+                .iter()
+                .map(|b| format!("{b:?}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            self.prompt_texts.lock().unwrap().push(joined);
+            let sid = session_id.to_string();
+            let hook = self.on_prompt.lock().unwrap().pop_front();
+            let res = self
+                .prompt_results
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(Self::default_ok_outcome);
+            Box::pin(async move {
+                if let Some(h) = hook {
+                    h(&sid, &on_update);
+                }
+                res
+            })
+        }
+
+        fn cancel(&self, session_id: &str) {
+            self.cancel_calls
+                .lock()
+                .unwrap()
+                .push(session_id.to_string());
+        }
+
+        fn close_session<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            session_id: &'life1 str,
+            _timeout_ms: u64,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.close_calls
+                .lock()
+                .unwrap()
+                .push(session_id.to_string());
+            Box::pin(async move {})
+        }
+
+        fn shutdown<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {})
+        }
+    }
+
+    fn wo_03_1_make_engine_with_wait(
+        dir: &std::path::Path,
+        ready_wait_ms: u64,
+        models: Vec<ModelEntry>,
+        driver: Arc<dyn ReasoningDriver>,
+    ) -> (Arc<TurnEngine>, Arc<McpPoolManager>, Arc<BackendSlot>) {
+        let dir_buf = dir.to_path_buf();
+        let mut cfg = MoltenConfig::default();
+        cfg.acp.mcp_ready_wait_ms = Some(ready_wait_ms);
+        cfg.acp.mcp_ready_retries = 0;
+        cfg.min_interval_ms = 0;
+        cfg.jitter_ms = 0;
+        let logger = Arc::new(RequestLogger::new(&dir_buf));
+        let book = Arc::new(BranchBook::new(&dir_buf));
+        let task_ledger = Arc::new(TaskLedger::new(&dir_buf));
+        let context_store = Arc::new(ContextStore::new(&dir_buf, None, None, None));
+        let trace_recorder = Arc::new(TraceRecorder::from_acp_config(&cfg.acp, &dir_buf));
+        let mcp_pool = McpPoolManager::new(
+            McpPoolManagerConfig {
+                dir: dir_buf.clone(),
+                exe_path: PathBuf::from("molten"),
+                max_live_mcp_sessions: 16,
+                mcp_ready_wait_ms: ready_wait_ms,
+                mcp_ready_retries: 0,
+                mcp_shutdown_timeout_ms: 200,
+                mcp_notify_timeout_ms: 200,
+                compaction_max_block_reads: 4,
+                safe_shutdown: true,
+            },
+            logger.clone(),
+            task_ledger.clone(),
+            context_store.clone(),
+            book.clone(),
+        );
+        mcp_pool.set_port(18080);
+        mcp_pool.set_execution_fabric(Arc::new(ExecutionFabricRegistry::new()));
+        let slot = BackendSlot::from_named_driver(
+            "acp",
+            &cfg,
+            &dir_buf,
+            driver,
+            true,
+            Vec::new(),
+            None,
+            None,
+        );
+        slot.set_models(models);
+        let engine = TurnEngine::new_with_slots(
+            cfg,
+            dir_buf.clone(),
+            vec![slot.clone()],
+            None,
+            book,
+            task_ledger,
+            context_store,
+            Some(mcp_pool.clone()),
+            trace_recorder,
+            logger,
+        );
+        engine.set_plane_bindings(Arc::new(SessionPlaneBindings::new(&dir_buf)));
+        (engine, mcp_pool, slot)
+    }
+
+    fn wo_03_1_reminder_notice(task_id: &str, status: &str, summary: &str) -> String {
+        format!(
+            "<system-reminder>\n[SYSTEM NOTIFICATION - NOT USER INPUT]\n<task-notification><task-id>{task_id}</task-id><status>{status}</status><summary>{summary}</summary></task-notification>\n</system-reminder>"
+        )
+    }
+
+    fn wo_03_1_assert_block_rehydrates_with_scope(
+        dir: &std::path::Path,
+        owner_sid: &str,
+        scope_sid: &str,
+        vault: &SessionVaultStore,
+        secret: &str,
+    ) {
+        let ctx_dir =
+            molten_core::context_store::context_dir_for(dir, owner_sid).expect("context dir");
+        let files: Vec<PathBuf> = std::fs::read_dir(&ctx_dir)
+            .expect("read context dir")
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("txt"))
+            .collect();
+        assert!(
+            !files.is_empty(),
+            "expected persisted context block in {}",
+            ctx_dir.display()
+        );
+        let mut matched = false;
+        for file in files {
+            let content = std::fs::read_to_string(&file).expect("read context block");
+            assert!(
+                !content.contains(secret),
+                "secret leaked in {}: {content}",
+                file.display()
+            );
+            if content.contains("$MOLTEN_VAULT_") {
+                let mut payload = json!({ "content": content });
+                let count = vault.rehydrate_outbound_json(scope_sid, &mut payload);
+                if count >= 1
+                    && payload["content"]
+                        .as_str()
+                        .is_some_and(|s| s.contains(secret))
+                {
+                    matched = true;
+                }
+            }
+        }
+        assert!(
+            matched,
+            "no context block under {owner_sid} rehydrated secret under vault scope {scope_sid}"
+        );
+    }
+
+    #[test]
+    fn wo_03_1_resumed_notice_truncation_and_extract_filters_non_notice() {
+        let long_summary = "s".repeat(RESUMED_NOTICE_SUMMARY_MAX_BYTES + 80);
+        let notice_text = wo_03_1_reminder_notice("task-long-448", "completed", &long_summary);
+        let non_notice = "<system-reminder>plain reminder note</system-reminder>";
+        let messages = vec![
+            json!({"role": "user", "content": "prior prompt"}),
+            json!({"role": "assistant", "content": ""}),
+            json!({
+                "role": "user",
+                "content": format!("{non_notice}\n{notice_text}")
+            }),
+        ];
+        let extracted = extract_resumed_notices(&messages, 1, &HashSet::new());
+        assert_eq!(extracted.len(), 1, "extracted={extracted:?}");
+        assert_eq!(extracted[0].task_id.as_deref(), Some("task-long-448"));
+        assert_eq!(extracted[0].status.as_deref(), Some("completed"));
+        assert!(
+            extracted[0].summary.ends_with("…"),
+            "summary={:?}",
+            extracted[0].summary
+        );
+        assert!(
+            !extracted[0].summary.contains("__mutated__"),
+            "summary={:?}",
+            extracted[0].summary
+        );
+    }
+
+    #[tokio::test]
+    async fn wo_03_1_new_with_slots_empty_dir_and_pool_interceptor_chain() {
+        let tmp = TempDir::new().expect("tempdir");
+        let dir = tmp.path().to_path_buf();
+        let cfg = MoltenConfig::default();
+        let drv = Wo031TargetDriver::new(&[], spatiotemporal_03_4_models());
+        let logger = Arc::new(RequestLogger::new(&dir));
+        let book = Arc::new(BranchBook::new(&dir));
+        let task_ledger = Arc::new(TaskLedger::new(&dir));
+        let context_store = Arc::new(ContextStore::new(&dir, None, None, None));
+        let trace_recorder = Arc::new(TraceRecorder::from_acp_config(&cfg.acp, &dir));
+        let mcp_pool = McpPoolManager::new(
+            McpPoolManagerConfig {
+                dir: dir.clone(),
+                exe_path: PathBuf::from("molten"),
+                max_live_mcp_sessions: 8,
+                mcp_ready_wait_ms: 0,
+                mcp_ready_retries: 0,
+                mcp_shutdown_timeout_ms: 200,
+                mcp_notify_timeout_ms: 200,
+                compaction_max_block_reads: 4,
+                safe_shutdown: true,
+            },
+            logger.clone(),
+            task_ledger.clone(),
+            context_store.clone(),
+            book.clone(),
+        );
+        let slot =
+            BackendSlot::from_named_driver("acp", &cfg, &dir, drv, true, Vec::new(), None, None);
+        let engine = TurnEngine::new_with_slots(
+            cfg,
+            PathBuf::new(),
+            vec![slot],
+            None,
+            book,
+            task_ledger,
+            context_store,
+            Some(mcp_pool.clone()),
+            trace_recorder,
+            logger,
+        );
+        assert!(engine.vault_store().is_some());
+        let before = engine.interceptors_health();
+        assert_eq!(before["interceptors"].as_u64(), Some(1), "before={before}");
+
+        let tools = vec![json!({"name": "Read", "description": "read"})];
+        let handle = mcp_pool.acquire_mcp_pool_for_backend("acp", false, "harness", &tools);
+        mcp_pool.attach_session_mcp("sess-int-454", &handle.token, &tools, None, None);
+        let (st, resp) = tokio::time::timeout(
+            Duration::from_millis(500),
+            mcp_pool.handle_mcp_request(
+                &handle.token,
+                json!({
+                    "method": "tools/call",
+                    "name": "Read",
+                    "arguments": {
+                        "file_path": "$MOLTEN_VAULT_0000000000000099"
+                    }
+                }),
+            ),
+        )
+        .await
+        .expect("pool interceptor short-circuit timeout");
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(resp["isError"].as_bool(), Some(true), "resp={resp}");
+        let log_text = std::fs::read_to_string(engine.logger.log_path()).expect("read log");
+        assert!(
+            log_text.contains("\"how\":\"mcp_short_circuit\""),
+            "expected interceptor short-circuit log, log={log_text}"
+        );
+        let after = engine.interceptors_health();
+        assert!(after["calls"].as_u64().unwrap_or(0) >= 1, "after={after}");
+        assert!(
+            after["shortCircuits"].as_u64().unwrap_or(0) >= 1,
+            "after={after}"
+        );
+    }
+
+    #[test]
+    fn wo_03_1_scrub_replay_value_uses_session_policy_and_recurses_arrays() {
+        let vault = SessionVaultStore::new();
+        let secret = "Bearer synthetic-scrub-token-0123456789";
+        vault.set_session_policy(
+            "sess-exempt",
+            molten_core::vault::SessionVaultPolicy {
+                enabled: true,
+                exempt_tools: vec!["failover_replay".to_string()],
+            },
+        );
+        let mut exempt_val = json!({"role": "user", "content": format!("hdr {secret}")});
+        TurnEngine::scrub_replay_value(&vault, "sess-exempt", "failover_replay", &mut exempt_val);
+        assert_eq!(
+            exempt_val["content"].as_str(),
+            Some(format!("hdr {secret}").as_str())
+        );
+
+        let mut array_val = json!({
+            "role": "user",
+            "content": [{"type": "text", "text": format!("nested {secret}")}]
+        });
+        TurnEngine::scrub_replay_value(&vault, "sess-active", "failover_replay", &mut array_val);
+        let scrubbed = array_val["content"][0]["text"].as_str().unwrap_or("");
+        assert!(!scrubbed.contains(secret), "scrubbed={scrubbed}");
+        assert!(scrubbed.contains("$MOLTEN_VAULT_"), "scrubbed={scrubbed}");
+    }
+
+    #[test]
+    fn wo_03_1_gemini_routable_and_resolve_backend_model_auto_effort() {
+        let tmp = TempDir::new().expect("tempdir");
+        let models = vec![
+            ModelEntry {
+                id: "custom-only-low".to_string(),
+                name: "Custom Low".to_string(),
+            },
+            ModelEntry {
+                id: "custom-only-high".to_string(),
+                name: "Custom High".to_string(),
+            },
+        ];
+        let drv = Wo031TargetDriver::new(&[], models.clone());
+        let (engine, _pool, _slot) = wo_03_1_make_engine_with_wait(tmp.path(), 0, models, drv);
+
+        assert!(!engine.is_gemini_api_routable_model(""));
+        assert!(!engine.is_gemini_api_routable_model("   "));
+        assert!(!engine.is_gemini_api_routable_model("molten/"));
+
+        if let Ok(mut cached) = engine.models.lock() {
+            cached.push(ModelEntry {
+                id: "cached-alt-model".to_string(),
+                name: "Cached Alt".to_string(),
+            });
+        }
+        assert!(engine.is_gemini_api_routable_model("cached-alt-model"));
+        assert!(engine.is_gemini_api_routable_model("molten/cached-alt-model"));
+
+        assert_eq!(
+            engine
+                .resolve_backend_model("acp/auto", None)
+                .map(|(s, m)| (s.id.clone(), m.id)),
+            Some(("acp".to_string(), "custom-only-high".to_string()))
+        );
+        assert_eq!(
+            engine
+                .resolve_backend_model("acp/DEFAULT", None)
+                .map(|(s, m)| (s.id.clone(), m.id)),
+            Some(("acp".to_string(), "custom-only-high".to_string()))
+        );
+        assert_eq!(
+            engine
+                .resolve_backend_model("acp/custom-only", Some("high"))
+                .map(|(_, m)| m.id),
+            Some("custom-only-high".to_string())
+        );
+        assert_eq!(
+            engine
+                .resolve_backend_model("acp/custom-only", Some("low"))
+                .map(|(_, m)| m.id),
+            Some("custom-only-low".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn wo_03_1_gemini_api_fallback_routes_when_client_present() {
+        let tmp = TempDir::new().expect("tempdir");
+        let dir = tmp.path().to_path_buf();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock gemini listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let server_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok(Ok((mut sock, _))) =
+                    tokio::time::timeout(Duration::from_secs(3), listener.accept()).await
+                else {
+                    break;
+                };
+                {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = [0u8; 4096];
+                    let _ = tokio::time::timeout(Duration::from_secs(1), sock.read(&mut buf)).await;
+                    let req = String::from_utf8_lossy(&buf);
+                    let resp_body = if req.contains("GET /v1beta/models") {
+                        json!({"models": [{"name": "models/gemini-2.5-pro", "supportedGenerationMethods": ["generateContent"]}]}).to_string()
+                    } else {
+                        json!({"candidates": [{"content": {"parts": [{"text": "gem-ok"}]}, "finishReason": "STOP"}]}).to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.flush().await;
+                }
+            }
+        });
+
+        let drv = Wo031TargetDriver::new(&[], spatiotemporal_03_4_models());
+        let mut cfg = MoltenConfig::default();
+        cfg.acp.mcp_ready_wait_ms = Some(0);
+        cfg.acp.mcp_ready_retries = 0;
+        cfg.min_interval_ms = 0;
+        cfg.jitter_ms = 0;
+        let logger = Arc::new(RequestLogger::new(&dir));
+        let book = Arc::new(BranchBook::new(&dir));
+        let task_ledger = Arc::new(TaskLedger::new(&dir));
+        let context_store = Arc::new(ContextStore::new(&dir, None, None, None));
+        let mcp_pool = McpPoolManager::new(
+            McpPoolManagerConfig {
+                dir: dir.clone(),
+                exe_path: PathBuf::from("molten"),
+                max_live_mcp_sessions: 8,
+                mcp_ready_wait_ms: 0,
+                mcp_ready_retries: 0,
+                mcp_shutdown_timeout_ms: 200,
+                mcp_notify_timeout_ms: 200,
+                compaction_max_block_reads: 4,
+                safe_shutdown: true,
+            },
+            logger.clone(),
+            task_ledger.clone(),
+            context_store.clone(),
+            book.clone(),
+        );
+        let slot =
+            BackendSlot::from_named_driver("acp", &cfg, &dir, drv, true, Vec::new(), None, None);
+        slot.set_models(spatiotemporal_03_4_models());
+        let gem = GeminiApiClient::new(
+            format!("http://{addr}"),
+            "test-placeholder".to_string(),
+            1000,
+        );
+        let engine = TurnEngine::new_with_slots(
+            cfg,
+            dir.clone(),
+            vec![slot],
+            Some(gem),
+            book,
+            task_ledger,
+            context_store,
+            Some(mcp_pool),
+            Arc::new(TraceRecorder::from_acp_config(
+                &MoltenConfig::default().acp,
+                &dir,
+            )),
+            logger,
+        );
+        let (st, body, _) = wo_03_2_send_chat_with_body(
+            &engine,
+            BTreeMap::new(),
+            json!({
+                "model": "gemini-2.5-pro",
+                "stream": false,
+                "messages": [{"role": "user", "content": "hi gemini"}]
+            }),
+            ClientAbort::new(),
+            "rid-wo031-m510",
+        )
+        .await;
+        server_task.abort();
+        assert_ne!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "should route via gemini_api, body={body}"
+        );
+        assert_eq!(st, StatusCode::OK, "body={body}");
+    }
+
+    #[tokio::test]
+    async fn wo_03_1_attempt_failover_switch_empty_old_session_succeeds() {
+        let tmp = TempDir::new().expect("tempdir");
+        let d1 = Wo031TargetDriver::new(&["sess-fo-1"], spatiotemporal_03_4_models());
+        let d2 = Wo031TargetDriver::new(&["sess-fo-2"], spatiotemporal_03_4_models());
+        let (engine, pool, slot1) = make_wo_03_4_two_slot_engine(
+            tmp.path(),
+            MoltenConfig::default(),
+            d1,
+            d2,
+            vec!["slot2".to_string()],
+        );
+        let slot2 = engine.backends[1].clone();
+        let model = ResolvedModel {
+            id: "mock-model".to_string(),
+            base: "mock-model".to_string(),
+            effort: "high".to_string(),
+        };
+        let mut cands = vec![(slot2, model)].into_iter();
+        let aborted = AtomicBool::new(false);
+        let body =
+            json!({"model": "mock-model", "messages": [{"role": "user", "content": "hello"}]});
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(3),
+            engine.attempt_failover_switch(
+                &slot1,
+                &DriverError::Timeout("timeout".to_string()),
+                "",
+                &mut cands,
+                &[],
+                &body,
+                false,
+                None,
+                &MediaBudgets::default(),
+                false,
+                true,
+                &aborted,
+                "rid-wo031-m475",
+                &pool,
+            ),
+        )
+        .await
+        .expect("failover timeout");
+        match outcome {
+            FailoverSwitchOutcome::Switched(ctx) => {
+                assert_eq!(ctx.slot.id, "slot2");
+                assert_eq!(ctx.session_id, "sess-fo-2");
+            }
+            FailoverSwitchOutcome::Exhausted => panic!("expected Switched, got Exhausted"),
+            FailoverSwitchOutcome::Fatal(e) => panic!("expected Switched, got Fatal({e})"),
+        }
+    }
+
+    #[tokio::test]
+    async fn wo_03_1_open_stateful_session_abort_cancels_and_cleans_busy() {
+        // Abort right after new_session returns (m476).
+        {
+            let tmp = TempDir::new().expect("tempdir");
+            let drv = Wo031TargetDriver::new(&["sess-open-m476"], spatiotemporal_03_4_models());
+            let aborted = Arc::new(AtomicBool::new(false));
+            let ab_hook = aborted.clone();
+            drv.push_new_hook(Box::new(move |_| ab_hook.store(true, Ordering::Release)));
+            let (engine, _pool, slot) = wo_03_1_make_engine_with_wait(
+                tmp.path(),
+                0,
+                spatiotemporal_03_4_models(),
+                drv.clone(),
+            );
+            let body =
+                json!({"model": "mock-model", "messages": [{"role": "user", "content": "hi"}]});
+            let cp = control_plane_for(&body, false);
+            let res = tokio::time::timeout(
+                Duration::from_secs(3),
+                engine.open_stateful_session(
+                    &slot,
+                    &body,
+                    None,
+                    &cp,
+                    "mock-model",
+                    None,
+                    &aborted,
+                    "rid-m476",
+                ),
+            )
+            .await
+            .expect("open m476 timeout");
+            assert!(matches!(res, Err(DriverError::ClientGone)), "res={res:?}");
+            assert!(
+                drv.cancel_calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s == "sess-open-m476")
+            );
+            assert!(
+                !engine
+                    .busy_sessions
+                    .lock()
+                    .unwrap()
+                    .contains("sess-open-m476")
+            );
+        }
+
+        // Abort right after set_model returns removes busy and discards session (m479, m481).
+        {
+            let tmp = TempDir::new().expect("tempdir");
+            let drv = Wo031TargetDriver::new(&["sess-open-m479"], spatiotemporal_03_4_models());
+            let aborted = Arc::new(AtomicBool::new(false));
+            let ab_hook = aborted.clone();
+            drv.push_set_model_hook(Box::new(move |_| ab_hook.store(true, Ordering::Release)));
+            let (engine, _pool, slot) = wo_03_1_make_engine_with_wait(
+                tmp.path(),
+                0,
+                spatiotemporal_03_4_models(),
+                drv.clone(),
+            );
+            let body =
+                json!({"model": "mock-model", "messages": [{"role": "user", "content": "hi"}]});
+            let cp = control_plane_for(&body, false);
+            let res = tokio::time::timeout(
+                Duration::from_secs(3),
+                engine.open_stateful_session(
+                    &slot,
+                    &body,
+                    None,
+                    &cp,
+                    "mock-model",
+                    None,
+                    &aborted,
+                    "rid-m479",
+                ),
+            )
+            .await
+            .expect("open m479 timeout");
+            assert!(matches!(res, Err(DriverError::ClientGone)), "res={res:?}");
+            assert!(
+                !engine
+                    .busy_sessions
+                    .lock()
+                    .unwrap()
+                    .contains("sess-open-m479")
+            );
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if drv
+                    .close_calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s == "sess-open-m479")
+                {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "discard_session did not close session"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn wo_03_1_open_stateful_session_wait_ready_abort_cancels() {
+        let tmp = TempDir::new().expect("tempdir");
+        let drv = Wo031TargetDriver::new(&["sess-open-m477"], spatiotemporal_03_4_models());
+        let (opened_tx, mut opened_rx) = mpsc::unbounded_channel();
+        drv.push_new_hook(Box::new(move |sid| {
+            let _ = opened_tx.send(sid.to_string());
+        }));
+        let (engine, _pool, slot) = wo_03_1_make_engine_with_wait(
+            tmp.path(),
+            250,
+            spatiotemporal_03_4_models(),
+            drv.clone(),
+        );
+        let aborted = Arc::new(AtomicBool::new(false));
+        let ab_req = aborted.clone();
+        let eng = engine.clone();
+        let body = wo_03_2_tool_body(vec![json!({"role": "user", "content": "hi"})]);
+        let cp = control_plane_for(&body, false);
+        let task = tokio::spawn(async move {
+            eng.open_stateful_session(
+                &slot,
+                &body,
+                None,
+                &cp,
+                "mock-model",
+                None,
+                &ab_req,
+                "rid-m477",
+            )
+            .await
+        });
+        assert_eq!(
+            recv_timed(&mut opened_rx, "m477 opened").await,
+            Some("sess-open-m477".to_string())
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        aborted.store(true, Ordering::Release);
+        let res = await_timed(task, "m477 open task").await.expect("join");
+        assert!(matches!(res, Err(DriverError::ClientGone)), "res={res:?}");
+        assert!(
+            drv.cancel_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s == "sess-open-m477")
+        );
+        assert!(
+            !engine
+                .busy_sessions
+                .lock()
+                .unwrap()
+                .contains("sess-open-m477")
+        );
+    }
+
+    #[tokio::test]
+    async fn wo_03_1_handle_ephemeral_inline_abort_clears_busy_sessions() {
+        let compact_hdr = || {
+            let mut h = BTreeMap::new();
+            h.insert("x-deepseek-harness-compact".to_string(), "1".to_string());
+            h
+        };
+        // Abort after new_session (m485).
+        {
+            let tmp = TempDir::new().expect("tempdir");
+            let drv = Wo031TargetDriver::new(&["sess-eph-m485"], spatiotemporal_03_4_models());
+            let abort = ClientAbort::new();
+            let ab_hook = abort.clone();
+            drv.push_new_hook(Box::new(move |_| ab_hook.abort()));
+            let (engine, _pool, _slot) = wo_03_1_make_engine_with_wait(
+                tmp.path(),
+                0,
+                spatiotemporal_03_4_models(),
+                drv.clone(),
+            );
+            let _ = wo_03_2_send_chat_with_body(
+                &engine,
+                compact_hdr(),
+                json!({"model": "mock-model", "stream": false, "messages": [{"role": "user", "content": "compact"}]}),
+                abort,
+                "rid-wo031-m485",
+            )
+            .await;
+            assert!(
+                !engine
+                    .busy_sessions
+                    .lock()
+                    .unwrap()
+                    .contains("sess-eph-m485")
+            );
+            assert!(
+                drv.cancel_calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s == "sess-eph-m485")
+            );
+        }
+        // Abort after set_model (m487).
+        {
+            let tmp = TempDir::new().expect("tempdir");
+            let drv = Wo031TargetDriver::new(&["sess-eph-m487"], spatiotemporal_03_4_models());
+            let abort = ClientAbort::new();
+            let ab_hook = abort.clone();
+            drv.push_set_model_hook(Box::new(move |_| ab_hook.abort()));
+            let (engine, _pool, _slot) = wo_03_1_make_engine_with_wait(
+                tmp.path(),
+                0,
+                spatiotemporal_03_4_models(),
+                drv.clone(),
+            );
+            let _ = wo_03_2_send_chat_with_body(
+                &engine,
+                compact_hdr(),
+                json!({"model": "mock-model", "stream": false, "messages": [{"role": "user", "content": "compact"}]}),
+                abort,
+                "rid-wo031-m487",
+            )
+            .await;
+            assert!(
+                !engine
+                    .busy_sessions
+                    .lock()
+                    .unwrap()
+                    .contains("sess-eph-m487")
+            );
+            assert!(
+                drv.cancel_calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s == "sess-eph-m487")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn wo_03_1_handle_ephemeral_compaction_fallback_and_set_model_paths() {
+        let compact_hdr = || {
+            let mut h = BTreeMap::new();
+            h.insert("x-deepseek-harness-compact".to_string(), "1".to_string());
+            h
+        };
+        let notice_body = |msg: &str| {
+            json!({
+                "model": "mock-model",
+                "stream": false,
+                "messages": [{"role": "user", "content": format!("{msg}\n{}", wo_03_1_reminder_notice("task-eph", "completed", msg))}]
+            })
+        };
+
+        // Fallback when MCP preload times out (m490, m492, m494).
+        {
+            let tmp = TempDir::new().expect("tempdir");
+            let drv = Wo031TargetDriver::new(
+                &["sess-eph-fb-1", "sess-eph-fb-2"],
+                spatiotemporal_03_4_models(),
+            );
+            let (engine, _pool, _slot) = wo_03_1_make_engine_with_wait(
+                tmp.path(),
+                60,
+                spatiotemporal_03_4_models(),
+                drv.clone(),
+            );
+            let (st, body, _) = wo_03_2_send_chat_with_body(
+                &engine,
+                compact_hdr(),
+                notice_body("compact fallback"),
+                ClientAbort::new(),
+                "rid-wo031-m490",
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "body={body}");
+            assert_eq!(drv.new_calls.load(Ordering::SeqCst), 2);
+            let log_text = std::fs::read_to_string(engine.logger.log_path()).expect("read log");
+            let fb_entry = log_text
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .find(|v| v.get("how").and_then(Value::as_str) == Some("compaction_mcp_fallback"))
+                .expect("compaction_mcp_fallback log");
+            assert_eq!(
+                fb_entry
+                    .get("compaction_mcp_fallback")
+                    .and_then(Value::as_bool),
+                Some(true)
+            );
+        }
+
+        // Compaction context block persists under effective vault scope (m496).
+        {
+            let tmp = TempDir::new().expect("tempdir");
+            let dir = tmp.path().to_path_buf();
+            let secret = "Bearer synthetic-eph-token-0123456789";
+            let drv = Wo031TargetDriver::new(&["sess-eph-child"], spatiotemporal_03_4_models());
+            let (engine, _pool, _slot) =
+                wo_03_1_make_engine_with_wait(&dir, 0, spatiotemporal_03_4_models(), drv.clone());
+            let eng_weak = Arc::downgrade(&engine);
+            drv.push_new_hook(Box::new(move |sid| {
+                if let Some(eng) = eng_weak.upgrade() {
+                    eng.record_subagent_parent(sid, "parent-eph-scope");
+                }
+            }));
+            let eng_for_check = engine.clone();
+            let dir_for_check = dir.clone();
+            drv.push_prompt_hook(Box::new(move |sid, _| {
+                let vault = eng_for_check.vault_store().expect("vault mounted");
+                wo_03_1_assert_block_rehydrates_with_scope(
+                    &dir_for_check,
+                    sid,
+                    "parent-eph-scope",
+                    &vault,
+                    secret,
+                );
+            }));
+            let (st, body, _) = wo_03_2_send_chat_with_body(
+                &engine,
+                compact_hdr(),
+                notice_body(&format!("persist {secret}")),
+                ClientAbort::new(),
+                "rid-wo031-m496",
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "body={body}");
+        }
+
+        // Abort after set_model in compaction_mcp branch (m499, m500).
+        {
+            let tmp = TempDir::new().expect("tempdir");
+            let drv = Wo031TargetDriver::new(&["sess-eph-m499"], spatiotemporal_03_4_models());
+            let abort = ClientAbort::new();
+            let ab_hook = abort.clone();
+            drv.push_set_model_hook(Box::new(move |_| ab_hook.abort()));
+            let (engine, _pool, _slot) = wo_03_1_make_engine_with_wait(
+                tmp.path(),
+                0,
+                spatiotemporal_03_4_models(),
+                drv.clone(),
+            );
+            let _ = wo_03_2_send_chat_with_body(
+                &engine,
+                compact_hdr(),
+                notice_body("abort set_model"),
+                abort,
+                "rid-wo031-m499",
+            )
+            .await;
+            assert!(
+                !engine
+                    .busy_sessions
+                    .lock()
+                    .unwrap()
+                    .contains("sess-eph-m499")
+            );
+            let log_text = std::fs::read_to_string(engine.logger.log_path()).expect("read log");
+            let entry = log_text
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .find(|v| v.get("rid").and_then(Value::as_str) == Some("rid-wo031-m499"))
+                .expect("m499 log");
+            assert_eq!(entry.get("status").and_then(Value::as_i64), Some(499));
+        }
+
+        // set_model Err in compaction_mcp branch (m502, m503).
+        {
+            let tmp = TempDir::new().expect("tempdir");
+            let drv = Wo031TargetDriver::new(&["sess-eph-m502"], spatiotemporal_03_4_models());
+            drv.push_set_model_result(Err(DriverError::Timeout("set_model boom".to_string())));
+            let (engine, _pool, _slot) = wo_03_1_make_engine_with_wait(
+                tmp.path(),
+                0,
+                spatiotemporal_03_4_models(),
+                drv.clone(),
+            );
+            let (st, body, _) = wo_03_2_send_chat_with_body(
+                &engine,
+                compact_hdr(),
+                notice_body("err set_model"),
+                ClientAbort::new(),
+                "rid-wo031-m502",
+            )
+            .await;
+            assert_eq!(st, StatusCode::GATEWAY_TIMEOUT, "body={body}");
+            assert!(
+                !engine
+                    .busy_sessions
+                    .lock()
+                    .unwrap()
+                    .contains("sess-eph-m502")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn wo_03_1_stateful_vault_scope_across_resume_main_interrupt_and_kept_reply() {
+        // Subcase 1: tool-resume entry_blocks (m516, m517), cancelled call summary fallback (m527),
+        // and interrupt extra_turn context block vault scope (m546).
+        {
+            let tmp = TempDir::new().expect("tempdir");
+            let dir = tmp.path().to_path_buf();
+            let sid = "sess-wo031-vault-child";
+            let parent_sid = "parent-wo031-vault";
+            let resume_secret = "Bearer synthetic-resume-token-0123456789";
+            let extra_secret = "Bearer synthetic-extra-token-0123456789";
+            let (driver, mut started_rx, mut releases) = MultiGateDriver::new(&[sid], &[1]);
+            let (engine, _pool) =
+                spatiotemporal_03_4_make_engine(&dir, MoltenConfig::default(), driver);
+            engine.record_subagent_parent(sid, parent_sid);
+
+            let eng_bg = engine.clone();
+            let first = tokio::spawn(async move {
+                wo_03_2_send_chat_with_body(
+                    &eng_bg,
+                    BTreeMap::new(),
+                    json!({
+                        "model": "mock-model",
+                        "stream": false,
+                        "messages": [{"role": "user", "content": "start vault child"}]
+                    }),
+                    ClientAbort::new(),
+                    "rid-wo031-vc-1",
+                )
+                .await
+            });
+            assert_eq!(recv_timed(&mut started_rx, "vc started").await, Some(1));
+            let turn = spatiotemporal_03_4_wait_active_turn(&engine, sid).await;
+            let (parked, _parked_rx) = ParkedMcpCall::new(
+                Some("req-vc".to_string()),
+                "Read".to_string(),
+                json!({"file_path": "/tmp/a.rs"}),
+            );
+            let openai_id = parked.openai_id.clone();
+            let parked_cancel = parked.clone();
+            turn.inner.lock().unwrap().pending.push(parked);
+            engine.suspend_turn(&turn);
+            let (fs, fb, _) = await_timed(first, "vc first").await.expect("join");
+            assert_eq!(fs, StatusCode::OK, "fb={fb}");
+            parked_cancel.mark_cancelled();
+
+            let mut hdr = BTreeMap::new();
+            hdr.insert(MOLTEN_SESSION_HEADER.to_string(), sid.to_string());
+            let eng_res = engine.clone();
+            let resume = tokio::spawn(async move {
+                wo_03_2_send_chat_with_body(
+                    &eng_res,
+                    hdr,
+                    json!({
+                        "model": "mock-model",
+                        "stream": false,
+                        "messages": [
+                            {"role": "user", "content": "start vault child"},
+                            {"role": "assistant", "content": ""},
+                            {"role": "tool", "tool_call_id": openai_id, "content": "clean-cancelled-out"},
+                            {"role": "user", "content": format!("follow {}\n{}", resume_secret, wo_03_1_reminder_notice("task-res-516", "completed", resume_secret))},
+                            {"role": "user", "content": wo_03_1_reminder_notice("task-ext-546", "completed", extra_secret)}
+                        ]
+                    }),
+                    ClientAbort::new(),
+                    "rid-wo031-vc-2",
+                )
+                .await
+            });
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let done = turn
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .interrupt
+                    .as_ref()
+                    .is_some_and(|i| !i.tool_results.is_empty());
+                if done {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "interrupt tool_results not populated"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            {
+                let inner = turn.inner.lock().unwrap();
+                let intr = inner.interrupt.as_ref().expect("interrupt state");
+                assert_eq!(intr.tool_results[0].summary, "clean-cancelled-out");
+            }
+            if let Some(tx) = releases.remove(&1) {
+                let _ = tx.send(());
+            }
+            if let Some(tx) = releases.remove(&2) {
+                let _ = tx.send(());
+            }
+            let (rs, rb, _) = await_timed(resume, "vc resume").await.expect("join");
+            assert_eq!(rs, StatusCode::OK, "rb={rb}");
+            let vault = engine.vault_store().expect("vault mounted");
+            wo_03_1_assert_block_rehydrates_with_scope(
+                &dir,
+                sid,
+                parent_sid,
+                &vault,
+                resume_secret,
+            );
+            wo_03_1_assert_block_rehydrates_with_scope(&dir, sid, parent_sid, &vault, extra_secret);
+        }
+
+        // Subcase 2: main stateful turn context block vault scope (m543).
+        {
+            let tmp = TempDir::new().expect("tempdir");
+            let dir = tmp.path().to_path_buf();
+            let secret = "Bearer synthetic-main-token-0123456789";
+            let drv = Wo031TargetDriver::new(&["sess-main-m543"], spatiotemporal_03_4_models());
+            let (engine, _pool, _slot) =
+                wo_03_1_make_engine_with_wait(&dir, 0, spatiotemporal_03_4_models(), drv.clone());
+            let eng_weak = Arc::downgrade(&engine);
+            drv.push_new_hook(Box::new(move |sid| {
+                if let Some(eng) = eng_weak.upgrade() {
+                    eng.record_subagent_parent(sid, "parent-main-m543");
+                }
+            }));
+            let (st, body, _) = wo_03_2_send_chat_with_body(
+                &engine,
+                BTreeMap::new(),
+                json!({
+                    "model": "mock-model",
+                    "stream": false,
+                    "messages": [{"role": "user", "content": wo_03_1_reminder_notice("task-main-543", "completed", secret)}]
+                }),
+                ClientAbort::new(),
+                "rid-wo031-m543",
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "body={body}");
+            let vault = engine.vault_store().expect("vault mounted");
+            wo_03_1_assert_block_rehydrates_with_scope(
+                &dir,
+                "sess-main-m543",
+                "parent-main-m543",
+                &vault,
+                secret,
+            );
+        }
+
+        // Subcase 3: kept_reply uses effective_vault_session_id (m550, m551).
+        {
+            let tmp = TempDir::new().expect("tempdir");
+            let dir = tmp.path().to_path_buf();
+            let secret = "Bearer synthetic-kept-token-0123456789";
+            let drv = Wo031TargetDriver::new(&["sess-kept-child"], spatiotemporal_03_4_models());
+            let (engine, _pool, _slot) =
+                wo_03_1_make_engine_with_wait(&dir, 0, spatiotemporal_03_4_models(), drv.clone());
+            let eng_weak = Arc::downgrade(&engine);
+            drv.push_new_hook(Box::new(move |sid| {
+                if let Some(eng) = eng_weak.upgrade() {
+                    eng.record_subagent_parent(sid, "parent-kept-scope");
+                }
+            }));
+            let eng_p = engine.clone();
+            drv.push_prompt_hook(Box::new(move |sid, _| {
+                if let Ok(at) = eng_p.active_turns.lock()
+                    && let Some(turn) = at.get(sid)
+                    && let Ok(mut inner) = turn.inner.lock()
+                {
+                    inner.aborted = true;
+                }
+            }));
+            drv.push_prompt_result(Ok(PromptOutcome {
+                response: format!("partial {secret}"),
+                stop_reason: Some("end_turn".to_string()),
+                usage: None,
+                image_direct_supported: None,
+            }));
+            let eng_kept = engine.clone();
+            let kept_task = tokio::spawn(async move {
+                eng_kept
+                    .handle_inference_request_with_headers(
+                        DownstreamProtocol::OpenAiChat,
+                        "POST",
+                        "/v1/chat/completions",
+                        BTreeMap::new(),
+                        json!({
+                            "model": "mock-model",
+                            "stream": false,
+                            "messages": [{"role": "user", "content": "partial reply"}]
+                        }),
+                        "rid-wo031-m550".to_string(),
+                        ClientAbort::new(),
+                    )
+                    .await
+            });
+            let kept = {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                loop {
+                    if let Some(val) = engine.context_store.read_kept_reply("sess-kept-child") {
+                        break val;
+                    }
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "kept reply not written"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            kept_task.abort();
+            assert!(!kept.contains(secret), "kept={kept}");
+            assert!(kept.contains("$MOLTEN_VAULT_"), "kept={kept}");
+            let vault = engine.vault_store().expect("vault mounted");
+            let mut payload = json!({ "content": kept });
+            assert_eq!(
+                vault.rehydrate_outbound_json("parent-kept-scope", &mut payload),
+                1
+            );
+            assert!(payload["content"].as_str().unwrap_or("").contains(secret));
+        }
+    }
+
+    #[tokio::test]
+    async fn wo_03_1_superseded_and_rebuild_replay_policies_and_ledger_fields() {
+        // Superseded branch scrubs replay body (m532).
+        {
+            let tmp = TempDir::new().expect("tempdir");
+            let secret = "Bearer synthetic-sup-token-0123456789";
+            let d1 = Wo031TargetDriver::new(&["sess-sup-unused"], spatiotemporal_03_4_models());
+            let d2 = Wo031TargetDriver::new(&["sess-sup-new"], spatiotemporal_03_4_models());
+            let (engine, _pool, _slot1) = make_wo_03_4_two_slot_engine(
+                tmp.path(),
+                MoltenConfig::default(),
+                d1,
+                d2.clone(),
+                Vec::new(),
+            );
+            let prior = vec![
+                json!({"role": "user", "content": format!("seed {secret}")}),
+                json!({"role": "assistant", "content": "ack"}),
+            ];
+            engine.book.record_transcript("sess-sup-old", &prior);
+            let ch = chain_of(&fingerprints(&prior))
+                .last()
+                .cloned()
+                .unwrap_or_default();
+            engine
+                .book
+                .put(make_branch_for_test("sess-sup-old", "slot1", 2, 2, ch, 100));
+            let (st, body, _) = wo_03_2_send_chat_with_body(
+                &engine,
+                BTreeMap::new(),
+                json!({
+                    "model": "slot2/mock-model",
+                    "stream": false,
+                    "messages": [
+                        prior[0].clone(),
+                        prior[1].clone(),
+                        {"role": "user", "content": "switch backend"}
+                    ]
+                }),
+                ClientAbort::new(),
+                "rid-wo031-m532",
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "body={body}");
+            let sent = d2.prompt_texts.lock().unwrap().join("\n");
+            assert!(!sent.contains(secret), "secret leaked: {sent}");
+            assert!(sent.contains("$MOLTEN_VAULT_"), "sent={sent}");
+        }
+
+        // Cold resume load failure rebuilds with "failover_replay" policy and "resume_rebuild" reason (m538, m539).
+        {
+            let tmp = TempDir::new().expect("tempdir");
+            let secret = "Bearer synthetic-cold-token-0123456789";
+            let drv = Wo031TargetDriver::new(&["sess-cold-rebuilt"], spatiotemporal_03_4_models());
+            drv.push_load_result(Err(DriverError::Rpc("session not found".to_string())));
+            let (engine, _pool, _slot) = wo_03_1_make_engine_with_wait(
+                tmp.path(),
+                0,
+                spatiotemporal_03_4_models(),
+                drv.clone(),
+            );
+            let vault = engine.vault_store().expect("vault mounted");
+            vault.set_session_policy(
+                "sess-cold-old",
+                molten_core::vault::SessionVaultPolicy {
+                    enabled: true,
+                    exempt_tools: vec!["failover_replay".to_string()],
+                },
+            );
+            let prior = vec![
+                json!({"role": "user", "content": format!("cold {secret}")}),
+                json!({"role": "assistant", "content": "ack"}),
+            ];
+            engine.book.record_transcript("sess-cold-old", &prior);
+            let ch = chain_of(&fingerprints(&prior))
+                .last()
+                .cloned()
+                .unwrap_or_default();
+            engine
+                .book
+                .put(make_branch_for_test("sess-cold-old", "acp", 2, 2, ch, 100));
+            let (st, body, _) = wo_03_2_send_chat_with_body(
+                &engine,
+                BTreeMap::new(),
+                json!({
+                    "model": "mock-model",
+                    "stream": false,
+                    "messages": [
+                        prior[0].clone(),
+                        prior[1].clone(),
+                        {"role": "user", "content": "resume me"}
+                    ]
+                }),
+                ClientAbort::new(),
+                "rid-wo031-m538",
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "body={body}");
+            let sent = drv.prompt_texts.lock().unwrap().join("\n");
+            assert!(
+                sent.contains(secret),
+                "expected failover_replay exemption, sent={sent}"
+            );
+            let log_text = std::fs::read_to_string(engine.logger.log_path()).expect("read log");
+            assert!(
+                log_text.contains("\"reason\":\"resume_rebuild\""),
+                "log={log_text}"
+            );
+        }
+
+        // Prompt rebuild retry uses "failover_replay" policy (m547).
+        {
+            let tmp = TempDir::new().expect("tempdir");
+            let secret = "Bearer synthetic-retry-token-0123456789";
+            let drv = Wo031TargetDriver::new(
+                &["sess-retry-old", "sess-retry-new"],
+                spatiotemporal_03_4_models(),
+            );
+            drv.push_prompt_result(Err(DriverError::Rpc("session gone".to_string())));
+            drv.push_prompt_result(Wo031TargetDriver::default_ok_outcome());
+            let (engine, _pool, _slot) = wo_03_1_make_engine_with_wait(
+                tmp.path(),
+                0,
+                spatiotemporal_03_4_models(),
+                drv.clone(),
+            );
+            let vault = engine.vault_store().expect("vault mounted");
+            vault.set_session_policy(
+                "sess-retry-old",
+                molten_core::vault::SessionVaultPolicy {
+                    enabled: true,
+                    exempt_tools: vec!["failover_replay".to_string()],
+                },
+            );
+            let (st, body, _) = wo_03_2_send_chat_with_body(
+                &engine,
+                BTreeMap::new(),
+                json!({
+                    "model": "mock-model",
+                    "stream": false,
+                    "messages": [{"role": "user", "content": format!("retry {secret}")}]
+                }),
+                ClientAbort::new(),
+                "rid-wo031-m547",
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "body={body}");
+            let prompts = drv.prompt_texts.lock().unwrap();
+            assert_eq!(prompts.len(), 2, "prompts={prompts:?}");
+            assert!(
+                prompts[1].contains(secret),
+                "expected failover_replay exemption, retry={}",
+                prompts[1]
+            );
+        }
+
+        // Main turn event payload (m554) and subagent event plane_id (m558).
+        {
+            let tmp = TempDir::new().expect("tempdir");
+            let drv = Wo031TargetDriver::new(&["sess-ev-main"], spatiotemporal_03_4_models());
+            let (engine, pool, _slot) =
+                wo_03_1_make_engine_with_wait(tmp.path(), 0, spatiotemporal_03_4_models(), drv);
+            let (st, body, _) = wo_03_2_send_chat_with_body(
+                &engine,
+                BTreeMap::new(),
+                json!({
+                    "model": "mock-model",
+                    "stream": false,
+                    "messages": [{"role": "user", "content": "main event check"}]
+                }),
+                ClientAbort::new(),
+                "rid-wo031-m554",
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "body={body}");
+            let batch = engine
+                .book
+                .sync_session_events("sess-ev-main", 0, 20)
+                .expect("sync main events");
+            let asst = batch
+                .events
+                .iter()
+                .find(|ev| ev.kind == SessionEventKind::AssistantTurn)
+                .expect("main AssistantTurn event");
+            assert_eq!(asst.payload, Some(json!({ "rounds": 0, "tools": 0 })));
+
+            let sub_drv = Wo031TargetDriver::new(&["sess-ev-sub"], spatiotemporal_03_4_models());
+            let (sub_engine, sub_pool, _sub_slot) = wo_03_1_make_engine_with_wait(
+                tmp.path(),
+                0,
+                spatiotemporal_03_4_models(),
+                sub_drv.clone(),
+            );
+            drop(pool);
+            let eng_weak = Arc::downgrade(&sub_engine);
+            let pool_weak = Arc::downgrade(&sub_pool);
+            sub_drv.push_new_hook(Box::new(move |sid| {
+                if let Some(eng) = eng_weak.upgrade() {
+                    eng.record_subagent_parent(sid, "sess-ev-parent");
+                }
+            }));
+            sub_drv.push_prompt_hook(Box::new(move |sid, _| {
+                if let Some(p) = pool_weak.upgrade() {
+                    p.set_session_target_plane(sid, Some(wo_03_2_box_plane()));
+                }
+            }));
+            let (st2, body2, _) = wo_03_2_send_chat_with_body(
+                &sub_engine,
+                BTreeMap::new(),
+                json!({
+                    "model": "mock-model",
+                    "stream": false,
+                    "messages": [{"role": "user", "content": "subagent plane check"}]
+                }),
+                ClientAbort::new(),
+                "rid-wo031-m558",
+            )
+            .await;
+            assert_eq!(st2, StatusCode::OK, "body2={body2}");
+            let p_batch = sub_engine
+                .book
+                .sync_session_events("sess-ev-parent", 0, 20)
+                .expect("sync parent events");
+            let sub_ev = p_batch
+                .events
+                .iter()
+                .find(|ev| {
+                    ev.kind == SessionEventKind::AssistantTurn
+                        && ev.subagent_session_id.as_deref() == Some("sess-ev-sub")
+                })
+                .expect("subagent AssistantTurn event");
+            assert_eq!(sub_ev.plane_id.as_deref(), Some("c_box"));
+        }
+    }
+
+    #[tokio::test]
+    async fn wo_03_1_mcp_graft_token_bridges_default_client_monotonic_over_longer_old_branch_and_isolates_new_chat()
+     {
+        let tmp = TempDir::new().expect("tempdir");
+        let (driver, _rx, _rel) = FlexibleTestDriver::new(
+            vec![
+                Ok("sess-replay-isolated".to_string()),
+                Ok("sess-new-chat-isolated".to_string()),
+            ],
+            Vec::new(),
+            Vec::new(),
+            &[],
+        );
+        let (engine, _pool) =
+            spatiotemporal_03_4_make_engine(tmp.path(), MoltenConfig::default(), driver);
+
+        let u1 = json!({"role": "user", "content": "qoder-chat-a-open"});
+        let a1 = json!({"role": "assistant", "content": "old-branch-a1"});
+        let u2 = json!({"role": "user", "content": "qoder-chat-a-u2"});
+        let a2 = json!({"role": "assistant", "content": "", "tool_calls": [{"id": "call_graft", "type": "function", "function": {"name": "mcp__molten__activate", "arguments": "{}"}}]});
+        let old_chain = chain_of(&fingerprints(&[u1.clone(), a1.clone(), u2.clone()]))
+            .last()
+            .cloned()
+            .unwrap_or_default();
+
+        // Seed shorter target sid_a and longer legacy sid_b.
+        engine.book.put(make_branch_for_test(
+            "sid-a",
+            "acp",
+            1,
+            1,
+            "short-target-chain".to_string(),
+            100,
+        ));
+        engine
+            .book
+            .put(make_branch_for_test("sid-b", "acp", 5, 3, old_chain, 200));
+
+        let shared_session = "qoder-shared-id";
+        let shared_fp = text_fp(shared_session);
+        let expected_raw_scope =
+            conversation_scope(&opening_of(std::slice::from_ref(&u1)), &shared_fp);
+        let stale_turn_b =
+            make_synthetic_active_turn("sid-b", &expected_raw_scope, false, false, None);
+        engine
+            .turns_by_scope
+            .lock()
+            .unwrap()
+            .insert(expected_raw_scope.clone(), stale_turn_b);
+
+        let tok = engine.book.issue_graft_token("sid-a");
+        assert!(tok.starts_with("mgraft_"), "tok={tok}");
+
+        // Default proxy shape: only x-session-id (no x-molten-client-scope).
+        let mut shared_hdr = BTreeMap::new();
+        shared_hdr.insert("x-session-id".to_string(), shared_session.to_string());
+
+        let (s1, b1, h1) = wo_03_2_send_chat_with_body(
+            &engine,
+            shared_hdr.clone(),
+            json!({
+                "model": "mock-model",
+                "stream": false,
+                "messages": [
+                    u1.clone(),
+                    a1.clone(),
+                    u2.clone(),
+                    a2.clone(),
+                    {"role": "tool", "tool_call_id": "call_graft", "content": format!("session ready token={tok}")}
+                ]
+            }),
+            ClientAbort::new(),
+            "rid-graft-tok-consume",
+        )
+        .await;
+        assert_eq!(s1, StatusCode::OK, "b1={b1}");
+        assert_eq!(test_header(&h1, MOLTEN_SESSION_HEADER), Some("sid-a"));
+        assert_eq!(
+            engine
+                .book
+                .grafted_session_for_scope(&expected_raw_scope)
+                .map(|r| r.session_id),
+            Some("sid-a".to_string())
+        );
+        assert!(
+            engine.book.grafted_session_for_scope(&shared_fp).is_none(),
+            "must bind composite raw_scope, not bare client_session_fp"
+        );
+        assert!(
+            !engine
+                .turns_by_scope
+                .lock()
+                .unwrap()
+                .contains_key(&expected_raw_scope),
+            "mismatched turns_by_scope entry for sid-b must be unbound"
+        );
+
+        // Subsequent turns without token monotonically stay on sid-a despite longer sid-b history.
+        let (s2, b2, h2) = wo_03_2_send_chat_with_body(
+            &engine,
+            shared_hdr.clone(),
+            json!({
+                "model": "mock-model",
+                "stream": false,
+                "messages": [
+                    u1,
+                    a1,
+                    u2,
+                    a2,
+                    {"role": "tool", "tool_call_id": "call_graft", "content": "ok"},
+                    {"role": "user", "content": "qoder-chat-a-u3"}
+                ]
+            }),
+            ClientAbort::new(),
+            "rid-graft-tok-follow",
+        )
+        .await;
+        assert_eq!(s2, StatusCode::OK, "b2={b2}");
+        assert_eq!(test_header(&h2, MOLTEN_SESSION_HEADER), Some("sid-a"));
+
+        // Replaying the consumed token is rejected.
+        assert!(engine.book.consume_graft_token(&tok).is_none());
+        let (s3, b3, h3) = wo_03_2_send_chat_with_body(
+            &engine,
+            shared_hdr.clone(),
+            json!({
+                "model": "mock-model",
+                "stream": false,
+                "messages": [
+                    {"role": "user", "content": "replay-chat-open"},
+                    {"role": "assistant", "content": "", "tool_calls": [{"id": "call_r", "type": "function", "function": {"name": "tool", "arguments": "{}"}}]},
+                    {"role": "tool", "tool_call_id": "call_r", "content": format!("replayed={tok}")}
+                ]
+            }),
+            ClientAbort::new(),
+            "rid-graft-tok-replay",
+        )
+        .await;
+        assert_eq!(s3, StatusCode::OK, "b3={b3}");
+        assert_eq!(
+            test_header(&h3, MOLTEN_SESSION_HEADER),
+            Some("sess-replay-isolated")
+        );
+
+        // Same x-session-id with different opening (Qoder subagent/new chat) is strictly isolated.
+        let (s4, b4, h4) = wo_03_2_send_chat_with_body(
+            &engine,
+            shared_hdr,
+            json!({
+                "model": "mock-model",
+                "stream": false,
+                "messages": [{"role": "user", "content": "qoder-subagent-different-opening"}]
+            }),
+            ClientAbort::new(),
+            "rid-graft-tok-new-chat",
+        )
+        .await;
+        assert_eq!(s4, StatusCode::OK, "b4={b4}");
+        assert_eq!(
+            test_header(&h4, MOLTEN_SESSION_HEADER),
+            Some("sess-new-chat-isolated")
+        );
+    }
+
+    #[tokio::test]
+    async fn wo_03_1_inline_activate_persists_raw_opening_graft_and_blocks_implicit_latest_cross_client_preempt()
+     {
+        let tmp = TempDir::new().expect("tempdir");
+        let (driver, _rx, _rel) = FlexibleTestDriver::new(
+            vec![
+                Ok("sess-b-quote".to_string()),
+                Ok("sess-b-implicit".to_string()),
+                Ok("sess-child-detached".to_string()),
+                Ok("sess-bare-new".to_string()),
+            ],
+            Vec::new(),
+            Vec::new(),
+            &[],
+        );
+        let (engine, _pool) =
+            spatiotemporal_03_4_make_engine(tmp.path(), MoltenConfig::default(), driver);
+        let tag_self = format!("<{}-{}/>", "molten", "activate");
+
+        // Subcase A: Client A (DSH) is active and suspended; Client B quoting tag mid-body or sending
+        // implicit /activate without a target must NEVER preempt Client A.
+        engine.book.put(make_branch_for_test(
+            "sess-dsh-a",
+            "acp",
+            2,
+            2,
+            "dsh-a-chain".to_string(),
+            900,
+        ));
+        let (park_a, mut park_rx_a) = ParkedMcpCall::new(
+            Some("req-dsh-a".to_string()),
+            "AskUserQuestion".to_string(),
+            json!({"question": "wait"}),
+        );
+        let turn_a = make_synthetic_active_turn(
+            "sess-dsh-a",
+            "scope-dsh-a",
+            false,
+            false,
+            Some(SuspendedState {
+                calls: vec![park_a],
+                payload: Vec::new(),
+                usage: json!({}),
+                request_turn_items: 2,
+                request_chain: "dsh-a-chain".to_string(),
+                round: 1,
+            }),
+        );
+        engine
+            .active_turns
+            .lock()
+            .unwrap()
+            .insert("sess-dsh-a".to_string(), turn_a);
+
+        let mut hdr_b1 = BTreeMap::new();
+        hdr_b1.insert("x-session-id".to_string(), "client-b-quote".to_string());
+        let (sb1, bb1, hb1) = wo_03_2_send_chat_with_body(
+            &engine,
+            hdr_b1,
+            json!({
+                "model": "mock-model",
+                "stream": false,
+                "messages": [{"role": "user", "content": format!("please explain {tag_self} behavior")}]
+            }),
+            ClientAbort::new(),
+            "rid-cross-quote",
+        )
+        .await;
+        assert_eq!(sb1, StatusCode::OK, "bb1={bb1}");
+        assert_eq!(
+            test_header(&hb1, MOLTEN_SESSION_HEADER),
+            Some("sess-b-quote")
+        );
+
+        let mut hdr_b2 = BTreeMap::new();
+        hdr_b2.insert("x-session-id".to_string(), "client-b-implicit".to_string());
+        let (sb2, bb2, hb2) = wo_03_2_send_chat_with_body(
+            &engine,
+            hdr_b2,
+            json!({
+                "model": "mock-model",
+                "stream": false,
+                "messages": [{"role": "user", "content": "/activate unrelated client task"}]
+            }),
+            ClientAbort::new(),
+            "rid-cross-implicit",
+        )
+        .await;
+        assert_eq!(sb2, StatusCode::OK, "bb2={bb2}");
+        assert_eq!(
+            test_header(&hb2, MOLTEN_SESSION_HEADER),
+            Some("sess-b-implicit")
+        );
+        assert!(
+            engine
+                .active_turns
+                .lock()
+                .unwrap()
+                .contains_key("sess-dsh-a")
+        );
+        assert!(matches!(
+            park_rx_a.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        let pre_ev = engine
+            .book
+            .sync_session_events("sess-dsh-a", 0, 20)
+            .expect("sync dsh-a events before preempt");
+        assert!(
+            pre_ev
+                .events
+                .iter()
+                .all(|ev| ev.kind != SessionEventKind::SessionPreempted),
+            "client B must cause 0 preemptions on client A"
+        );
+
+        // Subcase B: Concurrent subagent carrying implicit activate header detaches instead of preempting parent.
+        engine.book.put(make_branch_for_test(
+            "sess-parent-sub-act",
+            "acp",
+            2,
+            2,
+            "parent-sub-act-chain".to_string(),
+            800,
+        ));
+        engine
+            .book
+            .bind_client_scope_to_session("scope-sub-act", "sess-parent-sub-act")
+            .expect("bind scope-sub-act");
+        let (park_p, mut park_rx_p) = ParkedMcpCall::new(
+            Some("req-sub-act".to_string()),
+            "mcp__local__Agent".to_string(),
+            json!({"prompt": "work"}),
+        );
+        let parent_turn = make_synthetic_active_turn(
+            "sess-parent-sub-act",
+            "scope-sub-act",
+            false,
+            false,
+            Some(SuspendedState {
+                calls: vec![park_p],
+                payload: Vec::new(),
+                usage: json!({}),
+                request_turn_items: 2,
+                request_chain: "other-chain".to_string(),
+                round: 1,
+            }),
+        );
+        engine
+            .active_turns
+            .lock()
+            .unwrap()
+            .insert("sess-parent-sub-act".to_string(), parent_turn);
+
+        let mut hdr_sub = BTreeMap::new();
+        hdr_sub.insert(
+            MOLTEN_CLIENT_SCOPE_HEADER.to_string(),
+            "scope-sub-act".to_string(),
+        );
+        hdr_sub.insert(MOLTEN_ACTIVATE_HEADER.to_string(), "true".to_string());
+        let (ss, bs, hs) = wo_03_2_send_chat_with_body(
+            &engine,
+            hdr_sub,
+            json!({
+                "model": "mock-model",
+                "stream": false,
+                "messages": [{"role": "user", "content": "subagent child work"}]
+            }),
+            ClientAbort::new(),
+            "rid-subagent-implicit-act",
+        )
+        .await;
+        assert_eq!(ss, StatusCode::OK, "bs={bs}");
+        assert_eq!(
+            test_header(&hs, MOLTEN_SESSION_HEADER),
+            Some("sess-child-detached")
+        );
+        assert_eq!(
+            engine.parent_session_for_subagent("sess-child-detached"),
+            Some("sess-parent-sub-act".to_string())
+        );
+        assert!(
+            engine
+                .active_turns
+                .lock()
+                .unwrap()
+                .contains_key("sess-parent-sub-act")
+        );
+        assert!(matches!(
+            park_rx_p.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+
+        // Subcase C: Bare client (no session headers) activates explicit target via leading inline tag,
+        // persists raw_scope -> sess-dsh-a, records structured SessionPreempted audit event, stays on
+        // sess-dsh-a on turn 2 with raw opening history, and isolates a fresh bare window.
+        let raw_open_msg =
+            json!({"role": "user", "content": format!("{tag_self}\ncontinue bare task")});
+        let expected_raw_scope = opening_of(std::slice::from_ref(&raw_open_msg));
+        let mut hdr_bare_act = BTreeMap::new();
+        hdr_bare_act.insert(MOLTEN_SESSION_HEADER.to_string(), "sess-dsh-a".to_string());
+        let (sa1, ba1, ha1) = wo_03_2_send_chat_with_body(
+            &engine,
+            hdr_bare_act,
+            json!({
+                "model": "mock-model",
+                "stream": false,
+                "messages": [raw_open_msg.clone()]
+            }),
+            ClientAbort::new(),
+            "rid-bare-inline-act",
+        )
+        .await;
+        assert_eq!(sa1, StatusCode::OK, "ba1={ba1}");
+        assert_eq!(test_header(&ha1, MOLTEN_SESSION_HEADER), Some("sess-dsh-a"));
+        assert_eq!(
+            engine
+                .book
+                .grafted_session_for_scope(&expected_raw_scope)
+                .map(|r| r.session_id),
+            Some("sess-dsh-a".to_string())
+        );
+        let parked_err = tokio::time::timeout(Duration::from_secs(2), park_rx_a)
+            .await
+            .expect("parked call notified")
+            .expect("parked call result");
+        assert!(parked_err.is_error);
+
+        let post_ev = engine
+            .book
+            .sync_session_events("sess-dsh-a", 0, 20)
+            .expect("sync dsh-a events after preempt");
+        let preempt_ev = post_ev
+            .events
+            .iter()
+            .find(|ev| ev.kind == SessionEventKind::SessionPreempted)
+            .expect("SessionPreempted event persisted");
+        let payload = preempt_ev
+            .payload
+            .as_ref()
+            .expect("SessionPreempted payload");
+        assert_eq!(
+            payload.get("initiatorScope").and_then(Value::as_str),
+            Some(digest16(&expected_raw_scope).as_str())
+        );
+        assert_eq!(
+            payload.get("targetSessionId").and_then(Value::as_str),
+            Some("sess-dsh-a")
+        );
+        assert_eq!(
+            payload.get("triggerSource").and_then(Value::as_str),
+            Some("inline_directive")
+        );
+        assert_eq!(
+            payload.get("explicitTarget").and_then(Value::as_bool),
+            Some(true)
+        );
+
+        let log_text = std::fs::read_to_string(engine.logger.log_path()).expect("read request log");
+        assert!(
+            log_text.contains("\"event\":\"activate_ignored_no_target\""),
+            "log={log_text}"
+        );
+        assert!(
+            log_text.contains("\"event\":\"activate_ignored_subagent\""),
+            "log={log_text}"
+        );
+        assert!(
+            log_text.contains("\"event\":\"session_preempted\""),
+            "log={log_text}"
+        );
+
+        // Turn 2 from bare client with original raw opening history stays grafted to sess-dsh-a.
+        let (sa2, ba2, ha2) = wo_03_2_send_chat_with_body(
+            &engine,
+            BTreeMap::new(),
+            json!({
+                "model": "mock-model",
+                "stream": false,
+                "messages": [
+                    raw_open_msg,
+                    {"role": "assistant", "content": "bare-reply-1"},
+                    {"role": "user", "content": "bare-turn-2"}
+                ]
+            }),
+            ClientAbort::new(),
+            "rid-bare-turn-2",
+        )
+        .await;
+        assert_eq!(sa2, StatusCode::OK, "ba2={ba2}");
+        assert_eq!(test_header(&ha2, MOLTEN_SESSION_HEADER), Some("sess-dsh-a"));
+
+        // A new bare window with different opening is strictly isolated.
+        let (sa3, ba3, ha3) = wo_03_2_send_chat_with_body(
+            &engine,
+            BTreeMap::new(),
+            json!({
+                "model": "mock-model",
+                "stream": false,
+                "messages": [{"role": "user", "content": "brand-new-bare-window"}]
+            }),
+            ClientAbort::new(),
+            "rid-bare-new-window",
+        )
+        .await;
+        assert_eq!(sa3, StatusCode::OK, "ba3={ba3}");
+        assert_eq!(
+            test_header(&ha3, MOLTEN_SESSION_HEADER),
+            Some("sess-bare-new")
+        );
     }
 }

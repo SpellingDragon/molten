@@ -237,26 +237,55 @@ fn activate_directive_remainder(text: &str) -> Option<&str> {
     }
 }
 
-/// Recognizes an inline activation request and returns the prompt text after the activation
-/// markers are stripped.
-///
-/// A request is recognized when `text` contains `<molten-activate/>` or
-/// `<molten-activate></molten-activate>` anywhere, or when `text.trim_start()` begins with the
-/// `/activate` directive followed by whitespace or the end of input (`/activate/path` and
-/// `/activated` are not directives). Returns `None` when neither marker is present; an empty
-/// remainder after stripping yields the fallback prompt `Continue from the current session state.`.
-pub fn extract_inline_activate_directive(text: &str) -> Option<String> {
-    let has_tag =
-        text.contains(INLINE_ACTIVATE_TAG_SELF) || text.contains(INLINE_ACTIVATE_TAG_PAIR);
-    let has_directive = activate_directive_remainder(text.trim_start()).is_some();
-    if !has_tag && !has_directive {
-        return None;
+fn skip_leading_yaml_frontmatter(text: &str) -> &str {
+    let Some(mut cursor) = text
+        .strip_prefix("---\n")
+        .or_else(|| text.strip_prefix("---\r\n"))
+    else {
+        return text;
+    };
+    while !cursor.is_empty() {
+        let (line, after) = match cursor.split_once('\n') {
+            Some((line, after)) => (line, after),
+            None => (cursor, ""),
+        };
+        if line.strip_suffix('\r').unwrap_or(line) == "---" {
+            return after.trim_start();
+        }
+        cursor = after;
     }
-    let without_tags = text
-        .replace(INLINE_ACTIVATE_TAG_PAIR, "")
-        .replace(INLINE_ACTIVATE_TAG_SELF, "");
-    let head = without_tags.trim_start();
-    let remainder = activate_directive_remainder(head).unwrap_or(head);
+    text
+}
+
+fn strip_leading_activate_tag(text: &str) -> Option<&str> {
+    let remainder = text
+        .strip_prefix(INLINE_ACTIVATE_TAG_PAIR)
+        .or_else(|| text.strip_prefix(INLINE_ACTIVATE_TAG_SELF))?;
+    match remainder.chars().next() {
+        Some(ch) if !ch.is_whitespace() => None,
+        _ => Some(remainder),
+    }
+}
+
+/// Recognizes an inline activation request at the start of `text` and returns the prompt text
+/// after the leading activation marker(s) are stripped.
+///
+/// After leading whitespace and an optional single closed YAML frontmatter block (`---\n...\n---`
+/// or CRLF equivalent) are skipped, the input must begin with either `INLINE_ACTIVATE_TAG_PAIR`,
+/// `INLINE_ACTIVATE_TAG_SELF`, or `/activate`, each immediately followed by whitespace or end of
+/// input. A single complementary trailing marker immediately after the first is also stripped.
+/// Returns `None` otherwise; an empty remainder after stripping yields the fallback prompt
+/// `Continue from the current session state.`.
+pub fn extract_inline_activate_directive(text: &str) -> Option<String> {
+    let head = skip_leading_yaml_frontmatter(text.trim_start());
+    let remainder = if let Some(after_tag) = strip_leading_activate_tag(head) {
+        let rest = after_tag.trim_start();
+        activate_directive_remainder(rest).unwrap_or(rest)
+    } else {
+        let after_cmd = activate_directive_remainder(head)?;
+        let rest = after_cmd.trim_start();
+        strip_leading_activate_tag(rest).unwrap_or(rest)
+    };
     let cleaned = remainder.trim();
     if cleaned.is_empty() {
         Some(INLINE_ACTIVATE_FALLBACK_PROMPT.to_string())
@@ -1392,16 +1421,112 @@ struct PlaneBindingsFile {
     default_plane: Option<String>,
 }
 
-const PLANE_ROUTER_SCHEMA_SQL: &str = "
-CREATE TABLE IF NOT EXISTS plane_router_ledger (
-    singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
-    state_json TEXT NOT NULL,
-    updated_at INTEGER NOT NULL
-);
-";
+const DEFAULT_PLANE_META_KEY: &str = "default_plane";
 
-/// Persistent ledger of dynamic plane templates and per-session plane bindings,
-/// stored in the `plane_router_ledger` table inside `state.db`.
+fn load_plane_router_state(db: &crate::store::StateDb) -> Result<PlaneBindingsFile, String> {
+    let raw_templates = db
+        .load_plane_templates_json()
+        .map_err(|err| format!("failed to load plane_templates: {err}"))?;
+    let raw_sessions = db
+        .load_plane_session_bindings_json()
+        .map_err(|err| format!("failed to load plane_session_bindings: {err}"))?;
+    let workspaces = db
+        .load_workspace_planes()
+        .map_err(|err| format!("failed to load workspace_planes: {err}"))?;
+    let default_plane = db
+        .get_plane_router_meta(DEFAULT_PLANE_META_KEY)
+        .map_err(|err| format!("failed to load plane_router_meta: {err}"))?;
+
+    if raw_templates.is_empty()
+        && raw_sessions.is_empty()
+        && workspaces.is_empty()
+        && default_plane.is_none()
+    {
+        let legacy_row = db
+            .with_conn(|conn| {
+                let exists = conn
+                    .query_row(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'plane_router_ledger'",
+                        [],
+                        |_| Ok(true),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
+                if !exists {
+                    return Ok(None);
+                }
+                conn.query_row(
+                    "SELECT state_json FROM plane_router_ledger WHERE singleton_id = 1",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map(Some)
+            })
+            .map_err(|err| format!("failed to load plane_router_ledger: {err}"))?;
+
+        if let Some(Some(raw)) = legacy_row {
+            let parsed = serde_json::from_str::<PlaneBindingsFile>(&raw)
+                .map_err(|err| format!("corrupted plane_router_ledger state_json: {err}"))?;
+            let mut templates_json = BTreeMap::new();
+            let mut deduped_templates = BTreeMap::new();
+            for spec in parsed.templates {
+                let spec_json = serde_json::to_string(&spec).map_err(|err| {
+                    format!("failed to serialize legacy template {}: {err}", spec.id)
+                })?;
+                templates_json.insert(spec.id.clone(), spec_json);
+                deduped_templates.insert(spec.id.clone(), spec);
+            }
+            let mut sessions_json = BTreeMap::new();
+            for (session_id, specs) in &parsed.sessions {
+                let specs_json = serde_json::to_string(specs).map_err(|err| {
+                    format!("failed to serialize legacy session {session_id}: {err}")
+                })?;
+                sessions_json.insert(session_id.clone(), specs_json);
+            }
+            db.import_plane_router_state(
+                &templates_json,
+                &sessions_json,
+                &parsed.workspaces,
+                parsed.default_plane.as_deref(),
+            )
+            .map_err(|err| format!("failed to migrate plane_router_ledger: {err}"))?;
+            db.with_conn(|conn| conn.execute_batch("DROP TABLE IF EXISTS plane_router_ledger;"))
+                .map_err(|err| format!("failed to drop plane_router_ledger: {err}"))?;
+            return Ok(PlaneBindingsFile {
+                templates: deduped_templates.into_values().collect(),
+                sessions: parsed.sessions,
+                workspaces: parsed.workspaces,
+                default_plane: parsed.default_plane,
+            });
+        }
+        return Ok(PlaneBindingsFile::default());
+    }
+
+    let mut templates = Vec::with_capacity(raw_templates.len());
+    for (plane_id, spec_json) in raw_templates {
+        let spec = serde_json::from_str::<ExecutionPlaneSpec>(&spec_json)
+            .map_err(|err| format!("corrupted plane_templates spec_json for {plane_id}: {err}"))?;
+        templates.push(spec);
+    }
+    let mut sessions = BTreeMap::new();
+    for (session_id, specs_json) in raw_sessions {
+        let specs =
+            serde_json::from_str::<Vec<ExecutionPlaneSpec>>(&specs_json).map_err(|err| {
+                format!("corrupted plane_session_bindings specs_json for {session_id}: {err}")
+            })?;
+        sessions.insert(session_id, specs);
+    }
+    Ok(PlaneBindingsFile {
+        templates,
+        sessions,
+        workspaces,
+        default_plane,
+    })
+}
+
+/// Persistent ledger of dynamic plane templates, session bindings, workspace
+/// bindings, and default plane stored in normalized tables inside `state.db`.
 #[derive(Debug)]
 pub struct SessionPlaneBindings {
     db: Result<Arc<crate::store::StateDb>, String>,
@@ -1411,31 +1536,10 @@ pub struct SessionPlaneBindings {
 impl SessionPlaneBindings {
     pub fn new(dir: impl AsRef<Path>) -> Self {
         let (db, state) = match crate::store::StateDb::open(dir.as_ref()) {
-            Ok(db) => {
-                let loaded = db.with_conn(|conn| {
-                    conn.execute_batch(PLANE_ROUTER_SCHEMA_SQL)?;
-                    conn.query_row(
-                        "SELECT state_json FROM plane_router_ledger WHERE singleton_id = 1",
-                        [],
-                        |row| row.get::<_, String>(0),
-                    )
-                    .optional()
-                });
-                match loaded {
-                    Ok(None) => (Ok(db), PlaneBindingsFile::default()),
-                    Ok(Some(raw)) => match serde_json::from_str::<PlaneBindingsFile>(&raw) {
-                        Ok(parsed) => (Ok(db), parsed),
-                        Err(err) => (
-                            Err(format!("corrupted plane_router_ledger state_json: {err}")),
-                            PlaneBindingsFile::default(),
-                        ),
-                    },
-                    Err(err) => (
-                        Err(format!("failed to load plane_router_ledger: {err}")),
-                        PlaneBindingsFile::default(),
-                    ),
-                }
-            }
+            Ok(db) => match load_plane_router_state(&db) {
+                Ok(parsed) => (Ok(db), parsed),
+                Err(err) => (Err(err), PlaneBindingsFile::default()),
+            },
             Err(err) => (Err(err.to_string()), PlaneBindingsFile::default()),
         };
         Self {
@@ -1446,13 +1550,14 @@ impl SessionPlaneBindings {
 
     pub fn upsert_template(&self, spec: &ExecutionPlaneSpec) -> io::Result<()> {
         let mut guard = self.lock()?;
-        let mut next = guard.clone();
-        match next.templates.iter_mut().find(|item| item.id == spec.id) {
+        let db = self.db()?;
+        let spec_json = serde_json::to_string(spec)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        db.upsert_plane_template_json(&spec.id, &spec_json)?;
+        match guard.templates.iter_mut().find(|item| item.id == spec.id) {
             Some(slot) => *slot = spec.clone(),
-            None => next.templates.push(spec.clone()),
+            None => guard.templates.push(spec.clone()),
         }
-        self.persist(&next)?;
-        *guard = next;
         Ok(())
     }
 
@@ -1461,10 +1566,8 @@ impl SessionPlaneBindings {
         if !guard.templates.iter().any(|item| item.id == id) {
             return Ok(false);
         }
-        let mut next = guard.clone();
-        next.templates.retain(|item| item.id != id);
-        self.persist(&next)?;
-        *guard = next;
+        self.db()?.delete_plane_template(id)?;
+        guard.templates.retain(|item| item.id != id);
         Ok(true)
     }
 
@@ -1488,11 +1591,13 @@ impl SessionPlaneBindings {
         planes: &[ExecutionPlaneSpec],
     ) -> io::Result<()> {
         let mut guard = self.lock()?;
-        let mut next = guard.clone();
-        next.sessions
+        let db = self.db()?;
+        let specs_json = serde_json::to_string(planes)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        db.upsert_plane_session_binding_json(session_id, &specs_json)?;
+        guard
+            .sessions
             .insert(session_id.to_string(), planes.to_vec());
-        self.persist(&next)?;
-        *guard = next;
         Ok(())
     }
 
@@ -1506,10 +1611,8 @@ impl SessionPlaneBindings {
         if !guard.sessions.contains_key(session_id) {
             return Ok(false);
         }
-        let mut next = guard.clone();
-        next.sessions.remove(session_id);
-        self.persist(&next)?;
-        *guard = next;
+        self.db()?.delete_plane_session_binding(session_id)?;
+        guard.sessions.remove(session_id);
         Ok(true)
     }
 
@@ -1564,11 +1667,10 @@ impl SessionPlaneBindings {
             ));
         }
         let mut guard = self.lock()?;
-        let mut next = guard.clone();
-        next.workspaces
+        self.db()?.upsert_workspace_plane(&normalized, plane)?;
+        guard
+            .workspaces
             .insert(normalized.clone(), plane.to_string());
-        self.persist(&next)?;
-        *guard = next;
         Ok(WorkspacePlaneBinding {
             workspace: normalized,
             plane_id: plane.to_string(),
@@ -1583,10 +1685,8 @@ impl SessionPlaneBindings {
         if !guard.workspaces.contains_key(&normalized) {
             return Ok(false);
         }
-        let mut next = guard.clone();
-        next.workspaces.remove(&normalized);
-        self.persist(&next)?;
-        *guard = next;
+        self.db()?.delete_workspace_plane(&normalized)?;
+        guard.workspaces.remove(&normalized);
         Ok(true)
     }
 
@@ -1609,10 +1709,9 @@ impl SessionPlaneBindings {
             None => None,
         };
         let mut guard = self.lock()?;
-        let mut next = guard.clone();
-        next.default_plane = value;
-        self.persist(&next)?;
-        *guard = next;
+        self.db()?
+            .set_plane_router_meta(DEFAULT_PLANE_META_KEY, value.as_deref())?;
+        guard.default_plane = value;
         Ok(())
     }
 
@@ -1622,25 +1721,10 @@ impl SessionPlaneBindings {
             .map_err(|_| io::Error::other("session plane bindings lock poisoned"))
     }
 
-    fn persist(&self, next: &PlaneBindingsFile) -> io::Result<()> {
-        let db = self
-            .db
-            .as_ref()
-            .map_err(|msg| io::Error::other(msg.clone()))?;
-        let state_json = serde_json::to_string(next)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-        db.with_tx(|tx| {
-            tx.execute_batch(PLANE_ROUTER_SCHEMA_SQL)?;
-            tx.execute(
-                "INSERT INTO plane_router_ledger (singleton_id, state_json, updated_at)
-                 VALUES (1, ?1, ?2)
-                 ON CONFLICT(singleton_id) DO UPDATE SET
-                     state_json = excluded.state_json,
-                     updated_at = excluded.updated_at",
-                rusqlite::params![state_json, crate::store::now_ms()],
-            )?;
-            Ok(())
-        })
+    fn db(&self) -> io::Result<&crate::store::StateDb> {
+        self.db
+            .as_deref()
+            .map_err(|msg| io::Error::other(msg.clone()))
     }
 }
 
@@ -2039,52 +2123,225 @@ mod wo_01_1_tests {
         );
         assert_eq!(fresh.default_plane(), None);
 
+        let db = crate::store::StateDb::open(dir.path()).expect("open state.db");
+        let legacy_table_exists: bool = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'plane_router_ledger'",
+                    [],
+                    |_| Ok(true),
+                )
+                .optional()
+            })
+            .expect("check sqlite_master")
+            .unwrap_or(false);
+        assert!(
+            !legacy_table_exists,
+            "new databases must not create plane_router_ledger"
+        );
+        assert_eq!(
+            db.load_workspace_planes().expect("load workspace_planes"),
+            binding_map(&[("/proj/beta", "beta")])
+        );
+        assert_eq!(
+            db.get_plane_router_meta("default_plane")
+                .expect("load default_plane meta"),
+            None
+        );
+    }
+
+    #[test]
+    fn wo_01_2_legacy_plane_router_ledger_migrates_once_and_drops_table() {
         let legacy_dir = tempfile::tempdir().expect("legacy tempdir");
         let legacy_db =
             crate::store::StateDb::open(legacy_dir.path()).expect("open legacy state.db");
+        let legacy_json = r#"{
+            "templates": [
+                {"id": "gpu", "description": "old", "params": {"tier": "v1"}},
+                {"id": "gpu", "description": "new", "params": {"tier": "v2"}},
+                {"id": "cpu", "description": "cpu node", "params": {}}
+            ],
+            "sessions": {
+                "sess-1": [],
+                "sess-2": [{"id": "gpu", "params": {"slot": 1}}]
+            },
+            "workspaces": {
+                "/proj/alpha": "gpu"
+            },
+            "default_plane": "cpu"
+        }"#;
         legacy_db
             .with_tx(|tx| {
-                tx.execute_batch(PLANE_ROUTER_SCHEMA_SQL)?;
+                tx.execute_batch(
+                    "CREATE TABLE plane_router_ledger (
+                        singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+                        state_json TEXT NOT NULL,
+                        updated_at INTEGER NOT NULL
+                    );",
+                )?;
                 tx.execute(
                     "INSERT INTO plane_router_ledger (singleton_id, state_json, updated_at)
                      VALUES (1, ?1, ?2)",
-                    rusqlite::params![
-                        r#"{"templates": [], "sessions": {"sess-1": []}}"#,
-                        crate::store::now_ms()
-                    ],
+                    rusqlite::params![legacy_json, crate::store::now_ms()],
                 )?;
                 Ok(())
             })
             .expect("seed legacy state_json row");
+
         let legacy = SessionPlaneBindings::new(legacy_dir.path());
-        assert!(legacy.workspace_bindings().is_empty());
-        assert_eq!(legacy.default_plane(), None);
+        assert_eq!(legacy.templates().len(), 2);
+        assert_eq!(
+            legacy.template("gpu").expect("gpu template").description,
+            "new"
+        );
         assert_eq!(legacy.session_binding("sess-1"), Some(Vec::new()));
-        legacy
-            .set_default_plane(Some("alpha"))
-            .expect("legacy set default");
-        let after_default: String = legacy_db
+        assert_eq!(
+            legacy
+                .session_binding("sess-2")
+                .expect("sess-2 binding")
+                .len(),
+            1
+        );
+        assert_eq!(
+            legacy.workspace_bindings(),
+            binding_map(&[("/proj/alpha", "gpu")])
+        );
+        assert_eq!(legacy.default_plane(), Some("cpu".to_string()));
+
+        let legacy_exists_after: bool = legacy_db
             .with_conn(|conn| {
                 conn.query_row(
-                    "SELECT state_json FROM plane_router_ledger WHERE singleton_id = 1",
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'plane_router_ledger'",
                     [],
-                    |row| row.get(0),
+                    |_| Ok(true),
                 )
+                .optional()
             })
-            .expect("read persisted state_json");
-        assert!(after_default.contains("\"default_plane\":\"alpha\""));
-        assert!(!after_default.contains("\"workspaces\""));
+            .expect("check legacy table dropped")
+            .unwrap_or(false);
+        assert!(!legacy_exists_after, "legacy table should be dropped");
+
+        let tpl_rows = legacy_db
+            .load_plane_templates_json()
+            .expect("load migrated templates");
+        assert_eq!(tpl_rows.len(), 2);
+        assert!(tpl_rows.contains_key("cpu"));
+        assert!(tpl_rows.get("gpu").expect("gpu json").contains("\"v2\""));
+        let sess_rows = legacy_db
+            .load_plane_session_bindings_json()
+            .expect("load migrated sessions");
+        assert_eq!(sess_rows.len(), 2);
+        assert_eq!(sess_rows.get("sess-1").map(String::as_str), Some("[]"));
+        assert_eq!(
+            legacy_db
+                .load_workspace_planes()
+                .expect("load migrated workspaces"),
+            binding_map(&[("/proj/alpha", "gpu")])
+        );
+        assert_eq!(
+            legacy_db
+                .get_plane_router_meta("default_plane")
+                .expect("load migrated default_plane"),
+            Some("cpu".to_string())
+        );
         assert!(!legacy_dir.path().join("session_planes.json").exists());
+
         legacy
-            .set_workspace_binding("/proj/alpha", "alpha")
+            .set_default_plane(Some("gpu"))
+            .expect("legacy set default");
+        legacy
+            .set_workspace_binding("/proj/beta", "cpu")
             .expect("legacy set workspace");
+        legacy
+            .upsert_template(&spec_with_param("edge", "region", "us"))
+            .expect("legacy upsert template");
+        legacy
+            .set_session_binding("sess-3", &[spec("edge")])
+            .expect("legacy set session");
+
         let reopened_legacy = SessionPlaneBindings::new(legacy_dir.path());
+        assert_eq!(reopened_legacy.templates().len(), 3);
+        assert_eq!(
+            reopened_legacy
+                .session_binding("sess-3")
+                .expect("sess-3 reopened")[0]
+                .id,
+            "edge"
+        );
         assert_eq!(
             reopened_legacy.workspace_bindings(),
-            binding_map(&[("/proj/alpha", "alpha")])
+            binding_map(&[("/proj/alpha", "gpu"), ("/proj/beta", "cpu")])
         );
-        assert_eq!(reopened_legacy.default_plane(), Some("alpha".to_string()));
+        assert_eq!(reopened_legacy.default_plane(), Some("gpu".to_string()));
         assert!(!legacy_dir.path().join("session_planes.json").exists());
+
+        let legacy_exists_reopen: bool = legacy_db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'plane_router_ledger'",
+                    [],
+                    |_| Ok(true),
+                )
+                .optional()
+            })
+            .expect("check legacy table stays absent")
+            .unwrap_or(false);
+        assert!(!legacy_exists_reopen);
+
+        let failed_dir = tempfile::tempdir().expect("failed migrate tempdir");
+        let failed_db =
+            crate::store::StateDb::open(failed_dir.path()).expect("open failed migrate db");
+        failed_db
+            .with_tx(|tx| {
+                tx.execute_batch(
+                    "CREATE TABLE plane_router_ledger (
+                        singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+                        state_json TEXT NOT NULL,
+                        updated_at INTEGER NOT NULL
+                    );
+                    CREATE TRIGGER abort_migrate_ws
+                    BEFORE INSERT ON workspace_planes
+                    BEGIN
+                        SELECT RAISE(ABORT, 'inject migrate failure');
+                    END;",
+                )?;
+                tx.execute(
+                    "INSERT INTO plane_router_ledger (singleton_id, state_json, updated_at)
+                     VALUES (1, ?1, ?2)",
+                    rusqlite::params![legacy_json, crate::store::now_ms()],
+                )?;
+                Ok(())
+            })
+            .expect("seed failing legacy migrate db");
+        let failed_ledger = SessionPlaneBindings::new(failed_dir.path());
+        assert!(failed_ledger.templates().is_empty());
+        assert!(failed_ledger.workspace_bindings().is_empty());
+        let migrate_err = failed_ledger
+            .set_default_plane(Some("cpu"))
+            .expect_err("failed migration puts ledger in error state")
+            .to_string();
+        assert!(
+            migrate_err.starts_with("failed to migrate plane_router_ledger:"),
+            "unexpected error: {migrate_err}"
+        );
+        assert!(
+            failed_db
+                .load_plane_templates_json()
+                .expect("templates rolled back")
+                .is_empty()
+        );
+        let kept_legacy: bool = failed_db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'plane_router_ledger'",
+                    [],
+                    |_| Ok(true),
+                )
+                .optional()
+            })
+            .expect("check failed legacy table preserved")
+            .unwrap_or(false);
+        assert!(kept_legacy, "failed migration must preserve legacy table");
     }
 
     #[test]
@@ -2095,54 +2352,118 @@ mod wo_01_1_tests {
 
         db.with_conn(|conn| {
             conn.execute_batch(
-                "CREATE TRIGGER fail_plane_router_insert
-                 BEFORE INSERT ON plane_router_ledger
-                 BEGIN
-                     SELECT RAISE(ABORT, 'inject insert failure');
-                 END;",
+                "CREATE TRIGGER fail_ws_ins BEFORE INSERT ON workspace_planes
+                 BEGIN SELECT RAISE(ABORT, 'inject ws insert failure'); END;
+                 CREATE TRIGGER fail_ws_upd BEFORE UPDATE ON workspace_planes
+                 BEGIN SELECT RAISE(ABORT, 'inject ws update failure'); END;
+                 CREATE TRIGGER fail_ws_del BEFORE DELETE ON workspace_planes
+                 BEGIN SELECT RAISE(ABORT, 'inject ws delete failure'); END;
+                 CREATE TRIGGER fail_meta_ins BEFORE INSERT ON plane_router_meta
+                 BEGIN SELECT RAISE(ABORT, 'inject meta insert failure'); END;
+                 CREATE TRIGGER fail_meta_upd BEFORE UPDATE ON plane_router_meta
+                 BEGIN SELECT RAISE(ABORT, 'inject meta update failure'); END;
+                 CREATE TRIGGER fail_meta_del BEFORE DELETE ON plane_router_meta
+                 BEGIN SELECT RAISE(ABORT, 'inject meta delete failure'); END;
+                 CREATE TRIGGER fail_tpl_ins BEFORE INSERT ON plane_templates
+                 BEGIN SELECT RAISE(ABORT, 'inject tpl insert failure'); END;
+                 CREATE TRIGGER fail_tpl_upd BEFORE UPDATE ON plane_templates
+                 BEGIN SELECT RAISE(ABORT, 'inject tpl update failure'); END;
+                 CREATE TRIGGER fail_tpl_del BEFORE DELETE ON plane_templates
+                 BEGIN SELECT RAISE(ABORT, 'inject tpl delete failure'); END;
+                 CREATE TRIGGER fail_sess_ins BEFORE INSERT ON plane_session_bindings
+                 BEGIN SELECT RAISE(ABORT, 'inject sess insert failure'); END;
+                 CREATE TRIGGER fail_sess_upd BEFORE UPDATE ON plane_session_bindings
+                 BEGIN SELECT RAISE(ABORT, 'inject sess update failure'); END;
+                 CREATE TRIGGER fail_sess_del BEFORE DELETE ON plane_session_bindings
+                 BEGIN SELECT RAISE(ABORT, 'inject sess delete failure'); END;",
             )
         })
-        .expect("install insert trigger");
+        .expect("install insert/update/delete triggers");
+
         assert!(
             ledger
                 .set_workspace_binding("/proj/alpha", "alpha")
                 .is_err()
         );
-        assert!(ledger.workspace_bindings().is_empty());
+        assert!(ledger.set_default_plane(Some("alpha")).is_err());
+        assert!(ledger.upsert_template(&spec("alpha")).is_err());
         assert!(
-            SessionPlaneBindings::new(dir.path())
-                .workspace_bindings()
-                .is_empty()
+            ledger
+                .set_session_binding("sess-a", &[spec("alpha")])
+                .is_err()
         );
-
-        db.with_conn(|conn| conn.execute_batch("DROP TRIGGER fail_plane_router_insert;"))
-            .expect("drop insert trigger");
-        ledger
-            .set_workspace_binding("/proj/alpha", "alpha")
-            .expect("insert after trigger dropped");
+        assert!(ledger.workspace_bindings().is_empty());
+        assert_eq!(ledger.default_plane(), None);
+        assert!(ledger.templates().is_empty());
+        assert!(ledger.session_bindings().is_empty());
 
         db.with_conn(|conn| {
             conn.execute_batch(
-                "CREATE TRIGGER fail_plane_router_update
-                 BEFORE UPDATE ON plane_router_ledger
-                 BEGIN
-                     SELECT RAISE(ABORT, 'inject update failure');
-                 END;",
+                "DROP TRIGGER fail_ws_ins;
+                 DROP TRIGGER fail_meta_ins;
+                 DROP TRIGGER fail_tpl_ins;
+                 DROP TRIGGER fail_sess_ins;",
             )
         })
-        .expect("install update trigger");
+        .expect("drop insert triggers");
+
+        ledger
+            .set_workspace_binding("/proj/alpha", "alpha")
+            .expect("insert workspace");
+        ledger
+            .set_default_plane(Some("alpha"))
+            .expect("insert default");
+        ledger
+            .upsert_template(&spec_with_param("alpha", "k", "v1"))
+            .expect("insert template");
+        ledger
+            .set_session_binding("sess-a", &[spec("alpha")])
+            .expect("insert session binding");
+
+        assert!(ledger.set_workspace_binding("/proj/alpha", "beta").is_err());
+        assert!(ledger.clear_workspace_binding("/proj/alpha").is_err());
         assert!(ledger.set_default_plane(Some("beta")).is_err());
-        assert!(ledger.set_workspace_binding("/proj/beta", "beta").is_err());
-        assert_eq!(ledger.default_plane(), None);
+        assert!(ledger.set_default_plane(None).is_err());
+        assert!(
+            ledger
+                .upsert_template(&spec_with_param("alpha", "k", "v2"))
+                .is_err()
+        );
+        assert!(ledger.delete_template("alpha").is_err());
+        assert!(
+            ledger
+                .set_session_binding("sess-a", &[spec("beta")])
+                .is_err()
+        );
+        assert!(ledger.clear_session_binding("sess-a").is_err());
+
         assert_eq!(
             ledger.workspace_bindings(),
             binding_map(&[("/proj/alpha", "alpha")])
         );
+        assert_eq!(ledger.default_plane(), Some("alpha".to_string()));
+        assert_eq!(
+            ledger.template("alpha").expect("alpha kept").params["k"],
+            Value::String("v1".to_string())
+        );
+        assert_eq!(
+            ledger.session_binding("sess-a").expect("sess-a kept")[0].id,
+            "alpha"
+        );
+
         let reopened = SessionPlaneBindings::new(dir.path());
-        assert_eq!(reopened.default_plane(), None);
+        assert_eq!(reopened.default_plane(), Some("alpha".to_string()));
         assert_eq!(
             reopened.workspace_bindings(),
             binding_map(&[("/proj/alpha", "alpha")])
+        );
+        assert_eq!(
+            reopened.template("alpha").expect("alpha reopened").params["k"],
+            Value::String("v1".to_string())
+        );
+        assert_eq!(
+            reopened.session_binding("sess-a").expect("sess-a reopened")[0].id,
+            "alpha"
         );
         assert!(!dir.path().join("session_planes.json").exists());
 
@@ -2170,11 +2491,69 @@ mod wo_01_1_tests {
             b"blocked"
         );
 
-        let corrupt_dir = tempfile::tempdir().expect("corrupt tempdir");
+        let corrupt_tpl_dir = tempfile::tempdir().expect("corrupt tpl tempdir");
+        let corrupt_tpl_db =
+            crate::store::StateDb::open(corrupt_tpl_dir.path()).expect("open corrupt tpl db");
+        corrupt_tpl_db
+            .upsert_plane_template_json("bad-tpl", "{not-valid-json")
+            .expect("seed corrupt template json");
+        let corrupt_tpl = SessionPlaneBindings::new(corrupt_tpl_dir.path());
+        assert!(corrupt_tpl.templates().is_empty());
+        let corrupt_tpl_err = corrupt_tpl
+            .set_default_plane(Some("alpha"))
+            .expect_err("corrupt plane_templates rejects writes")
+            .to_string();
+        assert!(
+            corrupt_tpl_err.starts_with("corrupted plane_templates spec_json for bad-tpl:"),
+            "unexpected error: {corrupt_tpl_err}"
+        );
+        assert!(corrupt_tpl.upsert_template(&spec("good-tpl")).is_err());
+        assert_eq!(
+            corrupt_tpl_db
+                .load_plane_templates_json()
+                .expect("read preserved template json")
+                .get("bad-tpl")
+                .map(String::as_str),
+            Some("{not-valid-json")
+        );
+
+        let corrupt_sess_dir = tempfile::tempdir().expect("corrupt sess tempdir");
+        let corrupt_sess_db =
+            crate::store::StateDb::open(corrupt_sess_dir.path()).expect("open corrupt sess db");
+        corrupt_sess_db
+            .upsert_plane_session_binding_json("sess-bad", "{not-valid-json")
+            .expect("seed corrupt session json");
+        let corrupt_sess = SessionPlaneBindings::new(corrupt_sess_dir.path());
+        assert!(corrupt_sess.session_bindings().is_empty());
+        let corrupt_sess_err = corrupt_sess
+            .set_workspace_binding("/proj/alpha", "alpha")
+            .expect_err("corrupt plane_session_bindings rejects writes")
+            .to_string();
+        assert!(
+            corrupt_sess_err
+                .starts_with("corrupted plane_session_bindings specs_json for sess-bad:"),
+            "unexpected error: {corrupt_sess_err}"
+        );
+        assert_eq!(
+            corrupt_sess_db
+                .load_plane_session_bindings_json()
+                .expect("read preserved session json")
+                .get("sess-bad")
+                .map(String::as_str),
+            Some("{not-valid-json")
+        );
+
+        let corrupt_dir = tempfile::tempdir().expect("corrupt legacy tempdir");
         let corrupt_db = crate::store::StateDb::open(corrupt_dir.path()).expect("open corrupt db");
         corrupt_db
             .with_tx(|tx| {
-                tx.execute_batch(PLANE_ROUTER_SCHEMA_SQL)?;
+                tx.execute_batch(
+                    "CREATE TABLE plane_router_ledger (
+                        singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+                        state_json TEXT NOT NULL,
+                        updated_at INTEGER NOT NULL
+                    );",
+                )?;
                 tx.execute(
                     "INSERT INTO plane_router_ledger (singleton_id, state_json, updated_at)
                      VALUES (1, ?1, ?2)",
@@ -2182,7 +2561,7 @@ mod wo_01_1_tests {
                 )?;
                 Ok(())
             })
-            .expect("seed corrupt json");
+            .expect("seed corrupt legacy json");
         let corrupt = SessionPlaneBindings::new(corrupt_dir.path());
         assert!(corrupt.workspace_bindings().is_empty());
         assert!(corrupt.templates().is_empty());
@@ -3051,48 +3430,102 @@ mod tests {
 
     #[test]
     fn extract_inline_activate_directive_strips_markers_and_leading_directive() {
-        assert_eq!(
-            extract_inline_activate_directive("/activate fix the build"),
-            Some("fix the build".to_string())
+        let activate_md_lf = format!(
+            "---\ndescription: Activate this Molten session and take over from other control clients\n---\n\n{}\n接管任务\n",
+            INLINE_ACTIVATE_TAG_SELF
         );
-        assert_eq!(
-            extract_inline_activate_directive("  /activate\tdebug tests  "),
-            Some("debug tests".to_string())
+        let activate_md_crlf = format!(
+            "\r\n---\r\ndescription: Activate this Molten session\r\n---\r\n\r\n{}\r\n接管任务\r\n",
+            INLINE_ACTIVATE_TAG_SELF
         );
-        assert_eq!(
-            extract_inline_activate_directive("/activate\nresume task"),
-            Some("resume task".to_string())
+        let empty_frontmatter_pair =
+            format!("---\n---\n{} run the tests", INLINE_ACTIVATE_TAG_PAIR);
+        let frontmatter_cmd = "---\ndescription: cmd\n---\n/activate resume";
+        let frontmatter_bare = format!(
+            "---\ndescription: Activate this Molten session\n---\n\n{}\n\n",
+            INLINE_ACTIVATE_TAG_SELF
         );
-        assert_eq!(
-            extract_inline_activate_directive("Please continue <molten-activate/>"),
-            Some("Please continue".to_string())
+        let tag_self_leading = format!("{} run the tests", INLINE_ACTIVATE_TAG_SELF);
+        let tag_pair_leading = format!("{} run the tests", INLINE_ACTIVATE_TAG_PAIR);
+        let tag_ws_leading = format!("  \t{}\n接管任务  ", INLINE_ACTIVATE_TAG_SELF);
+        let tag_then_cmd = format!("{} /activate ship it", INLINE_ACTIVATE_TAG_SELF);
+        let cmd_then_pair = format!("/activate {} ship it", INLINE_ACTIVATE_TAG_PAIR);
+        let cmd_then_tag_only = format!("/activate {}", INLINE_ACTIVATE_TAG_SELF);
+        let tag_then_cmd_only = format!("{} /activate", INLINE_ACTIVATE_TAG_SELF);
+        let tag_then_double_cmd = format!("{} /activate /activate twice", INLINE_ACTIVATE_TAG_SELF);
+        let tag_then_tag = format!(
+            "{} {} inner",
+            INLINE_ACTIVATE_TAG_SELF, INLINE_ACTIVATE_TAG_SELF
         );
-        assert_eq!(
-            extract_inline_activate_directive("<molten-activate></molten-activate> run the tests"),
-            Some("run the tests".to_string())
+        let cmd_then_two_tags = format!(
+            "/activate {} {} inner",
+            INLINE_ACTIVATE_TAG_SELF, INLINE_ACTIVATE_TAG_PAIR
         );
-        assert_eq!(
-            extract_inline_activate_directive("<molten-activate/> /activate ship it"),
-            Some("ship it".to_string())
+        let tag_keeps_trailing_tag = format!(
+            "{} keep {} trailing",
+            INLINE_ACTIVATE_TAG_SELF, INLINE_ACTIVATE_TAG_SELF
         );
-        assert_eq!(
-            extract_inline_activate_directive("/activate <molten-activate/>"),
-            Some("Continue from the current session state.".to_string())
-        );
+        let tag_then_path = format!("{} /activate/path", INLINE_ACTIVATE_TAG_SELF);
+        let cmd_then_stuck_tag = format!("/activate {}stuck", INLINE_ACTIVATE_TAG_SELF);
+
+        for (input, expected) in [
+            ("/activate fix the build", "fix the build"),
+            ("  /activate\tdebug tests  ", "debug tests"),
+            ("/activate\nresume task", "resume task"),
+            (tag_self_leading.as_str(), "run the tests"),
+            (tag_pair_leading.as_str(), "run the tests"),
+            (tag_ws_leading.as_str(), "接管任务"),
+            (tag_then_cmd.as_str(), "ship it"),
+            (cmd_then_pair.as_str(), "ship it"),
+            (cmd_then_tag_only.as_str(), INLINE_ACTIVATE_FALLBACK_PROMPT),
+            (tag_then_cmd_only.as_str(), INLINE_ACTIVATE_FALLBACK_PROMPT),
+            (activate_md_lf.as_str(), "接管任务"),
+            (activate_md_crlf.as_str(), "接管任务"),
+            (empty_frontmatter_pair.as_str(), "run the tests"),
+            (frontmatter_cmd, "resume"),
+            (frontmatter_bare.as_str(), INLINE_ACTIVATE_FALLBACK_PROMPT),
+            (tag_then_double_cmd.as_str(), "/activate twice"),
+            (
+                tag_then_tag.as_str(),
+                &format!("{} inner", INLINE_ACTIVATE_TAG_SELF),
+            ),
+            (
+                cmd_then_two_tags.as_str(),
+                &format!("{} inner", INLINE_ACTIVATE_TAG_PAIR),
+            ),
+            (
+                tag_keeps_trailing_tag.as_str(),
+                &format!("keep {} trailing", INLINE_ACTIVATE_TAG_SELF),
+            ),
+            (tag_then_path.as_str(), "/activate/path"),
+            (
+                cmd_then_stuck_tag.as_str(),
+                &format!("{}stuck", INLINE_ACTIVATE_TAG_SELF),
+            ),
+        ] {
+            assert_eq!(
+                extract_inline_activate_directive(input),
+                Some(expected.to_string()),
+                "unexpected result for {input:?}"
+            );
+        }
     }
 
     #[test]
     fn extract_inline_activate_directive_falls_back_for_bare_markers() {
+        let pair_padded = format!("  {}  ", INLINE_ACTIVATE_TAG_PAIR);
+        let self_multiline = format!("\n{}\r\n", INLINE_ACTIVATE_TAG_SELF);
         for bare in [
             "/activate",
             "  /activate   ",
             "/activate\t\n",
-            "<molten-activate/>",
-            "  <molten-activate></molten-activate>  ",
+            INLINE_ACTIVATE_TAG_SELF,
+            pair_padded.as_str(),
+            self_multiline.as_str(),
         ] {
             assert_eq!(
                 extract_inline_activate_directive(bare),
-                Some("Continue from the current session state.".to_string()),
+                Some(INLINE_ACTIVATE_FALLBACK_PROMPT.to_string()),
                 "unexpected fallback mismatch for {bare:?}"
             );
         }
@@ -3100,7 +3533,62 @@ mod tests {
 
     #[test]
     fn extract_inline_activate_directive_rejects_paths_words_and_inline_mentions() {
-        for plain in [
+        let dynamic_cases = [
+            format!("Please continue {}", INLINE_ACTIVATE_TAG_SELF),
+            format!("继续任务 {}", INLINE_ACTIVATE_TAG_SELF),
+            format!("prefix {} suffix", INLINE_ACTIVATE_TAG_PAIR),
+            format!("`{}`", INLINE_ACTIVATE_TAG_SELF),
+            format!("`{}`", INLINE_ACTIVATE_TAG_PAIR),
+            format!("'{}'", INLINE_ACTIVATE_TAG_SELF),
+            format!("\"{}\"", INLINE_ACTIVATE_TAG_SELF),
+            format!("```\n{}\n```", INLINE_ACTIVATE_TAG_SELF),
+            format!("```xml\n{}\n```", INLINE_ACTIVATE_TAG_PAIR),
+            format!(
+                "Code review note:\n{}\ncheck this line",
+                INLINE_ACTIVATE_TAG_SELF
+            ),
+            format!("First paragraph\n\n{}\nrest", INLINE_ACTIVATE_TAG_PAIR),
+            format!(
+                "---\ndescription: unclosed\n{}\n接管任务",
+                INLINE_ACTIVATE_TAG_SELF
+            ),
+            format!(
+                "---\ndescription: pseudo\n---extra\n{}",
+                INLINE_ACTIVATE_TAG_SELF
+            ),
+            format!(
+                "---\ndescription: spaced close\n--- \n{}",
+                INLINE_ACTIVATE_TAG_SELF
+            ),
+            format!(
+                "---\ndescription: double\n---\n---\n{}",
+                INLINE_ACTIVATE_TAG_SELF
+            ),
+            format!(
+                "--- \ndescription: spaced open\n---\n{}",
+                INLINE_ACTIVATE_TAG_SELF
+            ),
+            format!(
+                "---\ndescription: body first\n---\n\nnormal intro\n{}",
+                INLINE_ACTIVATE_TAG_SELF
+            ),
+            format!(
+                "---\ndescription: crlf extra\r\n---\r\r\n{}",
+                INLINE_ACTIVATE_TAG_SELF
+            ),
+            format!(
+                "---\ndescription: glued after frontmatter\n---\n{}x",
+                INLINE_ACTIVATE_TAG_SELF
+            ),
+            format!("{}x", INLINE_ACTIVATE_TAG_SELF),
+            format!("{}`", INLINE_ACTIVATE_TAG_SELF),
+            format!("{}\"", INLINE_ACTIVATE_TAG_SELF),
+            format!("{}'", INLINE_ACTIVATE_TAG_SELF),
+            format!("{}suffix", INLINE_ACTIVATE_TAG_PAIR),
+            format!("{})", INLINE_ACTIVATE_TAG_PAIR),
+            format!("{},", INLINE_ACTIVATE_TAG_PAIR),
+        ];
+        let static_cases = [
             "",
             "  ",
             "/activate/foo",
@@ -3111,7 +3599,12 @@ mod tests {
             "run /activate/path test",
             "plain text without marker",
             "<molten-activate>",
-        ] {
+            "---\ndescription: no marker\n---",
+        ];
+        for plain in static_cases
+            .into_iter()
+            .chain(dynamic_cases.iter().map(String::as_str))
+        {
             assert_eq!(
                 extract_inline_activate_directive(plain),
                 None,

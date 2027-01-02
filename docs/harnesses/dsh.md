@@ -8,7 +8,7 @@
 flowchart LR
   D["dsh CLI (interactive / headless / --session-id)"] -->|"openai-completions (cordis.patch.yml)"| G["Optional Gateway (magpie :3425)"]
   G -->|"127.0.0.1:8318/v1 (or :8319/v1)"| M["molten"]
-  M -->|"local_mcp + hook-gate / patch / --tools ''"| U["Upstream Runtime (acp / dsh --profile acp / claude-code)"]
+  M -->|"local_mcp + hook-gate / patch / --tools '' / --strict-config"| U["Upstream Runtime (acp / dsh --profile acp / claude-code / codex)"]
 ```
 
 | 接入项 | 位置 / 配置说明 |

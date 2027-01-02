@@ -30,6 +30,23 @@ struct ClaudeSessionState {
     mcp_config_path: Option<PathBuf>,
 }
 
+#[derive(Default)]
+struct CancelState {
+    /// `Some(pid)` while a spawned child is active; `None` during pre-spawn setup.
+    active_turns: HashMap<String, Option<u32>>,
+    /// Unconsumed cancel requests for `session_id`.
+    cancelled: HashSet<String>,
+}
+
+fn cancelled_outcome() -> PromptOutcome {
+    PromptOutcome {
+        response: String::new(),
+        stop_reason: Some("cancelled".to_string()),
+        usage: None,
+        image_direct_supported: None,
+    }
+}
+
 const QODER_APP_ELECTRON_BIN: &str = "/Applications/Qoder.app/Contents/MacOS/Qoder";
 const QODER_APP_WORKER_JS: &str =
     "/Applications/Qoder.app/Contents/Resources/app/resources/bin/worker/dist/main.js";
@@ -127,8 +144,7 @@ pub struct ClaudeCodeHarnessDriver {
     extra_env: HashMap<String, String>,
     capabilities: Mutex<CapabilitySnapshot>,
     sessions: Mutex<HashMap<String, ClaudeSessionState>>,
-    active_pids: Mutex<HashMap<String, u32>>,
-    cancelled: Mutex<HashSet<String>>,
+    cancel_state: Mutex<CancelState>,
 }
 
 impl ClaudeCodeHarnessDriver {
@@ -198,8 +214,7 @@ impl ClaudeCodeHarnessDriver {
             extra_env,
             capabilities: Mutex::new(molten_cfg.default_capabilities()),
             sessions: Mutex::new(HashMap::new()),
-            active_pids: Mutex::new(HashMap::new()),
-            cancelled: Mutex::new(HashSet::new()),
+            cancel_state: Mutex::new(CancelState::default()),
         })
     }
 
@@ -489,6 +504,11 @@ impl ReasoningDriver for Arc<ClaudeCodeHarnessDriver> {
                 },
             );
         }
+        if let Ok(mut cs) = self.cancel_state.lock()
+            && !cs.active_turns.contains_key(session_id)
+        {
+            cs.cancelled.remove(session_id);
+        }
         Ok(OpenedSession {
             session_id: session_id.to_string(),
             models: self.default_models(),
@@ -518,8 +538,11 @@ impl ReasoningDriver for Arc<ClaudeCodeHarnessDriver> {
             .and_then(|g| g.get(session_id).cloned())
             .ok_or_else(|| DriverError::Rpc(format!("unknown claude session {session_id}")))?;
 
-        if let Ok(mut c) = self.cancelled.lock() {
-            c.remove(session_id);
+        if let Ok(mut cs) = self.cancel_state.lock() {
+            if cs.cancelled.remove(session_id) {
+                return Ok(cancelled_outcome());
+            }
+            cs.active_turns.insert(session_id.to_string(), None);
         }
 
         let mut prompt_parts = Vec::new();
@@ -554,9 +577,25 @@ impl ReasoningDriver for Arc<ClaudeCodeHarnessDriver> {
         }
         configure_process_group(&mut cmd);
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| DriverError::Spawn(format!("failed to spawn {program}: {e}")))?;
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                let was_cancelled = self
+                    .cancel_state
+                    .lock()
+                    .map(|mut cs| {
+                        cs.active_turns.remove(session_id);
+                        cs.cancelled.remove(session_id)
+                    })
+                    .unwrap_or(false);
+                if was_cancelled {
+                    return Ok(cancelled_outcome());
+                }
+                return Err(DriverError::Spawn(format!(
+                    "failed to spawn {program}: {e}"
+                )));
+            }
+        };
         // Mark started on spawn so cancelled or interrupted turns retry with --resume.
         if let Ok(mut g) = self.sessions.lock()
             && let Some(st) = g.get_mut(session_id)
@@ -564,8 +603,23 @@ impl ReasoningDriver for Arc<ClaudeCodeHarnessDriver> {
             st.session_started = true;
         }
         let pid = child.id().unwrap_or(0);
-        if let Ok(mut active) = self.active_pids.lock() {
-            active.insert(session_id.to_string(), pid);
+        let cancelled_during_spawn = self
+            .cancel_state
+            .lock()
+            .map(|mut cs| {
+                if cs.cancelled.remove(session_id) {
+                    cs.active_turns.remove(session_id);
+                    true
+                } else {
+                    cs.active_turns.insert(session_id.to_string(), Some(pid));
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if cancelled_during_spawn {
+            terminate_process_group(pid, 100).await;
+            let _ = child.wait().await;
+            return Ok(cancelled_outcome());
         }
 
         if let Some(mut stdin) = child.stdin.take() {
@@ -574,14 +628,24 @@ impl ReasoningDriver for Arc<ClaudeCodeHarnessDriver> {
             drop(stdin);
         }
 
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| DriverError::Spawn("missing claude stdout".to_string()))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| DriverError::Spawn("missing claude stderr".to_string()))?;
+        let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+            let was_cancelled = self
+                .cancel_state
+                .lock()
+                .map(|mut cs| {
+                    cs.active_turns.remove(session_id);
+                    cs.cancelled.remove(session_id)
+                })
+                .unwrap_or(false);
+            terminate_process_group(pid, 100).await;
+            let _ = child.wait().await;
+            if was_cancelled {
+                return Ok(cancelled_outcome());
+            }
+            return Err(DriverError::Spawn(
+                "missing claude stdout or stderr".to_string(),
+            ));
+        };
 
         let stderr_task = tokio::spawn(async move {
             let mut err_str = String::new();
@@ -722,24 +786,19 @@ impl ReasoningDriver for Arc<ClaudeCodeHarnessDriver> {
             Ok(read_flow.await)
         };
 
-        if let Ok(mut active) = self.active_pids.lock() {
-            active.remove(session_id);
-        }
-
         let was_cancelled = self
-            .cancelled
+            .cancel_state
             .lock()
-            .map(|mut c| c.remove(session_id))
+            .map(|mut cs| {
+                cs.active_turns.remove(session_id);
+                cs.cancelled.remove(session_id)
+            })
             .unwrap_or(false);
 
         if was_cancelled {
             terminate_process_group(pid, 100).await;
-            return Ok(PromptOutcome {
-                response: String::new(),
-                stop_reason: Some("cancelled".to_string()),
-                usage: None,
-                image_direct_supported: None,
-            });
+            let _ = child.wait().await;
+            return Ok(cancelled_outcome());
         }
 
         let Ok((wait_res, stderr_text, final_text, usage_out, is_err_result, streamed_any_text)) =
@@ -807,14 +866,10 @@ impl ReasoningDriver for Arc<ClaudeCodeHarnessDriver> {
     }
 
     fn cancel(&self, session_id: &str) {
-        if let Ok(mut c) = self.cancelled.lock() {
-            c.insert(session_id.to_string());
-        }
-        let pid_opt = self
-            .active_pids
-            .lock()
-            .ok()
-            .and_then(|m| m.get(session_id).copied());
+        let pid_opt = self.cancel_state.lock().ok().and_then(|mut cs| {
+            cs.cancelled.insert(session_id.to_string());
+            cs.active_turns.get(session_id).copied().flatten()
+        });
         if let Some(pid) = pid_opt {
             tokio::spawn(async move {
                 terminate_process_group(pid, 150).await;
@@ -828,6 +883,11 @@ impl ReasoningDriver for Arc<ClaudeCodeHarnessDriver> {
             .lock()
             .ok()
             .and_then(|mut g| g.remove(session_id));
+        if let Ok(mut cs) = self.cancel_state.lock()
+            && !cs.active_turns.contains_key(session_id)
+        {
+            cs.cancelled.remove(session_id);
+        }
         if let Some(st) = removed
             && let Some(p) = st.mcp_config_path
         {
@@ -842,9 +902,9 @@ impl ReasoningDriver for Arc<ClaudeCodeHarnessDriver> {
 
     async fn shutdown(&self) {
         let pids: Vec<u32> = self
-            .active_pids
+            .cancel_state
             .lock()
-            .map(|mut m| m.drain().map(|(_, pid)| pid).collect())
+            .map(|mut cs| cs.active_turns.drain().filter_map(|(_, pid)| pid).collect())
             .unwrap_or_default();
         for pid in pids {
             terminate_process_group(pid, 200).await;
@@ -2670,5 +2730,804 @@ esac
             !state_db_path(&state_dir).exists(),
             "quiet crashed first prompt must not persist session"
         );
+    }
+
+    #[cfg(unix)]
+    fn write_cancel_fake_claude_script(dir: &Path, name: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        let tmp = dir.join(format!(".{name}.{}.tmp", Uuid::new_v4()));
+        let body = r#"#!/bin/sh
+LOG="${FAKE_CLI_LOG}"
+MODE="ok"
+if [ -n "${FAKE_CLI_MODE_FILE:-}" ] && [ -f "${FAKE_CLI_MODE_FILE}" ]; then
+  MODE="$(cat "${FAKE_CLI_MODE_FILE}")"
+fi
+{
+  printf 'ARGS:'
+  for a in "$@"; do
+    printf ' [%s]' "$a"
+  done
+  printf '\n'
+} >> "$LOG"
+cat >/dev/null
+if [ "$MODE" = "block_until_killed" ]; then
+  sleep 10 &
+  CHILD_PID=$!
+  if [ -n "${FAKE_CLI_PID_FILE:-}" ]; then
+    printf '%s\n%s\n' "$$" "$CHILD_PID" > "${FAKE_CLI_PID_FILE}.tmp"
+    mv "${FAKE_CLI_PID_FILE}.tmp" "${FAKE_CLI_PID_FILE}"
+  fi
+  if [ -n "${FAKE_CLI_READY_FILE:-}" ]; then
+    printf 'ready\n' > "${FAKE_CLI_READY_FILE}.tmp"
+    mv "${FAKE_CLI_READY_FILE}.tmp" "${FAKE_CLI_READY_FILE}"
+  fi
+  wait "$CHILD_PID"
+  exit 0
+fi
+printf '%s\n' '{"type":"result","result":"ok","is_error":false}'
+exit 0
+"#;
+        fs::write(&tmp, body).expect("write temp cancel fake claude script");
+        let mut perms = fs::metadata(&tmp)
+            .expect("temp script metadata")
+            .permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&tmp, perms).expect("chmod temp cancel fake claude script");
+        fs::rename(&tmp, &path).expect("rename cancel fake claude script");
+        path
+    }
+
+    #[cfg(unix)]
+    fn write_file_atomic(path: &Path, content: &str) {
+        let tmp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+        fs::write(&tmp, content).expect("write temp file");
+        fs::rename(&tmp, path).expect("rename temp file");
+    }
+
+    #[cfg(unix)]
+    #[allow(unsafe_code)]
+    fn is_process_gone(pid: i32) -> bool {
+        let rc = unsafe { libc::kill(pid, 0) };
+        rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pre_spawn_cancel_skips_spawn_and_subsequent_prompt_recovers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_dir = dir.path().join("pre-spawn-state");
+        let log_path = dir.path().join("calls.log");
+        let script = write_cancel_fake_claude_script(dir.path(), "fake-cli-pre-spawn.sh");
+
+        let molten = MoltenConfig::default();
+        let cfg = ClaudeDriverConfig {
+            bin: script.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let extra_env = HashMap::from([(
+            "FAKE_CLI_LOG".to_string(),
+            log_path.to_string_lossy().into_owned(),
+        )]);
+        let driver = ClaudeCodeHarnessDriver::new(
+            &molten,
+            &cfg,
+            state_dir,
+            dir.path().to_path_buf(),
+            extra_env,
+        );
+        let opened = driver
+            .new_session(SessionOpenOptions::default())
+            .await
+            .expect("new_session");
+
+        driver.cancel(&opened.session_id);
+        let cancelled = tokio::time::timeout(
+            Duration::from_secs(5),
+            driver.prompt(
+                &opened.session_id,
+                vec![PromptBlock::Text {
+                    text: "should not spawn".to_string(),
+                }],
+                5_000,
+                Box::new(|_| {}),
+            ),
+        )
+        .await
+        .expect("pre-spawn cancel must finish promptly")
+        .expect("pre-spawn cancel returns Ok");
+        assert_eq!(cancelled.stop_reason.as_deref(), Some("cancelled"));
+        assert!(
+            !log_path.exists(),
+            "pre-spawn cancel must not spawn a child process"
+        );
+
+        let recovered = tokio::time::timeout(
+            Duration::from_secs(5),
+            driver.prompt(
+                &opened.session_id,
+                vec![PromptBlock::Text {
+                    text: "next turn".to_string(),
+                }],
+                5_000,
+                Box::new(|_| {}),
+            ),
+        )
+        .await
+        .expect("recovery prompt must finish promptly")
+        .expect("recovery prompt must succeed");
+        assert_eq!(recovered.stop_reason.as_deref(), Some("end_turn"));
+        assert_eq!(recovered.response, "ok");
+
+        let log = fs::read_to_string(&log_path).expect("read calls.log");
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "expected exactly one spawned process: {log}"
+        );
+        assert!(
+            lines[0].contains("[--session-id]") && !lines[0].contains("[--resume]"),
+            "pre-spawn cancel must not mark session_started: {}",
+            lines[0]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn load_session_clears_stale_cancel_and_honors_cancel_after_load() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_dir = dir.path().join("load-cancel-state");
+        let log_path = dir.path().join("calls.log");
+        let script = write_cancel_fake_claude_script(dir.path(), "fake-cli-load-cancel.sh");
+
+        let molten = MoltenConfig::default();
+        let cfg = ClaudeDriverConfig {
+            bin: script.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let extra_env = HashMap::from([(
+            "FAKE_CLI_LOG".to_string(),
+            log_path.to_string_lossy().into_owned(),
+        )]);
+        let driver = ClaudeCodeHarnessDriver::new(
+            &molten,
+            &cfg,
+            state_dir,
+            dir.path().to_path_buf(),
+            extra_env,
+        );
+        let opened = driver
+            .new_session(SessionOpenOptions::default())
+            .await
+            .expect("new_session");
+
+        let first = tokio::time::timeout(
+            Duration::from_secs(5),
+            driver.prompt(
+                &opened.session_id,
+                vec![PromptBlock::Text {
+                    text: "seed session".to_string(),
+                }],
+                5_000,
+                Box::new(|_| {}),
+            ),
+        )
+        .await
+        .expect("seed prompt deadline")
+        .expect("seed prompt ok");
+        assert_eq!(first.stop_reason.as_deref(), Some("end_turn"));
+
+        driver.cancel(&opened.session_id);
+        driver
+            .load_session(&opened.session_id, SessionOpenOptions::default())
+            .await
+            .expect("load_session clears stale cancel");
+        let after_load = tokio::time::timeout(
+            Duration::from_secs(5),
+            driver.prompt(
+                &opened.session_id,
+                vec![PromptBlock::Text {
+                    text: "after stale cancel cleared".to_string(),
+                }],
+                5_000,
+                Box::new(|_| {}),
+            ),
+        )
+        .await
+        .expect("prompt after load deadline")
+        .expect("prompt after load must succeed");
+        assert_eq!(after_load.stop_reason.as_deref(), Some("end_turn"));
+        assert_eq!(after_load.response, "ok");
+
+        driver
+            .load_session(&opened.session_id, SessionOpenOptions::default())
+            .await
+            .expect("reload session");
+        driver.cancel(&opened.session_id);
+        let cancelled = tokio::time::timeout(
+            Duration::from_secs(5),
+            driver.prompt(
+                &opened.session_id,
+                vec![PromptBlock::Text {
+                    text: "cancelled after load".to_string(),
+                }],
+                5_000,
+                Box::new(|_| {}),
+            ),
+        )
+        .await
+        .expect("post-load cancel deadline")
+        .expect("post-load cancel ok");
+        assert_eq!(cancelled.stop_reason.as_deref(), Some("cancelled"));
+
+        let log_after_cancel = fs::read_to_string(&log_path).expect("read calls.log");
+        assert_eq!(
+            log_after_cancel.lines().count(),
+            2,
+            "cancel after load_session must not spawn: {log_after_cancel}"
+        );
+
+        let resumed = tokio::time::timeout(
+            Duration::from_secs(5),
+            driver.prompt(
+                &opened.session_id,
+                vec![PromptBlock::Text {
+                    text: "resume after cancel".to_string(),
+                }],
+                5_000,
+                Box::new(|_| {}),
+            ),
+        )
+        .await
+        .expect("resume prompt deadline")
+        .expect("resume prompt ok");
+        assert_eq!(resumed.stop_reason.as_deref(), Some("end_turn"));
+
+        let log_final = fs::read_to_string(&log_path).expect("read final calls.log");
+        let lines: Vec<&str> = log_final.lines().collect();
+        assert_eq!(lines.len(), 3, "expected 3 spawned calls: {log_final}");
+        assert!(lines[1].contains("[--resume]"));
+        assert!(lines[2].contains("[--resume]"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mid_turn_cancel_terminates_process_group_and_allows_resume() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_dir = dir.path().join("mid-turn-state");
+        let log_path = dir.path().join("calls.log");
+        let mode_file = dir.path().join("mode");
+        let ready_file = dir.path().join("ready");
+        let pid_file = dir.path().join("pids");
+        let script = write_cancel_fake_claude_script(dir.path(), "fake-cli-mid-turn.sh");
+        write_file_atomic(&mode_file, "block_until_killed");
+
+        let molten = MoltenConfig::default();
+        let cfg = ClaudeDriverConfig {
+            bin: script.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let extra_env = HashMap::from([
+            (
+                "FAKE_CLI_LOG".to_string(),
+                log_path.to_string_lossy().into_owned(),
+            ),
+            (
+                "FAKE_CLI_MODE_FILE".to_string(),
+                mode_file.to_string_lossy().into_owned(),
+            ),
+            (
+                "FAKE_CLI_READY_FILE".to_string(),
+                ready_file.to_string_lossy().into_owned(),
+            ),
+            (
+                "FAKE_CLI_PID_FILE".to_string(),
+                pid_file.to_string_lossy().into_owned(),
+            ),
+        ]);
+        let driver = ClaudeCodeHarnessDriver::new(
+            &molten,
+            &cfg,
+            state_dir,
+            dir.path().to_path_buf(),
+            extra_env,
+        );
+        let opened = driver
+            .new_session(SessionOpenOptions::default())
+            .await
+            .expect("new_session");
+
+        let task_driver = Arc::clone(&driver);
+        let task_sid = opened.session_id.clone();
+        let prompt_task = tokio::spawn(async move {
+            task_driver
+                .prompt(
+                    &task_sid,
+                    vec![PromptBlock::Text {
+                        text: "block until cancelled".to_string(),
+                    }],
+                    5_000,
+                    Box::new(|_| {}),
+                )
+                .await
+        });
+
+        let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !ready_file.exists() {
+            assert!(
+                tokio::time::Instant::now() < ready_deadline,
+                "fake CLI did not reach ready barrier"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        driver.cancel(&opened.session_id);
+        let cancelled = tokio::time::timeout(Duration::from_secs(5), prompt_task)
+            .await
+            .expect("mid-turn cancel must finish within 5s")
+            .expect("prompt task join")
+            .expect("mid-turn cancel returns Ok");
+        assert_eq!(cancelled.stop_reason.as_deref(), Some("cancelled"));
+
+        let pids: Vec<i32> = fs::read_to_string(&pid_file)
+            .expect("read pid_file")
+            .lines()
+            .filter_map(|l| l.trim().parse::<i32>().ok())
+            .collect();
+        assert_eq!(
+            pids.len(),
+            2,
+            "expected shell and grandchild pids: {pids:?}"
+        );
+        let kill_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !pids.iter().all(|&pid| is_process_gone(pid)) {
+            assert!(
+                tokio::time::Instant::now() < kill_deadline,
+                "process group members still alive after cancel: {pids:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        write_file_atomic(&mode_file, "ok");
+        let resumed = tokio::time::timeout(
+            Duration::from_secs(5),
+            driver.prompt(
+                &opened.session_id,
+                vec![PromptBlock::Text {
+                    text: "follow-up after cancel".to_string(),
+                }],
+                5_000,
+                Box::new(|_| {}),
+            ),
+        )
+        .await
+        .expect("follow-up prompt deadline")
+        .expect("follow-up prompt must succeed");
+        assert_eq!(resumed.stop_reason.as_deref(), Some("end_turn"));
+        assert_eq!(resumed.response, "ok");
+
+        let log = fs::read_to_string(&log_path).expect("read calls.log");
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 2, "expected 2 spawned calls: {log}");
+        assert!(lines[0].contains("[--session-id]"));
+        assert!(lines[1].contains("[--resume]"));
+    }
+
+    #[cfg(unix)]
+    struct ProcessGroupGuard(Option<u32>);
+
+    #[cfg(unix)]
+    impl Drop for ProcessGroupGuard {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0.take() {
+                crate::proc_group::signal_group_or_pid(pid, libc::SIGKILL);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn spawn_error_returns_spawn_err_when_cancel_state_clean_or_poisoned() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing_bin = dir.path().join("missing-claude-bin");
+        let molten = MoltenConfig::default();
+        let cfg = ClaudeDriverConfig {
+            bin: missing_bin.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let driver = ClaudeCodeHarnessDriver::new(
+            &molten,
+            &cfg,
+            dir.path().join("spawn-err-state"),
+            dir.path().to_path_buf(),
+            HashMap::new(),
+        );
+        let opened = driver
+            .new_session(SessionOpenOptions::default())
+            .await
+            .expect("new_session");
+
+        let clean_err = tokio::time::timeout(
+            Duration::from_secs(3),
+            driver.prompt(
+                &opened.session_id,
+                vec![PromptBlock::Text {
+                    text: "clean spawn error".to_string(),
+                }],
+                3_000,
+                Box::new(|_| {}),
+            ),
+        )
+        .await
+        .expect("clean spawn error deadline")
+        .expect_err("missing binary must return Spawn error");
+        assert!(
+            matches!(&clean_err, DriverError::Spawn(msg) if msg.contains("failed to spawn")),
+            "unexpected clean error: {clean_err:?}"
+        );
+        assert!(
+            driver
+                .cancel_state
+                .lock()
+                .expect("lock cancel_state")
+                .active_turns
+                .is_empty()
+        );
+
+        let driver_poison = Arc::clone(&driver);
+        let _ = std::thread::spawn(move || {
+            let _guard = driver_poison
+                .cancel_state
+                .lock()
+                .expect("lock cancel_state to poison");
+            panic!("intentional cancel_state poison");
+        })
+        .join();
+        assert!(driver.cancel_state.is_poisoned());
+
+        let poisoned_err = tokio::time::timeout(
+            Duration::from_secs(3),
+            driver.prompt(
+                &opened.session_id,
+                vec![PromptBlock::Text {
+                    text: "poisoned spawn error".to_string(),
+                }],
+                3_000,
+                Box::new(|_| {}),
+            ),
+        )
+        .await
+        .expect("poisoned spawn error deadline")
+        .expect_err("poisoned cancel_state must still propagate Spawn error");
+        assert!(
+            matches!(&poisoned_err, DriverError::Spawn(msg) if msg.contains("failed to spawn")),
+            "unexpected poisoned error: {poisoned_err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_during_spawn_aborts_before_stdin_write_and_marks_started() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_dir = dir.path().join("during-spawn-state");
+        let script = dir.path().join("fake-cli-spawn-cancel.sh");
+        let tmp = dir
+            .path()
+            .join(format!(".fake-cli-spawn-cancel.{}.tmp", Uuid::new_v4()));
+        fs::write(
+            &tmp,
+            "#!/bin/sh\ncat > \"$FAKE_CLI_STDIN\"\nprintf '%s\\n' '{\"type\":\"result\",\"result\":\"ok\",\"is_error\":false}'\n",
+        )
+        .expect("write spawn-cancel script");
+        let mut perms = fs::metadata(&tmp).expect("script metadata").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&tmp, perms).expect("chmod spawn-cancel script");
+        fs::rename(&tmp, &script).expect("rename spawn-cancel script");
+
+        let molten = MoltenConfig::default();
+        let cfg = ClaudeDriverConfig {
+            bin: script.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+
+        let mut hit_during_spawn = false;
+        for attempt in 0..20 {
+            let stdin_path = dir.path().join(format!("stdin-{attempt}.txt"));
+            let extra_env = HashMap::from([(
+                "FAKE_CLI_STDIN".to_string(),
+                stdin_path.to_string_lossy().into_owned(),
+            )]);
+            let driver = ClaudeCodeHarnessDriver::new(
+                &molten,
+                &cfg,
+                state_dir.clone(),
+                dir.path().to_path_buf(),
+                extra_env,
+            );
+            let opened = driver
+                .new_session(SessionOpenOptions::default())
+                .await
+                .expect("new_session");
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let inserted = Arc::new(AtomicBool::new(false));
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let stop_w = Arc::clone(&stop);
+            let inserted_w = Arc::clone(&inserted);
+            let driver_w = Arc::clone(&driver);
+            let sid_w = opened.session_id.clone();
+            let watcher = std::thread::spawn(move || {
+                let _ = ready_tx.send(());
+                while !stop_w.load(Ordering::Acquire) {
+                    let hit = driver_w
+                        .cancel_state
+                        .lock()
+                        .map(|mut cs| {
+                            if cs.active_turns.get(&sid_w) == Some(&None) {
+                                cs.cancelled.insert(sid_w.clone());
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                    if hit {
+                        inserted_w.store(true, Ordering::Release);
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+            });
+            ready_rx.recv().expect("watcher ready");
+
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(3),
+                driver.prompt(
+                    &opened.session_id,
+                    vec![PromptBlock::Text {
+                        text: "during-spawn".to_string(),
+                    }],
+                    3_000,
+                    Box::new(|_| {}),
+                ),
+            )
+            .await
+            .expect("cancel during spawn deadline")
+            .expect("cancel during spawn must return Ok");
+            stop.store(true, Ordering::Release);
+            watcher.join().expect("join watcher");
+
+            assert_eq!(
+                outcome.stop_reason.as_deref(),
+                Some("cancelled"),
+                "attempt {attempt}: cancel during spawn must return cancelled"
+            );
+            let cs = driver.cancel_state.lock().expect("lock cancel_state");
+            assert!(!cs.active_turns.contains_key(&opened.session_id));
+            assert!(!cs.cancelled.contains(&opened.session_id));
+            drop(cs);
+            assert!(
+                !state_db_path(&state_dir).exists(),
+                "cancelled prompt must not persist known session"
+            );
+
+            let stdin_body = fs::read_to_string(&stdin_path).unwrap_or_default();
+            if inserted.load(Ordering::Acquire) && !stdin_body.contains("during-spawn") {
+                let started = driver
+                    .sessions
+                    .lock()
+                    .expect("lock sessions")
+                    .get(&opened.session_id)
+                    .is_some_and(|st| st.session_started);
+                assert!(started, "spawned turn must mark session_started");
+                hit_during_spawn = true;
+                break;
+            }
+        }
+        assert!(
+            hit_during_spawn,
+            "did not observe cancelled_during_spawn window within 20 attempts"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_with_pending_cancel_terminates_and_reaps_child() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("fake-cli-timeout-cancel.sh");
+        let tmp = dir
+            .path()
+            .join(format!(".fake-cli-timeout-cancel.{}.tmp", Uuid::new_v4()));
+        fs::write(&tmp, "#!/bin/sh\nexec sleep 5\n").expect("write timeout-cancel script");
+        let mut perms = fs::metadata(&tmp).expect("script metadata").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&tmp, perms).expect("chmod timeout-cancel script");
+        fs::rename(&tmp, &script).expect("rename timeout-cancel script");
+
+        let molten = MoltenConfig::default();
+        let cfg = ClaudeDriverConfig {
+            bin: script.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let driver = ClaudeCodeHarnessDriver::new(
+            &molten,
+            &cfg,
+            dir.path().join("timeout-cancel-state"),
+            dir.path().to_path_buf(),
+            HashMap::new(),
+        );
+        let opened = driver
+            .new_session(SessionOpenOptions::default())
+            .await
+            .expect("new_session");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let stop_w = Arc::clone(&stop);
+        let driver_w = Arc::clone(&driver);
+        let sid_w = opened.session_id.clone();
+        let watcher = std::thread::spawn(move || {
+            let _ = ready_tx.send(());
+            while !stop_w.load(Ordering::Acquire) {
+                let found_pid = driver_w.cancel_state.lock().ok().and_then(|mut cs| {
+                    match cs.active_turns.get(&sid_w).copied() {
+                        Some(Some(pid)) => {
+                            cs.cancelled.insert(sid_w.clone());
+                            Some(pid)
+                        }
+                        _ => None,
+                    }
+                });
+                if let Some(pid) = found_pid {
+                    return Some(pid);
+                }
+                std::thread::yield_now();
+            }
+            None
+        });
+        ready_rx.recv().expect("watcher ready");
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(3),
+            driver.prompt(
+                &opened.session_id,
+                vec![PromptBlock::Text {
+                    text: "timeout with cancel".to_string(),
+                }],
+                80,
+                Box::new(|_| {}),
+            ),
+        )
+        .await
+        .expect("timeout-with-cancel deadline")
+        .expect("timeout-with-cancel must return cancelled Ok");
+        stop.store(true, Ordering::Release);
+        let pid = watcher
+            .join()
+            .expect("join watcher")
+            .expect("watcher must observe active child pid");
+        let mut guard = ProcessGroupGuard(Some(pid));
+
+        assert_eq!(outcome.stop_reason.as_deref(), Some("cancelled"));
+        assert!(
+            is_process_gone(pid as i32),
+            "child pid {pid} must be reaped before prompt returns"
+        );
+        guard.0 = None;
+        let cs = driver.cancel_state.lock().expect("lock cancel_state");
+        assert!(!cs.active_turns.contains_key(&opened.session_id));
+        assert!(!cs.cancelled.contains(&opened.session_id));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_terminates_active_turn_process_group() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_path = dir.path().join("calls.log");
+        let mode_file = dir.path().join("mode");
+        let ready_file = dir.path().join("ready");
+        let pid_file = dir.path().join("pids");
+        let script = write_cancel_fake_claude_script(dir.path(), "fake-cli-shutdown.sh");
+        write_file_atomic(&mode_file, "block_until_killed");
+
+        let molten = MoltenConfig::default();
+        let cfg = ClaudeDriverConfig {
+            bin: script.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let extra_env = HashMap::from([
+            (
+                "FAKE_CLI_LOG".to_string(),
+                log_path.to_string_lossy().into_owned(),
+            ),
+            (
+                "FAKE_CLI_MODE_FILE".to_string(),
+                mode_file.to_string_lossy().into_owned(),
+            ),
+            (
+                "FAKE_CLI_READY_FILE".to_string(),
+                ready_file.to_string_lossy().into_owned(),
+            ),
+            (
+                "FAKE_CLI_PID_FILE".to_string(),
+                pid_file.to_string_lossy().into_owned(),
+            ),
+        ]);
+        let driver = ClaudeCodeHarnessDriver::new(
+            &molten,
+            &cfg,
+            dir.path().join("shutdown-state"),
+            dir.path().to_path_buf(),
+            extra_env,
+        );
+        let opened = driver
+            .new_session(SessionOpenOptions::default())
+            .await
+            .expect("new_session");
+
+        let task_driver = Arc::clone(&driver);
+        let task_sid = opened.session_id.clone();
+        let prompt_task = tokio::spawn(async move {
+            task_driver
+                .prompt(
+                    &task_sid,
+                    vec![PromptBlock::Text {
+                        text: "block until shutdown".to_string(),
+                    }],
+                    2_500,
+                    Box::new(|_| {}),
+                )
+                .await
+        });
+
+        let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !ready_file.exists() {
+            assert!(
+                tokio::time::Instant::now() < ready_deadline,
+                "fake CLI did not reach ready barrier"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let pids: Vec<i32> = fs::read_to_string(&pid_file)
+            .expect("read pid_file")
+            .lines()
+            .filter_map(|l| l.trim().parse::<i32>().ok())
+            .collect();
+        assert_eq!(
+            pids.len(),
+            2,
+            "expected shell and grandchild pids: {pids:?}"
+        );
+        let mut guard = ProcessGroupGuard(Some(pids[0] as u32));
+
+        tokio::time::timeout(Duration::from_secs(3), driver.shutdown())
+            .await
+            .expect("shutdown deadline");
+
+        let kill_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        while !pids.iter().all(|&pid| is_process_gone(pid)) {
+            assert!(
+                tokio::time::Instant::now() < kill_deadline,
+                "process group members still alive after shutdown: {pids:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        guard.0 = None;
+        assert!(
+            driver
+                .cancel_state
+                .lock()
+                .expect("lock cancel_state")
+                .active_turns
+                .is_empty()
+        );
+        assert!(driver.sessions.lock().expect("lock sessions").is_empty());
+        let _ = tokio::time::timeout(Duration::from_secs(1), prompt_task).await;
     }
 }

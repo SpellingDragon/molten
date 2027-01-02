@@ -95,13 +95,13 @@
   },
   "auth": {
     "requireSshAuth": false,
-    "tokenTtlSecs": 3600
+    "tokenTtlSecs": 0
   },
   "features": {
-    "multiPlane": false,
-    "syscallInterceptors": false,
-    "vaultRedaction": false,
-    "distributedFabric": false
+    "multiPlane": true,
+    "syscallInterceptors": true,
+    "vaultRedaction": true,
+    "distributedFabric": true
   },
   "executionPlanes": [],
   "planeEndpoints": [],

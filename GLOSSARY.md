@@ -35,20 +35,24 @@ _Avoid_: Always-on worker daemon, bespoke wrapper toolset
 ## Session, State, and Synchronization
 
 **Self-Describing Bus**:
-The unified MCP surface through which the Session Hub explains live topology, Execution State, pull-mode Session Sync, workspace Runtime Context, and Role Adapter deployment blueprints to connected Agents.
+The unified authenticated MCP surface (`POST /v1/mcp`, mounted via `molten mcp`, with authenticated compatibility routing for `POST /v1/planes/:plane_id/mcp`) through which the Session Hub explains live topology, Execution State, 1-round tail-window Session Sync, workspace Runtime Context, and Role Adapter deployment blueprints to connected Agents while exposing zero placeholder workspace tools in pure-local mode.
 _Avoid_: Undocumented CLI flags, split control/plane MCP silos
 
 **Session**:
-A persistent, monotonically numbered timeline of conversation events, context blocks, and workspace executions maintained by the Session Hub that outlives individual client connections, host restarts, and device switches.
-_Avoid_: Chat connection, HTTP request thread
+A persistent, monotonically numbered timeline of conversation events, redacted context blocks, and workspace executions maintained inside the Session Hub's unified SQLite WAL kernel (`state.db`, with incremental per-session `session_branches` upserts) that outlives individual client connections, host restarts, and device switches.
+_Avoid_: Chat connection, HTTP request thread, scattered JSON sidecar ledgers
 
 **Session Sync**:
-Pull-mode catch-up initiated by a Control Endpoint over the Self-Describing Bus using a monotonic event cursor to reconstruct context and achieve eventual consistency with a Session—even when the Control Endpoint uses an external model—before optionally claiming Active Control Endpoint authority.
+Pull-mode catch-up initiated by a Control Endpoint over the Self-Describing Bus (`molten_session_sync`) that defaults on first pull (omitted `since_seq`) to a 1-round tail window with cold/warm `openingSummary` and cursor bounds, and supports forward incremental cursors before optionally claiming Active Control Endpoint authority (including multi-turn `/activate` reclaim).
 _Avoid_: Unsolicited multi-client push, private session-file forgery
 
 **Session Transcript**:
-The ordered, secret-redacted sequence of user turns, assistant responses, and routed Execution Plane tool calls and outcomes belonging to a Session, used for pull-mode Session Sync and cold-reasoning replay.
-_Avoid_: Local log file, raw wire dump
+The ordered, secret-redacted sequence of user turns, assistant responses, and routed Execution Plane tool calls and outcomes stored in `state.db` (`session_transcripts` and `session_events`), used for pull-mode Session Sync and redacted cold-reasoning / failover replay.
+_Avoid_: Local log file, raw wire dump, plaintext JSON sidecar
+
+**Reversible Secret Vault**:
+The single-source `SessionVaultStore` (`ChaCha20-Poly1305` AEAD encrypted in `state.db` + `0600` `vault.key`) and `InterceptorChain` shared across engine, tool pool, and unified MCP bus that tokenizes secrets into `$MOLTEN_VAULT_<16-hex>` before `spill/`, externalized `>32 KiB` `cb-*.txt`, or failover replay writes, shares parent scope with child subagents, and restores real values in memory on authorized outbound calls.
+_Avoid_: Destructive `<REDACTED>` filter, split per-router vault instances
 
 **Observable Projection**:
 The live view of workspace tool and subagent execution steps dual-written to the Active Control Endpoint alongside the authoritative Session ledger, letting the user observe real-time progress and outcomes on their client while all side effects run strictly on the bound Execution Plane.

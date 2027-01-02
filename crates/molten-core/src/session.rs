@@ -1,7 +1,8 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use rand::RngCore;
@@ -16,9 +17,13 @@ use crate::store::{STATE_DB_FILENAME, StateDb, now_ms, state_db_path};
 pub const MOLTEN_SESSION_HEADER: &str = "x-molten-session-id";
 pub const SESSION_TRANSCRIPTS_FILE: &str = STATE_DB_FILENAME;
 pub const SESSION_EVENTS_FILE: &str = STATE_DB_FILENAME;
+pub const GRAFT_TOKEN_PREFIX: &str = "mgraft_";
+pub const GRAFT_TOKEN_HEX_LEN: usize = 24;
 
 const MAX_SYNC_BATCH_LIMIT: usize = 500;
 const EXTERNAL_OPENING_MAX_CHARS: usize = 160;
+const GRAFT_TOKEN_TTL_MS: i64 = 15 * 60 * 1000;
+const GRAFT_TOKEN_MAX_PENDING: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionAttachError {
@@ -166,6 +171,26 @@ pub struct SessionSyncBatch {
     pub events: Vec<SessionEvent>,
 }
 
+#[derive(Debug, Clone)]
+pub struct PendingSessionEvent {
+    pub kind: SessionEventKind,
+    pub plane_id: Option<String>,
+    pub tool_name: Option<String>,
+    pub is_error: Option<bool>,
+    pub subagent_session_id: Option<String>,
+    pub summary: String,
+    pub payload: Option<Value>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct SessionTurnCommit {
+    pub branch: Option<BranchRecord>,
+    pub parent_session_id: Option<String>,
+    pub transcript: Option<Vec<Value>>,
+    pub workspace: Option<String>,
+    pub event: Option<PendingSessionEvent>,
+}
+
 fn sqlite_io(err: rusqlite::Error) -> io::Error {
     io::Error::other(err)
 }
@@ -278,13 +303,84 @@ fn insert_branch_tx(tx: &Transaction<'_>, branch: &BranchRecord) -> io::Result<(
     Ok(())
 }
 
-fn replace_branches_tx(tx: &Transaction<'_>, branches: &[StoredBranch]) -> io::Result<()> {
-    tx.execute("DELETE FROM session_branches", [])
-        .map_err(sqlite_io)?;
+fn normalize_parent_session_id(
+    branch_session_id: &str,
+    parent_session_id: Option<&str>,
+) -> Option<String> {
+    parent_session_id
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && *p != branch_session_id.trim())
+        .map(ToOwned::to_owned)
+}
+
+fn prepare_branch_upsert(
+    guard: &[StoredBranch],
+    branch: BranchRecord,
+    parent_session_id: Option<&str>,
+) -> (String, Vec<StoredBranch>, bool) {
+    let normalized_parent = normalize_parent_session_id(&branch.session_id, parent_session_id);
+    let sid = branch.session_id.clone();
+    let mut session_rows: Vec<StoredBranch> = guard
+        .iter()
+        .filter(|b| b.record.session_id == sid)
+        .cloned()
+        .collect();
+    let updated_existing = if let Some(slot) = session_rows.first_mut() {
+        slot.record = branch;
+        if let Some(parent) = normalized_parent {
+            slot.parent_session_id = Some(parent);
+        }
+        true
+    } else {
+        session_rows.push(StoredBranch {
+            record: branch,
+            parent_session_id: normalized_parent,
+        });
+        false
+    };
+    (sid, session_rows, updated_existing)
+}
+
+fn apply_branch_upsert(
+    guard: &mut Vec<StoredBranch>,
+    sid: &str,
+    session_rows: Vec<StoredBranch>,
+    updated_existing: bool,
+) {
+    let Some(first) = session_rows.into_iter().next() else {
+        return;
+    };
+    if updated_existing {
+        if let Some(slot) = guard.iter_mut().find(|b| b.record.session_id == sid) {
+            *slot = first;
+        }
+    } else {
+        guard.push(first);
+    }
+}
+
+fn delete_session_branches_tx(tx: &Transaction<'_>, session_id: &str) -> io::Result<()> {
+    tx.execute(
+        "DELETE FROM session_branches WHERE session_id = ?1",
+        params![session_id],
+    )
+    .map_err(sqlite_io)?;
+    Ok(())
+}
+
+fn upsert_session_branches_tx(
+    tx: &Transaction<'_>,
+    session_id: &str,
+    session_rows: &[StoredBranch],
+) -> io::Result<()> {
+    delete_session_branches_tx(tx, session_id)?;
+    if session_rows.is_empty() {
+        return Ok(());
+    }
     let mut stmt = tx
         .prepare("INSERT INTO session_branches (session_id, record_json) VALUES (?1, ?2)")
         .map_err(sqlite_io)?;
-    for branch in branches {
+    for branch in session_rows {
         let record_json = serialize_branch_json(branch)?;
         stmt.execute(params![&branch.record.session_id, &record_json])
             .map_err(sqlite_io)?;
@@ -292,27 +388,60 @@ fn replace_branches_tx(tx: &Transaction<'_>, branches: &[StoredBranch]) -> io::R
     Ok(())
 }
 
-fn replace_plane_bindings_tx(
+fn upsert_session_plane_binding_tx(
     tx: &Transaction<'_>,
-    bindings: &[PlaneBindingRecord],
+    binding: &PlaneBindingRecord,
 ) -> io::Result<()> {
-    tx.execute("DELETE FROM session_plane_bindings", [])
-        .map_err(sqlite_io)?;
-    let mut stmt = tx
-        .prepare(
-            "INSERT INTO session_plane_bindings (session_id, client_session_fp, binding_json)
-             VALUES (?1, ?2, ?3)",
-        )
-        .map_err(sqlite_io)?;
-    for binding in bindings {
-        let binding_json = serde_json::to_string(binding).map_err(json_io)?;
-        stmt.execute(params![
+    tx.execute(
+        "DELETE FROM session_plane_bindings WHERE session_id = ?1",
+        params![&binding.session_id],
+    )
+    .map_err(sqlite_io)?;
+    let binding_json = serde_json::to_string(binding).map_err(json_io)?;
+    tx.execute(
+        "INSERT INTO session_plane_bindings (session_id, client_session_fp, binding_json)
+         VALUES (?1, ?2, ?3)",
+        params![
             &binding.session_id,
             binding.client_session_fp.as_deref(),
             &binding_json
-        ])
-        .map_err(sqlite_io)?;
-    }
+        ],
+    )
+    .map_err(sqlite_io)?;
+    Ok(())
+}
+
+fn upsert_session_workspace_tx(
+    tx: &Transaction<'_>,
+    session_id: &str,
+    workspace: &str,
+) -> io::Result<()> {
+    tx.execute(
+        "INSERT INTO session_workspaces (workspace_key, session_id)
+         VALUES (?1, ?2)
+         ON CONFLICT(workspace_key) DO UPDATE SET
+             session_id = excluded.session_id",
+        params![session_id, workspace],
+    )
+    .map_err(sqlite_io)?;
+    Ok(())
+}
+
+fn upsert_session_transcript_tx(
+    tx: &Transaction<'_>,
+    session_id: &str,
+    messages_json: &str,
+    updated_at: i64,
+) -> io::Result<()> {
+    tx.execute(
+        "INSERT INTO session_transcripts (session_id, messages_json, updated_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(session_id) DO UPDATE SET
+             messages_json = excluded.messages_json,
+             updated_at = excluded.updated_at",
+        params![session_id, messages_json, updated_at],
+    )
+    .map_err(sqlite_io)?;
     Ok(())
 }
 
@@ -682,6 +811,25 @@ fn write_archive(dir: &Path, items: &[BranchRecord]) {
     let _ = db.replace_archived_branch_jsons(&entries);
 }
 
+static GRAFT_TOKEN_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone)]
+struct PendingGraftToken {
+    session_id: String,
+    issued_at_ms: i64,
+    seq: u64,
+}
+
+fn generate_graft_token() -> String {
+    let mut bytes = [0u8; GRAFT_TOKEN_HEX_LEN / 2];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    format!("{GRAFT_TOKEN_PREFIX}{}", hex::encode(bytes))
+}
+
+fn prune_expired_graft_tokens(map: &mut HashMap<String, PendingGraftToken>, now: i64) {
+    map.retain(|_, entry| now.saturating_sub(entry.issued_at_ms) < GRAFT_TOKEN_TTL_MS);
+}
+
 #[derive(Debug)]
 pub struct BranchBook {
     dir: PathBuf,
@@ -690,6 +838,7 @@ pub struct BranchBook {
     plane_bindings: Mutex<Vec<PlaneBindingRecord>>,
     transcripts: Mutex<BTreeMap<String, Vec<Value>>>,
     scope_grafts: Mutex<BTreeMap<String, String>>,
+    pending_graft_tokens: Mutex<HashMap<String, PendingGraftToken>>,
 }
 
 impl BranchBook {
@@ -768,6 +917,7 @@ impl BranchBook {
             plane_bindings: Mutex::new(loaded_planes),
             transcripts: Mutex::new(loaded_transcripts),
             scope_grafts: Mutex::new(loaded_grafts),
+            pending_graft_tokens: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1057,6 +1207,27 @@ impl BranchBook {
         ))
     }
 
+    fn load_session_event_bounds_tx(
+        tx: &Transaction<'_>,
+        session_id: &str,
+    ) -> rusqlite::Result<(u64, u64)> {
+        let wm: Option<i64> = tx
+            .query_row(
+                "SELECT high_watermark_seq FROM session_watermarks WHERE session_id = ?1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let (min_seq, max_seq): (Option<i64>, Option<i64>) = tx.query_row(
+            "SELECT MIN(seq), MAX(seq) FROM session_events WHERE session_id = ?1",
+            params![session_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let earliest_seq = min_seq.map_or(0, i64_to_u64);
+        let latest_seq = wm.map_or(0, i64_to_u64).max(max_seq.map_or(0, i64_to_u64));
+        Ok((earliest_seq, latest_seq))
+    }
+
     pub fn sync_session_events(
         &self,
         selector: &str,
@@ -1092,20 +1263,7 @@ impl BranchBook {
                 Ok(sid) => sid,
                 Err(err) => return Ok(Err(err)),
             };
-            let wm: Option<i64> = tx
-                .query_row(
-                    "SELECT high_watermark_seq FROM session_watermarks WHERE session_id = ?1",
-                    params![&session_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let (min_seq, max_seq): (Option<i64>, Option<i64>) = tx.query_row(
-                "SELECT MIN(seq), MAX(seq) FROM session_events WHERE session_id = ?1",
-                params![&session_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            let earliest_seq = min_seq.map_or(0, i64_to_u64);
-            let latest_seq = wm.map_or(0, i64_to_u64).max(max_seq.map_or(0, i64_to_u64));
+            let (earliest_seq, latest_seq) = Self::load_session_event_bounds_tx(&tx, &session_id)?;
             let mut stmt = tx.prepare(
                 "SELECT event_json FROM session_events
                  WHERE session_id = ?1 AND seq > ?2
@@ -1140,6 +1298,85 @@ impl BranchBook {
                 earliest_seq,
                 next_since_seq,
                 has_more,
+                truncated,
+                events,
+            }))
+        })
+        .map_err(|_| SessionSelectorError::NotFound(sel.to_string()))?
+    }
+
+    pub fn sync_session_events_tail(
+        &self,
+        selector: &str,
+        limit: usize,
+    ) -> Result<SessionSyncBatch, SessionSelectorError> {
+        let sel = selector.trim();
+        let lookup = self.lookup_branch_for_events(selector)?;
+        let cap = limit.clamp(1, MAX_SYNC_BATCH_LIMIT);
+        if !state_db_path(&self.dir).is_file() {
+            let session_id = match lookup {
+                BranchLookup::Exact(sid) => sid,
+                BranchLookup::Fallback(fallback) => fallback?,
+            };
+            return Ok(SessionSyncBatch {
+                session_id,
+                since_seq: 0,
+                latest_seq: 0,
+                earliest_seq: 0,
+                next_since_seq: 0,
+                has_more: false,
+                truncated: false,
+                events: Vec::new(),
+            });
+        }
+        let db = StateDb::open(&self.dir)
+            .map_err(|_| SessionSelectorError::NotFound(sel.to_string()))?;
+        let fetch_limit = u64_to_i64((cap as u64).saturating_add(1));
+        db.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            let session_id = match resolve_event_session_id_conn(&tx, sel, lookup)? {
+                Ok(sid) => sid,
+                Err(err) => return Ok(Err(err)),
+            };
+            let (earliest_seq, latest_seq) = Self::load_session_event_bounds_tx(&tx, &session_id)?;
+            let mut stmt = tx.prepare(
+                "SELECT event_json FROM session_events
+                 WHERE session_id = ?1
+                 ORDER BY seq DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![&session_id, fetch_limit], |row| {
+                row.get::<_, String>(0)
+            })?;
+            let mut events = Vec::new();
+            for raw in rows {
+                let raw = raw?;
+                if let Ok(event) = serde_json::from_str::<SessionEvent>(&raw) {
+                    events.push(event);
+                }
+            }
+            drop(stmt);
+            let tail_truncated = events.len() > cap;
+            events.truncate(cap);
+            events.reverse();
+            let since_seq = if tail_truncated {
+                events.first().map_or(0, |e| e.seq.saturating_sub(1))
+            } else {
+                0
+            };
+            let truncated = tail_truncated
+                || if earliest_seq > 0 {
+                    earliest_seq > 1 && since_seq.saturating_add(1) < earliest_seq
+                } else {
+                    since_seq < latest_seq
+                };
+            Ok(Ok(SessionSyncBatch {
+                session_id,
+                since_seq,
+                latest_seq,
+                earliest_seq,
+                next_since_seq: latest_seq,
+                has_more: false,
                 truncated,
                 events,
             }))
@@ -1341,6 +1578,58 @@ impl BranchBook {
         }
     }
 
+    pub fn issue_graft_token(&self, session_id: &str) -> String {
+        self.issue_graft_token_at(session_id, now_ms())
+    }
+
+    fn issue_graft_token_at(&self, session_id: &str, now: i64) -> String {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return String::new();
+        }
+        let Ok(mut map) = self.pending_graft_tokens.lock() else {
+            return String::new();
+        };
+        prune_expired_graft_tokens(&mut map, now);
+        while map.len() >= GRAFT_TOKEN_MAX_PENDING {
+            let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, entry)| (entry.issued_at_ms, entry.seq))
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            map.remove(&oldest_key);
+        }
+        let token = generate_graft_token();
+        let seq = GRAFT_TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
+        map.insert(
+            token.clone(),
+            PendingGraftToken {
+                session_id: sid.to_string(),
+                issued_at_ms: now,
+                seq,
+            },
+        );
+        token
+    }
+
+    pub fn consume_graft_token(&self, token: &str) -> Option<String> {
+        self.consume_graft_token_at(token, now_ms())
+    }
+
+    fn consume_graft_token_at(&self, token: &str, now: i64) -> Option<String> {
+        let tok = token.trim();
+        if tok.is_empty() || !tok.starts_with(GRAFT_TOKEN_PREFIX) {
+            return None;
+        }
+        let Ok(mut map) = self.pending_graft_tokens.lock() else {
+            return None;
+        };
+        prune_expired_graft_tokens(&mut map, now);
+        map.remove(tok).map(|entry| entry.session_id)
+    }
+
     pub fn set_session_workspace(&self, session_id: &str, workspace: &str) {
         let sid = session_id.trim();
         let ws = workspace.trim();
@@ -1353,19 +1642,8 @@ impl BranchBook {
         if ws_guard.get(sid).map(String::as_str) == Some(ws) {
             return;
         }
-        let write_res = StateDb::open(&self.dir).and_then(|db| {
-            db.with_tx_io(|tx| {
-                tx.execute(
-                    "INSERT INTO session_workspaces (workspace_key, session_id)
-                     VALUES (?1, ?2)
-                     ON CONFLICT(workspace_key) DO UPDATE SET
-                         session_id = excluded.session_id",
-                    params![sid, ws],
-                )
-                .map_err(sqlite_io)?;
-                Ok(())
-            })
-        });
+        let write_res = StateDb::open(&self.dir)
+            .and_then(|db| db.with_tx_io(|tx| upsert_session_workspace_tx(tx, sid, ws)));
         if write_res.is_ok() {
             ws_guard.insert(sid.to_string(), ws.to_string());
         }
@@ -1400,18 +1678,7 @@ impl BranchBook {
         };
         let ts = now_ms();
         let write_res = StateDb::open(&self.dir).and_then(|db| {
-            db.with_tx_io(|tx| {
-                tx.execute(
-                    "INSERT INTO session_transcripts (session_id, messages_json, updated_at)
-                     VALUES (?1, ?2, ?3)
-                     ON CONFLICT(session_id) DO UPDATE SET
-                         messages_json = excluded.messages_json,
-                         updated_at = excluded.updated_at",
-                    params![sid, &messages_json, ts],
-                )
-                .map_err(sqlite_io)?;
-                Ok(())
-            })
+            db.with_tx_io(|tx| upsert_session_transcript_tx(tx, sid, &messages_json, ts))
         });
         if write_res.is_ok() {
             guard.insert(sid.to_string(), messages.to_vec());
@@ -1433,18 +1700,7 @@ impl BranchBook {
         };
         let ts = now_ms();
         let write_res = StateDb::open(&self.dir).and_then(|db| {
-            db.with_tx_io(|tx| {
-                tx.execute(
-                    "INSERT INTO session_transcripts (session_id, messages_json, updated_at)
-                     VALUES (?1, ?2, ?3)
-                     ON CONFLICT(session_id) DO UPDATE SET
-                         messages_json = excluded.messages_json,
-                         updated_at = excluded.updated_at",
-                    params![sid, &messages_json, ts],
-                )
-                .map_err(sqlite_io)?;
-                Ok(())
-            })
+            db.with_tx_io(|tx| upsert_session_transcript_tx(tx, sid, &messages_json, ts))
         });
         if write_res.is_ok() {
             guard.insert(sid.to_string(), next);
@@ -1554,32 +1810,15 @@ impl BranchBook {
     }
 
     fn put_inner(&self, branch: BranchRecord, parent_session_id: Option<&str>) {
-        let normalized_parent = parent_session_id
-            .map(str::trim)
-            .filter(|p| !p.is_empty() && *p != branch.session_id.trim())
-            .map(ToOwned::to_owned);
         let Ok(mut guard) = self.branches.lock() else {
             return;
         };
-        let mut next = guard.clone();
-        if let Some(slot) = next
-            .iter_mut()
-            .find(|b| b.record.session_id == branch.session_id)
-        {
-            slot.record = branch;
-            if let Some(parent) = normalized_parent {
-                slot.parent_session_id = Some(parent);
-            }
-        } else {
-            next.push(StoredBranch {
-                record: branch,
-                parent_session_id: normalized_parent,
-            });
-        }
+        let (sid, session_rows, updated_existing) =
+            prepare_branch_upsert(&guard, branch, parent_session_id);
         let write_res = StateDb::open(&self.dir)
-            .and_then(|db| db.with_tx_io(|tx| replace_branches_tx(tx, &next)));
+            .and_then(|db| db.with_tx_io(|tx| upsert_session_branches_tx(tx, &sid, &session_rows)));
         if write_res.is_ok() {
-            *guard = next;
+            apply_branch_upsert(&mut guard, &sid, session_rows, updated_existing);
         }
     }
 
@@ -1601,15 +1840,165 @@ impl BranchBook {
         if !guard.iter().any(|b| b.record.session_id == session_id) {
             return;
         }
-        let mut next = guard.clone();
-        if let Some(slot) = next.iter_mut().find(|b| b.record.session_id == session_id) {
+        let mut session_rows: Vec<StoredBranch> = guard
+            .iter()
+            .filter(|b| b.record.session_id == session_id)
+            .cloned()
+            .collect();
+        let Some(first) = session_rows.first_mut() else {
+            return;
+        };
+        first.record.kept = None;
+        let write_res = StateDb::open(&self.dir).and_then(|db| {
+            db.with_tx_io(|tx| upsert_session_branches_tx(tx, session_id, &session_rows))
+        });
+        if write_res.is_ok()
+            && let Some(slot) = guard.iter_mut().find(|b| b.record.session_id == session_id)
+        {
             slot.record.kept = None;
         }
-        let write_res = StateDb::open(&self.dir)
-            .and_then(|db| db.with_tx_io(|tx| replace_branches_tx(tx, &next)));
-        if write_res.is_ok() {
-            *guard = next;
+    }
+
+    pub fn commit_session_turn(
+        &self,
+        session_id: &str,
+        commit: SessionTurnCommit,
+    ) -> io::Result<Option<u64>> {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "session_id must not be empty",
+            ));
         }
+        if let Some(ref branch) = commit.branch
+            && branch.session_id != sid
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "branch session_id '{}' does not match commit session_id '{sid}'",
+                    branch.session_id
+                ),
+            ));
+        }
+        let transcript_payload = match commit.transcript {
+            Some(msgs) if !msgs.is_empty() => {
+                let encoded = serde_json::to_string(&msgs).map_err(json_io)?;
+                Some((msgs, encoded))
+            }
+            _ => None,
+        };
+        let workspace_target = commit
+            .workspace
+            .as_deref()
+            .map(str::trim)
+            .filter(|ws| !ws.is_empty())
+            .map(ToOwned::to_owned);
+
+        if commit.branch.is_none()
+            && transcript_payload.is_none()
+            && workspace_target.is_none()
+            && commit.event.is_none()
+        {
+            return Ok(None);
+        }
+
+        // Lock order matches drop_session: branches -> workspaces -> transcripts.
+        let mut branch_guard = if commit.branch.is_some() {
+            Some(
+                self.branches
+                    .lock()
+                    .map_err(|_| io::Error::other("branches lock poisoned"))?,
+            )
+        } else {
+            None
+        };
+        let mut ws_guard = if workspace_target.is_some() {
+            Some(
+                self.workspaces
+                    .lock()
+                    .map_err(|_| io::Error::other("workspaces lock poisoned"))?,
+            )
+        } else {
+            None
+        };
+        let mut tr_guard = if transcript_payload.is_some() {
+            Some(
+                self.transcripts
+                    .lock()
+                    .map_err(|_| io::Error::other("transcripts lock poisoned"))?,
+            )
+        } else {
+            None
+        };
+
+        let prepared_branch = match (commit.branch, branch_guard.as_deref()) {
+            (Some(branch), Some(guard)) => Some(prepare_branch_upsert(
+                guard,
+                branch,
+                commit.parent_session_id.as_deref(),
+            )),
+            _ => None,
+        };
+        let ws_to_write = workspace_target.filter(|ws| {
+            ws_guard
+                .as_deref()
+                .and_then(|g| g.get(sid))
+                .map(String::as_str)
+                != Some(ws.as_str())
+        });
+        if prepared_branch.is_none()
+            && transcript_payload.is_none()
+            && ws_to_write.is_none()
+            && commit.event.is_none()
+        {
+            return Ok(None);
+        }
+
+        let ts = now_ms();
+        let db = StateDb::open(&self.dir)?;
+        let event_seq = db.with_tx_io(|tx| {
+            if let Some((_, ref messages_json)) = transcript_payload {
+                upsert_session_transcript_tx(tx, sid, messages_json, ts)?;
+            }
+            if let Some(ref ws) = ws_to_write {
+                upsert_session_workspace_tx(tx, sid, ws)?;
+            }
+            if let Some((ref branch_sid, ref session_rows, _)) = prepared_branch {
+                upsert_session_branches_tx(tx, branch_sid, session_rows)?;
+            }
+            if let Some(ev) = commit.event {
+                let seq = append_session_event_tx(
+                    tx,
+                    sid,
+                    ev.kind,
+                    ev.plane_id,
+                    ev.tool_name,
+                    ev.is_error,
+                    ev.subagent_session_id,
+                    ev.summary,
+                    ev.payload,
+                )?;
+                Ok(Some(seq))
+            } else {
+                Ok(None)
+            }
+        })?;
+
+        if let (Some(guard), Some((branch_sid, session_rows, updated_existing))) =
+            (branch_guard.as_mut(), prepared_branch)
+        {
+            apply_branch_upsert(guard, &branch_sid, session_rows, updated_existing);
+        }
+        if let (Some(guard), Some(ws)) = (ws_guard.as_mut(), ws_to_write) {
+            guard.insert(sid.to_string(), ws);
+        }
+        if let (Some(guard), Some((msgs, _))) = (tr_guard.as_mut(), transcript_payload) {
+            guard.insert(sid.to_string(), msgs);
+        }
+
+        Ok(event_seq)
     }
 
     pub fn drop_session(&self, session_id: &str) -> Option<BranchRecord> {
@@ -1629,11 +2018,10 @@ impl BranchBook {
         let Ok(mut plane_guard) = self.plane_bindings.lock() else {
             return None;
         };
-        let mut next_branches = branch_guard.clone();
-        let gone = next_branches
+        let gone = branch_guard
             .iter()
-            .position(|b| b.record.session_id == session_id)
-            .map(|pos| next_branches.remove(pos).record);
+            .find(|b| b.record.session_id == session_id)
+            .map(|b| b.record.clone());
         let has_ws =
             ws_guard.contains_key(session_id) || (sid != session_id && ws_guard.contains_key(sid));
         let has_tr = !sid.is_empty() && tr_guard.contains_key(sid);
@@ -1683,7 +2071,7 @@ impl BranchBook {
                         .map_err(sqlite_io)?;
                     }
                     if gone.is_some() {
-                        replace_branches_tx(tx, &next_branches)?;
+                        delete_session_branches_tx(tx, session_id)?;
                     }
                     if has_ws {
                         tx.execute(
@@ -1719,7 +2107,7 @@ impl BranchBook {
             }
         }
         if gone.is_some() {
-            *branch_guard = next_branches;
+            branch_guard.retain(|b| b.record.session_id != session_id);
         }
         gone
     }
@@ -1816,14 +2204,10 @@ impl BranchBook {
             planes_fp: planes_fingerprint(planes),
             at: now_ms(),
         };
-        let mut next = guard.clone();
-        match next.iter_mut().find(|b| b.session_id == record.session_id) {
-            Some(slot) => *slot = record.clone(),
-            None => next.push(record.clone()),
-        }
         let db = StateDb::open(&self.dir)?;
-        db.with_tx_io(|tx| replace_plane_bindings_tx(tx, &next))?;
-        *guard = next;
+        db.with_tx_io(|tx| upsert_session_plane_binding_tx(tx, &record))?;
+        guard.retain(|b| b.session_id != record.session_id);
+        guard.push(record.clone());
         Ok(record)
     }
 
@@ -5130,5 +5514,847 @@ mod tests {
         }));
         assert!(book.branches.is_poisoned());
         assert!(book.drop_session("sess-any").is_none());
+    }
+
+    #[test]
+    fn single_session_branch_and_plane_updates_preserve_other_session_rowids() {
+        let tmp = tempdir().expect("tempdir");
+        let book = BranchBook::new(tmp.path());
+        let mut sess_b = branch("sess-b", 1, 200);
+        sess_b.kept = Some(true);
+        book.put(branch("sess-a", 1, 100));
+        book.put(sess_b);
+        book.put(branch("sess-c", 1, 300));
+        book.set_plane_binding("sess-a", Some("fp-a"), &[])
+            .expect("bind plane a");
+        book.set_plane_binding("sess-b", Some("fp-b"), &[])
+            .expect("bind plane b");
+        book.set_plane_binding("sess-c", Some("fp-c"), &[])
+            .expect("bind plane c");
+
+        let db = StateDb::open(tmp.path()).expect("open state.db");
+        let read_ords = |table: &str| -> BTreeMap<String, i64> {
+            db.with_conn(|conn| {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT session_id, ord FROM {table} ORDER BY ord ASC"
+                ))?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })?;
+                let mut out = BTreeMap::new();
+                for row in rows {
+                    let (sid, ord) = row?;
+                    out.insert(sid, ord);
+                }
+                Ok(out)
+            })
+            .expect("read rowids")
+        };
+
+        let branch_ords_before = read_ords("session_branches");
+        let plane_ords_before = read_ords("session_plane_bindings");
+
+        let mut sess_b_v2 = branch("sess-b", 2, 500);
+        sess_b_v2.kept = Some(true);
+        book.put(sess_b_v2);
+        let branch_ords_after_put = read_ords("session_branches");
+        assert_eq!(
+            branch_ords_after_put["sess-a"],
+            branch_ords_before["sess-a"]
+        );
+        assert_eq!(
+            branch_ords_after_put["sess-c"],
+            branch_ords_before["sess-c"]
+        );
+        assert_eq!(
+            book.resolve_session_selector("sess-b")
+                .expect("sess-b updated")
+                .items,
+            2
+        );
+
+        book.clear_kept("sess-b");
+        let branch_ords_after_clear = read_ords("session_branches");
+        assert_eq!(
+            branch_ords_after_clear["sess-a"],
+            branch_ords_before["sess-a"]
+        );
+        assert_eq!(
+            branch_ords_after_clear["sess-c"],
+            branch_ords_before["sess-c"]
+        );
+        assert_eq!(
+            book.resolve_session_selector("sess-b")
+                .expect("sess-b cleared")
+                .kept,
+            None
+        );
+
+        book.set_plane_binding("sess-b", Some("fp-b-2"), &[])
+            .expect("update plane b");
+        let plane_ords_after_upd = read_ords("session_plane_bindings");
+        assert_eq!(plane_ords_after_upd["sess-a"], plane_ords_before["sess-a"]);
+        assert_eq!(plane_ords_after_upd["sess-c"], plane_ords_before["sess-c"]);
+        assert_eq!(
+            book.plane_binding("sess-b")
+                .and_then(|b| b.client_session_fp),
+            Some("fp-b-2".to_string())
+        );
+
+        assert!(book.drop_session("sess-b").is_some());
+        let branch_ords_after_drop = read_ords("session_branches");
+        let plane_ords_after_drop = read_ords("session_plane_bindings");
+        assert_eq!(
+            branch_ords_after_drop["sess-a"],
+            branch_ords_before["sess-a"]
+        );
+        assert_eq!(
+            branch_ords_after_drop["sess-c"],
+            branch_ords_before["sess-c"]
+        );
+        assert!(!branch_ords_after_drop.contains_key("sess-b"));
+        assert_eq!(plane_ords_after_drop["sess-a"], plane_ords_before["sess-a"]);
+        assert_eq!(plane_ords_after_drop["sess-c"], plane_ords_before["sess-c"]);
+        assert!(!plane_ords_after_drop.contains_key("sess-b"));
+
+        let reopened = BranchBook::new(tmp.path());
+        assert_eq!(reopened.size(), 2);
+        assert_eq!(
+            reopened
+                .resolve_session_selector("sess-a")
+                .expect("reopened sess-a")
+                .at,
+            100
+        );
+        assert_eq!(
+            reopened
+                .resolve_session_selector("sess-c")
+                .expect("reopened sess-c")
+                .at,
+            300
+        );
+    }
+
+    #[test]
+    fn targeted_upsert_trigger_failure_keeps_memory_and_sqlite_clean() {
+        let tmp = tempdir().expect("tempdir");
+        let book = BranchBook::new(tmp.path());
+        let mut sess_a = branch("sess-a", 1, 100);
+        sess_a.kept = Some(true);
+        book.put(sess_a);
+        book.put(branch("sess-other", 1, 200));
+        book.set_plane_binding("sess-a", Some("fp-a-orig"), &[])
+            .expect("seed plane a");
+
+        let db = StateDb::open(tmp.path()).expect("open state.db");
+        let (branch_ord_before, plane_ord_before): (i64, i64) = db
+            .with_conn(|conn| {
+                let b_ord = conn.query_row(
+                    "SELECT ord FROM session_branches WHERE session_id = 'sess-a'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let p_ord = conn.query_row(
+                    "SELECT ord FROM session_plane_bindings WHERE session_id = 'sess-a'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok((b_ord, p_ord))
+            })
+            .expect("read initial ords");
+
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER fail_branch_ins_a
+                 BEFORE INSERT ON session_branches
+                 WHEN NEW.session_id = 'sess-a'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected branch upsert failure');
+                 END;
+                 CREATE TRIGGER fail_plane_ins_a
+                 BEFORE INSERT ON session_plane_bindings
+                 WHEN NEW.session_id = 'sess-a'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected plane upsert failure');
+                 END;",
+            )
+        })
+        .expect("install triggers");
+
+        book.put(branch("sess-a", 9, 999));
+        let after_put = book
+            .resolve_session_selector("sess-a")
+            .expect("sess-a preserved after put failure");
+        assert_eq!(after_put.items, 1);
+        assert_eq!(after_put.at, 100);
+        assert_eq!(after_put.kept, Some(true));
+
+        book.clear_kept("sess-a");
+        let after_clear = book
+            .resolve_session_selector("sess-a")
+            .expect("sess-a preserved after clear_kept failure");
+        assert_eq!(after_clear.kept, Some(true));
+
+        assert!(
+            book.set_plane_binding("sess-a", Some("fp-a-new"), &[])
+                .is_err()
+        );
+        assert_eq!(
+            book.plane_binding("sess-a")
+                .and_then(|b| b.client_session_fp),
+            Some("fp-a-orig".to_string())
+        );
+
+        let (branch_ord_after, plane_ord_after): (i64, i64) = db
+            .with_conn(|conn| {
+                let b_ord = conn.query_row(
+                    "SELECT ord FROM session_branches WHERE session_id = 'sess-a'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let p_ord = conn.query_row(
+                    "SELECT ord FROM session_plane_bindings WHERE session_id = 'sess-a'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok((b_ord, p_ord))
+            })
+            .expect("read rolled-back ords");
+        assert_eq!(branch_ord_after, branch_ord_before);
+        assert_eq!(plane_ord_after, plane_ord_before);
+
+        db.with_conn(|conn| {
+            conn.execute_batch("DROP TRIGGER fail_branch_ins_a; DROP TRIGGER fail_plane_ins_a;")
+        })
+        .expect("drop triggers");
+
+        let reopened = BranchBook::new(tmp.path());
+        let persisted = reopened
+            .resolve_session_selector("sess-a")
+            .expect("reopened sess-a");
+        assert_eq!(persisted.items, 1);
+        assert_eq!(persisted.at, 100);
+        assert_eq!(persisted.kept, Some(true));
+        assert_eq!(
+            reopened
+                .plane_binding("sess-a")
+                .and_then(|b| b.client_session_fp),
+            Some("fp-a-orig".to_string())
+        );
+    }
+
+    #[test]
+    fn sync_session_events_tail_handles_empty_short_exact_overflow_clamp_and_pruned_streams() {
+        let missing_dir = tempdir().expect("missing db tempdir");
+        let missing_book = BranchBook::new(missing_dir.path());
+        assert_eq!(
+            missing_book
+                .sync_session_events_tail("missing", 10)
+                .unwrap_err(),
+            SessionSelectorError::NotFound("missing".to_string())
+        );
+        assert_eq!(
+            missing_book
+                .sync_session_events_tail("../bad", 10)
+                .unwrap_err(),
+            SessionSelectorError::InvalidSelector("../bad".to_string())
+        );
+
+        let tmp = tempdir().expect("tempdir");
+        let book = BranchBook::new(tmp.path());
+        book.put(branch("sess-tail-empty", 1, 100));
+        book.put(branch("sess-tail-short", 1, 200));
+        book.put(branch("sess-tail-exact", 1, 300));
+        book.put(branch("sess-tail-long", 1, 400));
+        book.put(branch("sess-tail-pruned", 1, 500));
+        book.put(branch("sess-tail-wm", 1, 600));
+
+        assert!(matches!(
+            book.sync_session_events_tail("sess-tail-", 10),
+            Err(SessionSelectorError::AmbiguousPrefix { .. })
+        ));
+
+        let empty = book
+            .sync_session_events_tail("sess-tail-empty", 10)
+            .expect("empty tail");
+        assert_eq!(empty.session_id, "sess-tail-empty");
+        assert_eq!(empty.since_seq, 0);
+        assert_eq!(empty.earliest_seq, 0);
+        assert_eq!(empty.latest_seq, 0);
+        assert_eq!(empty.next_since_seq, 0);
+        assert!(!empty.has_more);
+        assert!(!empty.truncated);
+        assert!(empty.events.is_empty());
+
+        for i in 1..=5 {
+            append_turn(
+                &book,
+                "sess-tail-short",
+                SessionEventKind::UserTurn,
+                &format!("short-{i}"),
+            );
+        }
+        let short = book
+            .sync_session_events_tail("sess-tail-short", 10)
+            .expect("short tail");
+        assert_eq!(
+            short.events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5]
+        );
+        assert_eq!(short.since_seq, 0);
+        assert_eq!(short.earliest_seq, 1);
+        assert_eq!(short.latest_seq, 5);
+        assert_eq!(short.next_since_seq, short.latest_seq);
+        assert!(!short.has_more);
+        assert!(!short.truncated);
+
+        for i in 1..=10 {
+            append_turn(
+                &book,
+                "sess-tail-exact",
+                SessionEventKind::UserTurn,
+                &format!("exact-{i}"),
+            );
+        }
+        let exact = book
+            .sync_session_events_tail("sess-tail-exact", 10)
+            .expect("exact tail");
+        assert_eq!(
+            exact.events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            (1..=10).collect::<Vec<_>>()
+        );
+        assert_eq!(exact.since_seq, 0);
+        assert_eq!(exact.earliest_seq, 1);
+        assert_eq!(exact.latest_seq, 10);
+        assert_eq!(exact.next_since_seq, exact.latest_seq);
+        assert!(!exact.has_more);
+        assert!(!exact.truncated);
+
+        for i in 1..=50 {
+            append_turn(
+                &book,
+                "sess-tail-long",
+                SessionEventKind::AssistantTurn,
+                &format!("long-{i}"),
+            );
+        }
+        let overflow = book
+            .sync_session_events_tail("sess-tail-long", 10)
+            .expect("overflow tail");
+        assert_eq!(
+            overflow.events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            (41..=50).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            overflow.events.first().map(|e| e.summary.as_str()),
+            Some("long-41")
+        );
+        assert_eq!(
+            overflow.events.last().map(|e| e.summary.as_str()),
+            Some("long-50")
+        );
+        assert_eq!(overflow.since_seq, 40);
+        assert_eq!(overflow.earliest_seq, 1);
+        assert_eq!(overflow.latest_seq, 50);
+        assert_eq!(overflow.next_since_seq, overflow.latest_seq);
+        assert!(!overflow.has_more);
+        assert!(overflow.truncated);
+
+        let clamped = book
+            .sync_session_events_tail("sess-tail-long", 0)
+            .expect("limit 0 clamps to 1");
+        assert_eq!(
+            clamped.events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![50]
+        );
+        assert_eq!(clamped.since_seq, 49);
+        assert_eq!(clamped.next_since_seq, 50);
+        assert!(!clamped.has_more);
+        assert!(clamped.truncated);
+
+        for i in 1..=14 {
+            append_turn(
+                &book,
+                "sess-tail-pruned",
+                SessionEventKind::UserTurn,
+                &format!("pruned-{i}"),
+            );
+        }
+        let db = StateDb::open(tmp.path()).expect("open state.db");
+        db.with_tx_io(|tx| {
+            tx.execute(
+                "DELETE FROM session_events WHERE session_id = 'sess-tail-pruned' AND seq < 10",
+                [],
+            )
+            .map_err(sqlite_io)?;
+            upsert_watermark_tx(tx, "sess-tail-wm", 7)?;
+            Ok(())
+        })
+        .expect("seed pruned and watermark-only streams");
+
+        let pruned = book
+            .sync_session_events_tail("sess-tail-pruned", 10)
+            .expect("pruned tail");
+        assert_eq!(
+            pruned.events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            (10..=14).collect::<Vec<_>>()
+        );
+        assert_eq!(pruned.since_seq, 0);
+        assert_eq!(pruned.earliest_seq, 10);
+        assert_eq!(pruned.latest_seq, 14);
+        assert_eq!(pruned.next_since_seq, 14);
+        assert!(!pruned.has_more);
+        assert!(pruned.truncated);
+
+        let wm_only = book
+            .sync_session_events_tail("sess-tail-wm", 10)
+            .expect("watermark-only tail");
+        assert!(wm_only.events.is_empty());
+        assert_eq!(wm_only.since_seq, 0);
+        assert_eq!(wm_only.earliest_seq, 0);
+        assert_eq!(wm_only.latest_seq, 7);
+        assert_eq!(wm_only.next_since_seq, 7);
+        assert!(!wm_only.has_more);
+        assert!(wm_only.truncated);
+    }
+
+    #[test]
+    fn commit_session_turn_commits_atomically_and_rolls_back_all_tables_on_failure() {
+        let tmp = tempdir().expect("tempdir");
+        let book = BranchBook::new(tmp.path());
+        book.put(branch("sess-other", 1, 50));
+
+        let db = StateDb::open(tmp.path()).expect("open state.db");
+        let other_ord_before: i64 = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT ord FROM session_branches WHERE session_id = 'sess-other'",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .expect("read sess-other ord");
+
+        let empty_err = book
+            .commit_session_turn("   ", SessionTurnCommit::default())
+            .expect_err("blank session_id rejected");
+        assert_eq!(empty_err.kind(), io::ErrorKind::InvalidInput);
+
+        let mismatch_err = book
+            .commit_session_turn(
+                "sess-turn",
+                SessionTurnCommit {
+                    branch: Some(branch("sess-mismatch", 1, 10)),
+                    ..SessionTurnCommit::default()
+                },
+            )
+            .expect_err("mismatched branch session_id rejected");
+        assert_eq!(mismatch_err.kind(), io::ErrorKind::InvalidInput);
+
+        assert_eq!(
+            book.commit_session_turn("sess-turn", SessionTurnCommit::default())
+                .expect("empty commit is no-op"),
+            None
+        );
+
+        let first_seq = book
+            .commit_session_turn(
+                "sess-turn",
+                SessionTurnCommit {
+                    branch: Some(branch("sess-turn", 1, 100)),
+                    parent_session_id: Some("sess-other".to_string()),
+                    transcript: Some(vec![serde_json::json!({"role": "user", "content": "hi"})]),
+                    workspace: Some("/work/turn-1".to_string()),
+                    event: Some(PendingSessionEvent {
+                        kind: SessionEventKind::AssistantTurn,
+                        plane_id: Some("plane-a".to_string()),
+                        tool_name: None,
+                        is_error: None,
+                        subagent_session_id: None,
+                        summary: "turn-1 reply".to_string(),
+                        payload: Some(serde_json::json!({"rounds": 1})),
+                    }),
+                },
+            )
+            .expect("atomic first commit");
+        assert_eq!(first_seq, Some(1));
+
+        let other_ord_after: i64 = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT ord FROM session_branches WHERE session_id = 'sess-other'",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .expect("read sess-other ord after commit");
+        assert_eq!(other_ord_after, other_ord_before);
+
+        assert_eq!(
+            book.commit_session_turn(
+                "sess-turn",
+                SessionTurnCommit {
+                    branch: Some(branch("sess-turn", 2, 200)),
+                    parent_session_id: None,
+                    transcript: Some(vec![
+                        serde_json::json!({"role": "user", "content": "hi"}),
+                        serde_json::json!({"role": "assistant", "content": "hello"}),
+                    ]),
+                    workspace: Some("/work/turn-1".to_string()),
+                    event: None,
+                },
+            )
+            .expect("commit without event"),
+            None
+        );
+
+        // Failing event append must roll back branch, transcript, and workspace in both SQLite and memory.
+        install_events_abort_trigger(tmp.path());
+        let fail_res = book.commit_session_turn(
+            "sess-turn",
+            SessionTurnCommit {
+                branch: Some(branch("sess-turn", 9, 999)),
+                parent_session_id: None,
+                transcript: Some(vec![
+                    serde_json::json!({"role": "user", "content": "dirty"}),
+                ]),
+                workspace: Some("/work/dirty".to_string()),
+                event: Some(PendingSessionEvent {
+                    kind: SessionEventKind::AssistantTurn,
+                    plane_id: None,
+                    tool_name: None,
+                    is_error: None,
+                    subagent_session_id: None,
+                    summary: "must roll back".to_string(),
+                    payload: None,
+                }),
+            },
+        );
+        assert!(fail_res.is_err());
+        drop_events_abort_trigger(tmp.path());
+
+        assert_eq!(
+            book.resolve_session_selector("sess-turn")
+                .expect("mem branch unchanged")
+                .items,
+            2
+        );
+        assert_eq!(
+            book.session_workspace("sess-turn").as_deref(),
+            Some("/work/turn-1")
+        );
+        assert_eq!(book.session_transcript("sess-turn").len(), 2);
+        assert_eq!(book.latest_session_seq("sess-turn"), 1);
+
+        let reopened = BranchBook::new(tmp.path());
+        let persisted_branch = reopened
+            .resolve_session_selector("sess-turn")
+            .expect("reopened branch");
+        assert_eq!(persisted_branch.items, 2);
+        assert_eq!(persisted_branch.at, 200);
+        // Subagent parent marker stayed sticky across plain update and failed commit.
+        assert_eq!(
+            reopened
+                .resolve_session_selector("latest")
+                .expect("latest excludes subagent")
+                .session_id,
+            "sess-other"
+        );
+        assert_eq!(
+            reopened.session_workspace("sess-turn").as_deref(),
+            Some("/work/turn-1")
+        );
+        assert_eq!(reopened.session_transcript("sess-turn").len(), 2);
+        let tail = reopened
+            .sync_session_events_tail("sess-turn", 10)
+            .expect("tail after commit");
+        assert_eq!(tail.events.len(), 1);
+        assert_eq!(tail.events[0].seq, 1);
+        assert_eq!(tail.events[0].summary, "turn-1 reply");
+        assert_eq!(tail.next_since_seq, 1);
+        assert!(!tail.has_more);
+        assert!(!tail.truncated);
+        assert_no_legacy_files(tmp.path());
+    }
+
+    #[test]
+    fn sync_session_events_tail_returns_empty_batch_without_state_db() {
+        let tmp = tempdir().expect("tempdir");
+        let book = BranchBook::new(tmp.path());
+        book.branches
+            .lock()
+            .expect("lock branches")
+            .push(StoredBranch {
+                record: branch("sess-no-db", 1, 100),
+                parent_session_id: None,
+            });
+        assert!(!state_db_path(tmp.path()).is_file());
+
+        let batch = book
+            .sync_session_events_tail("sess-no-db", 10)
+            .expect("tail without state.db");
+        assert_eq!(batch.session_id, "sess-no-db");
+        assert_eq!(batch.since_seq, 0);
+        assert_eq!(batch.latest_seq, 0);
+        assert_eq!(batch.earliest_seq, 0);
+        assert_eq!(batch.next_since_seq, 0);
+        assert!(!batch.has_more);
+        assert!(!batch.truncated);
+        assert!(batch.events.is_empty());
+    }
+
+    #[test]
+    fn commit_session_turn_persists_branch_only_commit() {
+        let tmp = tempdir().expect("tempdir");
+        let book = BranchBook::new(tmp.path());
+        let seq = book
+            .commit_session_turn(
+                "sess-branch-only",
+                SessionTurnCommit {
+                    branch: Some(branch("sess-branch-only", 3, 300)),
+                    ..SessionTurnCommit::default()
+                },
+            )
+            .expect("branch-only commit");
+        assert_eq!(seq, None);
+
+        let live = book
+            .resolve_session_selector("sess-branch-only")
+            .expect("in-memory branch");
+        assert_eq!(live.items, 3);
+        assert_eq!(live.at, 300);
+
+        let reopened = BranchBook::new(tmp.path());
+        let persisted = reopened
+            .resolve_session_selector("sess-branch-only")
+            .expect("persisted branch");
+        assert_eq!(persisted.items, 3);
+        assert_eq!(persisted.at, 300);
+    }
+
+    #[test]
+    fn commit_session_turn_reports_poisoned_lock_messages() {
+        let tmp_b = tempdir().expect("tempdir branches");
+        let book_b = BranchBook::new(tmp_b.path());
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = book_b.branches.lock().expect("lock branches");
+            panic!("poison branches mutex");
+        }));
+        assert!(book_b.branches.is_poisoned());
+        let err_b = book_b
+            .commit_session_turn(
+                "sess-poison-b",
+                SessionTurnCommit {
+                    branch: Some(branch("sess-poison-b", 1, 10)),
+                    ..SessionTurnCommit::default()
+                },
+            )
+            .expect_err("poisoned branches lock");
+        assert_eq!(err_b.kind(), io::ErrorKind::Other);
+        assert_eq!(err_b.to_string(), "branches lock poisoned");
+
+        let tmp_w = tempdir().expect("tempdir workspaces");
+        let book_w = BranchBook::new(tmp_w.path());
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = book_w.workspaces.lock().expect("lock workspaces");
+            panic!("poison workspaces mutex");
+        }));
+        assert!(book_w.workspaces.is_poisoned());
+        let err_w = book_w
+            .commit_session_turn(
+                "sess-poison-w",
+                SessionTurnCommit {
+                    workspace: Some("/work/poison".to_string()),
+                    ..SessionTurnCommit::default()
+                },
+            )
+            .expect_err("poisoned workspaces lock");
+        assert_eq!(err_w.kind(), io::ErrorKind::Other);
+        assert_eq!(err_w.to_string(), "workspaces lock poisoned");
+
+        let tmp_t = tempdir().expect("tempdir transcripts");
+        let book_t = BranchBook::new(tmp_t.path());
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = book_t.transcripts.lock().expect("lock transcripts");
+            panic!("poison transcripts mutex");
+        }));
+        assert!(book_t.transcripts.is_poisoned());
+        let err_t = book_t
+            .commit_session_turn(
+                "sess-poison-t",
+                SessionTurnCommit {
+                    transcript: Some(vec![serde_json::json!({"role": "user", "content": "x"})]),
+                    ..SessionTurnCommit::default()
+                },
+            )
+            .expect_err("poisoned transcripts lock");
+        assert_eq!(err_t.kind(), io::ErrorKind::Other);
+        assert_eq!(err_t.to_string(), "transcripts lock poisoned");
+    }
+
+    #[test]
+    fn graft_token_format_and_uniqueness() {
+        let tmp = tempdir().expect("tempdir");
+        let book = BranchBook::new(tmp.path());
+
+        let first = book.issue_graft_token("sess-fmt");
+        let second = book.issue_graft_token("sess-fmt");
+
+        for tok in [&first, &second] {
+            assert!(tok.starts_with(GRAFT_TOKEN_PREFIX));
+            assert_eq!(tok.len(), GRAFT_TOKEN_PREFIX.len() + GRAFT_TOKEN_HEX_LEN);
+            let hex_part = &tok[GRAFT_TOKEN_PREFIX.len()..];
+            assert_eq!(hex_part.len(), GRAFT_TOKEN_HEX_LEN);
+            assert!(
+                hex_part
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            );
+        }
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn graft_token_blank_session_id_is_rejected_without_polluting_table() {
+        let tmp = tempdir().expect("tempdir");
+        let book = BranchBook::new(tmp.path());
+
+        assert_eq!(book.issue_graft_token(""), "");
+        assert_eq!(book.issue_graft_token("   \t\n "), "");
+        assert!(book.pending_graft_tokens.lock().expect("lock").is_empty());
+    }
+
+    #[test]
+    fn graft_token_single_use_consume_trims_whitespace_and_blocks_replay() {
+        let tmp = tempdir().expect("tempdir");
+        let book = BranchBook::new(tmp.path());
+
+        let tok = book.issue_graft_token("  sess-graft-ok  ");
+        assert_eq!(
+            book.consume_graft_token(&format!("  {tok}\n")),
+            Some("sess-graft-ok".to_string())
+        );
+        assert_eq!(book.consume_graft_token(&tok), None);
+        assert!(book.pending_graft_tokens.lock().expect("lock").is_empty());
+    }
+
+    #[test]
+    fn graft_token_expiry_boundaries_and_pruning() {
+        let tmp = tempdir().expect("tempdir");
+        let book = BranchBook::new(tmp.path());
+        let t0 = 1_000_000;
+
+        let tok_now = book.issue_graft_token_at("sess-now", t0);
+        assert_eq!(
+            book.consume_graft_token_at(&tok_now, t0),
+            Some("sess-now".to_string())
+        );
+
+        let tok_last_valid = book.issue_graft_token_at("sess-last", t0);
+        assert_eq!(
+            book.consume_graft_token_at(&tok_last_valid, t0 + GRAFT_TOKEN_TTL_MS - 1),
+            Some("sess-last".to_string())
+        );
+
+        let tok_exact = book.issue_graft_token_at("sess-exact", t0);
+        assert_eq!(
+            book.consume_graft_token_at(&tok_exact, t0 + GRAFT_TOKEN_TTL_MS),
+            None
+        );
+        assert!(book.pending_graft_tokens.lock().expect("lock").is_empty());
+
+        let tok_after = book.issue_graft_token_at("sess-after", t0);
+        assert_eq!(
+            book.consume_graft_token_at(&tok_after, t0 + GRAFT_TOKEN_TTL_MS + 1),
+            None
+        );
+        assert!(book.pending_graft_tokens.lock().expect("lock").is_empty());
+
+        let tok_clock_step_back = book.issue_graft_token_at("sess-step-back", t0);
+        assert_eq!(
+            book.consume_graft_token_at(&tok_clock_step_back, t0 - 1),
+            Some("sess-step-back".to_string())
+        );
+        assert!(book.pending_graft_tokens.lock().expect("lock").is_empty());
+
+        let tok_stale = book.issue_graft_token_at("sess-stale", t0);
+        let tok_fresh = book.issue_graft_token_at("sess-fresh", t0 + GRAFT_TOKEN_TTL_MS);
+        {
+            let map = book.pending_graft_tokens.lock().expect("lock");
+            assert_eq!(map.len(), 1);
+            assert!(!map.contains_key(&tok_stale));
+            assert!(map.contains_key(&tok_fresh));
+        }
+        assert_eq!(
+            book.consume_graft_token_at(&tok_fresh, t0 + GRAFT_TOKEN_TTL_MS),
+            Some("sess-fresh".to_string())
+        );
+    }
+
+    #[test]
+    fn graft_token_capacity_evicts_oldest_deterministically() {
+        let tmp = tempdir().expect("tempdir");
+        let book = BranchBook::new(tmp.path());
+        let same_ts = 5_000;
+        let total = GRAFT_TOKEN_MAX_PENDING + 4;
+        let mut issued = Vec::with_capacity(total);
+
+        for i in 0..total {
+            issued.push(book.issue_graft_token_at(&format!("s-{i}"), same_ts));
+        }
+        assert_eq!(
+            book.pending_graft_tokens.lock().expect("lock").len(),
+            GRAFT_TOKEN_MAX_PENDING
+        );
+        for tok in &issued[..4] {
+            assert_eq!(book.consume_graft_token_at(tok, same_ts), None);
+        }
+        assert_eq!(
+            book.consume_graft_token_at(&issued[4], same_ts),
+            Some("s-4".to_string())
+        );
+        assert_eq!(
+            book.consume_graft_token_at(&issued[total - 1], same_ts),
+            Some(format!("s-{}", total - 1))
+        );
+
+        let tmp_ts = tempdir().expect("tempdir out-of-order");
+        let book_ts = BranchBook::new(tmp_ts.path());
+        let newer = book_ts.issue_graft_token_at("newer", 2_000);
+        let older = book_ts.issue_graft_token_at("older", 1_000);
+        for i in 0..(GRAFT_TOKEN_MAX_PENDING - 1) {
+            book_ts.issue_graft_token_at(&format!("filler-{i}"), 3_000);
+        }
+        assert_eq!(
+            book_ts.pending_graft_tokens.lock().expect("lock").len(),
+            GRAFT_TOKEN_MAX_PENDING
+        );
+        assert_eq!(book_ts.consume_graft_token_at(&older, 3_000), None);
+        assert_eq!(
+            book_ts.consume_graft_token_at(&newer, 3_000),
+            Some("newer".to_string())
+        );
+    }
+
+    #[test]
+    fn graft_token_rejects_invalid_prefix_and_unknown_without_disturbing_valid() {
+        let tmp = tempdir().expect("tempdir");
+        let book = BranchBook::new(tmp.path());
+        let valid = book.issue_graft_token("sess-valid");
+
+        assert_eq!(book.consume_graft_token(""), None);
+        assert_eq!(book.consume_graft_token("   "), None);
+        assert_eq!(
+            book.consume_graft_token("wrong_0123456789abcdef01234567"),
+            None
+        );
+        assert_eq!(
+            book.consume_graft_token("mgraft_000000000000000000000000"),
+            None
+        );
+        assert_eq!(
+            book.consume_graft_token(&valid),
+            Some("sess-valid".to_string())
+        );
     }
 }

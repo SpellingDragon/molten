@@ -13,9 +13,9 @@ Normally, an AI coding tool locks three things into one window:
 2. **The Reasoning Loop** (a vendor's stateful CLI or cloud model), and
 3. **Tool Execution** (reading files and running shell commands on a machine).
 
-`molten` sits between them as a tiny local or remote runtime hub so you can **mix and match all three freely**:
-- Keep **Claude Code, Codex CLI, Qoder, `dsh`, Cursor, or Cline** as your frontend and approval UI.
-- Route reasoning to **official login-backed stateful CLIs** (`agy`, `dsh`, `claude`) or **Gemini API**, sending only ~200 B incremental deltas per turn instead of re-uploading 30 KB of chat history.
+`molten` sits between them as a tiny local or remote runtime hub backed by a single embedded SQLite WAL database (`state.db`) so you can **mix and match all three freely**:
+- Keep **Claude Code, Codex CLI, Qoder, `dsh`, Cursor, or Cline** as your frontend and approval UI — wired once via `molten connect` onto the single unified `molten mcp` bus.
+- Route reasoning to **official login-backed stateful CLIs** (`agy`, `dsh`, `claude`, `codex`) or **Gemini API**, sending only ~200 B incremental deltas per turn instead of re-uploading 30 KB of chat history.
 - Execute workspace tools locally in your client, or remotely on **zero-API-key servers and containers** that sleep at **0 processes** when idle and authenticate via **GitHub-style SSH public keys** over standard HTTP/HTTPS.
 
 ### Which Recipe Fits Your Workflow?
@@ -24,9 +24,9 @@ Normally, an AI coding tool locks three things into one window:
 | :--- | :---: | :--- | :--- |
 | Use another vendor's stateful CLI login inside your current IDE/CLI without `--yolo` | 60 sec | 1 machine | [Recipe 1](#recipe-1-local-drop-in--keep-your-client-borrow-any-native-reasoning-cli) |
 | Run edits & tests on a remote Linux/GPU box or container with **zero API keys** and **zero idle processes** | 3 min | Laptop + Remote Box | [Recipe 2](#recipe-2-remote-dev-box--container-with-zero-api-keys--zero-idle-processes) |
-| Physically separate Control (`A`), Session Hub (`H`), Reasoning (`B`), and Execution (`C`) — e.g. self-upgrading repos or untrusted sandboxes | 5 min | 4 endpoints (1–4 hosts) | [Recipe 3](#recipe-3-four-end-separated-execution-pplanev1--molten-plane-mcp) |
+| Physically separate Control (`A`), Session Hub (`H`), Reasoning (`B`), and Execution (`C`) — e.g. self-upgrading repos or untrusted sandboxes | 5 min | 4 endpoints (1–4 hosts) | [Recipe 3](#recipe-3-four-end-separated-execution-pplanev1--unified-molten-mcp) |
 | Start a task in Claude Code and continue the **exact live session** from Codex CLI, `dsh`, or a script (`tmux` for agents) | 1 min | Multi-client | [Recipe 4](#recipe-4-tmux-style-live-session-handoff-across-clients--protocols) |
-| Add automatic backup-model failover and prevent secrets from leaking to cloud prompts or breaking file edits | 2 min | Any topology | [Recipe 5](#recipe-5-automatic-failover-self-healing-sessions--reversible-secret-vault) |
+| Add sticky backup-model failover and prevent secrets from leaking to cloud prompts, disk blocks, or breaking file edits | 2 min | Any topology | [Recipe 5](#recipe-5-automatic-failover-self-healing-sessions--reversible-secret-vault) |
 
 ```mermaid
 flowchart LR
@@ -34,18 +34,18 @@ flowchart LR
     CC["Claude Code / Codex CLI"]
     QD["Qoder / dsh / Cursor"]
   end
-  subgraph Hub["2. molten Hub (< 10 MB)"]
-    SB["Session Memory + Delta Dedup\n+ $MOLTEN_VAULT + SSH Auth"]
+  subgraph Hub["2. molten Hub (< 10 MB, state.db)"]
+    SB["Session Memory + Delta Dedup\n+ Unified /v1/mcp + AEAD $MOLTEN_VAULT + SSH Auth"]
   end
   subgraph Reasoning["3. Stateful Reasoning Slots"]
-    R1["Local or Remote CLI\n(agy / dsh / claude-code)"]
-    R2["Fallback Slot / Gemini API"]
+    R1["Local or Remote CLI\n(agy / dsh / claude-code / codex)"]
+    R2["Sticky Fallback Slot / Gemini API"]
   end
   subgraph Exec["4. Execution Planes (Zero API Keys)"]
     E1["Client Local Workspace"]
     E2["Cold-Wake Remote Host / Container\n(plane-worker or mcp-serve)"]
   end
-  CC & QD <-->|"OpenAI or Anthropic\n(/v1, /s/:id/v1, /p/:plane/v1)"| SB
+  CC & QD <-->|"OpenAI or Anthropic\n(/v1, /s/:id/v1, /p/:plane/v1) + molten mcp"| SB
   SB <-->|"~200 B Delta + Loopback MCP"| R1 & R2
   SB <-->|"Standard MCP over HTTP(S)"| E1 & E2
 ```
@@ -68,9 +68,23 @@ curl -fsSL https://raw.githubusercontent.com/SpellingDragon/molten/main/scripts/
 
 ### Recipe 1: Local Drop-in — Keep Your Client, Borrow Any Native Reasoning CLI
 
-**Goal**: Keep your existing client's diff view and permission prompts while routing reasoning into a local stateful CLI (`agy`, `dsh`, or `claude`). `molten` automatically disables the backend CLI's built-in file/shell tools so it cannot touch your disk behind your client's back.
+**Goal**: Keep your existing client's diff view and permission prompts while routing reasoning into a local stateful CLI (`agy`, `dsh`, `claude`, or `codex`). `molten` automatically disables the backend CLI's built-in file/shell tools so it cannot touch your disk behind your client's back.
 
-**Step 1 — Initialize config and start `molten`**:
+**Fastest path — One-command wiring (`molten connect`)**:
+
+On a fresh machine, `molten connect` automatically bootstraps a strong gateway key (zero `401` mismatch) and wires the unified `molten mcp` bus once (for Claude Code it writes `~/.claude.json` and `~/.claude/settings.json` `env`; add `--mcp-only` if you only want to mount the `molten mcp` bus without changing your client's model provider):
+
+```sh
+# Initialize hub & persist upstream choice if desired:
+molten up --upstream acp --client claude
+
+# Or connect an individual client directly:
+molten connect claude   # writes ~/.claude.json + ~/.claude/settings.json env
+molten connect qoder    # wires unified molten mcp + provider
+molten connect dsh      # wires unified molten mcp + provider
+```
+
+**Manual config & env-var setup (for any OpenAI/Anthropic client)**:
 
 ```sh
 mkdir -p ~/.config/molten
@@ -88,7 +102,7 @@ molten doctor
 molten serve
 ```
 
-**Step 2 — Point your favorite client at `http://127.0.0.1:8318`** (use the `key` printed or stored in `~/.config/molten/config.toml`):
+Point your client at `http://127.0.0.1:8318` (use the `key` generated in `~/.config/molten/config.toml`):
 
 - **Claude Code**:
   ```sh
@@ -112,7 +126,7 @@ molten serve
 
 **Goal**: Edit and run tests on a remote Linux/GPU server or Docker container **without copying any LLM API keys or OAuth logins onto that server**, and **without installing extra third-party MCP servers**. `molten` can cold-wake an existing CLI (`qodercli`, `claude`, or `dsh`) on the remote host only when a tool call arrives, cache its tool schemas, and retire it back to **0 processes** after idle timeout.
 
-**Step 1 — Enable `multi_plane` and `distributed_fabric` on your Hub (e.g. laptop or team server)**:
+**Step 1 — Declare your execution plane on your Hub** (`[features]` flags `multi_plane`, `syscall_interceptors`, `vault_redaction`, and `distributed_fabric` are all enabled by default):
 
 ```toml
 # ~/.config/molten/config.toml on Hub
@@ -120,16 +134,12 @@ host = "0.0.0.0"
 port = 8318
 upstream = "acp"
 
-[features]
-multi_plane = true
-distributed_fabric = true
-
 [[execution_planes]]
 id = "gpu_box"
 description = "Remote Linux GPU workspace"
 ```
 
-Register the remote box's SSH public key (and your laptop's SSH key if the Hub is remote) — no SSH port forwarding or static remote tokens needed:
+Register the remote box's SSH public key (and your laptop's SSH key if the Hub is remote) — no SSH port forwarding or static remote tokens needed (`molten serve` and `molten doctor` recognize on-disk `authorized_keys` automatically):
 
 ```sh
 molten auth add-key ~/.ssh/id_ed25519.pub --label my-laptop
@@ -159,7 +169,7 @@ molten serve
 **Step 3 — Route any client to `gpu_box` via URL path (zero custom header setup required)**:
 
 ```sh
-# Authenticate once over HTTP(S) with your local SSH key
+# Authenticate once over HTTP(S) with your local SSH key (persistent while key remains authorized)
 export MOLTEN_TOKEN="$(molten auth login --hub https://hub.example.com:8318 --json | jq -r .token)"
 
 # Notice /p/gpu_box in the Base URL:
@@ -170,11 +180,11 @@ claude --model gemini-3.1-pro-high
 
 ---
 
-### Recipe 3: Four-End Separated Execution (`/p/<plane>/v1` + `molten plane-mcp`)
+### Recipe 3: Four-End Separated Execution (`/p/<plane>/v1` + unified `molten mcp`)
 
 **Goal**: Run a fully disaggregated 4-endpoint chain (`Control A -> Hub H -> Reasoning B -> Cold Execution C`):
 - **Control `A`** coordinates the task and handles human-facing interactive tools (`AskUserQuestion`, `ExitPlanMode`, `TodoWrite`, plan reviews).
-- **Reasoning `B`** runs on a dedicated inference node (`molten reasoning-worker`) seeing only plane tools.
+- **Reasoning `B`** runs on a dedicated inference node (`molten reasoning-worker`) seeing only plane tools (with subagent `isolation` stripped automatically so subagents cannot escape the bound plane).
 - **Cold Execution `C`** executes `Read`/`Edit`/`Bash`/`Grep` on the target repository (`molten plane-worker --harness`).
 
 Because `A` and `C` are separated, `A` can even safely orchestrate a full build and upgrade of its own codebase on `C` without disrupting its own running process.
@@ -187,28 +197,23 @@ sequenceDiagram
     participant B as Reasoning Worker (B)
     participant C as Cold Execution Plane (C)
 
-    A->>H: POST /p/target_repo/v1/chat/completions
+    A->>H: POST /p/target_repo/v1/chat/completions (+ unified molten mcp)
     H->>B: ~200 B incremental prompt delta
     B->>H: MCP tool call (workspace Bash / Edit)
     H->>C: Cold-wake harness on C & execute tool
-    C-->>H: Tool output (scrubbed via $MOLTEN_VAULT)
+    C-->>H: Tool output (scrubbed via AEAD $MOLTEN_VAULT)
     H-->>B: Resume reasoning in 2-3 ms
     B->>H: Interactive UI tool (AskUserQuestion)
     H-->>A: Automatic ClientFallback -> prompt user on A
 ```
 
-**1. Start the Hub (`H`)**:
+**1. Start the Hub (`H`)** (all 4 `[features]` flags are enabled by default):
 
 ```toml
 host = "127.0.0.1"
 port = 8318
 key = "molten_CHANGE_ME"
 upstream = "claude-code"
-
-[features]
-multi_plane = true
-distributed_fabric = true
-vault_redaction = true
 
 [[reasoning_slots]]
 id = "reasoning_b"
@@ -231,17 +236,17 @@ molten plane-worker --hub http://127.0.0.1:8318 --key molten_CHANGE_ME \
   --plane target_repo --harness dsh --workspace /workspace/target-repo
 ```
 
-**3. Connect Control Client (`A`) to `/p/target_repo/v1` and mount `molten plane-mcp`**:
+**3. Connect Control Client (`A`) to `/p/target_repo/v1` via the unified `molten mcp` bus**:
 
-Add `molten plane-mcp` to `A`'s MCP config so `A` sees the exact `target_repo` tool catalog:
+Run `molten connect qoder --plane target_repo` (or `molten connect claude --plane target_repo`), or add the single unified `molten mcp` entry to `A`'s MCP config:
 
 ```json
 {
   "mcpServers": {
-    "target_repo": {
+    "molten": {
       "command": "molten",
       "args": [
-        "plane-mcp",
+        "mcp",
         "--hub", "http://127.0.0.1:8318",
         "--key", "molten_CHANGE_ME",
         "--plane", "target_repo"
@@ -251,7 +256,7 @@ Add `molten plane-mcp` to `A`'s MCP config so `A` sees the exact `target_repo` t
 }
 ```
 
-Point `A`'s model endpoint at `http://127.0.0.1:8318/p/target_repo/v1` (OpenAI) or `http://127.0.0.1:8318/p/target_repo` (Anthropic). Workspace catalog tools execute on `C`, while UI-only tools automatically fall back to `A`.
+Point `A`'s model endpoint at `http://127.0.0.1:8318/p/target_repo/v1` (OpenAI) or `http://127.0.0.1:8318/p/target_repo` (Anthropic). Workspace catalog tools execute on `C` through the single authenticated `/v1/mcp` bus, while UI-only tools automatically fall back to `A`.
 
 ---
 
@@ -268,6 +273,9 @@ Every `molten` response includes `x-molten-session-id` (and you can list active 
   export OPENAI_API_KEY="molten_CHANGE_ME"
   codex -m gemini-3.1-pro-high "Now write a regression test for the root cause we just found."
   ```
+- **From any MCP-connected standby client (1-round tail catch-up + multi-turn reclaim)**:
+  - Call `molten_session_sync` without `since_seq` (or with `tail: true`) to catch up in a single pull (returns the recent 1-round tail window plus cold `openingSummary`).
+  - Call `molten_session_activate` from any multi-turn window to reclaim active control, graft `client_scope`, and record a `SessionPreempted` event for the displaced endpoint.
 - **From a script or SDK via `x-molten-session-id` header (zero history prefix needed)**:
   ```sh
   SID="$(molten session list --json | jq -r '.sessions[0].sessionId')"
@@ -285,13 +293,9 @@ Every `molten` response includes `x-molten-session-id` (and you can list active 
 
 ### Recipe 5: Automatic Failover, Self-Healing Sessions & Reversible Secret Vault
 
-**Goal**: Keep long unattended agent runs stable across transient CLI glitches, quota limits, and `.env` files containing live credentials.
+**Goal**: Keep long unattended agent runs stable across transient CLI glitches, quota limits, restarts, and `.env` files containing live credentials.
 
 ```toml
-[features]
-vault_redaction = true
-distributed_fabric = true
-
 [[reasoning_slots]]
 id = "primary_slot"
 mode = "local"
@@ -304,13 +308,15 @@ mode = "local"
 kind = "dsh"
 ```
 
-What `molten` does automatically under the hood:
-1. **Single-Session Self-Healing vs. Slot Circuit Breaking**:
-   - If a local CLI subprocess exits unexpectedly or loses a single session after an interrupt, `molten` **does not** trip a global slot cooldown — before the first output chunk is sent, it silently rebuilds a fresh session on the **same slot** from its saved `BranchBook` transcript and retries once.
-   - Only **true slot-level faults** (rate limits, subscription credit/usage limits, `401`/`403` auth errors, binary spawn failures, or 3 consecutive timeouts) put `primary_slot` into cooldown and fail over to `backup_slot`.
-2. **Reversible `$MOLTEN_VAULT` Redaction**:
+What `molten` does automatically under the hood (all `[features]` enabled by default):
+1. **Single-Session Self-Healing & Sticky Slot Failover**:
+   - If a local CLI subprocess exits unexpectedly or loses a single session after an interrupt, `molten` **does not** trip a global slot cooldown — before the first output chunk is sent, it silently rebuilds a fresh session on the **same slot** from its `state.db` transcript and retries once.
+   - Only **true slot-level faults** (rate limits, subscription credit/usage limits, `401`/`403` auth errors, binary spawn failures, or 3 consecutive timeouts) put `primary_slot` into cooldown and fail over to `backup_slot` (redacting the replayed transcript through Vault first).
+   - Once a session has failed over to a healthy `backup_slot`, it **stays sticky** on `backup_slot` even after `primary_slot`'s cooldown expires, preserving warm upstream context instead of thrashing back and forth.
+2. **Restart-Safe AEAD `$MOLTEN_VAULT` Redaction**:
    - Traditional `<REDACTED>` filters break coding agents when the model writes literal `<REDACTED>` back into config files.
-   - `molten` replaces 9 built-in secret formats (AWS, GitHub, OpenAI/Anthropic keys, JWTs, PEM blocks, Bearer tokens, plus custom regexes) with fixed-width `$MOLTEN_VAULT_<16-hex>` handles before writing temporary spill files or forwarding tool outputs, and restores the real secret in memory when the model passes that handle back in a tool argument.
+   - `molten` replaces 9 built-in secret formats (AWS, GitHub, OpenAI/Anthropic keys, JWTs, PEM blocks, Bearer tokens, plus custom regexes) with fixed-width `$MOLTEN_VAULT_<16-hex>` handles before writing `spill/` files, `> 32 KiB` `cb-*.txt` context blocks, or failover replay prompts.
+   - Handles are encrypted with `ChaCha20-Poly1305` AEAD in `state.db` using a `0600` `vault.key` (surviving restarts) and shared across parent-child subagent scopes, then restored seamlessly when the model passes a handle back in a tool argument.
 
 ---
 
@@ -320,13 +326,13 @@ What `molten` does automatically under the hood:
 
 | Dimension | LiteLLM / OpenRouter / Claude Code Router | Docker MCP Toolkit & Gateway | Liftgate | Orca (Multi-Worktree Agent IDE) | `molten` |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Primary Role** | Stateless cloud LLM HTTP proxy & spend management | Containerized MCP server catalog & aggregator | All-in-one local agent launcher, router & TUI/Web dashboard | Visual multi-worktree desktop/mobile supervisor | **Headless session memory & MCP tool-bus runtime kernel** |
-| **Drives Login-Backed Stateful CLIs (`agy`, `dsh`, `claude`)** | No (stateless HTTP APIs only) | No (hosts MCP tools, not reasoning loops) | Yes (includes prompt-XML adaptation on some ACP paths) | Spawns standalone CLIs per worktree (often with `--yolo`) | **Yes — native stdio ACP/stream-json with host tools physically locked off** |
+| **Primary Role** | Stateless cloud LLM HTTP proxy & spend management | Containerized MCP server catalog & aggregator | All-in-one local agent launcher, router & TUI/Web dashboard | Visual multi-worktree desktop/mobile supervisor | **Headless session memory & unified MCP tool-bus runtime kernel** |
+| **Drives Login-Backed Stateful CLIs (`agy`, `dsh`, `claude`, `codex`)** | No (stateless HTTP APIs only) | No (hosts MCP tools, not reasoning loops) | Yes (includes prompt-XML adaptation on some ACP paths) | Spawns standalone CLIs per worktree (often with `--yolo`) | **Yes — native stdio ACP/stream-json/JSONL with host tools physically locked off** |
 | **Multi-Turn History Deduplication (`30 KB -> ~200 B`)** | No (re-sends full message array every turn) | N/A | Partial | Handled inside each spawned CLI | **Yes (`BranchBook v=2` prefix delta + volatile reminder stripping)** |
-| **Cross-Client / Cross-Protocol Live Session Handoff** | No | No | No | Within Orca UI tabs | **Yes (`/s/:id/v1` or `x-molten-session-id`, OpenAI <-> Anthropic)** |
+| **Cross-Client / Cross-Protocol Live Session Handoff** | No | No | No | Within Orca UI tabs | **Yes (`/s/:id/v1`, `x-molten-session-id`, tail sync & `/activate`, OpenAI <-> Anthropic)** |
 | **Remote Zero-API-Key Execution & Zero-Idle-Process Wake** | No | Runs containerized MCP servers locally/remotely | Local-first | SSH / local worktrees | **Yes (`plane-worker` / `mcp-serve --harness` + SSH public-key auth)** |
-| **Reversible Secret Redaction (`$MOLTEN_VAULT`)** | One-way masking / logging guardrails | Container secret injection | No | No | **Yes (in-RAM `$MOLTEN_VAULT_<16-hex>` round-trip restoration)** |
-| **Runtime Footprint** | Python service + DB (for spend/teams) | Docker Desktop / Engine | Single Go/Rust binary + UI | Electron Desktop App | **`< 10 MB` single static Rust binary, zero DB** |
+| **Reversible Secret Redaction (`$MOLTEN_VAULT`)** | One-way masking / logging guardrails | Container secret injection | No | No | **Yes (restart-safe AEAD `$MOLTEN_VAULT_<16-hex>` + parent-child subagent sharing)** |
+| **Runtime Footprint** | Python service + external DB (for spend/teams) | Docker Desktop / Engine | Single Go/Rust binary + UI | Electron Desktop App | **`< 10 MB` single static Rust binary, embedded SQLite WAL `state.db`** |
 
 ### Quick Decision Guide
 - **Choose LiteLLM or OpenRouter** when you want one API key, centralized team billing, and spend analytics across 100+ stateless cloud LLM providers. *(You can also point a backend CLI or client through LiteLLM while using `molten` for session memory and remote plane execution.)*
@@ -354,20 +360,20 @@ molten auth whoami --hub https://...   # Verify your SSH public-key identity aga
 ### Frequently Asked Questions
 
 **Q1: Why did I get `429 Too Many Requests (cooling down: rate_limited)` vs. `502 Bad Gateway`?**
-- **`429 cooling down (rate_limited)`**: Your upstream model account genuinely hit a rate limit or subscription credit/usage limit. `molten` puts that specific slot into a 60-second cooldown (and automatically routes new turns to `fallback_slots` if configured). Switch models/slots or wait for quota reset.
+- **`429 cooling down (rate_limited)`**: Your upstream model account genuinely hit a rate limit or subscription credit/usage limit. `molten` puts that specific slot into a 60-second cooldown in `state.db` (`backend_cooldowns`) and automatically routes new turns to healthy `fallback_slots` (staying sticky on the backup slot while healthy). Switch models/slots or wait for quota reset.
 - **`502 upstream harness failed`**: A single request failed on the upstream CLI even after `molten`'s automatic 1x same-slot session rebuild. Single-session crashes **do not** trigger slot cooldowns, so other sessions and your next retry remain unaffected.
 
 **Q2: Why did I get `424 Failed Dependency`?**
-- The backend CLI on your reasoning host is not logged in or is missing its upstream API key (for example `GEMINI_API_KEY` or `claude login`). Log in on the reasoning host and delete `<state-dir>/cooldown*.json` if a 60s/600s auth cooldown was recorded.
+- The backend CLI on your reasoning host is not logged in or is missing its upstream API key (for example `GEMINI_API_KEY` or `claude login`). Log in on the reasoning host and either wait for the slot cooldown in `state.db` (`backend_cooldowns`) to expire or clear that slot's cooldown entry after stopping the hub.
 
 **Q3: How does SSH public-key authentication work without SSH tunnels?**
-- Just like `gh` or Git over SSH keys: you register `.pub` keys on the server with `molten auth add-key ~/.ssh/id_ed25519.pub`. When any `molten` CLI (`plane-worker`, `reasoning-worker`, `plane-mcp`, `control-mcp`, `auth login`) connects to a non-local URL, it signs a one-time challenge locally via system `ssh-keygen -Y sign` and exchanges it over standard HTTP/HTTPS for a short-lived Bearer token (`molten_ssh_<hex>`). Static keys from `config.toml` are automatically rejected (`401`) on all non-local connections.
+- Just like `gh` or Git over SSH keys: you register `.pub` keys on the server with `molten auth add-key ~/.ssh/id_ed25519.pub`. When any `molten` CLI (`plane-worker`, `reasoning-worker`, `mcp`, `connect`, `auth login`) connects to a non-local URL, it signs a one-time challenge locally (in-process pure-Rust `ssh-key` SSHSIG for unencrypted keys, falling back to system `ssh-keygen -Y sign` only for `sk-*`/encrypted/agent keys) and exchanges it over standard HTTP/HTTPS for a Bearer token (`molten_ssh_<hex>`). By default (`token_ttl_secs = 0`) the token stays valid until the public key is revoked via `molten auth remove-key`. Static keys from `config.toml` are automatically rejected (`401`) on all non-local connections.
 
 **Q4: Why does `molten plane-worker --harness` show 0 background harness processes when idle?**
 - By design (`COLD_ZERO_PROC`). After the first wake, `molten` caches the harness's MCP tool schemas under `<state-dir>/harness-catalog/` so control clients see all tools immediately at startup without keeping a heavy Node/Electron CLI resident in RAM. When a tool call arrives, `molten` wakes the CLI, runs the tool, keeps it warm for `--idle-timeout-secs` (default `60s`), and then cleanly reaps the process group back to zero.
 
 **Q5: Why did a large command output return a JSON preview referencing `spill-...txt`?**
-- Dumping 200 KB of raw build logs directly into a model's context blows up token costs and evicts earlier reasoning. Outputs over `8 KiB` are atomically saved to `<state-dir>/spill/` (after `$MOLTEN_VAULT` secret scrubbing) and returned with head/tail previews plus extracted compiler error lines so the model can read specific line ranges on demand.
+- Dumping 200 KB of raw build logs directly into a model's context blows up token costs and evicts earlier reasoning. Outputs over `8 KiB` are atomically saved to `<state-dir>/spill/` (after `$MOLTEN_VAULT` secret scrubbing, with strict session-ownership enforcement on API reads) and returned with head/tail previews plus extracted compiler error lines so the model can read specific line ranges on demand.
 
 ---
 

@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -11,9 +12,9 @@ use molten_core::history::PromptBlock;
 use molten_core::hook_gate::{
     CODEX_GATE_HOOK_TIMEOUT_SEC, CODEX_GATE_TRUST_KEY, codex_pre_tool_use_trusted_hash,
 };
-use molten_core::store::{ensure_dir_0700, home_dir, write_json_atomic};
+use molten_core::store::{StateDb, home_dir, state_db_path};
 use molten_core::translate::{ModelEntry, UpstreamUsage, strip_effort_suffix};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -25,8 +26,9 @@ use crate::{
     DriverError, OpenedSession, PromptOutcome, ReasoningDriver, SessionOpenOptions, UpdateCallback,
 };
 
-const KNOWN_THREADS_FILE_NAME: &str = "codex-known-sessions.json";
-const KNOWN_THREADS_VERSION: u32 = 1;
+const CODEX_SCOPE_KEY: &str = "codex";
+const LEGACY_KNOWN_THREADS_FILE_NAME: &str = "codex-known-sessions.json";
+const LEGACY_KNOWN_THREADS_VERSION: u32 = 1;
 const DEFAULT_MCP_TOOL_TIMEOUT_SEC: u64 = 3600;
 const STDERR_TAIL_MAX_CHARS: usize = 4000;
 const QUOTA_RPC_TIMEOUT_SECS: u64 = 30;
@@ -90,8 +92,33 @@ struct CodexSessionState {
     mcp_servers: Vec<Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct KnownThreadsFile {
+#[derive(Default)]
+struct CancelState {
+    /// `Some(pid)` while a spawned child is active; `None` during pre-spawn setup.
+    active_turns: HashMap<String, Option<u32>>,
+    /// Unconsumed cancel requests for `session_id`.
+    cancelled: HashSet<String>,
+}
+
+fn cancelled_outcome() -> PromptOutcome {
+    PromptOutcome {
+        response: String::new(),
+        stop_reason: Some("cancelled".to_string()),
+        usage: None,
+        image_direct_supported: None,
+    }
+}
+
+fn known_sessions_scope_key(slot_id: Option<&str>) -> String {
+    let trimmed_slot = slot_id.map(str::trim).filter(|s| !s.is_empty());
+    match trimmed_slot {
+        Some(slot) => format!("{CODEX_SCOPE_KEY}::{slot}"),
+        None => CODEX_SCOPE_KEY.to_string(),
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct LegacyKnownThreadsFile {
     version: u32,
     threads: BTreeMap<String, String>,
 }
@@ -99,45 +126,59 @@ struct KnownThreadsFile {
 pub struct CodexHarnessDriver {
     cfg: CodexDriverConfig,
     state_dir: PathBuf,
+    known_sessions_scope_key: String,
     cwd: PathBuf,
     extra_env: HashMap<String, String>,
     capabilities: Mutex<CapabilitySnapshot>,
     sessions: Mutex<HashMap<String, CodexSessionState>>,
-    thread_ids: Mutex<HashMap<String, String>>,
-    active_pids: Mutex<HashMap<String, u32>>,
-    cancelled: Mutex<HashSet<String>>,
+    cancel_state: Mutex<CancelState>,
 }
 
-fn load_known_threads(path: &Path) -> HashMap<String, String> {
-    let Ok(bytes) = fs::read(path) else {
-        return HashMap::new();
-    };
-    let Ok(parsed) = serde_json::from_slice::<KnownThreadsFile>(&bytes) else {
-        return HashMap::new();
-    };
-    if parsed.version != KNOWN_THREADS_VERSION {
-        return HashMap::new();
+fn read_legacy_known_threads(path: &Path) -> Option<BTreeMap<String, String>> {
+    let bytes = fs::read(path).ok()?;
+    let parsed = serde_json::from_slice::<LegacyKnownThreadsFile>(&bytes).ok()?;
+    if parsed.version != LEGACY_KNOWN_THREADS_VERSION {
+        return None;
     }
-    parsed
-        .threads
-        .into_iter()
-        .filter(|(k, v)| !k.trim().is_empty() && !v.trim().is_empty())
-        .collect()
+    Some(
+        parsed
+            .threads
+            .into_iter()
+            .filter(|(k, v)| !k.trim().is_empty() && !v.trim().is_empty())
+            .collect(),
+    )
 }
 
-fn persist_known_threads(
-    state_dir: &Path,
-    threads: &HashMap<String, String>,
-) -> std::io::Result<()> {
-    ensure_dir_0700(state_dir)?;
-    let payload = KnownThreadsFile {
-        version: KNOWN_THREADS_VERSION,
-        threads: threads
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect::<BTreeMap<_, _>>(),
+fn migrate_legacy_known_threads(state_dir: &Path, scope_key: &str) {
+    if scope_key != CODEX_SCOPE_KEY {
+        return;
+    }
+    let legacy_path = state_dir.join(LEGACY_KNOWN_THREADS_FILE_NAME);
+    let Some(threads) = read_legacy_known_threads(&legacy_path) else {
+        return;
     };
-    write_json_atomic(&state_dir.join(KNOWN_THREADS_FILE_NAME), &payload)
+    if threads.is_empty() {
+        let _ = fs::remove_file(&legacy_path);
+        return;
+    }
+    let Ok(db) = StateDb::open(state_dir) else {
+        return;
+    };
+    let Ok(existing) = db.load_driver_known_session_map(scope_key) else {
+        return;
+    };
+    if !existing.is_empty() {
+        return;
+    }
+    for (session_id, thread_id) in &threads {
+        if db
+            .upsert_driver_known_session_with_external_id(scope_key, session_id, Some(thread_id))
+            .is_err()
+        {
+            return;
+        }
+    }
+    let _ = fs::remove_file(&legacy_path);
 }
 
 fn toml_basic_string(s: &str) -> String {
@@ -389,17 +430,28 @@ impl CodexHarnessDriver {
         cwd: PathBuf,
         extra_env: HashMap<String, String>,
     ) -> Arc<Self> {
-        let thread_ids = load_known_threads(&state_dir.join(KNOWN_THREADS_FILE_NAME));
+        Self::new_with_slot(molten_cfg, codex_cfg, state_dir, cwd, extra_env, None)
+    }
+
+    pub fn new_with_slot(
+        molten_cfg: &MoltenConfig,
+        codex_cfg: &CodexDriverConfig,
+        state_dir: PathBuf,
+        cwd: PathBuf,
+        extra_env: HashMap<String, String>,
+        slot_id: Option<&str>,
+    ) -> Arc<Self> {
+        let known_sessions_scope_key = known_sessions_scope_key(slot_id);
+        migrate_legacy_known_threads(&state_dir, &known_sessions_scope_key);
         Arc::new(Self {
             cfg: codex_cfg.clone(),
             state_dir,
+            known_sessions_scope_key,
             cwd,
             extra_env,
             capabilities: Mutex::new(molten_cfg.codex_capabilities()),
             sessions: Mutex::new(HashMap::new()),
-            thread_ids: Mutex::new(thread_ids),
-            active_pids: Mutex::new(HashMap::new()),
-            cancelled: Mutex::new(HashSet::new()),
+            cancel_state: Mutex::new(CancelState::default()),
         })
     }
 
@@ -422,31 +474,82 @@ impl CodexHarnessDriver {
             .unwrap_or_default()
     }
 
-    fn known_thread_id(&self, session_id: &str) -> Option<String> {
-        self.thread_ids
-            .lock()
-            .ok()
-            .and_then(|m| m.get(session_id).cloned())
+    fn state_db_exists(&self) -> io::Result<bool> {
+        let db_path = state_db_path(&self.state_dir);
+        match fs::symlink_metadata(&db_path) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
-    fn record_thread_id(&self, session_id: &str, thread_id: &str) {
+    fn known_thread_id(&self, session_id: &str) -> Result<Option<String>, DriverError> {
+        if session_id.trim().is_empty() {
+            return Ok(None);
+        }
+        if !self.state_db_exists().map_err(|e| {
+            DriverError::Rpc(format!(
+                "failed to inspect state db for known codex sessions: {e}"
+            ))
+        })? {
+            return Ok(None);
+        }
+        let db = StateDb::open(&self.state_dir).map_err(|e| {
+            DriverError::Rpc(format!(
+                "failed to open state db for known codex sessions: {e}"
+            ))
+        })?;
+        db.get_driver_known_session_external_id(&self.known_sessions_scope_key, session_id)
+            .map_err(|e| {
+                DriverError::Rpc(format!(
+                    "failed to query known codex session {session_id}: {e}"
+                ))
+            })
+    }
+
+    fn record_thread_id(&self, session_id: &str, thread_id: &str) -> Result<(), DriverError> {
         if session_id.trim().is_empty() || thread_id.trim().is_empty() {
-            return;
+            return Ok(());
         }
-        if let Ok(mut m) = self.thread_ids.lock()
-            && m.get(session_id).map(String::as_str) != Some(thread_id)
-        {
-            m.insert(session_id.to_string(), thread_id.to_string());
-            let _ = persist_known_threads(&self.state_dir, &m);
-        }
+        let db = StateDb::open(&self.state_dir).map_err(|e| {
+            DriverError::Rpc(format!(
+                "failed to open state db to persist known codex session {session_id}: {e}"
+            ))
+        })?;
+        db.upsert_driver_known_session_with_external_id(
+            &self.known_sessions_scope_key,
+            session_id,
+            Some(thread_id),
+        )
+        .map_err(|e| {
+            DriverError::Rpc(format!(
+                "failed to persist known codex session {session_id}: {e}"
+            ))
+        })
     }
 
-    fn forget_thread_id(&self, session_id: &str) {
-        if let Ok(mut m) = self.thread_ids.lock()
-            && m.remove(session_id).is_some()
-        {
-            let _ = persist_known_threads(&self.state_dir, &m);
+    fn forget_thread_id(&self, session_id: &str) -> Result<(), DriverError> {
+        if session_id.trim().is_empty() {
+            return Ok(());
         }
+        if !self.state_db_exists().map_err(|e| {
+            DriverError::Rpc(format!(
+                "failed to inspect state db for known codex sessions: {e}"
+            ))
+        })? {
+            return Ok(());
+        }
+        let db = StateDb::open(&self.state_dir).map_err(|e| {
+            DriverError::Rpc(format!(
+                "failed to open state db to evict known codex session {session_id}: {e}"
+            ))
+        })?;
+        db.remove_driver_known_session(&self.known_sessions_scope_key, session_id)
+            .map_err(|e| {
+                DriverError::Rpc(format!(
+                    "failed to evict known codex session {session_id}: {e}"
+                ))
+            })
     }
 
     fn user_mcp_servers(&self) -> BTreeMap<String, toml::Value> {
@@ -581,7 +684,12 @@ impl CodexHarnessDriver {
         ]
     }
 
-    fn prompt_args(&self, session_id: &str, sess: &CodexSessionState) -> Vec<String> {
+    fn prompt_args(
+        &self,
+        session_id: &str,
+        sess: &CodexSessionState,
+        resume_tid: Option<&str>,
+    ) -> Vec<String> {
         let mut args: Vec<String> = vec![
             "exec".to_string(),
             "--skip-git-repo-check".to_string(),
@@ -626,9 +734,9 @@ impl CodexHarnessDriver {
                 toml_basic_string(&effort)
             ));
         }
-        if let Some(tid) = self.known_thread_id(session_id) {
+        if let Some(tid) = resume_tid {
             args.push("resume".to_string());
-            args.push(tid);
+            args.push(tid.to_string());
             args.push("--all".to_string());
         }
         args.push("--".to_string());
@@ -876,7 +984,7 @@ impl ReasoningDriver for Arc<CodexHarnessDriver> {
         session_id: &str,
         opts: SessionOpenOptions,
     ) -> Result<OpenedSession, DriverError> {
-        if self.known_thread_id(session_id).is_none() {
+        if self.known_thread_id(session_id)?.is_none() {
             return Err(DriverError::Rpc(format!(
                 "codex session {session_id} has no persisted thread to load"
             )));
@@ -891,6 +999,11 @@ impl ReasoningDriver for Arc<CodexHarnessDriver> {
                     mcp_servers: opts.mcp_servers,
                 },
             );
+        }
+        if let Ok(mut cs) = self.cancel_state.lock()
+            && !cs.active_turns.contains_key(session_id)
+        {
+            cs.cancelled.remove(session_id);
         }
         Ok(OpenedSession {
             session_id: session_id.to_string(),
@@ -920,11 +1033,31 @@ impl ReasoningDriver for Arc<CodexHarnessDriver> {
             .ok()
             .and_then(|g| g.get(session_id).cloned())
             .ok_or_else(|| DriverError::Rpc(format!("unknown codex session {session_id}")))?;
-        let resume_tid = self.known_thread_id(session_id);
 
-        if let Ok(mut c) = self.cancelled.lock() {
-            c.remove(session_id);
+        if let Ok(mut cs) = self.cancel_state.lock() {
+            if cs.cancelled.remove(session_id) {
+                return Ok(cancelled_outcome());
+            }
+            cs.active_turns.insert(session_id.to_string(), None);
         }
+
+        let resume_tid = match self.known_thread_id(session_id) {
+            Ok(tid) => tid,
+            Err(e) => {
+                let was_cancelled = self
+                    .cancel_state
+                    .lock()
+                    .map(|mut cs| {
+                        cs.active_turns.remove(session_id);
+                        cs.cancelled.remove(session_id)
+                    })
+                    .unwrap_or(false);
+                if was_cancelled {
+                    return Ok(cancelled_outcome());
+                }
+                return Err(e);
+            }
+        };
 
         let mut prompt_parts = Vec::new();
         for b in &blocks {
@@ -940,7 +1073,7 @@ impl ReasoningDriver for Arc<CodexHarnessDriver> {
             full_prompt = "Continue.".to_string();
         }
 
-        let args = self.prompt_args(session_id, &sess);
+        let args = self.prompt_args(session_id, &sess, resume_tid.as_deref());
         let mut cmd = Command::new(&self.cfg.bin);
         cmd.args(&args)
             .current_dir(&self.cwd)
@@ -967,12 +1100,44 @@ impl ReasoningDriver for Arc<CodexHarnessDriver> {
         }
         configure_process_group(&mut cmd);
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| DriverError::Spawn(format!("failed to spawn {}: {e}", self.cfg.bin)))?;
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                let was_cancelled = self
+                    .cancel_state
+                    .lock()
+                    .map(|mut cs| {
+                        cs.active_turns.remove(session_id);
+                        cs.cancelled.remove(session_id)
+                    })
+                    .unwrap_or(false);
+                if was_cancelled {
+                    return Ok(cancelled_outcome());
+                }
+                return Err(DriverError::Spawn(format!(
+                    "failed to spawn {}: {e}",
+                    self.cfg.bin
+                )));
+            }
+        };
         let pid = child.id().unwrap_or(0);
-        if let Ok(mut active) = self.active_pids.lock() {
-            active.insert(session_id.to_string(), pid);
+        let cancelled_during_spawn = self
+            .cancel_state
+            .lock()
+            .map(|mut cs| {
+                if cs.cancelled.remove(session_id) {
+                    cs.active_turns.remove(session_id);
+                    true
+                } else {
+                    cs.active_turns.insert(session_id.to_string(), Some(pid));
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if cancelled_during_spawn {
+            terminate_process_group(pid, 100).await;
+            let _ = child.wait().await;
+            return Ok(cancelled_outcome());
         }
 
         if let Some(mut stdin) = child.stdin.take() {
@@ -981,14 +1146,24 @@ impl ReasoningDriver for Arc<CodexHarnessDriver> {
             drop(stdin);
         }
 
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| DriverError::Spawn("missing codex stdout".to_string()))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| DriverError::Spawn("missing codex stderr".to_string()))?;
+        let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+            let was_cancelled = self
+                .cancel_state
+                .lock()
+                .map(|mut cs| {
+                    cs.active_turns.remove(session_id);
+                    cs.cancelled.remove(session_id)
+                })
+                .unwrap_or(false);
+            terminate_process_group(pid, 100).await;
+            let _ = child.wait().await;
+            if was_cancelled {
+                return Ok(cancelled_outcome());
+            }
+            return Err(DriverError::Spawn(
+                "missing codex stdout or stderr".to_string(),
+            ));
+        };
 
         let stderr_task = tokio::spawn(async move {
             let mut err_str = String::new();
@@ -1009,6 +1184,7 @@ impl ReasoningDriver for Arc<CodexHarnessDriver> {
             let mut turn_completed = false;
             let mut turn_failed_msg: Option<String> = None;
             let mut last_stream_error: Option<String> = None;
+            let mut persist_err: Option<DriverError> = None;
 
             while let Ok(Some(raw)) = lines.next_line().await {
                 let trimmed = raw.trim();
@@ -1025,8 +1201,10 @@ impl ReasoningDriver for Arc<CodexHarnessDriver> {
                             .and_then(Value::as_str)
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
+                            && let Err(e) = self.record_thread_id(session_id, tid)
+                            && persist_err.is_none()
                         {
-                            self.record_thread_id(session_id, tid);
+                            persist_err = Some(e);
                         }
                     }
                     "item.completed" => {
@@ -1116,6 +1294,7 @@ impl ReasoningDriver for Arc<CodexHarnessDriver> {
                 turn_completed,
                 turn_failed_msg,
                 last_stream_error,
+                persist_err,
             )
         };
 
@@ -1125,24 +1304,19 @@ impl ReasoningDriver for Arc<CodexHarnessDriver> {
             Ok(read_flow.await)
         };
 
-        if let Ok(mut active) = self.active_pids.lock() {
-            active.remove(session_id);
-        }
-
         let was_cancelled = self
-            .cancelled
+            .cancel_state
             .lock()
-            .map(|mut c| c.remove(session_id))
+            .map(|mut cs| {
+                cs.active_turns.remove(session_id);
+                cs.cancelled.remove(session_id)
+            })
             .unwrap_or(false);
 
         if was_cancelled {
             terminate_process_group(pid, 100).await;
-            return Ok(PromptOutcome {
-                response: String::new(),
-                stop_reason: Some("cancelled".to_string()),
-                usage: None,
-                image_direct_supported: None,
-            });
+            let _ = child.wait().await;
+            return Ok(cancelled_outcome());
         }
 
         let Ok((
@@ -1153,9 +1327,11 @@ impl ReasoningDriver for Arc<CodexHarnessDriver> {
             turn_completed,
             turn_failed_msg,
             last_stream_error,
+            persist_err,
         )) = timed_res
         else {
             terminate_process_group(pid, 100).await;
+            let _ = child.wait().await;
             return Err(DriverError::Timeout("codex prompt timed out".to_string()));
         };
 
@@ -1181,9 +1357,17 @@ impl ReasoningDriver for Arc<CodexHarnessDriver> {
                     }
                 });
             if resume_tid.is_some() && is_missing_session_error(&err_msg) {
-                self.forget_thread_id(session_id);
+                if let Err(evict_err) = self.forget_thread_id(session_id) {
+                    return Err(classify_turn_error(format!(
+                        "{err_msg} (failed to evict known session {session_id}: {evict_err})"
+                    )));
+                }
             }
             return Err(classify_turn_error(err_msg));
+        }
+
+        if let Some(err) = persist_err {
+            return Err(err);
         }
 
         Ok(PromptOutcome {
@@ -1195,14 +1379,10 @@ impl ReasoningDriver for Arc<CodexHarnessDriver> {
     }
 
     fn cancel(&self, session_id: &str) {
-        if let Ok(mut c) = self.cancelled.lock() {
-            c.insert(session_id.to_string());
-        }
-        let pid_opt = self
-            .active_pids
-            .lock()
-            .ok()
-            .and_then(|m| m.get(session_id).copied());
+        let pid_opt = self.cancel_state.lock().ok().and_then(|mut cs| {
+            cs.cancelled.insert(session_id.to_string());
+            cs.active_turns.get(session_id).copied().flatten()
+        });
         if let Some(pid) = pid_opt {
             tokio::spawn(async move {
                 terminate_process_group(pid, 150).await;
@@ -1214,19 +1394,23 @@ impl ReasoningDriver for Arc<CodexHarnessDriver> {
         if let Ok(mut g) = self.sessions.lock() {
             g.remove(session_id);
         }
+        if let Ok(mut cs) = self.cancel_state.lock()
+            && !cs.active_turns.contains_key(session_id)
+        {
+            cs.cancelled.remove(session_id);
+        }
     }
 
     async fn clean_saved_session(&self, session_id: &str) -> bool {
         self.close_session(session_id, 500).await;
-        self.forget_thread_id(session_id);
-        true
+        self.forget_thread_id(session_id).is_ok()
     }
 
     async fn shutdown(&self) {
         let pids: Vec<u32> = self
-            .active_pids
+            .cancel_state
             .lock()
-            .map(|mut m| m.drain().map(|(_, pid)| pid).collect())
+            .map(|mut cs| cs.active_turns.drain().filter_map(|(_, pid)| pid).collect())
             .unwrap_or_default();
         for pid in pids {
             terminate_process_group(pid, 200).await;
@@ -1465,5 +1649,1241 @@ command = "/bin/echo"
         let non_strict = mk(false).hook_override_pairs(&planned);
         assert!(non_strict[0].contains("--allow-all-mcp"));
         assert!(!non_strict[0].contains("--allow-mcp-server"));
+    }
+
+    #[cfg(unix)]
+    fn write_file_atomic(path: &Path, content: &str) {
+        let tmp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+        fs::write(&tmp, content).expect("write temp file");
+        fs::rename(&tmp, path).expect("rename temp file");
+    }
+
+    #[cfg(unix)]
+    fn write_fake_codex_script(dir: &Path, name: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = dir.join(name);
+        let tmp = dir.join(format!(".{name}.{}.tmp", Uuid::new_v4()));
+        let body = r#"#!/bin/sh
+cat >/dev/null
+if [ -n "$FAKE_CODEX_LOG" ]; then
+  {
+    for a in "$@"; do
+      printf '[%s] ' "$a"
+    done
+    printf '\n'
+  } >> "$FAKE_CODEX_LOG"
+fi
+tid="${FAKE_CODEX_THREAD_ID:-11111111-2222-3333-4444-555555555555}"
+mode="ok"
+if [ -n "$FAKE_CODEX_MODE_FILE" ] && [ -f "$FAKE_CODEX_MODE_FILE" ]; then
+  mode="$(cat "$FAKE_CODEX_MODE_FILE")"
+fi
+if [ "$mode" = "block_until_killed" ]; then
+  printf '{"type":"thread.started","thread_id":"%s"}\n' "$tid"
+  sleep 30 &
+  child_pid=$!
+  if [ -n "$FAKE_CODEX_PID_FILE" ]; then
+    printf '%s\n%s\n' "$$" "$child_pid" > "${FAKE_CODEX_PID_FILE}.tmp"
+    mv "${FAKE_CODEX_PID_FILE}.tmp" "$FAKE_CODEX_PID_FILE"
+  fi
+  if [ -n "$FAKE_CODEX_READY_FILE" ]; then
+    printf 'ready\n' > "${FAKE_CODEX_READY_FILE}.tmp"
+    mv "${FAKE_CODEX_READY_FILE}.tmp" "$FAKE_CODEX_READY_FILE"
+  fi
+  wait "$child_pid"
+  exit 0
+fi
+printf '{"type":"thread.started","thread_id":"%s"}\n' "$tid"
+printf '{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"ok"}}\n'
+printf '{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":2,"output_tokens":5,"reasoning_output_tokens":1}}\n'
+exit 0
+"#;
+        fs::write(&tmp, body).expect("write temp fake codex script");
+        let mut perms = fs::metadata(&tmp)
+            .expect("temp script metadata")
+            .permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&tmp, perms).expect("chmod temp fake codex script");
+        fs::rename(&tmp, &path).expect("rename fake codex script");
+        path
+    }
+
+    #[cfg(unix)]
+    #[allow(unsafe_code)]
+    fn is_process_gone(pid: i32) -> bool {
+        let rc = unsafe { libc::kill(pid, 0) };
+        rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+
+    #[cfg(unix)]
+    fn assert_no_codex_json_files(state_dir: &Path) {
+        if !state_dir.exists() {
+            return;
+        }
+        for entry in fs::read_dir(state_dir).expect("read state_dir") {
+            let name = entry
+                .expect("dir entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned();
+            assert!(
+                !name.starts_with(LEGACY_KNOWN_THREADS_FILE_NAME),
+                "unexpected legacy codex json artifact in {state_dir:?}: {name}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn known_sessions_scope_key_and_state_db_slot_isolation() {
+        assert_eq!(known_sessions_scope_key(None), CODEX_SCOPE_KEY);
+        assert_eq!(known_sessions_scope_key(Some("   ")), CODEX_SCOPE_KEY);
+        let slot_a_key = known_sessions_scope_key(Some("slot-a"));
+        let slot_b_key = known_sessions_scope_key(Some("slot-b"));
+        let slot_upper = known_sessions_scope_key(Some("SlotA"));
+        let slot_lower = known_sessions_scope_key(Some("slota"));
+        let slot_slash = known_sessions_scope_key(Some("a/b"));
+        let slot_dash = known_sessions_scope_key(Some("a-b"));
+        let slot_dbl_colon = known_sessions_scope_key(Some("a::b"));
+        let slot_colon = known_sessions_scope_key(Some("a:b"));
+        assert_eq!(slot_a_key, "codex::slot-a");
+        assert_eq!(slot_b_key, "codex::slot-b");
+        for (lhs, rhs) in [
+            (&slot_a_key, &slot_b_key),
+            (&slot_upper, &slot_lower),
+            (&slot_slash, &slot_dash),
+            (&slot_dbl_colon, &slot_colon),
+        ] {
+            assert_ne!(lhs, rhs);
+            assert_ne!(lhs.as_str(), CODEX_SCOPE_KEY);
+            assert_ne!(rhs.as_str(), CODEX_SCOPE_KEY);
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_dir = dir.path().join("state");
+        let script = write_fake_codex_script(dir.path(), "fake-codex-slots.sh");
+        let log_a = dir.path().join("calls-a.log");
+        let molten = MoltenConfig::default();
+        let cfg = CodexDriverConfig {
+            bin: script.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let driver_a = CodexHarnessDriver::new_with_slot(
+            &molten,
+            &cfg,
+            state_dir.clone(),
+            dir.path().to_path_buf(),
+            HashMap::from([
+                (
+                    "FAKE_CODEX_LOG".to_string(),
+                    log_a.to_string_lossy().into_owned(),
+                ),
+                ("FAKE_CODEX_THREAD_ID".to_string(), "tid-slot-a".to_string()),
+            ]),
+            Some("slot-a"),
+        );
+        let driver_b = CodexHarnessDriver::new_with_slot(
+            &molten,
+            &cfg,
+            state_dir.clone(),
+            dir.path().to_path_buf(),
+            HashMap::from([("FAKE_CODEX_THREAD_ID".to_string(), "tid-slot-b".to_string())]),
+            Some("slot-b"),
+        );
+
+        let sess_a = driver_a
+            .new_session(SessionOpenOptions::default())
+            .await
+            .expect("new_session a");
+        let sess_b = driver_b
+            .new_session(SessionOpenOptions::default())
+            .await
+            .expect("new_session b");
+
+        let out_a = tokio::time::timeout(
+            Duration::from_secs(5),
+            driver_a.prompt(
+                &sess_a.session_id,
+                vec![PromptBlock::Text {
+                    text: "hello a".to_string(),
+                }],
+                5_000,
+                Box::new(|_| {}),
+            ),
+        )
+        .await
+        .expect("prompt a deadline")
+        .expect("prompt a ok");
+        assert_eq!(out_a.stop_reason.as_deref(), Some("end_turn"));
+
+        let out_b = tokio::time::timeout(
+            Duration::from_secs(5),
+            driver_b.prompt(
+                &sess_b.session_id,
+                vec![PromptBlock::Text {
+                    text: "hello b".to_string(),
+                }],
+                5_000,
+                Box::new(|_| {}),
+            ),
+        )
+        .await
+        .expect("prompt b deadline")
+        .expect("prompt b ok");
+        assert_eq!(out_b.stop_reason.as_deref(), Some("end_turn"));
+
+        assert_no_codex_json_files(&state_dir);
+        let db = StateDb::open(&state_dir).expect("open state db");
+        assert_eq!(
+            db.load_driver_known_session_map(&slot_a_key)
+                .expect("load slot-a"),
+            BTreeMap::from([(sess_a.session_id.clone(), Some("tid-slot-a".to_string()))])
+        );
+        assert_eq!(
+            db.load_driver_known_session_map(&slot_b_key)
+                .expect("load slot-b"),
+            BTreeMap::from([(sess_b.session_id.clone(), Some("tid-slot-b".to_string()))])
+        );
+        assert!(
+            db.load_driver_known_session_map(CODEX_SCOPE_KEY)
+                .expect("load default")
+                .is_empty()
+        );
+        assert!(
+            driver_a
+                .load_session(&sess_b.session_id, SessionOpenOptions::default())
+                .await
+                .is_err()
+        );
+        assert!(
+            driver_b
+                .load_session(&sess_a.session_id, SessionOpenOptions::default())
+                .await
+                .is_err()
+        );
+
+        let driver_a_restarted = CodexHarnessDriver::new_with_slot(
+            &molten,
+            &cfg,
+            state_dir.clone(),
+            dir.path().to_path_buf(),
+            HashMap::from([
+                (
+                    "FAKE_CODEX_LOG".to_string(),
+                    log_a.to_string_lossy().into_owned(),
+                ),
+                ("FAKE_CODEX_THREAD_ID".to_string(), "tid-slot-a".to_string()),
+            ]),
+            Some("slot-a"),
+        );
+        driver_a_restarted
+            .load_session(&sess_a.session_id, SessionOpenOptions::default())
+            .await
+            .expect("restart load slot-a session");
+        let resumed_a = tokio::time::timeout(
+            Duration::from_secs(5),
+            driver_a_restarted.prompt(
+                &sess_a.session_id,
+                vec![PromptBlock::Text {
+                    text: "resume a".to_string(),
+                }],
+                5_000,
+                Box::new(|_| {}),
+            ),
+        )
+        .await
+        .expect("resume a deadline")
+        .expect("resume a ok");
+        assert_eq!(resumed_a.stop_reason.as_deref(), Some("end_turn"));
+        let log_text = fs::read_to_string(&log_a).expect("read log_a");
+        let lines: Vec<&str> = log_text.lines().collect();
+        assert_eq!(lines.len(), 2, "log_a={log_text}");
+        assert!(
+            lines[1].contains("[resume] [tid-slot-a] [--all]"),
+            "log_a={log_text}"
+        );
+
+        assert!(
+            driver_a_restarted
+                .clean_saved_session(&sess_a.session_id)
+                .await
+        );
+        assert!(
+            db.load_driver_known_session_map(&slot_a_key)
+                .expect("slot-a after clean")
+                .is_empty()
+        );
+        assert_eq!(
+            db.load_driver_known_session_map(&slot_b_key)
+                .expect("slot-b preserved"),
+            BTreeMap::from([(sess_b.session_id.clone(), Some("tid-slot-b".to_string()))])
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_known_threads_json_migrates_once_into_state_db() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = write_fake_codex_script(dir.path(), "fake-codex-migrate.sh");
+        let log_path = dir.path().join("migrate.log");
+        let molten = MoltenConfig::default();
+        let cfg = CodexDriverConfig {
+            bin: script.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+
+        let state_dir = dir.path().join("migrate-state");
+        fs::create_dir_all(&state_dir).expect("mkdir state_dir");
+        let legacy_path = state_dir.join(LEGACY_KNOWN_THREADS_FILE_NAME);
+        write_file_atomic(
+            &legacy_path,
+            r#"{"version":1,"threads":{"sess-1":"tid-1","sess-2":"tid-2","   ":"skip","sess-empty":"  "}}"#,
+        );
+
+        let slotted = CodexHarnessDriver::new_with_slot(
+            &molten,
+            &cfg,
+            state_dir.clone(),
+            dir.path().to_path_buf(),
+            HashMap::new(),
+            Some("slot-a"),
+        );
+        assert!(
+            legacy_path.exists(),
+            "non-default slot must not consume legacy default json"
+        );
+        assert!(
+            slotted
+                .load_session("sess-1", SessionOpenOptions::default())
+                .await
+                .is_err()
+        );
+
+        let default_driver = CodexHarnessDriver::new(
+            &molten,
+            &cfg,
+            state_dir.clone(),
+            dir.path().to_path_buf(),
+            HashMap::from([(
+                "FAKE_CODEX_LOG".to_string(),
+                log_path.to_string_lossy().into_owned(),
+            )]),
+        );
+        assert!(
+            !legacy_path.exists(),
+            "legacy json should be removed after successful migration"
+        );
+        assert_no_codex_json_files(&state_dir);
+        let db = StateDb::open(&state_dir).expect("open state db");
+        assert_eq!(
+            db.load_driver_known_session_map(CODEX_SCOPE_KEY)
+                .expect("load migrated default"),
+            BTreeMap::from([
+                ("sess-1".to_string(), Some("tid-1".to_string())),
+                ("sess-2".to_string(), Some("tid-2".to_string())),
+            ])
+        );
+        assert!(
+            db.load_driver_known_session_map("codex::slot-a")
+                .expect("load slot-a")
+                .is_empty()
+        );
+
+        default_driver
+            .load_session("sess-1", SessionOpenOptions::default())
+            .await
+            .expect("load migrated sess-1");
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            default_driver.prompt(
+                "sess-1",
+                vec![PromptBlock::Text {
+                    text: "after migration".to_string(),
+                }],
+                5_000,
+                Box::new(|_| {}),
+            ),
+        )
+        .await
+        .expect("migrated prompt deadline")
+        .expect("migrated prompt ok");
+        assert_eq!(outcome.stop_reason.as_deref(), Some("end_turn"));
+        let log_text = fs::read_to_string(&log_path).expect("read migrate.log");
+        assert!(
+            log_text.contains("[resume] [tid-1] [--all]"),
+            "log={log_text}"
+        );
+
+        assert!(default_driver.clean_saved_session("sess-1").await);
+        let restarted = CodexHarnessDriver::new(
+            &molten,
+            &cfg,
+            state_dir.clone(),
+            dir.path().to_path_buf(),
+            HashMap::new(),
+        );
+        assert!(
+            restarted
+                .load_session("sess-1", SessionOpenOptions::default())
+                .await
+                .is_err()
+        );
+
+        let nonempty_dir = dir.path().join("nonempty-state");
+        fs::create_dir_all(&nonempty_dir).expect("mkdir nonempty_dir");
+        StateDb::open(&nonempty_dir)
+            .expect("open nonempty db")
+            .upsert_driver_known_session_with_external_id(
+                CODEX_SCOPE_KEY,
+                "existing-sid",
+                Some("existing-tid"),
+            )
+            .expect("seed existing");
+        let nonempty_legacy = nonempty_dir.join(LEGACY_KNOWN_THREADS_FILE_NAME);
+        write_file_atomic(
+            &nonempty_legacy,
+            r#"{"version":1,"threads":{"legacy-sid":"legacy-tid"}}"#,
+        );
+        let _ = CodexHarnessDriver::new(
+            &molten,
+            &cfg,
+            nonempty_dir.clone(),
+            dir.path().to_path_buf(),
+            HashMap::new(),
+        );
+        assert_eq!(
+            StateDb::open(&nonempty_dir)
+                .expect("reopen nonempty db")
+                .load_driver_known_session_map(CODEX_SCOPE_KEY)
+                .expect("load nonempty default"),
+            BTreeMap::from([("existing-sid".to_string(), Some("existing-tid".to_string()))])
+        );
+        assert!(
+            nonempty_legacy.exists(),
+            "non-empty scope must not consume or overwrite from legacy json"
+        );
+
+        let bad_dir = dir.path().join("bad-legacy-state");
+        fs::create_dir_all(&bad_dir).expect("mkdir bad_dir");
+        let bad_legacy = bad_dir.join(LEGACY_KNOWN_THREADS_FILE_NAME);
+        write_file_atomic(&bad_legacy, r#"{"version":2,"threads":{"s":"t"}}"#);
+        let _ = CodexHarnessDriver::new(
+            &molten,
+            &cfg,
+            bad_dir.clone(),
+            dir.path().to_path_buf(),
+            HashMap::new(),
+        );
+        assert!(!state_db_path(&bad_dir).exists());
+        assert!(bad_legacy.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pre_spawn_cancel_skips_spawn_and_subsequent_prompt_recovers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_dir = dir.path().join("pre-spawn-state");
+        let log_path = dir.path().join("calls.log");
+        let script = write_fake_codex_script(dir.path(), "fake-codex-pre-spawn.sh");
+
+        let molten = MoltenConfig::default();
+        let cfg = CodexDriverConfig {
+            bin: script.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let driver = CodexHarnessDriver::new(
+            &molten,
+            &cfg,
+            state_dir.clone(),
+            dir.path().to_path_buf(),
+            HashMap::from([(
+                "FAKE_CODEX_LOG".to_string(),
+                log_path.to_string_lossy().into_owned(),
+            )]),
+        );
+        let opened = driver
+            .new_session(SessionOpenOptions::default())
+            .await
+            .expect("new_session");
+
+        driver.cancel(&opened.session_id);
+        let cancelled = tokio::time::timeout(
+            Duration::from_secs(5),
+            driver.prompt(
+                &opened.session_id,
+                vec![PromptBlock::Text {
+                    text: "should not spawn".to_string(),
+                }],
+                5_000,
+                Box::new(|_| {}),
+            ),
+        )
+        .await
+        .expect("pre-spawn cancel must finish promptly")
+        .expect("pre-spawn cancel returns Ok");
+        assert_eq!(cancelled.stop_reason.as_deref(), Some("cancelled"));
+        assert!(
+            !log_path.exists(),
+            "pre-spawn cancel must not spawn a child process"
+        );
+
+        let recovered = tokio::time::timeout(
+            Duration::from_secs(5),
+            driver.prompt(
+                &opened.session_id,
+                vec![PromptBlock::Text {
+                    text: "next turn".to_string(),
+                }],
+                5_000,
+                Box::new(|_| {}),
+            ),
+        )
+        .await
+        .expect("recovery prompt deadline")
+        .expect("recovery prompt ok");
+        assert_eq!(recovered.stop_reason.as_deref(), Some("end_turn"));
+        assert_eq!(recovered.response, "ok");
+
+        let log = fs::read_to_string(&log_path).expect("read calls.log");
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "expected exactly one spawned process: {log}"
+        );
+        assert!(
+            !lines[0].contains("[resume]"),
+            "unexpected resume: {}",
+            lines[0]
+        );
+        assert_no_codex_json_files(&state_dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn load_session_clears_stale_cancel_and_honors_cancel_after_load() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_dir = dir.path().join("load-cancel-state");
+        let log_path = dir.path().join("calls.log");
+        let script = write_fake_codex_script(dir.path(), "fake-codex-load-cancel.sh");
+
+        let molten = MoltenConfig::default();
+        let cfg = CodexDriverConfig {
+            bin: script.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let driver = CodexHarnessDriver::new(
+            &molten,
+            &cfg,
+            state_dir,
+            dir.path().to_path_buf(),
+            HashMap::from([(
+                "FAKE_CODEX_LOG".to_string(),
+                log_path.to_string_lossy().into_owned(),
+            )]),
+        );
+        let opened = driver
+            .new_session(SessionOpenOptions::default())
+            .await
+            .expect("new_session");
+
+        let first = tokio::time::timeout(
+            Duration::from_secs(5),
+            driver.prompt(
+                &opened.session_id,
+                vec![PromptBlock::Text {
+                    text: "seed session".to_string(),
+                }],
+                5_000,
+                Box::new(|_| {}),
+            ),
+        )
+        .await
+        .expect("seed prompt deadline")
+        .expect("seed prompt ok");
+        assert_eq!(first.stop_reason.as_deref(), Some("end_turn"));
+
+        driver.cancel(&opened.session_id);
+        driver
+            .load_session(&opened.session_id, SessionOpenOptions::default())
+            .await
+            .expect("load_session clears stale cancel");
+        let after_load = tokio::time::timeout(
+            Duration::from_secs(5),
+            driver.prompt(
+                &opened.session_id,
+                vec![PromptBlock::Text {
+                    text: "after stale cancel cleared".to_string(),
+                }],
+                5_000,
+                Box::new(|_| {}),
+            ),
+        )
+        .await
+        .expect("prompt after load deadline")
+        .expect("prompt after load ok");
+        assert_eq!(after_load.stop_reason.as_deref(), Some("end_turn"));
+        assert_eq!(after_load.response, "ok");
+
+        driver
+            .load_session(&opened.session_id, SessionOpenOptions::default())
+            .await
+            .expect("reload session");
+        driver.cancel(&opened.session_id);
+        let cancelled = tokio::time::timeout(
+            Duration::from_secs(5),
+            driver.prompt(
+                &opened.session_id,
+                vec![PromptBlock::Text {
+                    text: "cancelled after load".to_string(),
+                }],
+                5_000,
+                Box::new(|_| {}),
+            ),
+        )
+        .await
+        .expect("post-load cancel deadline")
+        .expect("post-load cancel ok");
+        assert_eq!(cancelled.stop_reason.as_deref(), Some("cancelled"));
+
+        let log = fs::read_to_string(&log_path).expect("read calls.log");
+        assert_eq!(log.lines().count(), 2, "log={log}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mid_turn_cancel_terminates_process_group_and_allows_resume() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_dir = dir.path().join("mid-turn-state");
+        let log_path = dir.path().join("calls.log");
+        let mode_file = dir.path().join("mode");
+        let ready_file = dir.path().join("ready");
+        let pid_file = dir.path().join("pids");
+        let script = write_fake_codex_script(dir.path(), "fake-codex-mid-turn.sh");
+        write_file_atomic(&mode_file, "block_until_killed");
+
+        let molten = MoltenConfig::default();
+        let cfg = CodexDriverConfig {
+            bin: script.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let driver = CodexHarnessDriver::new(
+            &molten,
+            &cfg,
+            state_dir.clone(),
+            dir.path().to_path_buf(),
+            HashMap::from([
+                (
+                    "FAKE_CODEX_LOG".to_string(),
+                    log_path.to_string_lossy().into_owned(),
+                ),
+                (
+                    "FAKE_CODEX_MODE_FILE".to_string(),
+                    mode_file.to_string_lossy().into_owned(),
+                ),
+                (
+                    "FAKE_CODEX_READY_FILE".to_string(),
+                    ready_file.to_string_lossy().into_owned(),
+                ),
+                (
+                    "FAKE_CODEX_PID_FILE".to_string(),
+                    pid_file.to_string_lossy().into_owned(),
+                ),
+                (
+                    "FAKE_CODEX_THREAD_ID".to_string(),
+                    "tid-mid-turn".to_string(),
+                ),
+            ]),
+        );
+        let opened = driver
+            .new_session(SessionOpenOptions::default())
+            .await
+            .expect("new_session");
+
+        let task_driver = Arc::clone(&driver);
+        let task_sid = opened.session_id.clone();
+        let prompt_task = tokio::spawn(async move {
+            task_driver
+                .prompt(
+                    &task_sid,
+                    vec![PromptBlock::Text {
+                        text: "block until cancelled".to_string(),
+                    }],
+                    5_000,
+                    Box::new(|_| {}),
+                )
+                .await
+        });
+
+        let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !ready_file.exists()
+            || !state_db_path(&state_dir).exists()
+            || StateDb::open(&state_dir)
+                .expect("open state db")
+                .get_driver_known_session_external_id(CODEX_SCOPE_KEY, &opened.session_id)
+                .expect("query thread id")
+                .as_deref()
+                != Some("tid-mid-turn")
+        {
+            assert!(
+                tokio::time::Instant::now() < ready_deadline,
+                "fake codex did not reach ready barrier and persist thread id"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        driver.cancel(&opened.session_id);
+        let cancelled = tokio::time::timeout(Duration::from_secs(5), prompt_task)
+            .await
+            .expect("mid-turn cancel must finish within 5s")
+            .expect("prompt task join")
+            .expect("mid-turn cancel returns Ok");
+        assert_eq!(cancelled.stop_reason.as_deref(), Some("cancelled"));
+
+        let pids: Vec<i32> = fs::read_to_string(&pid_file)
+            .expect("read pid_file")
+            .lines()
+            .filter_map(|l| l.trim().parse::<i32>().ok())
+            .collect();
+        assert_eq!(
+            pids.len(),
+            2,
+            "expected shell and grandchild pids: {pids:?}"
+        );
+        let kill_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !pids.iter().all(|&pid| is_process_gone(pid)) {
+            assert!(
+                tokio::time::Instant::now() < kill_deadline,
+                "process group members still alive after cancel: {pids:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        write_file_atomic(&mode_file, "ok");
+        let resumed = tokio::time::timeout(
+            Duration::from_secs(5),
+            driver.prompt(
+                &opened.session_id,
+                vec![PromptBlock::Text {
+                    text: "follow-up after cancel".to_string(),
+                }],
+                5_000,
+                Box::new(|_| {}),
+            ),
+        )
+        .await
+        .expect("follow-up prompt deadline")
+        .expect("follow-up prompt ok");
+        assert_eq!(resumed.stop_reason.as_deref(), Some("end_turn"));
+        assert_eq!(resumed.response, "ok");
+
+        let log = fs::read_to_string(&log_path).expect("read calls.log");
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 2, "expected 2 spawned calls: {log}");
+        assert!(!lines[0].contains("[resume]"), "log={log}");
+        assert!(
+            lines[1].contains("[resume] [tid-mid-turn] [--all]"),
+            "log={log}"
+        );
+        assert_no_codex_json_files(&state_dir);
+    }
+
+    #[cfg(unix)]
+    fn write_executable_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = dir.join(name);
+        let tmp = dir.join(format!(".{name}.{}.tmp", Uuid::new_v4()));
+        fs::write(&tmp, body).expect("write temp script");
+        let mut perms = fs::metadata(&tmp).expect("script metadata").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&tmp, perms).expect("chmod temp script");
+        fs::rename(&tmp, &path).expect("rename temp script");
+        path
+    }
+
+    #[cfg(unix)]
+    fn poison_cancel_state(driver: &CodexHarnessDriver) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = driver.cancel_state.lock().expect("lock cancel_state");
+            panic!("poison cancel_state");
+        }));
+        assert!(driver.cancel_state.is_poisoned());
+    }
+
+    // Targets m325, m341, m342, m345.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn state_db_inspect_error_and_poisoned_cancel_state_preserve_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let not_a_dir = dir.path().join("state-file");
+        fs::write(&not_a_dir, b"not-a-directory").expect("write file as state_dir");
+        let missing_bin = dir.path().join("missing-codex-bin");
+        let molten = MoltenConfig::default();
+        let cfg = CodexDriverConfig {
+            bin: missing_bin.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+
+        let driver = CodexHarnessDriver::new(
+            &molten,
+            &cfg,
+            not_a_dir,
+            dir.path().to_path_buf(),
+            HashMap::new(),
+        );
+        let known_err = driver
+            .known_thread_id("s1")
+            .expect_err("ENOTDIR state_dir must fail known_thread_id");
+        assert!(
+            matches!(&known_err, DriverError::Rpc(msg) if msg.contains("failed to inspect state db")),
+            "unexpected error: {known_err:?}"
+        );
+
+        let opened = driver
+            .new_session(SessionOpenOptions::default())
+            .await
+            .expect("new_session");
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            driver.prompt(
+                &opened.session_id,
+                vec![PromptBlock::Text {
+                    text: "inspect err".to_string(),
+                }],
+                2_000,
+                Box::new(|_| {}),
+            ),
+        )
+        .await
+        .expect("prompt deadline")
+        .expect_err("known_thread_id error must propagate when not cancelled");
+        assert!(
+            matches!(&err, DriverError::Rpc(msg) if msg.contains("failed to inspect state db")),
+            "unexpected error: {err:?}"
+        );
+
+        poison_cancel_state(&driver);
+        let poisoned_err = tokio::time::timeout(
+            Duration::from_secs(2),
+            driver.prompt(
+                &opened.session_id,
+                vec![PromptBlock::Text {
+                    text: "inspect err poisoned".to_string(),
+                }],
+                2_000,
+                Box::new(|_| {}),
+            ),
+        )
+        .await
+        .expect("poisoned prompt deadline")
+        .expect_err("known_thread_id error must propagate when cancel_state is poisoned");
+        assert!(
+            matches!(&poisoned_err, DriverError::Rpc(msg) if msg.contains("failed to inspect state db")),
+            "unexpected error: {poisoned_err:?}"
+        );
+
+        let spawn_driver = CodexHarnessDriver::new(
+            &molten,
+            &cfg,
+            dir.path().join("ok-state"),
+            dir.path().to_path_buf(),
+            HashMap::new(),
+        );
+        let spawn_sess = spawn_driver
+            .new_session(SessionOpenOptions::default())
+            .await
+            .expect("spawn_driver new_session");
+        poison_cancel_state(&spawn_driver);
+        let spawn_err = tokio::time::timeout(
+            Duration::from_secs(2),
+            spawn_driver.prompt(
+                &spawn_sess.session_id,
+                vec![PromptBlock::Text {
+                    text: "spawn err poisoned".to_string(),
+                }],
+                2_000,
+                Box::new(|_| {}),
+            ),
+        )
+        .await
+        .expect("spawn prompt deadline")
+        .expect_err("spawn error must propagate when cancel_state is poisoned");
+        assert!(
+            matches!(spawn_err, DriverError::Spawn(_)),
+            "unexpected error: {spawn_err:?}"
+        );
+    }
+
+    // Targets m338.
+    #[cfg(unix)]
+    #[test]
+    fn pre_spawn_cancel_blocks_before_known_thread_id_and_spawn() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spawned_file = dir.path().join("spawned");
+        let script = write_executable_script(
+            dir.path(),
+            "fake-spawn-marker.sh",
+            "#!/bin/sh\nprintf 'spawned\\n' > \"$FAKE_SPAWNED_FILE\"\nexit 0\n",
+        );
+        let molten = MoltenConfig::default();
+        let cfg = CodexDriverConfig {
+            bin: script.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let driver = CodexHarnessDriver::new(
+            &molten,
+            &cfg,
+            dir.path().join("pre-spawn-lock-state"),
+            dir.path().to_path_buf(),
+            HashMap::from([(
+                "FAKE_SPAWNED_FILE".to_string(),
+                spawned_file.to_string_lossy().into_owned(),
+            )]),
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let opened = rt
+            .block_on(driver.new_session(SessionOpenOptions::default()))
+            .expect("new_session");
+        driver.cancel(&opened.session_id);
+
+        let guard = driver.cancel_state.lock().expect("lock cancel_state");
+        let task_driver = Arc::clone(&driver);
+        let task_sid = opened.session_id.clone();
+        let handle = std::thread::spawn(move || {
+            let rt2 = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("worker runtime");
+            rt2.block_on(task_driver.prompt(
+                &task_sid,
+                vec![PromptBlock::Text {
+                    text: "blocked at pre-spawn check".to_string(),
+                }],
+                2_000,
+                Box::new(|_| {}),
+            ))
+        });
+
+        for _ in 0..30 {
+            if spawned_file.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let spawned_while_locked = spawned_file.exists();
+        drop(guard);
+
+        let res = handle
+            .join()
+            .expect("prompt thread join")
+            .expect("pre-spawn cancel returns Ok");
+        assert!(
+            !spawned_while_locked,
+            "prompt bypassed pre-spawn cancel_state lock and spawned child"
+        );
+        assert_eq!(res.stop_reason.as_deref(), Some("cancelled"));
+        assert!(!spawned_file.exists());
+    }
+
+    // Targets m347.
+    #[cfg(unix)]
+    #[test]
+    fn cancel_observed_after_pre_spawn_lock_aborts_after_spawn() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_dir = dir.path().join("spawn-race-state");
+        let _db = StateDb::open(&state_dir).expect("seed state db");
+        let script = write_fake_codex_script(dir.path(), "fake-codex-spawn-race.sh");
+        let molten = MoltenConfig::default();
+        let cfg = CodexDriverConfig {
+            bin: script.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let driver = CodexHarnessDriver::new(
+            &molten,
+            &cfg,
+            state_dir,
+            dir.path().to_path_buf(),
+            HashMap::new(),
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+
+        let mut injected = false;
+        for _ in 0..60 {
+            let opened = rt
+                .block_on(driver.new_session(SessionOpenOptions::default()))
+                .expect("new_session");
+            let sid = opened.session_id.clone();
+            let done = Arc::new(AtomicBool::new(false));
+            let done_bg = Arc::clone(&done);
+            let task_driver = Arc::clone(&driver);
+            let task_sid = sid.clone();
+            let handle = std::thread::spawn(move || {
+                let rt2 = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("worker runtime");
+                let out = rt2.block_on(task_driver.prompt(
+                    &task_sid,
+                    vec![PromptBlock::Text {
+                        text: "cancel during spawn".to_string(),
+                    }],
+                    2_000,
+                    Box::new(|_| {}),
+                ));
+                done_bg.store(true, Ordering::Release);
+                out
+            });
+
+            let mut hit = false;
+            while !done.load(Ordering::Acquire) {
+                if let Ok(mut cs) = driver.cancel_state.lock()
+                    && matches!(cs.active_turns.get(&sid), Some(None))
+                {
+                    cs.cancelled.insert(sid.clone());
+                    hit = true;
+                    break;
+                }
+                std::thread::yield_now();
+            }
+
+            let res = handle
+                .join()
+                .expect("prompt thread join")
+                .expect("prompt ok");
+            if hit {
+                injected = true;
+                assert_eq!(res.stop_reason.as_deref(), Some("cancelled"));
+                break;
+            }
+        }
+        assert!(injected, "failed to observe pre-spawn active_turns window");
+    }
+
+    // Targets m352, m353.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn thread_started_persist_failure_returns_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_dir = dir.path().join("persist-fail-state");
+        let db_path = state_db_path(&state_dir);
+        let script = write_executable_script(
+            dir.path(),
+            "fake-persist-fail.sh",
+            r#"#!/bin/sh
+cat >/dev/null
+mkdir -p "$FAKE_STATE_DB_PATH"
+printf '{"type":"thread.started","thread_id":"tid-fail-1"}\n'
+printf '{"type":"thread.started","thread_id":"tid-fail-2"}\n'
+printf '{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"ok"}}\n'
+printf '{"type":"turn.completed","usage":{"input_tokens":1,"cached_input_tokens":0,"output_tokens":1,"reasoning_output_tokens":0}}\n'
+exit 0
+"#,
+        );
+        let molten = MoltenConfig::default();
+        let cfg = CodexDriverConfig {
+            bin: script.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let driver = CodexHarnessDriver::new(
+            &molten,
+            &cfg,
+            state_dir,
+            dir.path().to_path_buf(),
+            HashMap::from([(
+                "FAKE_STATE_DB_PATH".to_string(),
+                db_path.to_string_lossy().into_owned(),
+            )]),
+        );
+        let opened = driver
+            .new_session(SessionOpenOptions::default())
+            .await
+            .expect("new_session");
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(3),
+            driver.prompt(
+                &opened.session_id,
+                vec![PromptBlock::Text {
+                    text: "persist fail".to_string(),
+                }],
+                2_000,
+                Box::new(|_| {}),
+            ),
+        )
+        .await
+        .expect("prompt deadline")
+        .expect_err("thread.started persist failure must fail prompt");
+        assert!(
+            matches!(&err, DriverError::Rpc(msg) if msg.contains("failed to open state db to persist")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    // Targets m363.
+    #[tokio::test]
+    async fn close_session_clears_cancelled_when_no_active_turn() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let molten = MoltenConfig::default();
+        let cfg = CodexDriverConfig::default();
+        let driver = CodexHarnessDriver::new(
+            &molten,
+            &cfg,
+            dir.path().join("close-state"),
+            dir.path().to_path_buf(),
+            HashMap::new(),
+        );
+        let opened = driver
+            .new_session(SessionOpenOptions::default())
+            .await
+            .expect("new_session");
+
+        driver.cancel(&opened.session_id);
+        assert!(
+            driver
+                .cancel_state
+                .lock()
+                .expect("lock cancel_state")
+                .cancelled
+                .contains(&opened.session_id)
+        );
+        driver.close_session(&opened.session_id, 100).await;
+        assert!(
+            !driver
+                .cancel_state
+                .lock()
+                .expect("lock cancel_state")
+                .cancelled
+                .contains(&opened.session_id)
+        );
+        assert!(
+            !driver
+                .sessions
+                .lock()
+                .expect("lock sessions")
+                .contains_key(&opened.session_id)
+        );
+    }
+
+    // Targets m366.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_terminates_active_process_group() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mode_file = dir.path().join("mode");
+        let ready_file = dir.path().join("ready");
+        let pid_file = dir.path().join("pids");
+        let script = write_fake_codex_script(dir.path(), "fake-codex-shutdown.sh");
+        write_file_atomic(&mode_file, "block_until_killed");
+
+        let molten = MoltenConfig::default();
+        let cfg = CodexDriverConfig {
+            bin: script.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let driver = CodexHarnessDriver::new(
+            &molten,
+            &cfg,
+            dir.path().join("shutdown-state"),
+            dir.path().to_path_buf(),
+            HashMap::from([
+                (
+                    "FAKE_CODEX_MODE_FILE".to_string(),
+                    mode_file.to_string_lossy().into_owned(),
+                ),
+                (
+                    "FAKE_CODEX_READY_FILE".to_string(),
+                    ready_file.to_string_lossy().into_owned(),
+                ),
+                (
+                    "FAKE_CODEX_PID_FILE".to_string(),
+                    pid_file.to_string_lossy().into_owned(),
+                ),
+            ]),
+        );
+        let opened = driver
+            .new_session(SessionOpenOptions::default())
+            .await
+            .expect("new_session");
+
+        let task_driver = Arc::clone(&driver);
+        let task_sid = opened.session_id.clone();
+        let prompt_task = tokio::spawn(async move {
+            task_driver
+                .prompt(
+                    &task_sid,
+                    vec![PromptBlock::Text {
+                        text: "block until shutdown".to_string(),
+                    }],
+                    3_000,
+                    Box::new(|_| {}),
+                )
+                .await
+        });
+
+        let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !ready_file.exists()
+            || !matches!(
+                driver
+                    .cancel_state
+                    .lock()
+                    .expect("lock cancel_state")
+                    .active_turns
+                    .get(&opened.session_id),
+                Some(Some(_))
+            )
+        {
+            assert!(
+                tokio::time::Instant::now() < ready_deadline,
+                "fake codex did not register active turn pid"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let pids: Vec<i32> = fs::read_to_string(&pid_file)
+            .expect("read pid_file")
+            .lines()
+            .filter_map(|l| l.trim().parse::<i32>().ok())
+            .collect();
+        assert_eq!(
+            pids.len(),
+            2,
+            "expected shell and grandchild pids: {pids:?}"
+        );
+
+        tokio::time::timeout(Duration::from_secs(3), driver.shutdown())
+            .await
+            .expect("shutdown deadline");
+
+        let kill_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let mut all_gone = false;
+        while tokio::time::Instant::now() < kill_deadline {
+            if pids.iter().all(|&pid| is_process_gone(pid)) {
+                all_gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        if !all_gone {
+            if pids[0] > 0 {
+                crate::proc_group::signal_group_or_pid(pids[0] as u32, libc::SIGKILL);
+            }
+            panic!("process group members still alive after shutdown: {pids:?}");
+        }
+
+        let _ = tokio::time::timeout(Duration::from_secs(2), prompt_task)
+            .await
+            .expect("prompt task deadline after shutdown")
+            .expect("prompt task join");
+        assert!(driver.sessions.lock().expect("lock sessions").is_empty());
     }
 }

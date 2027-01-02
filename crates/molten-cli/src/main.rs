@@ -731,15 +731,21 @@ struct ConnectArgs {
 
     #[arg(
         long,
-        help = "Optional separated execution plane ID to bind and mount via plane-mcp"
+        help = "Optional separated execution plane ID forwarded via unified 'molten mcp --plane'"
     )]
     plane: Option<String>,
 
     #[arg(
         long,
-        help = "Optional explicit session selector in provider URL (when omitted alongside --plane, wires clean /v1 + unified 'molten' MCP bus)"
+        help = "Optional explicit session selector in provider URL and unified 'molten mcp --session'"
     )]
     session: Option<String>,
+
+    #[arg(
+        long,
+        help = "Mount only the unified molten MCP bus without modifying client model provider or settings.json URL overrides"
+    )]
+    mcp_only: bool,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -1985,7 +1991,7 @@ async fn cmd_doctor(args: DoctorArgs) -> Result<ExitCode, String> {
 
     if let Some(loaded_cfg) = &loaded {
         let cfg = &loaded_cfg.cfg;
-        match cfg.validate() {
+        match cfg.validate_with_state_dir(Some(&state_dir)) {
             Ok(warnings) => {
                 if warnings.is_empty() {
                     checks.push(DoctorCheck {
@@ -2496,6 +2502,7 @@ async fn send_bridge_post_with_retry(
     auth: &SshTokenManager,
     mut token: String,
     session: Option<&str>,
+    plane: Option<&str>,
     payload: &Value,
     budget: Duration,
 ) -> Result<reqwest::Response, reqwest::Error> {
@@ -2512,6 +2519,9 @@ async fn send_bridge_post_with_retry(
         }
         if let Some(session) = session {
             request = request.header("x-molten-session", session);
+        }
+        if let Some(plane_id) = plane.map(str::trim).filter(|s| !s.is_empty()) {
+            request = request.header("x-molten-plane", plane_id);
         }
         match request.send().await {
             Err(err) => {
@@ -2577,7 +2587,9 @@ async fn post_control_with_budget(
         Err(_) => return ControlPostOutcome::Unauthorized,
     };
     let resp =
-        match send_bridge_post_with_retry(client, url, auth, token, None, payload, budget).await {
+        match send_bridge_post_with_retry(client, url, auth, token, None, None, payload, budget)
+            .await
+        {
             Ok(resp) => resp,
             Err(err) => return ControlPostOutcome::Unreachable(err.to_string()),
         };
@@ -2811,6 +2823,7 @@ async fn post_plane_mcp_json(
     url: &str,
     auth: &SshTokenManager,
     session: Option<&str>,
+    plane: Option<&str>,
     payload: &Value,
 ) -> Result<(u16, Value), String> {
     post_plane_mcp_json_with_budget(
@@ -2818,6 +2831,7 @@ async fn post_plane_mcp_json(
         url,
         auth,
         session,
+        plane,
         payload,
         mcp_bridge_retry_budget(),
     )
@@ -2829,13 +2843,15 @@ async fn post_plane_mcp_json_with_budget(
     url: &str,
     auth: &SshTokenManager,
     session: Option<&str>,
+    plane: Option<&str>,
     payload: &Value,
     budget: Duration,
 ) -> Result<(u16, Value), String> {
     let token = auth.get_token(client).await?;
-    let response = send_bridge_post_with_retry(client, url, auth, token, session, payload, budget)
-        .await
-        .map_err(|err| format!("request to {url} failed: {err}"))?;
+    let response =
+        send_bridge_post_with_retry(client, url, auth, token, session, plane, payload, budget)
+            .await
+            .map_err(|err| format!("request to {url} failed: {err}"))?;
     let status = response.status().as_u16();
     let text = response.text().await.unwrap_or_default();
     let body = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| {
@@ -2881,6 +2897,7 @@ async fn maybe_discover_plane_tools(
     url: &str,
     auth: &SshTokenManager,
     session: Option<&str>,
+    plane: Option<&str>,
     reply: &mut Value,
     id: &Value,
 ) {
@@ -2893,7 +2910,8 @@ async fn maybe_discover_plane_tools(
         "method": "tools/call",
         "params": { "name": PLANE_MCP_DISCOVER_TOOL, "arguments": {} },
     });
-    let Ok((status, discover)) = post_plane_mcp_json(client, url, auth, session, &payload).await
+    let Ok((status, discover)) =
+        post_plane_mcp_json(client, url, auth, session, plane, &payload).await
     else {
         return;
     };
@@ -2914,6 +2932,7 @@ async fn handle_plane_mcp_message(
     url: &str,
     auth: &SshTokenManager,
     session: Option<&str>,
+    plane: Option<&str>,
     msg: &Value,
 ) -> Option<Value> {
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
@@ -2924,11 +2943,12 @@ async fn handle_plane_mcp_message(
     if method == "ping" {
         return Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} }));
     }
-    match post_plane_mcp_json(client, url, auth, session, msg).await {
+    match post_plane_mcp_json(client, url, auth, session, plane, msg).await {
         Ok((status, body)) if (200..300).contains(&status) => {
             let mut reply = control_reply_with_id(body, id.clone());
             if method == "tools/list" {
-                maybe_discover_plane_tools(client, url, auth, session, &mut reply, &id).await;
+                maybe_discover_plane_tools(client, url, auth, session, plane, &mut reply, &id)
+                    .await;
             }
             Some(reply)
         }
@@ -2977,6 +2997,7 @@ async fn serve_plane_mcp<R, W>(
     url: &str,
     auth: &SshTokenManager,
     session: Option<&str>,
+    plane: Option<&str>,
     mut reader: R,
     mut out: W,
 ) -> Result<(), String>
@@ -2998,7 +3019,7 @@ where
             continue;
         }
         let reply = match serde_json::from_str::<Value>(trimmed) {
-            Ok(msg) => handle_plane_mcp_message(client, url, auth, session, &msg).await,
+            Ok(msg) => handle_plane_mcp_message(client, url, auth, session, plane, &msg).await,
             Err(_) => Some(control_rpc_error(Value::Null, -32700, "parse error")),
         };
         let Some(reply) = reply else { continue };
@@ -3267,13 +3288,68 @@ fn try_acquire_autowake_lock(lock_path: &Path) -> Result<Option<AutoWakeLockGuar
     }
 }
 
-fn remove_pid_file_if_matches(pid_path: &Path, expected_pid: u32) {
-    if fs::read_to_string(pid_path)
+fn read_pid_file(pid_path: &Path) -> Option<u32> {
+    if !pid_path.is_file() {
+        return None;
+    }
+    fs::read_to_string(pid_path)
         .ok()
         .and_then(|raw| raw.trim().parse::<u32>().ok())
-        == Some(expected_pid)
+        .filter(|&pid| pid > 0)
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
     {
+        let output = std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output();
+        match output {
+            Ok(out) if out.status.success() => true,
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+                stderr.contains("not permitted") || stderr.contains("permission denied")
+            }
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+fn remove_pid_file_if_matches(pid_path: &Path, expected_pid: u32) {
+    if read_pid_file(pid_path) == Some(expected_pid) {
         let _ = fs::remove_file(pid_path);
+    }
+}
+
+fn check_and_prune_stale_autowake_pid(pid_path: &Path) -> Option<u32> {
+    let existing_pid = read_pid_file(pid_path)?;
+    if is_pid_alive(existing_pid) {
+        Some(existing_pid)
+    } else {
+        remove_pid_file_if_matches(pid_path, existing_pid);
+        None
+    }
+}
+
+fn append_autowake_log_line(log_path: &Path, line: &str) {
+    use std::io::Write;
+    if let Ok(mut file) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+    {
+        let _ = writeln!(file, "{line}");
     }
 }
 
@@ -3430,6 +3506,17 @@ async fn ensure_local_hub_autowake_with_timeout(
         cmd.process_group(0);
     }
 
+    let pid_path = cfg.state_dir.join(AUTOWAKE_PID_FILE);
+    if let Some(existing_pid) = check_and_prune_stale_autowake_pid(&pid_path) {
+        append_autowake_log_line(
+            &log_path,
+            &format!(
+                "autowake: existing pid {existing_pid} in {} is alive while /health is unreachable",
+                pid_path.display()
+            ),
+        );
+    }
+
     let mut child = cmd.spawn().map_err(|err| {
         format!(
             "failed spawning background molten serve ({}): {err}",
@@ -3437,11 +3524,22 @@ async fn ensure_local_hub_autowake_with_timeout(
         )
     })?;
     let pid = child.id();
-    let pid_path = cfg.state_dir.join(AUTOWAKE_PID_FILE);
     if let Err(err) = write_bytes_atomic_0600(&pid_path, format!("{pid}\n").as_bytes()) {
         stop_std_child_gracefully(&mut child).await;
         remove_pid_file_if_matches(&pid_path, pid);
         return Err(format!("failed writing {}: {err}", pid_path.display()));
+    }
+    if let Some(recorded_pid) = read_pid_file(&pid_path)
+        && recorded_pid != pid
+    {
+        append_autowake_log_line(
+            &log_path,
+            &format!(
+                "autowake: pid file {} changed from spawned pid {pid} to {recorded_pid} (alive={})",
+                pid_path.display(),
+                is_pid_alive(recorded_pid)
+            ),
+        );
     }
 
     let poll_started = Instant::now();
@@ -3884,7 +3982,7 @@ where
             loaded.cfg.port
         ),
     };
-    let url = format!("{hub_base}/v1/planes/{plane}/mcp");
+    let url = format!("{hub_base}/v1/mcp");
     let auth = build_hub_auth_manager(
         &hub_base,
         args.key.as_deref(),
@@ -3903,7 +4001,16 @@ where
         .build()
         .map_err(|err| format!("cannot build plane-mcp client: {err}"))?;
     let session = resolve_plane_mcp_session(args.session.as_deref());
-    serve_plane_mcp(&client, &url, &auth, session.as_deref(), reader, out).await?;
+    serve_plane_mcp(
+        &client,
+        &url,
+        &auth,
+        session.as_deref(),
+        Some(plane.as_str()),
+        reader,
+        out,
+    )
+    .await?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -7582,6 +7689,53 @@ fn write_json_object_0600(path: &Path, doc: &Map<String, Value>) -> Result<(), S
         .map_err(|err| format!("failed writing {}: {err}", path.display()))
 }
 
+fn write_json_object_0600_preserve_parent_mode(
+    path: &Path,
+    doc: &Map<String, Value>,
+) -> Result<(), String> {
+    use std::io::Write;
+    let mut text = serde_json::to_string_pretty(doc)
+        .map_err(|err| format!("failed serializing {}: {err}", path.display()))?;
+    text.push('\n');
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("cannot create parent dir {}: {err}", parent.display()))?;
+    }
+    let rand_suffix: u32 = rand::Rng::r#gen(&mut rand::thread_rng());
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("payload");
+    let tmp_path = path.with_file_name(format!(
+        "{file_name}.{}.{rand_suffix:08x}.tmp",
+        std::process::id()
+    ));
+    let write_res = (|| -> io::Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp_path)?;
+        set_mode_0600(&tmp_path);
+        f.write_all(text.as_bytes())?;
+        f.flush()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed writing {}: {err}", path.display()));
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed replacing {}: {err}", path.display()));
+    }
+    set_mode_0600(path);
+    Ok(())
+}
+
 fn resolve_connect_client_dir(
     client: ConnectClientKind,
     explicit: Option<&Path>,
@@ -7598,26 +7752,17 @@ fn resolve_connect_client_dir(
     home_dir().join(client.default_dir_name())
 }
 
-fn merge_connect_mcp_servers(
-    doc: &mut Map<String, Value>,
-    path: &Path,
-    exe_str: &str,
-    control_mcp_args: &[String],
-    plane: Option<&str>,
-    plane_mcp_args: Option<&[String]>,
-) -> Result<(), String> {
-    let servers = nested_object_entry(doc, "mcpServers", path)?;
-    servers.insert(
-        "molten_control".to_string(),
-        json!({ "command": exe_str, "args": control_mcp_args }),
-    );
-    if let (Some(plane_id), Some(plane_args)) = (plane, plane_mcp_args) {
-        servers.insert(
-            plane_id.to_string(),
-            json!({ "command": exe_str, "args": plane_args }),
-        );
+fn resolve_claude_mcp_config_path(target_client_dir: &Path, explicit_client_dir: bool) -> PathBuf {
+    if !explicit_client_dir {
+        return home_dir().join(".claude.json");
     }
-    Ok(())
+    if target_client_dir.file_name().and_then(|s| s.to_str()) == Some(".claude")
+        && let Some(parent) = target_client_dir.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        return parent.join(".claude.json");
+    }
+    target_client_dir.join(".claude.json")
 }
 
 fn is_molten_command(command: &str, exe_str: &str) -> bool {
@@ -7702,6 +7847,8 @@ fn is_generated_unified_mcp_server(entry: &Value, exe_str: &str, target_hub: &st
     }
     let mut matched_hub = false;
     let mut seen_key = false;
+    let mut seen_plane = false;
+    let mut seen_session = false;
     let mut seen_dir = false;
     let mut seen_config = false;
     while !rest.is_empty() {
@@ -7719,6 +7866,8 @@ fn is_generated_unified_mcp_server(entry: &Value, exe_str: &str, target_hub: &st
                 matched_hub = true;
             }
             "--key" if !seen_key => seen_key = true,
+            "--plane" if !seen_plane => seen_plane = true,
+            "--session" if !seen_session => seen_session = true,
             "--dir" if !seen_dir => seen_dir = true,
             "--config" if !seen_config => seen_config = true,
             _ => return false,
@@ -7825,47 +7974,6 @@ fn render_dsh_cordis_patch_unified(
     yaml
 }
 
-fn render_dsh_cordis_patch(
-    provider_v1_url: &str,
-    models: &[String],
-    exe_str: &str,
-    control_mcp_args: &[String],
-    plane: Option<&str>,
-    plane_mcp_args: Option<&[String]>,
-) -> String {
-    let exe_q = serde_json::to_string(exe_str).unwrap_or_else(|_| "\"\"".to_string());
-    let mut yaml = render_dsh_cordis_patch_header(provider_v1_url, models);
-    yaml.push_str("- insert:\n");
-    yaml.push_str("    - id: molten-control-mcp\n");
-    yaml.push_str("      name: \"@deepseek-ai/dsh-mcp-client\"\n");
-    yaml.push_str("      config:\n");
-    yaml.push_str("        serverName: molten_control\n");
-    yaml.push_str("        transport: stdio\n");
-    yaml.push_str(&format!("        command: {exe_q}\n"));
-    yaml.push_str("        args:\n");
-    for arg in control_mcp_args {
-        let arg_q = serde_json::to_string(arg).unwrap_or_else(|_| "\"\"".to_string());
-        yaml.push_str(&format!("          - {arg_q}\n"));
-    }
-    if let (Some(plane_id), Some(plane_args)) = (plane, plane_mcp_args) {
-        let plane_entry_id_q = serde_json::to_string(&format!("molten-plane-{plane_id}"))
-            .unwrap_or_else(|_| "\"\"".to_string());
-        let plane_id_q = serde_json::to_string(plane_id).unwrap_or_else(|_| "\"\"".to_string());
-        yaml.push_str(&format!("    - id: {plane_entry_id_q}\n"));
-        yaml.push_str("      name: \"@deepseek-ai/dsh-mcp-client\"\n");
-        yaml.push_str("      config:\n");
-        yaml.push_str(&format!("        serverName: {plane_id_q}\n"));
-        yaml.push_str("        transport: stdio\n");
-        yaml.push_str(&format!("        command: {exe_q}\n"));
-        yaml.push_str("        args:\n");
-        for arg in plane_args {
-            let arg_q = serde_json::to_string(arg).unwrap_or_else(|_| "\"\"".to_string());
-            yaml.push_str(&format!("          - {arg_q}\n"));
-        }
-    }
-    yaml
-}
-
 fn connect_provider_entry(
     id: &str,
     display_name: &str,
@@ -7963,10 +8071,9 @@ async fn execute_connect(args: &ConnectArgs) -> Result<Value, String> {
         None => None,
     };
 
-    let unified_default_mode = plane.is_none() && explicit_session.is_none();
-
     let state_dir = resolve_dir(args.conn.dir.as_deref());
     let loaded = load_or_default_config(&state_dir, args.conn.config.as_deref())?;
+    let mut effective_cfg = loaded.cfg;
     let hub_url = match args
         .conn
         .hub
@@ -7977,8 +8084,8 @@ async fn execute_connect(args: &ConnectArgs) -> Result<Value, String> {
         Some(raw) => normalize_hub_url(raw)?,
         None => normalize_hub_url(&format!(
             "http://{}:{}",
-            probe_connect_host(&loaded.cfg.host),
-            loaded.cfg.port
+            probe_connect_host(&effective_cfg.host),
+            effective_cfg.port
         ))?,
     };
     let explicit_key = args
@@ -7988,16 +8095,16 @@ async fn execute_connect(args: &ConnectArgs) -> Result<Value, String> {
         .map(str::trim)
         .filter(|raw| !raw.is_empty());
     let local_loopback = !url_is_non_local(&hub_url);
-    let api_key = match explicit_key {
+    let mut api_key = match explicit_key {
         Some(raw) => raw.to_string(),
-        None if local_loopback => loaded.cfg.key.trim().to_string(),
+        None if local_loopback => effective_cfg.key.trim().to_string(),
         None => String::new(),
     };
     if !api_key.is_empty() {
         reject_control_chars(&api_key, "API key")?;
     }
 
-    let scoped_base = if unified_default_mode {
+    let scoped_base = if plane.is_none() && explicit_session.is_none() {
         hub_url.clone()
     } else {
         let effective_session = explicit_session.as_deref().unwrap_or("latest");
@@ -8010,6 +8117,23 @@ async fn execute_connect(args: &ConnectArgs) -> Result<Value, String> {
     reject_control_chars(&scoped_base, "base URL")?;
     reject_control_chars(&provider_v1_url, "provider base URL")?;
 
+    // Bootstrap and persist a local gateway key before writing client configs so
+    // the first auto-woken hub request does not 401 against an empty apiKey.
+    if local_loopback && explicit_key.is_none() && (api_key.is_empty() || api_key == "CHANGE_ME") {
+        let (bind_host, bind_port) =
+            parse_local_hub_host_port(&hub_url, &effective_cfg.host, effective_cfg.port);
+        let (_cfg_path, bootstrapped_cfg) = ensure_autowake_config(
+            &state_dir,
+            args.conn.config.as_deref(),
+            None,
+            &bind_host,
+            bind_port,
+        )?;
+        api_key = bootstrapped_cfg.key.trim().to_string();
+        effective_cfg = bootstrapped_cfg;
+        reject_control_chars(&api_key, "API key")?;
+    }
+
     let probe_key = if api_key == "CHANGE_ME" {
         ""
     } else {
@@ -8017,7 +8141,7 @@ async fn execute_connect(args: &ConnectArgs) -> Result<Value, String> {
     };
     let mut models = match fetch_hub_model_ids(&hub_url, probe_key).await {
         Some(ids) if !ids.is_empty() => ids,
-        _ => fallback_connect_models(&loaded.cfg, client),
+        _ => fallback_connect_models(&effective_cfg, client),
     };
     if let Some(plane_id) = plane.as_deref() {
         let suffix = format!("@{plane_id}");
@@ -8031,7 +8155,8 @@ async fn execute_connect(args: &ConnectArgs) -> Result<Value, String> {
     let exe_path =
         env::current_exe().map_err(|err| format!("cannot resolve current_exe: {err}"))?;
     let exe_str = exe_path.to_string_lossy().into_owned();
-    let attach_key = local_loopback && !api_key.is_empty() && api_key != "CHANGE_ME";
+    let has_usable_key = !api_key.is_empty() && !api_key.eq_ignore_ascii_case("CHANGE_ME");
+    let attach_key = local_loopback && has_usable_key;
     let exported_key = if attach_key { api_key.as_str() } else { "" };
 
     let mut unified_mcp_args: Vec<String> =
@@ -8039,6 +8164,14 @@ async fn execute_connect(args: &ConnectArgs) -> Result<Value, String> {
     if attach_key {
         unified_mcp_args.push("--key".to_string());
         unified_mcp_args.push(api_key.clone());
+    }
+    if let Some(plane_id) = plane.as_deref() {
+        unified_mcp_args.push("--plane".to_string());
+        unified_mcp_args.push(plane_id.to_string());
+    }
+    if let Some(session_id) = explicit_session.as_deref() {
+        unified_mcp_args.push("--session".to_string());
+        unified_mcp_args.push(session_id.to_string());
     }
     if let Some(dir) = args.conn.dir.as_deref() {
         unified_mcp_args.push("--dir".to_string());
@@ -8048,30 +8181,6 @@ async fn execute_connect(args: &ConnectArgs) -> Result<Value, String> {
         unified_mcp_args.push("--config".to_string());
         unified_mcp_args.push(cfg_path.to_string_lossy().into_owned());
     }
-
-    let mut control_mcp_args: Vec<String> = vec![
-        "control-mcp".to_string(),
-        "--hub".to_string(),
-        hub_url.clone(),
-    ];
-    if attach_key {
-        control_mcp_args.push("--key".to_string());
-        control_mcp_args.push(api_key.clone());
-    }
-    let plane_mcp_args: Option<Vec<String>> = plane.as_deref().map(|plane_id| {
-        let mut out = vec![
-            "plane-mcp".to_string(),
-            "--plane".to_string(),
-            plane_id.to_string(),
-            "--hub".to_string(),
-            hub_url.clone(),
-        ];
-        if attach_key {
-            out.push("--key".to_string());
-            out.push(api_key.clone());
-        }
-        out
-    });
 
     let dsh_home_env = env::var("DSH_HOME").ok();
     let target_client_dir =
@@ -8091,31 +8200,29 @@ async fn execute_connect(args: &ConnectArgs) -> Result<Value, String> {
     })?;
 
     let settings_path = target_client_dir.join("settings.json");
-    let mcp_path = target_client_dir.join("mcp.json");
+    let mcp_path = match client {
+        ConnectClientKind::Claude => {
+            resolve_claude_mcp_config_path(&target_client_dir, args.client_dir.is_some())
+        }
+        ConnectClientKind::Qoder | ConnectClientKind::Dsh => target_client_dir.join("mcp.json"),
+    };
     let activate_path = commands_dir.join("activate.md");
     let env_path = target_client_dir.join("molten.env");
     let patch_path = target_client_dir.join("molten.patch.yml");
 
     let mut mcp_doc = load_json_object_for_merge(&mcp_path)?;
-    if unified_default_mode {
-        merge_connect_unified_mcp_server(
-            &mut mcp_doc,
-            &mcp_path,
-            &exe_str,
-            &hub_url,
-            &unified_mcp_args,
-        )?;
+    merge_connect_unified_mcp_server(
+        &mut mcp_doc,
+        &mcp_path,
+        &exe_str,
+        &hub_url,
+        &unified_mcp_args,
+    )?;
+    if client == ConnectClientKind::Claude {
+        write_json_object_0600_preserve_parent_mode(&mcp_path, &mcp_doc)?;
     } else {
-        merge_connect_mcp_servers(
-            &mut mcp_doc,
-            &mcp_path,
-            &exe_str,
-            &control_mcp_args,
-            plane.as_deref(),
-            plane_mcp_args.as_deref(),
-        )?;
+        write_json_object_0600(&mcp_path, &mcp_doc)?;
     }
-    write_json_object_0600(&mcp_path, &mcp_doc)?;
 
     let workspace_mcp_path: Option<PathBuf> = if client == ConnectClientKind::Qoder
         && let Some(workspace_dir) = args
@@ -8131,47 +8238,38 @@ async fn execute_connect(args: &ConnectArgs) -> Result<Value, String> {
         })?;
         let ws_mcp_path = workspace_dir.join(".mcp.json");
         let mut ws_doc = load_json_object_for_merge(&ws_mcp_path)?;
-        if unified_default_mode {
-            merge_connect_unified_mcp_server(
-                &mut ws_doc,
-                &ws_mcp_path,
-                &exe_str,
-                &hub_url,
-                &unified_mcp_args,
-            )?;
-        } else {
-            merge_connect_mcp_servers(
-                &mut ws_doc,
-                &ws_mcp_path,
-                &exe_str,
-                &control_mcp_args,
-                plane.as_deref(),
-                plane_mcp_args.as_deref(),
-            )?;
-        }
+        merge_connect_unified_mcp_server(
+            &mut ws_doc,
+            &ws_mcp_path,
+            &exe_str,
+            &hub_url,
+            &unified_mcp_args,
+        )?;
         write_json_object_0600(&ws_mcp_path, &ws_doc)?;
         Some(ws_mcp_path)
     } else {
         None
     };
 
-    let settings_written = match client {
-        ConnectClientKind::Qoder => {
-            let mut doc = load_json_object_for_merge(&settings_path)?;
-            {
-                let providers = nested_object_entry(&mut doc, "providers", &settings_path)?;
-                providers.insert(
-                    "qoder-custom-molten".to_string(),
-                    connect_provider_entry(
-                        "qoder-custom-molten",
-                        "Molten",
-                        &provider_v1_url,
-                        exported_key,
-                        &models,
-                    ),
-                );
-            }
-            if unified_default_mode {
+    let settings_written = if args.mcp_only {
+        false
+    } else {
+        match client {
+            ConnectClientKind::Qoder => {
+                let mut doc = load_json_object_for_merge(&settings_path)?;
+                {
+                    let providers = nested_object_entry(&mut doc, "providers", &settings_path)?;
+                    providers.insert(
+                        "qoder-custom-molten".to_string(),
+                        connect_provider_entry(
+                            "qoder-custom-molten",
+                            "Molten",
+                            &provider_v1_url,
+                            exported_key,
+                            &models,
+                        ),
+                    );
+                }
                 merge_connect_unified_mcp_server(
                     &mut doc,
                     &settings_path,
@@ -8179,90 +8277,94 @@ async fn execute_connect(args: &ConnectArgs) -> Result<Value, String> {
                     &hub_url,
                     &unified_mcp_args,
                 )?;
-            } else {
-                merge_connect_mcp_servers(
-                    &mut doc,
-                    &settings_path,
-                    &exe_str,
-                    &control_mcp_args,
-                    plane.as_deref(),
-                    plane_mcp_args.as_deref(),
-                )?;
+                write_json_object_0600(&settings_path, &doc)?;
+                true
             }
-            write_json_object_0600(&settings_path, &doc)?;
-            true
-        }
-        ConnectClientKind::Dsh => {
-            let mut doc = load_json_object_for_merge(&settings_path)?;
-            {
-                let providers = nested_object_entry(&mut doc, "providers", &settings_path)?;
-                providers.insert(
-                    "molten".to_string(),
-                    connect_provider_entry(
-                        "molten",
-                        "Molten",
-                        &provider_v1_url,
-                        exported_key,
-                        &models,
-                    ),
-                );
+            ConnectClientKind::Dsh => {
+                let mut doc = load_json_object_for_merge(&settings_path)?;
+                {
+                    let providers = nested_object_entry(&mut doc, "providers", &settings_path)?;
+                    providers.insert(
+                        "molten".to_string(),
+                        connect_provider_entry(
+                            "molten",
+                            "Molten",
+                            &provider_v1_url,
+                            exported_key,
+                            &models,
+                        ),
+                    );
+                }
+                write_json_object_0600(&settings_path, &doc)?;
+                true
             }
-            write_json_object_0600(&settings_path, &doc)?;
-            true
+            ConnectClientKind::Claude => {
+                let mut doc = load_json_object_for_merge(&settings_path)?;
+                {
+                    let env_obj = nested_object_entry(&mut doc, "env", &settings_path)?;
+                    env_obj.insert(
+                        "ANTHROPIC_BASE_URL".to_string(),
+                        Value::String(scoped_base.clone()),
+                    );
+                    env_obj.insert(
+                        "ANTHROPIC_API_KEY".to_string(),
+                        Value::String(exported_key.to_string()),
+                    );
+                }
+                write_json_object_0600(&settings_path, &doc)?;
+                true
+            }
         }
-        ConnectClientKind::Claude => false,
     };
 
     write_bytes_atomic_0600(&activate_path, MOLTEN_ACTIVATE_COMMAND_TEMPLATE.as_bytes())
         .map_err(|err| format!("failed writing {}: {err}", activate_path.display()))?;
 
-    let patch_written = match client {
-        ConnectClientKind::Dsh => {
-            let patch = if unified_default_mode {
-                render_dsh_cordis_patch_unified(
+    let patch_written = if args.mcp_only {
+        false
+    } else {
+        match client {
+            ConnectClientKind::Dsh => {
+                let patch = render_dsh_cordis_patch_unified(
                     &provider_v1_url,
                     &models,
                     &exe_str,
                     &unified_mcp_args,
-                )
-            } else {
-                render_dsh_cordis_patch(
-                    &provider_v1_url,
-                    &models,
-                    &exe_str,
-                    &control_mcp_args,
-                    plane.as_deref(),
-                    plane_mcp_args.as_deref(),
-                )
-            };
-            write_bytes_atomic_0600(&patch_path, patch.as_bytes())
-                .map_err(|err| format!("failed writing {}: {err}", patch_path.display()))?;
-            true
+                );
+                write_bytes_atomic_0600(&patch_path, patch.as_bytes())
+                    .map_err(|err| format!("failed writing {}: {err}", patch_path.display()))?;
+                true
+            }
+            ConnectClientKind::Qoder | ConnectClientKind::Claude => false,
         }
-        ConnectClientKind::Qoder | ConnectClientKind::Claude => false,
     };
 
-    let env_written = match client {
-        ConnectClientKind::Dsh => {
-            let url_q = posix_single_quote(&provider_v1_url);
-            let key_q = posix_single_quote(exported_key);
-            let content = format!(
-                "export OPENAI_BASE_URL={url_q}\nexport OPENAI_API_KEY={key_q}\nexport MOLTEN_API_KEY={key_q}\n"
-            );
-            write_bytes_atomic_0600(&env_path, content.as_bytes())
-                .map_err(|err| format!("failed writing {}: {err}", env_path.display()))?;
-            true
+    let env_written = if args.mcp_only {
+        false
+    } else {
+        match client {
+            ConnectClientKind::Dsh => {
+                let url_q = posix_single_quote(&provider_v1_url);
+                let key_q = posix_single_quote(exported_key);
+                let content = format!(
+                    "export OPENAI_BASE_URL={url_q}\nexport OPENAI_API_KEY={key_q}\nexport MOLTEN_API_KEY={key_q}\n"
+                );
+                write_bytes_atomic_0600(&env_path, content.as_bytes())
+                    .map_err(|err| format!("failed writing {}: {err}", env_path.display()))?;
+                true
+            }
+            ConnectClientKind::Claude => {
+                let url_q = posix_single_quote(&scoped_base);
+                let key_q = posix_single_quote(exported_key);
+                let content = format!(
+                    "export ANTHROPIC_BASE_URL={url_q}\nexport ANTHROPIC_API_KEY={key_q}\n"
+                );
+                write_bytes_atomic_0600(&env_path, content.as_bytes())
+                    .map_err(|err| format!("failed writing {}: {err}", env_path.display()))?;
+                true
+            }
+            ConnectClientKind::Qoder => false,
         }
-        ConnectClientKind::Claude => {
-            let url_q = posix_single_quote(&scoped_base);
-            let key_q = posix_single_quote(exported_key);
-            let content =
-                format!("export ANTHROPIC_BASE_URL={url_q}\nexport ANTHROPIC_API_KEY={key_q}\n");
-            write_bytes_atomic_0600(&env_path, content.as_bytes())
-                .map_err(|err| format!("failed writing {}: {err}", env_path.display()))?;
-            true
-        }
-        ConnectClientKind::Qoder => false,
     };
 
     Ok(json!({
@@ -8270,6 +8372,7 @@ async fn execute_connect(args: &ConnectArgs) -> Result<Value, String> {
         "clientDir": target_client_dir.to_string_lossy().into_owned(),
         "hubUrl": hub_url,
         "providerBaseUrl": provider_v1_url,
+        "mcpOnly": args.mcp_only,
         "settingsPath": if settings_written {
             Value::String(settings_path.to_string_lossy().into_owned())
         } else {
@@ -8323,6 +8426,9 @@ async fn run_connect_command(args: ConnectArgs) -> Result<ExitCode, String> {
                     .unwrap_or_default()
             ),
         ];
+        if doc["mcpOnly"].as_bool() == Some(true) {
+            lines.push("mcpOnly: true".to_string());
+        }
         if let Some(plane_id) = doc["plane"].as_str() {
             lines.push(format!("plane: {plane_id}"));
         }
@@ -8373,18 +8479,25 @@ fn ensure_up_config(
         let mut cfg = MoltenConfig::parse_str(&raw, ext)
             .map_err(|e| format!("failed loading {}: {e}", cfg_path.display()))?;
         let key_missing = cfg.key.trim().is_empty() || cfg.key.trim() == "CHANGE_ME";
+        let mut dirty = false;
         let bootstrapped = if key_missing {
             let generated = generate_gateway_key();
             cfg.key = generated;
             cfg.features.distributed_fabric = true;
             cfg.features.multi_plane = true;
-            write_molten_config_0600(cfg_path, &cfg)?;
+            dirty = true;
             true
         } else {
             false
         };
-        if let Some(u) = upstream.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(u) = upstream.map(str::trim).filter(|s| !s.is_empty())
+            && cfg.upstream != u
+        {
             cfg.upstream = u.to_string();
+            dirty = true;
+        }
+        if dirty {
+            write_molten_config_0600(cfg_path, &cfg)?;
         }
         cfg.apply_env_overrides();
         return Ok((cfg, bootstrapped));
@@ -8685,6 +8798,7 @@ async fn prepare_up_execution(args: &UpArgs) -> Result<UpExecution, String> {
         workspace: Some(workspace.clone()),
         plane: None,
         session: None,
+        mcp_only: false,
     };
     let connect_doc = execute_connect(&connect_args).await?;
     let wired_files = collect_wired_files(&connect_doc);
@@ -11538,9 +11652,16 @@ if __name__ == "__main__":
     #[tokio::test]
     async fn wo_04_1_plane_mcp_bridge_and_worker_harness_collab() {
         use molten_core::config::FeaturesConfig;
+        use molten_core::vault::SessionVaultStore;
         use molten_drivers::peer::ReasoningFabricRegistry;
         use molten_mcp::fabric::ExecutionFabricRegistry;
-        use molten_server::fabric_api::{FabricApiState, fabric_router, plane_mcp_router};
+        use molten_server::control_mcp::{
+            ControlMcpState, SessionRuntimeInspector, authenticated_plane_mcp_router,
+        };
+        use molten_server::fabric_api::{FabricApiState, fabric_router};
+
+        struct NoopInspector;
+        impl SessionRuntimeInspector for NoopInspector {}
 
         if !python_available() {
             return;
@@ -11577,8 +11698,27 @@ if __name__ == "__main__":
             local_exe_path: None,
             state_dir: dir.clone(),
         });
-        let hub_router =
-            fabric_router(Arc::clone(&hub_state)).merge(plane_mcp_router(hub_state, None));
+        let control_cfg = MoltenConfig {
+            key: "plane-mcp-hub-key".to_string(),
+            features: FeaturesConfig {
+                distributed_fabric: true,
+                ..FeaturesConfig::default()
+            },
+            ..MoltenConfig::default()
+        };
+        let control_state = Arc::new(
+            ControlMcpState::from_config(
+                &control_cfg,
+                Arc::new(SessionPlaneBindings::new(&dir)),
+                Arc::new(BranchBook::new(&dir)),
+                Arc::new(SessionVaultStore::new()),
+                Arc::new(NoopInspector),
+            )
+            .with_state_dir(dir.clone())
+            .with_execution_fabric(Arc::clone(&fabric)),
+        );
+        let hub_router = fabric_router(Arc::clone(&hub_state))
+            .merge(authenticated_plane_mcp_router(control_state));
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind hub");
         let addr = listener.local_addr().expect("hub addr");
         let (hub_tx, hub_rx) = oneshot::channel::<()>();
@@ -11631,6 +11771,17 @@ if __name__ == "__main__":
             .expect("plane-mcp auth manager"),
         );
         let url = format!("{hub_base}/v1/planes/gpu/mcp");
+        let unauth_resp = client
+            .post(&url)
+            .json(&json!({"jsonrpc": "2.0", "id": 0, "method": "ping", "params": {}}))
+            .send()
+            .await
+            .expect("unauth plane mcp request");
+        assert_eq!(
+            unauth_resp.status().as_u16(),
+            401,
+            "authenticated_plane_mcp_router must reject unauthenticated requests"
+        );
 
         let (client_io, server_io) = tokio::io::duplex(256 * 1024);
         let (server_read, server_write) = tokio::io::split(server_io);
@@ -11642,6 +11793,7 @@ if __name__ == "__main__":
                 &url,
                 &auth,
                 Some("sess-collab-1"),
+                Some("gpu"),
                 BufReader::new(server_read),
                 server_write,
             )
@@ -11660,10 +11812,7 @@ if __name__ == "__main__":
         .await;
         let init_reply = read_jsonl_line(&mut client_lines).await;
         assert_eq!(init_reply["id"], json!(1));
-        assert_eq!(
-            init_reply["result"]["serverInfo"]["name"],
-            json!("molten-plane-gpu")
-        );
+        assert_eq!(init_reply["result"]["serverInfo"]["name"], json!("molten"));
 
         write_jsonl_line(
             &mut client_write,
@@ -11678,7 +11827,9 @@ if __name__ == "__main__":
             .iter()
             .filter_map(|tool| tool["name"].as_str())
             .collect();
-        assert_eq!(tool_names, vec!["Read", "Bash"]);
+        let initial_tool_count = tool_names.len();
+        assert!(tool_names.contains(&"Read"), "missing Read: {tool_names:?}");
+        assert!(tool_names.contains(&"Bash"), "missing Bash: {tool_names:?}");
         assert_eq!(
             harness_spawn_count(&spawn_log),
             1,
@@ -11729,10 +11880,14 @@ if __name__ == "__main__":
         )
         .await;
         let cached_list = read_jsonl_line(&mut client_lines).await;
-        assert_eq!(
-            cached_list["result"]["tools"].as_array().map(Vec::len),
-            Some(2)
-        );
+        let cached_names: Vec<&str> = cached_list["result"]["tools"]
+            .as_array()
+            .expect("cached tools array")
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert!(cached_names.contains(&"Read") && cached_names.contains(&"Bash"));
+        assert_eq!(cached_names.len(), initial_tool_count);
         assert_eq!(
             harness_spawn_count(&spawn_log),
             1,
@@ -11780,10 +11935,14 @@ if __name__ == "__main__":
         )
         .await;
         let restart_list = read_jsonl_line(&mut client_lines).await;
-        assert_eq!(
-            restart_list["result"]["tools"].as_array().map(Vec::len),
-            Some(2)
-        );
+        let restart_names: Vec<&str> = restart_list["result"]["tools"]
+            .as_array()
+            .expect("restart tools array")
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert!(restart_names.contains(&"Read") && restart_names.contains(&"Bash"));
+        assert_eq!(restart_names.len(), initial_tool_count);
         assert_eq!(harness_spawn_count(&spawn_log), 1);
 
         let _ = worker2_tx.send(());
@@ -12140,6 +12299,7 @@ mod tests {
             workspace: None,
             plane: Some("c_gpu".to_string()),
             session: Some("latest".to_string()),
+            mcp_only: false,
         })
         .await
         .expect("run connect qoder");
@@ -12151,6 +12311,7 @@ mod tests {
             workspace: None,
             plane: Some("c_gpu".to_string()),
             session: Some("latest".to_string()),
+            mcp_only: false,
         })
         .await
         .expect("rerun connect qoder");
@@ -12194,18 +12355,21 @@ mod tests {
         .expect("parse qoder mcp");
         assert_eq!(qoder_mcp["other"], json!(true));
         assert!(qoder_mcp["mcpServers"]["existing_server"].is_object());
-        assert_eq!(
-            qoder_mcp["mcpServers"]["molten_control"]["args"][0],
-            json!("control-mcp")
-        );
-        let qoder_plane_mcp = &qoder_mcp["mcpServers"]["c_gpu"];
-        assert_eq!(qoder_plane_mcp["args"][0], json!("plane-mcp"));
+        assert!(qoder_mcp["mcpServers"].get("molten_control").is_none());
+        assert!(qoder_mcp["mcpServers"].get("c_gpu").is_none());
+        let qoder_unified_args = qoder_mcp["mcpServers"]["molten"]["args"]
+            .as_array()
+            .expect("unified molten args");
+        assert_eq!(qoder_unified_args[0], json!("mcp"));
         assert!(
-            qoder_plane_mcp["args"]
-                .as_array()
-                .expect("plane args")
-                .iter()
-                .any(|arg| arg.as_str() == Some("c_gpu"))
+            qoder_unified_args
+                .windows(2)
+                .any(|w| w == [json!("--plane"), json!("c_gpu")])
+        );
+        assert!(
+            qoder_unified_args
+                .windows(2)
+                .any(|w| w == [json!("--session"), json!("latest")])
         );
         let qoder_activate = fs::read_to_string(qoder_dir.join("commands/activate.md"))
             .expect("read qoder activate command");
@@ -12244,6 +12408,7 @@ mod tests {
             workspace: None,
             plane: None,
             session: Some("latest".to_string()),
+            mcp_only: false,
         })
         .await
         .expect("run connect dsh");
@@ -12261,11 +12426,17 @@ mod tests {
         )
         .expect("parse dsh mcp");
         assert!(dsh_mcp["mcpServers"]["keep_server"].is_object());
-        assert_eq!(
-            dsh_mcp["mcpServers"]["molten_control"]["args"][0],
-            json!("control-mcp")
-        );
+        assert!(dsh_mcp["mcpServers"].get("molten_control").is_none());
         assert!(dsh_mcp["mcpServers"].get("c_gpu").is_none());
+        let dsh_unified_args = dsh_mcp["mcpServers"]["molten"]["args"]
+            .as_array()
+            .expect("dsh unified molten args");
+        assert_eq!(dsh_unified_args[0], json!("mcp"));
+        assert!(
+            dsh_unified_args
+                .windows(2)
+                .any(|w| w == [json!("--session"), json!("latest")])
+        );
         let dsh_activate = fs::read_to_string(dsh_dir.join("commands/activate.md"))
             .expect("read dsh activate command");
         assert!(dsh_activate.contains("<molten-activate/>"));
@@ -12282,22 +12453,43 @@ mod tests {
             workspace: None,
             plane: Some("c_gpu".to_string()),
             session: Some("latest".to_string()),
+            mcp_only: false,
         })
         .await
         .expect("run connect claude");
 
-        assert!(!claude_dir.join("settings.json").exists());
-        let claude_mcp: Value = serde_json::from_str(
-            &fs::read_to_string(claude_dir.join("mcp.json")).expect("read claude mcp"),
+        assert!(!claude_dir.join("mcp.json").exists());
+        let claude_settings: Value = serde_json::from_str(
+            &fs::read_to_string(claude_dir.join("settings.json")).expect("read claude settings"),
         )
-        .expect("parse claude mcp");
+        .expect("parse claude settings");
         assert_eq!(
-            claude_mcp["mcpServers"]["molten_control"]["args"][0],
-            json!("control-mcp")
+            claude_settings["env"]["ANTHROPIC_BASE_URL"],
+            json!(format!("{hub}/p/c_gpu/s/latest"))
         );
         assert_eq!(
-            claude_mcp["mcpServers"]["c_gpu"]["args"][0],
-            json!("plane-mcp")
+            claude_settings["env"]["ANTHROPIC_API_KEY"],
+            json!("test-key")
+        );
+        let claude_mcp: Value = serde_json::from_str(
+            &fs::read_to_string(claude_dir.join(".claude.json")).expect("read claude .claude.json"),
+        )
+        .expect("parse claude .claude.json");
+        assert!(claude_mcp["mcpServers"].get("molten_control").is_none());
+        assert!(claude_mcp["mcpServers"].get("c_gpu").is_none());
+        let claude_unified_args = claude_mcp["mcpServers"]["molten"]["args"]
+            .as_array()
+            .expect("claude unified molten args");
+        assert_eq!(claude_unified_args[0], json!("mcp"));
+        assert!(
+            claude_unified_args
+                .windows(2)
+                .any(|w| w == [json!("--plane"), json!("c_gpu")])
+        );
+        assert!(
+            claude_unified_args
+                .windows(2)
+                .any(|w| w == [json!("--session"), json!("latest")])
         );
         let claude_activate = fs::read_to_string(claude_dir.join("commands/activate.md"))
             .expect("read claude activate command");
@@ -12325,6 +12517,7 @@ mod tests {
             workspace: None,
             plane: Some("BAD..ID".to_string()),
             session: Some("latest".to_string()),
+            mcp_only: false,
         })
         .await
         .expect_err("invalid plane must be rejected");
@@ -12344,6 +12537,7 @@ mod tests {
             workspace: None,
             plane: None,
             session: Some("bad/sess".to_string()),
+            mcp_only: false,
         })
         .await
         .expect_err("invalid session must be rejected");
@@ -12356,6 +12550,7 @@ mod tests {
             workspace: None,
             plane: None,
             session: Some("latest".to_string()),
+            mcp_only: false,
         })
         .await
         .expect_err("unknown client must be rejected");
@@ -12415,6 +12610,7 @@ mod tests {
             workspace: Some(workspace_dir.clone()),
             plane: Some("c_gpu".to_string()),
             session: Some("latest".to_string()),
+            mcp_only: false,
         })
         .await
         .expect("execute connect qoder");
@@ -12434,13 +12630,21 @@ mod tests {
             json!("third-party")
         );
         assert!(settings["mcpServers"]["keep_settings_server"].is_object());
-        assert_eq!(
-            settings["mcpServers"]["molten_control"]["args"][0],
-            json!("control-mcp")
+        assert!(settings["mcpServers"].get("molten_control").is_none());
+        assert!(settings["mcpServers"].get("c_gpu").is_none());
+        let s_args = settings["mcpServers"]["molten"]["args"]
+            .as_array()
+            .expect("molten args");
+        assert_eq!(s_args[0], json!("mcp"));
+        assert!(
+            s_args
+                .windows(2)
+                .any(|w| w == [json!("--plane"), json!("c_gpu")])
         );
-        assert_eq!(
-            settings["mcpServers"]["c_gpu"]["args"][0],
-            json!("plane-mcp")
+        assert!(
+            s_args
+                .windows(2)
+                .any(|w| w == [json!("--session"), json!("latest")])
         );
 
         let provider = &settings["providers"]["qoder-custom-molten"];
@@ -12501,25 +12705,26 @@ mod tests {
             &fs::read_to_string(qoder_dir.join("mcp.json")).expect("read mcp.json"),
         )
         .expect("parse mcp.json");
-        assert_eq!(
-            mcp_json["mcpServers"]["molten_control"]["args"][0],
-            json!("control-mcp")
-        );
-        assert_eq!(
-            mcp_json["mcpServers"]["c_gpu"]["args"][0],
-            json!("plane-mcp")
-        );
+        assert!(mcp_json["mcpServers"].get("molten_control").is_none());
+        assert!(mcp_json["mcpServers"].get("c_gpu").is_none());
+        assert_eq!(mcp_json["mcpServers"]["molten"]["args"][0], json!("mcp"));
 
         let ws_mcp: Value = serde_json::from_str(
             &fs::read_to_string(&expected_ws_mcp).expect("read workspace .mcp.json"),
         )
         .expect("parse workspace .mcp.json");
         assert!(ws_mcp["mcpServers"]["keep_ws_server"].is_object());
-        assert_eq!(
-            ws_mcp["mcpServers"]["molten_control"]["args"][0],
-            json!("control-mcp")
+        assert!(ws_mcp["mcpServers"].get("molten_control").is_none());
+        assert!(ws_mcp["mcpServers"].get("c_gpu").is_none());
+        let ws_args = ws_mcp["mcpServers"]["molten"]["args"]
+            .as_array()
+            .expect("ws molten args");
+        assert_eq!(ws_args[0], json!("mcp"));
+        assert!(
+            ws_args
+                .windows(2)
+                .any(|w| w == [json!("--plane"), json!("c_gpu")])
         );
-        assert_eq!(ws_mcp["mcpServers"]["c_gpu"]["args"][0], json!("plane-mcp"));
     }
 
     #[tokio::test]
@@ -12569,6 +12774,7 @@ mod tests {
             workspace: None,
             plane: Some("c_gpu".to_string()),
             session: Some("latest".to_string()),
+            mcp_only: false,
         })
         .await
         .expect("execute connect dsh");
@@ -12606,21 +12812,24 @@ mod tests {
         assert!(patch_text.contains("name: \"@deepseek-ai/dsh-session-title-first-prompt-llm\""));
         assert_eq!(patch_text.matches("disabled: true").count(), 2);
         assert!(patch_text.contains("- insert:"));
-        assert!(patch_text.contains("- id: molten-control-mcp"));
+        assert!(patch_text.contains("- id: molten-mcp"));
+        assert!(!patch_text.contains("molten-control-mcp"));
+        assert!(!patch_text.contains("molten-plane-"));
         assert_eq!(
             patch_text
                 .matches("name: \"@deepseek-ai/dsh-mcp-client\"")
                 .count(),
-            2
+            1
         );
-        assert!(patch_text.contains("serverName: molten_control"));
+        assert!(patch_text.contains("serverName: molten"));
         assert!(patch_text.contains("transport: stdio"));
-        assert!(patch_text.contains("\"control-mcp\""));
-        assert!(patch_text.contains("- id: \"molten-plane-c_gpu\""));
-        assert!(patch_text.contains("serverName: \"c_gpu\""));
-        assert!(patch_text.contains("\"plane-mcp\""));
+        assert!(patch_text.contains("\"mcp\""));
+        assert!(!patch_text.contains("\"control-mcp\""));
+        assert!(!patch_text.contains("\"plane-mcp\""));
         assert!(patch_text.contains("\"--plane\""));
         assert!(patch_text.contains("\"c_gpu\""));
+        assert!(patch_text.contains("\"--session\""));
+        assert!(patch_text.contains("\"latest\""));
         assert!(patch_text.contains("\"--hub\""));
         assert!(patch_text.contains(&serde_json::to_string(&hub).expect("quote hub")));
         assert!(patch_text.contains("\"--key\""));
@@ -12636,59 +12845,53 @@ mod tests {
             patch_text
                 .matches(&format!("command: {current_exe_q}"))
                 .count(),
-            2
+            1
         );
 
-        let unbound_patch = render_dsh_cordis_patch(
-            &format!("{hub}/s/latest/v1"),
+        let unbound_patch = render_dsh_cordis_patch_unified(
+            &format!("{hub}/v1"),
             &["deepseek-flash".to_string()],
             "/usr/local/bin/molten",
-            &["control-mcp".to_string(), "--hub".to_string(), hub.clone()],
-            None,
-            None,
+            &["mcp".to_string(), "--hub".to_string(), hub.clone()],
         );
         assert!(!unbound_patch.contains('\t'));
         assert!(unbound_patch.contains("- id: llm-pi-ai"));
         assert!(unbound_patch.contains("- id: auxiliary-model"));
         assert!(unbound_patch.contains("- id: session-title-llm"));
         assert_eq!(unbound_patch.matches("disabled: true").count(), 2);
-        assert!(unbound_patch.contains("- id: molten-control-mcp"));
+        assert!(unbound_patch.contains("- id: molten-mcp"));
         assert_eq!(
             unbound_patch
                 .matches("name: \"@deepseek-ai/dsh-mcp-client\"")
                 .count(),
             1
         );
-        assert!(unbound_patch.contains("serverName: molten_control"));
+        assert!(unbound_patch.contains("serverName: molten"));
         assert!(unbound_patch.contains("command: \"/usr/local/bin/molten\""));
-        assert!(unbound_patch.contains("\"control-mcp\""));
+        assert!(unbound_patch.contains("\"mcp\""));
         assert!(!unbound_patch.contains("molten-plane-"));
         assert!(!unbound_patch.contains("plane-mcp"));
-        assert!(!unbound_patch.contains("serverName: \"c_gpu\""));
+        assert!(!unbound_patch.contains("control-mcp"));
 
-        let auto_patch = render_dsh_cordis_patch(
-            &format!("{hub}/s/latest/v1"),
+        let auto_patch = render_dsh_cordis_patch_unified(
+            &format!("{hub}/v1"),
             &[
                 "ultimate".to_string(),
                 "auto".to_string(),
                 "efficient".to_string(),
             ],
             "/usr/local/bin/molten",
-            &["control-mcp".to_string(), "--hub".to_string(), hub.clone()],
-            None,
-            None,
+            &["mcp".to_string(), "--hub".to_string(), hub.clone()],
         );
         assert!(auto_patch.contains(
             "- id: agent-default-model\n  name: \"@deepseek-ai/dsh-agent-default-model\"\n  config:\n    provider: molten\n    model: \"auto\"\n"
         ));
 
-        let flash_patch = render_dsh_cordis_patch(
-            &format!("{hub}/s/latest/v1"),
+        let flash_patch = render_dsh_cordis_patch_unified(
+            &format!("{hub}/v1"),
             &["deepseek-flash".to_string(), "deepseek-v4-pro".to_string()],
             "/usr/local/bin/molten",
-            &["control-mcp".to_string(), "--hub".to_string(), hub.clone()],
-            None,
-            None,
+            &["mcp".to_string(), "--hub".to_string(), hub.clone()],
         );
         assert!(flash_patch.contains(
             "- id: agent-default-model\n  name: \"@deepseek-ai/dsh-agent-default-model\"\n  config:\n    provider: molten\n    model: \"deepseek-flash\"\n"
@@ -12853,6 +13056,7 @@ mod tests {
             &format!("{hub_url}/v1/planes/c_gpu/mcp"),
             &auth,
             Some("sess-1"),
+            Some("c_gpu"),
             &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
             Duration::from_millis(1_500),
         )
@@ -12866,6 +13070,7 @@ mod tests {
             &client,
             &format!("{hub_url}/v1/planes/bad/mcp"),
             &auth,
+            None,
             None,
             &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {} }),
             Duration::from_millis(1_500),
@@ -13172,7 +13377,7 @@ mod tests {
         assert!(reloaded.features.multi_plane);
         assert!(!reloaded.features.syscall_interceptors);
         assert!(!reloaded.features.vault_redaction);
-        assert_eq!(reloaded.upstream, "acp");
+        assert_eq!(reloaded.upstream, "qoder");
         assert_eq!(reloaded.host, "127.0.0.1");
         assert_eq!(reloaded.port, 41234);
 
@@ -13418,6 +13623,7 @@ mod tests {
             &auth,
             "stale-token".to_string(),
             None,
+            None,
             &json!({ "ping": 1 }),
             Duration::from_secs(2),
         )
@@ -13448,6 +13654,7 @@ mod tests {
             &format!("{hub_url}/v1/ok-no-refresh"),
             &auth,
             "already-valid-token".to_string(),
+            None,
             None,
             &json!({ "ping": 2 }),
             Duration::from_secs(2),
@@ -13777,6 +13984,7 @@ mod tests {
             workspace: Some(workspace_dir.clone()),
             plane: None,
             session: None,
+            mcp_only: false,
         })
         .await
         .expect("default connect qoder");
@@ -13841,6 +14049,7 @@ mod tests {
             workspace: None,
             plane: None,
             session: None,
+            mcp_only: false,
         })
         .await
         .expect("default connect dsh");
@@ -13872,6 +14081,7 @@ mod tests {
             workspace: None,
             plane: None,
             session: None,
+            mcp_only: false,
         })
         .await
         .expect("default connect claude");
@@ -13879,14 +14089,24 @@ mod tests {
             fs::read_to_string(claude_dir.join("molten.env")).expect("read claude env");
         assert!(claude_env.contains(&format!("ANTHROPIC_BASE_URL={hub}\n")));
         assert!(!claude_env.contains("/s/latest"));
-        let claude_mcp: Value = serde_json::from_str(
-            &fs::read_to_string(claude_dir.join("mcp.json")).expect("read claude mcp"),
+        assert!(!claude_dir.join("mcp.json").exists());
+        let claude_settings: Value = serde_json::from_str(
+            &fs::read_to_string(claude_dir.join("settings.json")).expect("read claude settings"),
         )
-        .expect("parse claude mcp");
+        .expect("parse claude settings");
+        assert_eq!(claude_settings["env"]["ANTHROPIC_BASE_URL"], json!(hub));
+        assert_eq!(
+            claude_settings["env"]["ANTHROPIC_API_KEY"],
+            json!("molten_default_key")
+        );
+        let claude_mcp: Value = serde_json::from_str(
+            &fs::read_to_string(claude_dir.join(".claude.json")).expect("read claude .claude.json"),
+        )
+        .expect("parse claude .claude.json");
         assert_eq!(claude_mcp["mcpServers"]["molten"]["args"][0], json!("mcp"));
         assert!(claude_mcp["mcpServers"].get("molten_control").is_none());
 
-        // 4. Explicit --plane / --session still preserves legacy scoped compatibility.
+        // 4. Explicit --plane also writes single unified "molten" MCP entry with --plane.
         let scoped_dir = tmp.path().join("qoder-scoped");
         let scoped_report = execute_connect(&ConnectArgs {
             client: "qoder".to_string(),
@@ -13900,6 +14120,7 @@ mod tests {
             workspace: None,
             plane: Some("gpu".to_string()),
             session: None,
+            mcp_only: false,
         })
         .await
         .expect("scoped connect with explicit plane");
@@ -13911,13 +14132,16 @@ mod tests {
             &fs::read_to_string(scoped_dir.join("mcp.json")).expect("read scoped mcp"),
         )
         .expect("parse scoped mcp");
-        assert_eq!(
-            scoped_mcp["mcpServers"]["molten_control"]["args"][0],
-            json!("control-mcp")
-        );
-        assert_eq!(
-            scoped_mcp["mcpServers"]["gpu"]["args"][0],
-            json!("plane-mcp")
+        assert!(scoped_mcp["mcpServers"].get("molten_control").is_none());
+        assert!(scoped_mcp["mcpServers"].get("gpu").is_none());
+        let scoped_args = scoped_mcp["mcpServers"]["molten"]["args"]
+            .as_array()
+            .expect("scoped unified args");
+        assert_eq!(scoped_args[0], json!("mcp"));
+        assert!(
+            scoped_args
+                .windows(2)
+                .any(|w| w == [json!("--plane"), json!("gpu")])
         );
 
         // 5. molten up --dry-run wires clean /v1 + single "molten" MCP while preserving summary.plane.
@@ -14094,6 +14318,7 @@ mod tests {
             workspace: Some(migrate_ws.clone()),
             plane: None,
             session: None,
+            mcp_only: false,
         })
         .await
         .expect("rerun unified connect qoder");
@@ -14227,20 +14452,20 @@ mod tests {
         assert!(!umm.contains_key("local"));
         assert_eq!(umm["keep-mcp"], unrelated_mcp);
 
-        // Preserve manual molten_control wrapper on other hub check.
-        let keep_dir = tmp.path().join("qoder-keep-wrapper");
+        // Preserve manual molten_control wrapper on other hub check (claude uses .claude.json).
+        let keep_dir = tmp.path().join("claude-keep-wrapper");
         fs::create_dir_all(&keep_dir).expect("create keep dir");
         fs::write(
-            keep_dir.join("mcp.json"),
+            keep_dir.join(".claude.json"),
             serde_json::to_string_pretty(&json!({
                 "mcpServers": {
                     "molten_control": manual_control_wrapper,
                     "molten": { "command": exe_str, "args": ["mcp", "--hub", hub, "--custom"] }
                 }
             }))
-            .expect("serialize keep mcp"),
+            .expect("serialize keep .claude.json"),
         )
-        .expect("write keep mcp");
+        .expect("write keep .claude.json");
         let _ = execute_connect(&ConnectArgs {
             client: "claude".to_string(),
             conn: ControlConnArgs {
@@ -14253,13 +14478,15 @@ mod tests {
             workspace: None,
             plane: None,
             session: None,
+            mcp_only: false,
         })
         .await
         .expect("connect claude keep manual");
+        assert!(!keep_dir.join("mcp.json").exists());
         let keep_mcp: Value = serde_json::from_str(
-            &fs::read_to_string(keep_dir.join("mcp.json")).expect("read keep mcp"),
+            &fs::read_to_string(keep_dir.join(".claude.json")).expect("read keep .claude.json"),
         )
-        .expect("parse keep mcp");
+        .expect("parse keep .claude.json");
         assert_eq!(
             keep_mcp["mcpServers"]["molten_control"],
             manual_control_wrapper
@@ -14576,7 +14803,7 @@ mod tests {
             json!("molten_session_sync")
         );
 
-        // `plane-mcp` with explicit --plane keeps legacy /v1/planes/{plane}/mcp route.
+        // `plane-mcp` with explicit --plane forwards to unified /v1/mcp with x-molten-plane header.
         let mut legacy_out: Vec<u8> = Vec::new();
         let legacy_code = run_plane_mcp_with_io(
             PlaneMcpArgs {
@@ -14599,12 +14826,15 @@ mod tests {
             &mut legacy_out,
         )
         .await
-        .expect("plane-mcp with --plane should keep legacy endpoint");
+        .expect("plane-mcp with --plane should route to unified /v1/mcp");
         assert_eq!(legacy_code, ExitCode::SUCCESS);
         let legacy_reply: Value =
             serde_json::from_str(std::str::from_utf8(&legacy_out).expect("utf8").trim())
-                .expect("parse legacy reply");
-        assert_eq!(legacy_reply["result"]["legacyPlane"], json!("gpu_1"));
+                .expect("parse plane-mcp reply");
+        assert_eq!(
+            legacy_reply["result"]["tools"][0]["name"],
+            json!("molten_session_sync")
+        );
 
         let calls = recorded.lock().expect("lock recorded").clone();
         assert_eq!(calls.len(), 5);
@@ -14679,10 +14909,18 @@ mod tests {
             Some("scope-fallback")
         );
 
-        assert_eq!(calls[4].path, "/v1/planes/gpu_1/mcp");
+        assert_eq!(calls[4].path, "/v1/mcp");
+        assert_eq!(
+            calls[4].headers.get("x-molten-plane").map(String::as_str),
+            Some("gpu_1")
+        );
         assert_eq!(
             calls[4].headers.get("x-molten-session").map(String::as_str),
             Some("sess-legacy")
+        );
+        assert_eq!(
+            calls[4].headers.get("authorization").map(String::as_str),
+            Some("Bearer k-secret")
         );
 
         let _ = tx.send(());
@@ -14943,13 +15181,25 @@ mod tests {
         let port = env::var("MOLTEN_TEST_SERVE_PORT")
             .ok()
             .and_then(|raw| raw.parse::<u16>().ok());
-        let _ = cmd_serve(ServeArgs {
+        match cmd_serve(ServeArgs {
             config,
             dir: Some(PathBuf::from(dir)),
             host,
             port,
         })
-        .await;
+        .await
+        {
+            Ok(code) => {
+                if code != ExitCode::SUCCESS {
+                    eprintln!("autowake_serve_process_helper: cmd_serve exit {code:?}");
+                    std::process::exit(1);
+                }
+            }
+            Err(err) => {
+                eprintln!("autowake_serve_process_helper: cmd_serve error: {err}");
+                std::process::exit(1);
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -15052,10 +15302,59 @@ mod tests {
         perms.set_mode(0o755);
         fs::set_permissions(&wrapper_path, perms).expect("chmod wrapper");
 
+        let fake_acp_path = tmp.path().join("fake-acp.sh");
+        fs::write(
+            &fake_acp_path,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id="$(printf '%s\n' "$line" | sed -nE 's/.*"id"[[:space:]]*:[[:space:]]*([0-9]+).*/\1/p')"
+  [ -n "$id" ] || continue
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"fake-acp-sess-1","models":{"availableModels":[{"modelId":"fake-model","name":"Fake Model"}]}}}\n' "$id"
+      ;;
+    *)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+        )
+        .expect("write fake acp script");
+        fs::set_permissions(&fake_acp_path, fs::Permissions::from_mode(0o755))
+            .expect("chmod fake acp script");
+
+        let ws_dir = tmp.path().join("workspace");
+        fs::create_dir_all(&ws_dir).expect("create workspace dir");
+        let mut preset_cfg = MoltenConfig {
+            host: "127.0.0.1".to_string(),
+            key: "CHANGE_ME".to_string(),
+            features: FeaturesConfig {
+                multi_plane: true,
+                syscall_interceptors: true,
+                vault_redaction: true,
+                distributed_fabric: true,
+            },
+            ..MoltenConfig::default()
+        };
+        preset_cfg.acp.bin = fake_acp_path.to_string_lossy().into_owned();
+        preset_cfg.acp.subcommand = Some(String::new());
+        preset_cfg.acp.args = Vec::new();
+        preset_cfg.acp.mcp_only = false;
+        preset_cfg.acp.cwd = Some(ws_dir.to_string_lossy().into_owned());
+        preset_cfg.acp.mcp_ready_wait_ms = Some(0);
+        preset_cfg.acp.mcp_ready_retries = 0;
+        preset_cfg.acp.probe_on_start = false;
+        write_molten_config_0600(&state_dir.join("config.toml"), &preset_cfg)
+            .expect("write preset offline autowake config");
+
         let pid_path = state_dir.join(AUTOWAKE_PID_FILE);
         let _pid_guard = PidCleanupGuard(pid_path.clone());
 
-        // Start unified MCP bridge against closed local hub (no config.toml, no explicit --key).
+        // Start unified MCP bridge against closed local hub using a local fake ACP backend (no real upstream or quota).
         let ctx = build_unified_mcp_bridge_context(
             &McpBridgeArgs {
                 hub: Some(hub_url.clone()),
@@ -15099,9 +15398,10 @@ mod tests {
 
         let init_reply: Value = serde_json::from_str(lines[0]).expect("parse initialize reply");
         assert_eq!(init_reply["id"], json!(1));
+        let serve_log = fs::read_to_string(state_dir.join(AUTOWAKE_LOG_FILE)).unwrap_or_default();
         assert!(
             init_reply["result"]["protocolVersion"].is_string(),
-            "initialize reply missing protocolVersion: {init_reply}"
+            "initialize reply missing protocolVersion: {init_reply}\nautowake-serve.log:\n{serve_log}"
         );
 
         let tools_reply: Value = serde_json::from_str(lines[1]).expect("parse tools/list reply");
@@ -16570,6 +16870,7 @@ mod tests {
                 workspace: None,
                 plane: None,
                 session: None,
+                mcp_only: false,
             })
             .await
             .expect_err("control char key must fail");
@@ -16593,6 +16894,7 @@ mod tests {
             workspace: None,
             plane: None,
             session: None,
+            mcp_only: false,
         })
         .await
         .expect("connect dsh with tricky key");
@@ -16625,7 +16927,7 @@ mod tests {
             );
         }
 
-        // Local CHANGE_ME key must never be persisted into settings.json, mcp.json, or molten.env.
+        // Local CHANGE_ME key must be bootstrapped to a persisted molten_<hex> key consistently.
         let placeholder_cfg_path = state_dir.join("placeholder.toml");
         write_molten_config_0600(
             &placeholder_cfg_path,
@@ -16640,7 +16942,7 @@ mod tests {
         let _ = execute_connect(&ConnectArgs {
             client: "claude".to_string(),
             conn: ControlConnArgs {
-                config: Some(placeholder_cfg_path),
+                config: Some(placeholder_cfg_path.clone()),
                 dir: Some(state_dir.clone()),
                 hub: Some(closed_hub.clone()),
                 key: None,
@@ -16651,14 +16953,43 @@ mod tests {
             workspace: None,
             plane: None,
             session: None,
+            mcp_only: false,
         })
         .await
         .expect("connect claude with CHANGE_ME");
+        let bootstrapped =
+            MoltenConfig::load_from_path(&placeholder_cfg_path).expect("reload placeholder cfg");
+        assert!(
+            bootstrapped.key.starts_with("molten_"),
+            "expected bootstrapped molten_ key, got {}",
+            bootstrapped.key
+        );
         let claude_env = fs::read_to_string(claude_dir.join("molten.env")).expect("read env");
         assert!(!claude_env.contains("CHANGE_ME"), "{claude_env}");
         assert!(
-            claude_env.contains("export ANTHROPIC_API_KEY=''\n"),
+            claude_env.contains(&format!("export ANTHROPIC_API_KEY={}\n", bootstrapped.key)),
             "{claude_env}"
+        );
+        assert!(!claude_dir.join("mcp.json").exists());
+        let claude_settings: Value = serde_json::from_str(
+            &fs::read_to_string(claude_dir.join("settings.json")).expect("read claude settings"),
+        )
+        .expect("parse claude settings");
+        assert_eq!(
+            claude_settings["env"]["ANTHROPIC_API_KEY"],
+            json!(bootstrapped.key)
+        );
+        let claude_mcp: Value = serde_json::from_str(
+            &fs::read_to_string(claude_dir.join(".claude.json")).expect("read .claude.json"),
+        )
+        .expect("parse .claude.json");
+        let claude_args = claude_mcp["mcpServers"]["molten"]["args"]
+            .as_array()
+            .expect("claude args");
+        assert!(
+            claude_args
+                .windows(2)
+                .any(|w| w == [json!("--key"), json!(bootstrapped.key)])
         );
 
         // Remote --hub without --key must not leak local cfg.key into any generated artifact.
@@ -16676,6 +17007,7 @@ mod tests {
             workspace: None,
             plane: None,
             session: None,
+            mcp_only: false,
         })
         .await
         .expect("connect remote dsh without key");
@@ -16710,6 +17042,7 @@ mod tests {
             workspace: None,
             plane: None,
             session: None,
+            mcp_only: false,
         })
         .await
         .expect("connect remote qoder with explicit key");
@@ -16736,6 +17069,7 @@ mod tests {
                 workspace: None,
                 plane: None,
                 session: Some(bad_session.to_string()),
+                mcp_only: false,
             })
             .await
             .expect_err("invalid --session must fail");
@@ -16758,6 +17092,7 @@ mod tests {
             workspace: None,
             plane: Some("gpu_a".to_string()),
             session: Some("sess-123".to_string()),
+            mcp_only: false,
         })
         .await
         .expect("run_connect_command human output");
@@ -17074,7 +17409,7 @@ mod tests {
         assert!(!bootstrapped);
         assert_eq!(cfg.upstream, "dsh");
         let on_disk = MoltenConfig::load_from_path(&existing).expect("reload existing");
-        assert_eq!(on_disk.upstream, "acp");
+        assert_eq!(on_disk.upstream, "dsh");
 
         let new_cfg_path = tmp.path().join("brand-new.toml");
         let exe = env::current_exe().expect("current_exe");
@@ -17254,10 +17589,10 @@ mod tests {
                  BEGIN SELECT RAISE(ABORT, 'injected_del_fail'); END; \
                  CREATE TRIGGER fail_plane_ins BEFORE INSERT ON session_plane_bindings \
                  BEGIN SELECT RAISE(ABORT, 'injected_ins_fail'); END; \
-                 CREATE TRIGGER fail_ledger_ins BEFORE INSERT ON plane_router_ledger \
-                 BEGIN SELECT RAISE(ABORT, 'injected_ledger_fail'); END; \
-                 CREATE TRIGGER fail_ledger_upd BEFORE UPDATE ON plane_router_ledger \
-                 BEGIN SELECT RAISE(ABORT, 'injected_ledger_upd_fail'); END;",
+                 CREATE TRIGGER fail_ws_ins BEFORE INSERT ON workspace_planes \
+                 BEGIN SELECT RAISE(ABORT, 'injected_ws_fail'); END; \
+                 CREATE TRIGGER fail_ws_upd BEFORE UPDATE ON workspace_planes \
+                 BEGIN SELECT RAISE(ABORT, 'injected_ws_upd_fail'); END;",
             )
             .expect("install triggers");
         drop(raw_conn);
@@ -18440,6 +18775,7 @@ mod tests {
             workspace: None,
             plane: None,
             session: None,
+            mcp_only: false,
         })
         .await
         .expect("connect dsh");
@@ -19091,5 +19427,1209 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
         stop_child_gracefully(&mut live_child).await;
         assert!(auth_err.contains("timed out"), "{auth_err}");
+    }
+
+    #[tokio::test]
+    async fn wo_03_6_connect_bootstraps_local_key_without_401() {
+        let tmp = TempDir::new().expect("tempdir");
+        let state_dir = tmp.path().join("fresh-state");
+        let qoder_dir = tmp.path().join("qoder");
+        let hub = closed_hub_url();
+
+        let report = execute_connect(&ConnectArgs {
+            client: "qoder".to_string(),
+            conn: ControlConnArgs {
+                hub: Some(hub.clone()),
+                key: None,
+                dir: Some(state_dir.clone()),
+                config: None,
+                ssh_key: None,
+                json: true,
+            },
+            client_dir: Some(qoder_dir.clone()),
+            workspace: None,
+            plane: None,
+            session: None,
+            mcp_only: false,
+        })
+        .await
+        .expect("fresh local connect must bootstrap key");
+        assert_eq!(report["mcpOnly"], json!(false));
+
+        let cfg_path = state_dir.join("config.toml");
+        assert!(
+            cfg_path.is_file(),
+            "connect must persist state_dir/config.toml"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&cfg_path)
+                .expect("cfg meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let cfg = MoltenConfig::load_from_path(&cfg_path).expect("load bootstrapped config");
+        assert!(cfg.key.starts_with("molten_"), "got {}", cfg.key);
+        assert!(cfg.features.multi_plane);
+        assert!(cfg.features.syscall_interceptors);
+        assert!(cfg.features.vault_redaction);
+        assert!(cfg.features.distributed_fabric);
+
+        let settings: Value = serde_json::from_str(
+            &fs::read_to_string(qoder_dir.join("settings.json")).expect("read settings"),
+        )
+        .expect("parse settings");
+        assert_eq!(
+            settings["providers"]["qoder-custom-molten"]["apiKey"],
+            json!(cfg.key)
+        );
+        let mcp: Value = serde_json::from_str(
+            &fs::read_to_string(qoder_dir.join("mcp.json")).expect("read mcp"),
+        )
+        .expect("parse mcp");
+        let mcp_args = mcp["mcpServers"]["molten"]["args"]
+            .as_array()
+            .expect("args");
+        assert!(
+            mcp_args
+                .windows(2)
+                .any(|w| w == [json!("--key"), json!(cfg.key)])
+        );
+
+        // Remote hub without --key must still never leak the local key.
+        let remote_dir = tmp.path().join("remote-qoder");
+        let _ = execute_connect(&ConnectArgs {
+            client: "qoder".to_string(),
+            conn: ControlConnArgs {
+                hub: Some("https://remote.example.invalid:8443".to_string()),
+                key: None,
+                dir: Some(state_dir),
+                config: None,
+                ssh_key: None,
+                json: true,
+            },
+            client_dir: Some(remote_dir.clone()),
+            workspace: None,
+            plane: None,
+            session: None,
+            mcp_only: false,
+        })
+        .await
+        .expect("remote connect without key");
+        let remote_settings =
+            fs::read_to_string(remote_dir.join("settings.json")).expect("read remote settings");
+        let remote_mcp = fs::read_to_string(remote_dir.join("mcp.json")).expect("read remote mcp");
+        assert!(!remote_settings.contains(&cfg.key));
+        assert!(!remote_mcp.contains(&cfg.key));
+    }
+
+    #[tokio::test]
+    async fn wo_03_6_connect_claude_writes_dot_claude_json_and_settings_env() {
+        let tmp = TempDir::new().expect("tempdir");
+        let hub = closed_hub_url();
+
+        // Case 1: --client-dir <tmp>/.claude -> <tmp>/.claude.json + <tmp>/.claude/settings.json
+        let dot_claude_dir = tmp.path().join(".claude");
+        fs::create_dir_all(&dot_claude_dir).expect("mkdir .claude");
+        let sibling_claude_json = tmp.path().join(".claude.json");
+        fs::write(
+            &sibling_claude_json,
+            serde_json::to_string_pretty(&json!({
+                "numStartups": 7,
+                "mcpServers": {
+                    "keep_server": { "command": "true", "args": [] }
+                }
+            }))
+            .expect("serialize .claude.json"),
+        )
+        .expect("write .claude.json");
+        fs::write(
+            dot_claude_dir.join("settings.json"),
+            serde_json::to_string_pretty(&json!({
+                "model": "claude-sonnet",
+                "env": { "KEEP_VAR": "1" }
+            }))
+            .expect("serialize settings"),
+        )
+        .expect("write settings");
+
+        let report = execute_connect(&ConnectArgs {
+            client: "claude".to_string(),
+            conn: ControlConnArgs {
+                hub: Some(hub.clone()),
+                key: Some("k-claude".to_string()),
+                dir: Some(tmp.path().join("state1")),
+                config: None,
+                ssh_key: None,
+                json: true,
+            },
+            client_dir: Some(dot_claude_dir.clone()),
+            workspace: None,
+            plane: Some("gpu_c".to_string()),
+            session: Some("sess-c".to_string()),
+            mcp_only: false,
+        })
+        .await
+        .expect("connect claude dot dir");
+
+        assert_eq!(
+            report["mcpConfigPath"],
+            json!(sibling_claude_json.to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            report["settingsPath"],
+            json!(
+                dot_claude_dir
+                    .join("settings.json")
+                    .to_string_lossy()
+                    .into_owned()
+            )
+        );
+        assert!(!dot_claude_dir.join("mcp.json").exists());
+
+        let claude_json: Value = serde_json::from_str(
+            &fs::read_to_string(&sibling_claude_json).expect("read .claude.json"),
+        )
+        .expect("parse .claude.json");
+        assert_eq!(claude_json["numStartups"], json!(7));
+        assert!(claude_json["mcpServers"]["keep_server"].is_object());
+        let args = claude_json["mcpServers"]["molten"]["args"]
+            .as_array()
+            .expect("molten args");
+        assert_eq!(args[0], json!("mcp"));
+        assert!(
+            args.windows(2)
+                .any(|w| w == [json!("--plane"), json!("gpu_c")])
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == [json!("--session"), json!("sess-c")])
+        );
+
+        let settings: Value = serde_json::from_str(
+            &fs::read_to_string(dot_claude_dir.join("settings.json")).expect("read settings"),
+        )
+        .expect("parse settings");
+        assert_eq!(settings["model"], json!("claude-sonnet"));
+        assert_eq!(settings["env"]["KEEP_VAR"], json!("1"));
+        assert_eq!(
+            settings["env"]["ANTHROPIC_BASE_URL"],
+            json!(format!("{hub}/p/gpu_c/s/sess-c"))
+        );
+        assert_eq!(settings["env"]["ANTHROPIC_API_KEY"], json!("k-claude"));
+
+        // Case 2: --client-dir <tmp>/custom -> <tmp>/custom/.claude.json
+        let custom_dir = tmp.path().join("custom");
+        let report2 = execute_connect(&ConnectArgs {
+            client: "claude".to_string(),
+            conn: ControlConnArgs {
+                hub: Some(hub),
+                key: Some("k-claude".to_string()),
+                dir: Some(tmp.path().join("state2")),
+                config: None,
+                ssh_key: None,
+                json: true,
+            },
+            client_dir: Some(custom_dir.clone()),
+            workspace: None,
+            plane: None,
+            session: None,
+            mcp_only: false,
+        })
+        .await
+        .expect("connect claude custom dir");
+        assert_eq!(
+            report2["mcpConfigPath"],
+            json!(
+                custom_dir
+                    .join(".claude.json")
+                    .to_string_lossy()
+                    .into_owned()
+            )
+        );
+        assert!(custom_dir.join(".claude.json").is_file());
+        assert!(!custom_dir.join("mcp.json").exists());
+    }
+
+    #[tokio::test]
+    async fn wo_03_6_connect_mcp_only_and_unified_plane_session_single_bus() {
+        let tmp = TempDir::new().expect("tempdir");
+        let hub = closed_hub_url();
+        let exe_str = env::current_exe()
+            .expect("current_exe")
+            .to_string_lossy()
+            .into_owned();
+
+        // qoder --mcp-only skips settings.json and cleans legacy entries while writing unified molten mcp
+        let qoder_dir = tmp.path().join("qoder");
+        fs::create_dir_all(&qoder_dir).expect("mkdir qoder");
+        let orig_settings = r#"{"providers":{"keep":{"id":"keep"}}}"#;
+        fs::write(qoder_dir.join("settings.json"), orig_settings).expect("write settings");
+        fs::write(
+            qoder_dir.join("mcp.json"),
+            serde_json::to_string_pretty(&json!({
+                "mcpServers": {
+                    "molten_control": { "command": exe_str, "args": ["control-mcp", "--hub", hub] },
+                    "old_gpu": { "command": exe_str, "args": ["plane-mcp", "--plane", "old_gpu", "--hub", hub] },
+                    "molten": { "command": exe_str, "args": ["mcp", "--hub", hub, "--plane", "old_gpu", "--session", "old_s"] }
+                }
+            }))
+            .expect("serialize mcp"),
+        )
+        .expect("write mcp");
+
+        let qoder_report = execute_connect(&ConnectArgs {
+            client: "qoder".to_string(),
+            conn: ControlConnArgs {
+                hub: Some(hub.clone()),
+                key: Some("k-only".to_string()),
+                dir: Some(tmp.path().join("state")),
+                config: None,
+                ssh_key: None,
+                json: true,
+            },
+            client_dir: Some(qoder_dir.clone()),
+            workspace: None,
+            plane: Some("gpu_new".to_string()),
+            session: Some("sess_new".to_string()),
+            mcp_only: true,
+        })
+        .await
+        .expect("qoder mcp-only connect");
+        assert_eq!(qoder_report["mcpOnly"], json!(true));
+        assert!(qoder_report["settingsPath"].is_null());
+        assert!(qoder_report["patchPath"].is_null());
+        assert!(qoder_report["envPath"].is_null());
+        assert_eq!(
+            fs::read_to_string(qoder_dir.join("settings.json")).expect("read settings"),
+            orig_settings
+        );
+        let qoder_mcp: Value = serde_json::from_str(
+            &fs::read_to_string(qoder_dir.join("mcp.json")).expect("read mcp"),
+        )
+        .expect("parse mcp");
+        let qs = qoder_mcp["mcpServers"].as_object().expect("mcpServers");
+        assert!(!qs.contains_key("molten_control"));
+        assert!(!qs.contains_key("old_gpu"));
+        let q_args = qs["molten"]["args"].as_array().expect("molten args");
+        assert_eq!(q_args[0], json!("mcp"));
+        assert!(
+            q_args
+                .windows(2)
+                .any(|w| w == [json!("--plane"), json!("gpu_new")])
+        );
+        assert!(
+            q_args
+                .windows(2)
+                .any(|w| w == [json!("--session"), json!("sess_new")])
+        );
+
+        // dsh --mcp-only skips settings.json, molten.patch.yml, molten.env
+        let dsh_dir = tmp.path().join("dsh");
+        let dsh_report = execute_connect(&ConnectArgs {
+            client: "dsh".to_string(),
+            conn: ControlConnArgs {
+                hub: Some(hub.clone()),
+                key: Some("k-only".to_string()),
+                dir: Some(tmp.path().join("state")),
+                config: None,
+                ssh_key: None,
+                json: true,
+            },
+            client_dir: Some(dsh_dir.clone()),
+            workspace: None,
+            plane: Some("gpu_new".to_string()),
+            session: None,
+            mcp_only: true,
+        })
+        .await
+        .expect("dsh mcp-only connect");
+        assert_eq!(dsh_report["mcpOnly"], json!(true));
+        assert!(!dsh_dir.join("settings.json").exists());
+        assert!(!dsh_dir.join("molten.patch.yml").exists());
+        assert!(!dsh_dir.join("molten.env").exists());
+        assert!(dsh_dir.join("mcp.json").is_file());
+
+        // claude --mcp-only skips settings.json and molten.env, writes .claude.json
+        let claude_dir = tmp.path().join("claude");
+        let claude_report = execute_connect(&ConnectArgs {
+            client: "claude".to_string(),
+            conn: ControlConnArgs {
+                hub: Some(hub.clone()),
+                key: Some("k-only".to_string()),
+                dir: Some(tmp.path().join("state")),
+                config: None,
+                ssh_key: None,
+                json: true,
+            },
+            client_dir: Some(claude_dir.clone()),
+            workspace: None,
+            plane: None,
+            session: None,
+            mcp_only: true,
+        })
+        .await
+        .expect("claude mcp-only connect");
+        assert_eq!(claude_report["mcpOnly"], json!(true));
+        assert!(!claude_dir.join("settings.json").exists());
+        assert!(!claude_dir.join("molten.env").exists());
+        assert!(!claude_dir.join("mcp.json").exists());
+        assert!(claude_dir.join(".claude.json").is_file());
+        assert!(claude_dir.join("commands/activate.md").is_file());
+
+        assert!(is_generated_unified_mcp_server(
+            &json!({ "command": exe_str, "args": ["mcp", "--hub", hub, "--plane", "p1", "--session", "s1"] }),
+            &exe_str,
+            &hub,
+        ));
+        assert!(!is_generated_unified_mcp_server(
+            &json!({ "command": exe_str, "args": ["mcp", "--hub", hub, "--plane", "p1", "--plane", "p2"] }),
+            &exe_str,
+            &hub,
+        ));
+    }
+
+    #[test]
+    fn wo_03_6_up_upstream_persists_and_doctor_accepts_disk_authorized_keys() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg_path = tmp.path().join("config.toml");
+        write_molten_config_0600(
+            &cfg_path,
+            &MoltenConfig {
+                host: "127.0.0.1".to_string(),
+                port: 8318,
+                key: "molten_existing_valid_key".to_string(),
+                upstream: "qoder".to_string(),
+                ..MoltenConfig::default()
+            },
+        )
+        .expect("write initial config");
+
+        let (updated, bootstrapped) =
+            ensure_up_config(&cfg_path, Some("dsh"), None, None).expect("persist upstream");
+        assert!(!bootstrapped);
+        assert_eq!(updated.upstream, "dsh");
+        let reloaded = MoltenConfig::load_from_path(&cfg_path).expect("reload config");
+        assert_eq!(reloaded.upstream, "dsh");
+        assert_eq!(reloaded.key, "molten_existing_valid_key");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&cfg_path).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // validate_with_state_dir accepts empty key when authorized_keys exists on disk in state_dir.
+        let ssh_state = tmp.path().join("ssh-state");
+        fs::create_dir_all(&ssh_state).expect("mkdir ssh-state");
+        fs::write(
+            ssh_state.join("authorized_keys"),
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey test@local\n",
+        )
+        .expect("write authorized_keys");
+        let keyless_cfg = MoltenConfig {
+            host: "127.0.0.1".to_string(),
+            port: 8318,
+            key: String::new(),
+            ..MoltenConfig::default()
+        };
+        assert!(keyless_cfg.validate().is_err());
+        assert!(
+            keyless_cfg
+                .validate_with_state_dir(Some(&ssh_state))
+                .is_ok()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wo_03_6_autowake_pid_stale_pruned_and_live_preserved() {
+        let tmp = TempDir::new().expect("tempdir");
+        let stale_pid_path = tmp.path().join("stale.pid");
+        // Spawn and immediately reap a short-lived process to get a guaranteed-dead PID.
+        let mut short = std::process::Command::new("true")
+            .spawn()
+            .expect("spawn true");
+        let dead_pid = short.id();
+        let _ = short.wait();
+        fs::write(&stale_pid_path, format!("{dead_pid}\n")).expect("write stale pid");
+        assert_eq!(check_and_prune_stale_autowake_pid(&stale_pid_path), None);
+        assert!(
+            !stale_pid_path.exists(),
+            "stale dead PID file must be pruned"
+        );
+
+        let live_pid_path = tmp.path().join("live.pid");
+        let live_pid = std::process::id();
+        fs::write(&live_pid_path, format!("{live_pid}\n")).expect("write live pid");
+        assert_eq!(
+            check_and_prune_stale_autowake_pid(&live_pid_path),
+            Some(live_pid)
+        );
+        assert!(live_pid_path.exists(), "live PID file must be preserved");
+    }
+
+    #[tokio::test]
+    async fn wo_03_6_plane_mcp_forwards_to_unified_v1_mcp_with_plane_header() {
+        use std::sync::Mutex;
+
+        use axum::extract::State;
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::routing::post;
+        use axum::{Json, Router};
+
+        let seen: Arc<Mutex<Option<(String, String, String, String)>>> = Arc::new(Mutex::new(None));
+        let seen_srv = Arc::clone(&seen);
+        let app = Router::new()
+            .route(
+                "/v1/mcp",
+                post(
+                    move |State(slot): State<
+                        Arc<Mutex<Option<(String, String, String, String)>>>,
+                    >,
+                          headers: HeaderMap,
+                          Json(body): Json<Value>| async move {
+                        let plane = headers
+                            .get("x-molten-plane")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        let session = headers
+                            .get("x-molten-session")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        *slot.lock().expect("lock slot") =
+                            Some(("/v1/mcp".to_string(), plane, session, auth));
+                        let id = body.get("id").cloned().unwrap_or(Value::Null);
+                        (
+                            StatusCode::OK,
+                            Json(json!({ "jsonrpc": "2.0", "id": id, "result": { "ok": true } }))
+                                .to_string(),
+                        )
+                    },
+                ),
+            )
+            .with_state(seen_srv);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+
+        let tmp = TempDir::new().expect("tempdir");
+        let mut out_buf: Vec<u8> = Vec::new();
+        let code = run_plane_mcp_with_io(
+            PlaneMcpArgs {
+                plane: Some("gpu_x".to_string()),
+                hub: Some(format!("http://{addr}")),
+                key: Some("plane-secret".to_string()),
+                ssh_key: None,
+                session: Some("sess-x".to_string()),
+                workspace: None,
+                client_scope: None,
+                timeout_ms: 5_000,
+                config: None,
+                dir: Some(tmp.path().to_path_buf()),
+            },
+            env::current_exe().expect("exe"),
+            BufReader::new(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"ping\",\"arguments\":{}}}\n"
+                    .as_bytes(),
+            ),
+            &mut out_buf,
+        )
+        .await
+        .expect("run plane-mcp");
+        assert_eq!(code, ExitCode::SUCCESS);
+        let captured = seen
+            .lock()
+            .expect("lock seen")
+            .clone()
+            .expect("request captured");
+        assert_eq!(captured.0, "/v1/mcp");
+        assert_eq!(captured.1, "gpu_x");
+        assert_eq!(captured.2, "sess-x");
+        assert_eq!(captured.3, "Bearer plane-secret");
+
+        let _ = tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(5), srv).await;
+    }
+
+    #[tokio::test]
+    async fn wo_03_6_cmd_doctor_uses_state_dir_for_disk_authorized_keys() {
+        if let Ok(state_dir_raw) = env::var("MOLTEN_TEST_DOCTOR_STATE_DIR") {
+            let state_dir = PathBuf::from(state_dir_raw);
+            let cfg_path = state_dir.join("config.toml");
+            let code = cmd_doctor(DoctorArgs {
+                config: Some(cfg_path),
+                dir: Some(state_dir),
+                json: true,
+            })
+            .await
+            .expect("cmd_doctor should succeed");
+            assert_eq!(code, ExitCode::SUCCESS);
+            return;
+        }
+
+        let tmp = TempDir::new().expect("tempdir");
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).expect("mkdir state");
+        fs::write(
+            state_dir.join("authorized_keys"),
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey test@local\n",
+        )
+        .expect("write authorized_keys");
+        let closed_hub = closed_hub_url();
+        let closed_port: u16 = closed_hub
+            .rsplit(':')
+            .next()
+            .and_then(|s| s.parse().ok())
+            .expect("closed port");
+        fs::write(
+            state_dir.join("config.toml"),
+            format!(
+                "host = \"127.0.0.1\"\nport = {closed_port}\nkey = \"\"\nupstream = \"acp\"\n\n[[reasoning_slots]]\nid = \"remote-1\"\nmode = \"remote-peer\"\nkind = \"acp\"\npeer_url = \"http://127.0.0.1:{closed_port}\"\n"
+            ),
+        )
+        .expect("write config.toml");
+
+        let mut cmd = tokio::process::Command::new(env::current_exe().expect("current_exe"));
+        cmd.args([
+            "--exact",
+            "tests::wo_03_6_cmd_doctor_uses_state_dir_for_disk_authorized_keys",
+            "--nocapture",
+        ])
+        .env("MOLTEN_TEST_DOCTOR_STATE_DIR", &state_dir)
+        .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(3), cmd.output())
+            .await
+            .expect("doctor child bounded")
+            .expect("run doctor child");
+        assert!(
+            output.status.success(),
+            "doctor child failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let start = stdout.find('{').expect("doctor json start");
+        let end = stdout.rfind('}').expect("doctor json end");
+        let doc: Value = serde_json::from_str(&stdout[start..=end]).expect("parse doctor json");
+        assert_eq!(doc["ok"], json!(true));
+        let checks = doc["checks"].as_array().expect("checks array");
+        assert!(
+            checks
+                .iter()
+                .any(|c| c["name"] == json!("security_policy") && c["status"] == json!("ok")),
+            "security_policy must be ok when disk authorized_keys exists: {doc}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wo_03_6_plane_mcp_discovery_and_error_message() {
+        use axum::http::StatusCode;
+        use axum::routing::post;
+        use axum::{Json, Router};
+
+        let app = Router::new().route(
+            "/v1/mcp",
+            post(|Json(body): Json<Value>| async move {
+                let id = body.get("id").cloned().unwrap_or(Value::Null);
+                let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                let tool_name = body
+                    .get("params")
+                    .and_then(|p| p.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if method == "tools/list" {
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": [] } })),
+                    )
+                } else if method == "tools/call" && tool_name == PLANE_MCP_DISCOVER_TOOL {
+                    let tools = json!([{
+                        "name": "demo_tool",
+                        "description": "ok",
+                        "inputSchema": { "type": "object" }
+                    }]);
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{ "type": "text", "text": tools.to_string() }]
+                            }
+                        })),
+                    )
+                } else {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": "unexpected method" })),
+                    )
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+
+        let tmp = TempDir::new().expect("tempdir");
+        let hub_url = format!("http://{addr}");
+        let mcp_url = format!("{hub_url}/v1/mcp");
+        let auth = SshTokenManager::new(
+            &hub_url,
+            None,
+            Some("plane-local-val".to_string()),
+            Some(tmp.path().to_path_buf()),
+            false,
+        )
+        .expect("build auth");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_millis(300))
+            .timeout(Duration::from_millis(500))
+            .build()
+            .expect("build client");
+
+        let reply = tokio::time::timeout(
+            Duration::from_secs(3),
+            handle_plane_mcp_message(
+                &client,
+                &mcp_url,
+                &auth,
+                Some("sess-1"),
+                Some("gpu_a"),
+                &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+            ),
+        )
+        .await
+        .expect("handle_plane_mcp_message bounded")
+        .expect("expected reply");
+        assert_eq!(reply["result"]["tools"][0]["name"], json!("demo_tool"));
+
+        let _ = tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
+
+        let closed_url = format!("{}/v1/mcp", closed_hub_url());
+        let err = tokio::time::timeout(
+            Duration::from_secs(3),
+            post_plane_mcp_json_with_budget(
+                &client,
+                &closed_url,
+                &auth,
+                None,
+                None,
+                &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+                Duration::from_millis(50),
+            ),
+        )
+        .await
+        .expect("post_plane_mcp_json_with_budget bounded")
+        .expect_err("closed endpoint must fail");
+        assert!(
+            err.starts_with(&format!("request to {closed_url} failed: ")),
+            "unexpected error format: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wo_03_6_is_pid_alive_edge_cases() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if let Ok(mode) = env::var("MOLTEN_TEST_PID_MODE") {
+            match mode.as_str() {
+                "eperm" => assert!(is_pid_alive(12345)),
+                "missing_kill" => assert!(!is_pid_alive(std::process::id())),
+                other => panic!("unexpected MOLTEN_TEST_PID_MODE: {other}"),
+            }
+            return;
+        }
+
+        assert!(!is_pid_alive(0));
+
+        let tmp = TempDir::new().expect("tempdir");
+        let fake_bin = tmp.path().join("fake-bin");
+        fs::create_dir_all(&fake_bin).expect("mkdir fake-bin");
+        let fake_kill = fake_bin.join("kill");
+        fs::write(
+            &fake_kill,
+            "#!/bin/sh\necho \"kill: $2: Operation not permitted\" >&2\nexit 1\n",
+        )
+        .expect("write fake kill");
+        let mut perms = fs::metadata(&fake_kill).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_kill, perms).expect("chmod fake kill");
+
+        let empty_bin = tmp.path().join("empty-bin");
+        fs::create_dir_all(&empty_bin).expect("mkdir empty-bin");
+
+        let exe = env::current_exe().expect("current_exe");
+        for (mode, path_dir) in [("eperm", &fake_bin), ("missing_kill", &empty_bin)] {
+            let mut cmd = tokio::process::Command::new(&exe);
+            cmd.args(["--exact", "tests::wo_03_6_is_pid_alive_edge_cases"])
+                .env("MOLTEN_TEST_PID_MODE", mode)
+                .env("PATH", path_dir)
+                .kill_on_drop(true);
+            let output = tokio::time::timeout(Duration::from_secs(3), cmd.output())
+                .await
+                .expect("pid child bounded")
+                .expect("run pid child");
+            assert!(
+                output.status.success(),
+                "mode={mode} failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wo_03_6_autowake_log_creation_and_pid_checks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let standalone_log = tmp.path().join("standalone.log");
+        assert!(!standalone_log.exists());
+        append_autowake_log_line(&standalone_log, "entry-1");
+        assert_eq!(
+            fs::read_to_string(&standalone_log).expect("read standalone log"),
+            "entry-1\n"
+        );
+
+        let state_dir = tmp.path().join("autowake-state");
+        fs::create_dir_all(&state_dir).expect("mkdir autowake-state");
+        let self_pid = std::process::id();
+        fs::write(state_dir.join(AUTOWAKE_PID_FILE), format!("{self_pid}\n"))
+            .expect("seed live pid");
+        let exit_script = tmp.path().join("exit-early.sh");
+        fs::write(&exit_script, "#!/bin/sh\nexit 7\n").expect("write exit script");
+        let mut perms = fs::metadata(&exit_script).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&exit_script, perms).expect("chmod exit script");
+
+        let closed_hub = closed_hub_url();
+        let closed_port: u16 = closed_hub
+            .rsplit(':')
+            .next()
+            .and_then(|s| s.parse().ok())
+            .expect("closed port");
+        let err = tokio::time::timeout(
+            Duration::from_secs(3),
+            ensure_local_hub_autowake_with_timeout(
+                &LocalAutoWakeConfig {
+                    hub_base: closed_hub,
+                    state_dir: state_dir.clone(),
+                    config_path: None,
+                    explicit_key: None,
+                    default_host: "127.0.0.1".to_string(),
+                    default_port: closed_port,
+                    exe_path: exit_script,
+                },
+                Duration::from_secs(2),
+            ),
+        )
+        .await
+        .expect("autowake bounded")
+        .expect_err("early exit script must fail autowake");
+        assert!(err.contains("exited early"), "{err}");
+
+        let log = fs::read_to_string(state_dir.join(AUTOWAKE_LOG_FILE)).expect("read autowake log");
+        assert!(
+            log.contains(&format!("existing pid {self_pid}"))
+                && log.contains("is alive while /health is unreachable"),
+            "missing live-pid diagnostic in log: {log}"
+        );
+        assert!(
+            !log.contains("changed from spawned pid"),
+            "matching spawned pid must not log mismatch: {log}"
+        );
+    }
+
+    #[test]
+    fn wo_03_6_write_json_preserve_parent_mode_reports_write_err() {
+        let tmp = TempDir::new().expect("tempdir");
+        let blocker = tmp.path().join("not-a-dir");
+        fs::write(&blocker, b"x").expect("write blocker");
+        let err =
+            write_json_object_0600_preserve_parent_mode(&blocker.join("out.json"), &Map::new())
+                .expect_err("writing under regular file must fail");
+        assert!(err.contains("failed writing "), "{err}");
+    }
+
+    #[tokio::test]
+    async fn wo_03_6_connect_default_hub_loopback_key_and_dsh_outputs() {
+        let tmp = TempDir::new().expect("tempdir");
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).expect("mkdir state");
+        let closed_hub = closed_hub_url();
+        let unused_port: u16 = closed_hub
+            .rsplit(':')
+            .next()
+            .and_then(|s| s.parse().ok())
+            .expect("unused port");
+        let cfg_path = state_dir.join("config.toml");
+        fs::write(
+            &cfg_path,
+            format!(
+                "host = \"0.0.0.0\"\nport = {unused_port}\nkey = \"loopback-cfg-val\"\nupstream = \"qoder\"\n"
+            ),
+        )
+        .expect("write config.toml");
+        let dsh_dir = tmp.path().join("dsh");
+
+        let report = tokio::time::timeout(
+            Duration::from_secs(3),
+            execute_connect(&ConnectArgs {
+                client: "dsh".to_string(),
+                conn: ControlConnArgs {
+                    hub: None,
+                    key: None,
+                    dir: Some(state_dir),
+                    config: Some(cfg_path),
+                    ssh_key: None,
+                    json: true,
+                },
+                client_dir: Some(dsh_dir.clone()),
+                workspace: None,
+                plane: None,
+                session: None,
+                mcp_only: false,
+            }),
+        )
+        .await
+        .expect("execute_connect bounded")
+        .expect("execute_connect dsh default hub");
+
+        assert_eq!(
+            report["hubUrl"],
+            json!(format!("http://127.0.0.1:{unused_port}"))
+        );
+        assert_eq!(
+            report["settingsPath"],
+            json!(dsh_dir.join("settings.json").to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            report["envPath"],
+            json!(dsh_dir.join("molten.env").to_string_lossy().into_owned())
+        );
+
+        let settings: Value = serde_json::from_str(
+            &fs::read_to_string(dsh_dir.join("settings.json")).expect("read dsh settings"),
+        )
+        .expect("parse dsh settings");
+        assert_eq!(
+            settings["providers"]["molten"]["apiKey"],
+            json!("loopback-cfg-val")
+        );
+        let mcp: Value = serde_json::from_str(
+            &fs::read_to_string(dsh_dir.join("mcp.json")).expect("read dsh mcp"),
+        )
+        .expect("parse dsh mcp");
+        let args = mcp["mcpServers"]["molten"]["args"]
+            .as_array()
+            .expect("args");
+        assert!(
+            args.windows(2)
+                .any(|w| w == [json!("--key"), json!("loopback-cfg-val")]),
+            "expected loopback key in mcp args: {args:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wo_03_6_connect_claude_preserves_parent_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let home_parent = tmp.path().join("home");
+        fs::create_dir_all(&home_parent).expect("mkdir home");
+        let mut perms = fs::metadata(&home_parent).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&home_parent, perms).expect("chmod home 0755");
+
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            execute_connect(&ConnectArgs {
+                client: "claude".to_string(),
+                conn: ControlConnArgs {
+                    hub: Some(closed_hub_url()),
+                    key: Some("k-claude-mode".to_string()),
+                    dir: Some(tmp.path().join("state")),
+                    config: None,
+                    ssh_key: None,
+                    json: true,
+                },
+                client_dir: Some(home_parent.join(".claude")),
+                workspace: None,
+                plane: None,
+                session: None,
+                mcp_only: false,
+            }),
+        )
+        .await
+        .expect("execute_connect bounded")
+        .expect("execute_connect claude");
+
+        assert!(home_parent.join(".claude.json").is_file());
+        let mode = fs::metadata(&home_parent)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o755, "claude connect must preserve parent dir mode");
+    }
+
+    #[tokio::test]
+    async fn wo_03_6_run_connect_text_prints_mcp_only() {
+        if let Ok(base_raw) = env::var("MOLTEN_TEST_CONNECT_TEXT_DIR") {
+            let base = PathBuf::from(base_raw);
+            let code = run_connect_command(ConnectArgs {
+                client: "qoder".to_string(),
+                conn: ControlConnArgs {
+                    hub: Some(closed_hub_url()),
+                    key: Some("k-text-only".to_string()),
+                    dir: Some(base.join("state")),
+                    config: None,
+                    ssh_key: None,
+                    json: false,
+                },
+                client_dir: Some(base.join("qoder")),
+                workspace: None,
+                plane: None,
+                session: None,
+                mcp_only: true,
+            })
+            .await
+            .expect("run_connect_command text mcp-only");
+            assert_eq!(code, ExitCode::SUCCESS);
+            return;
+        }
+
+        let tmp = TempDir::new().expect("tempdir");
+        let mut cmd = tokio::process::Command::new(env::current_exe().expect("current_exe"));
+        cmd.args([
+            "--exact",
+            "tests::wo_03_6_run_connect_text_prints_mcp_only",
+            "--nocapture",
+        ])
+        .env("MOLTEN_TEST_CONNECT_TEXT_DIR", tmp.path())
+        .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(3), cmd.output())
+            .await
+            .expect("connect text child bounded")
+            .expect("run connect text child");
+        assert!(
+            output.status.success(),
+            "child failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("mcpOnly: true"),
+            "missing mcpOnly line in stdout: {stdout}"
+        );
+    }
+
+    #[test]
+    fn wo_03_6_ensure_up_config_does_not_rewrite_clean_existing_file() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg_path = tmp.path().join("config.toml");
+        fs::write(
+            &cfg_path,
+            "host = \"127.0.0.1\"\nport = 41299\nkey = \"existing-clean-val\"\nupstream = \"acp\"\n# sentinel-clean-config\n",
+        )
+        .expect("write clean config");
+
+        let (cfg, bootstrapped) =
+            ensure_up_config(&cfg_path, None, None, None).expect("ensure clean config");
+        assert!(!bootstrapped);
+        assert_eq!(cfg.key, "existing-clean-val");
+        let raw_after = fs::read_to_string(&cfg_path).expect("read config after");
+        assert!(
+            raw_after.contains("# sentinel-clean-config"),
+            "clean existing config must not be rewritten: {raw_after}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wo_03_6_connect_omits_global_client_scope_for_all_clients() {
+        let tmp = TempDir::new().expect("tempdir");
+        let hub = closed_hub_url();
+
+        // Pure path checks for resolve_claude_mcp_config_path (never writes to home_dir()).
+        assert_eq!(
+            resolve_claude_mcp_config_path(&tmp.path().join("ignored/.claude"), false),
+            home_dir().join(".claude.json")
+        );
+        let sibling_claude_dir = tmp.path().join("parent/.claude");
+        assert_eq!(
+            resolve_claude_mcp_config_path(&sibling_claude_dir, true),
+            tmp.path().join("parent/.claude.json")
+        );
+        let custom_claude_dir = tmp.path().join("custom-claude");
+        assert_eq!(
+            resolve_claude_mcp_config_path(&custom_claude_dir, true),
+            custom_claude_dir.join(".claude.json")
+        );
+
+        let assert_no_client_scope_args = |label: &str, doc: &Value| {
+            let args = doc["mcpServers"]["molten"]["args"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{label}: missing mcpServers.molten.args"));
+            assert_eq!(args.first(), Some(&json!("mcp")), "{label}: {args:?}");
+            assert!(
+                !args.iter().any(|arg| arg == "--client-scope"),
+                "{label}: args must not contain --client-scope: {args:?}"
+            );
+        };
+
+        for (case_label, plane, session) in [
+            ("default", None, None),
+            ("scoped", Some("gpu_a"), Some("sess_a")),
+        ] {
+            let case_root = tmp.path().join(case_label);
+            let state_dir = case_root.join("state");
+
+            // qoder: settings.json + mcp.json + workspace .mcp.json + commands/activate.md
+            let qoder_dir = case_root.join("qoder");
+            let workspace_dir = case_root.join("workspace");
+            execute_connect(&ConnectArgs {
+                client: "qoder".to_string(),
+                conn: ControlConnArgs {
+                    hub: Some(hub.clone()),
+                    key: Some("k-scope-qoder".to_string()),
+                    dir: Some(state_dir.clone()),
+                    config: None,
+                    ssh_key: None,
+                    json: true,
+                },
+                client_dir: Some(qoder_dir.clone()),
+                workspace: Some(workspace_dir.clone()),
+                plane: plane.map(str::to_string),
+                session: session.map(str::to_string),
+                mcp_only: false,
+            })
+            .await
+            .expect("connect qoder");
+            let qoder_mcp_raw = fs::read_to_string(qoder_dir.join("mcp.json")).expect("qoder mcp");
+            let qoder_mcp: Value = serde_json::from_str(&qoder_mcp_raw).expect("parse qoder mcp");
+            assert_no_client_scope_args(&format!("qoder/{case_label}/mcp.json"), &qoder_mcp);
+            let qoder_settings_raw =
+                fs::read_to_string(qoder_dir.join("settings.json")).expect("qoder settings");
+            let qoder_settings: Value =
+                serde_json::from_str(&qoder_settings_raw).expect("parse qoder settings");
+            assert_no_client_scope_args(
+                &format!("qoder/{case_label}/settings.json"),
+                &qoder_settings,
+            );
+            assert!(!qoder_settings_raw.contains("--client-scope"));
+            let ws_mcp_raw = fs::read_to_string(workspace_dir.join(".mcp.json")).expect("ws mcp");
+            let ws_mcp: Value = serde_json::from_str(&ws_mcp_raw).expect("parse ws mcp");
+            assert_no_client_scope_args(&format!("qoder/{case_label}/.mcp.json"), &ws_mcp);
+            assert!(!ws_mcp_raw.contains("--client-scope"));
+            let qoder_activate =
+                fs::read_to_string(qoder_dir.join("commands/activate.md")).expect("qoder activate");
+            assert!(!qoder_activate.contains("--client-scope"));
+
+            // dsh: mcp.json + settings.json + molten.patch.yml + commands/activate.md
+            let dsh_dir = case_root.join("dsh");
+            execute_connect(&ConnectArgs {
+                client: "dsh".to_string(),
+                conn: ControlConnArgs {
+                    hub: Some(hub.clone()),
+                    key: Some("k-scope-dsh".to_string()),
+                    dir: Some(state_dir.clone()),
+                    config: None,
+                    ssh_key: None,
+                    json: true,
+                },
+                client_dir: Some(dsh_dir.clone()),
+                workspace: None,
+                plane: plane.map(str::to_string),
+                session: session.map(str::to_string),
+                mcp_only: false,
+            })
+            .await
+            .expect("connect dsh");
+            let dsh_mcp_raw = fs::read_to_string(dsh_dir.join("mcp.json")).expect("dsh mcp");
+            let dsh_mcp: Value = serde_json::from_str(&dsh_mcp_raw).expect("parse dsh mcp");
+            assert_no_client_scope_args(&format!("dsh/{case_label}/mcp.json"), &dsh_mcp);
+            let dsh_patch_raw =
+                fs::read_to_string(dsh_dir.join("molten.patch.yml")).expect("dsh patch");
+            assert!(
+                !dsh_patch_raw.contains("--client-scope"),
+                "dsh/{case_label}/molten.patch.yml must not contain --client-scope: {dsh_patch_raw}"
+            );
+            let dsh_settings_raw =
+                fs::read_to_string(dsh_dir.join("settings.json")).expect("dsh settings");
+            assert!(!dsh_settings_raw.contains("--client-scope"));
+            let dsh_activate =
+                fs::read_to_string(dsh_dir.join("commands/activate.md")).expect("dsh activate");
+            assert!(!dsh_activate.contains("--client-scope"));
+
+            // claude: sibling .claude.json + .claude/settings.json + .claude/commands/activate.md
+            let claude_parent = case_root.join("claude-home");
+            let claude_dir = claude_parent.join(".claude");
+            execute_connect(&ConnectArgs {
+                client: "claude".to_string(),
+                conn: ControlConnArgs {
+                    hub: Some(hub.clone()),
+                    key: Some("k-scope-claude".to_string()),
+                    dir: Some(state_dir),
+                    config: None,
+                    ssh_key: None,
+                    json: true,
+                },
+                client_dir: Some(claude_dir.clone()),
+                workspace: None,
+                plane: plane.map(str::to_string),
+                session: session.map(str::to_string),
+                mcp_only: false,
+            })
+            .await
+            .expect("connect claude");
+            let claude_json_raw = fs::read_to_string(claude_parent.join(".claude.json"))
+                .expect("claude .claude.json");
+            let claude_json: Value =
+                serde_json::from_str(&claude_json_raw).expect("parse .claude.json");
+            assert_no_client_scope_args(&format!("claude/{case_label}/.claude.json"), &claude_json);
+            let claude_settings_raw =
+                fs::read_to_string(claude_dir.join("settings.json")).expect("claude settings");
+            assert!(!claude_settings_raw.contains("--client-scope"));
+            let claude_activate = fs::read_to_string(claude_dir.join("commands/activate.md"))
+                .expect("claude activate");
+            assert!(!claude_activate.contains("--client-scope"));
+        }
     }
 }

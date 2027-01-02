@@ -171,10 +171,35 @@ CREATE TABLE IF NOT EXISTS vault_custom_rules (
     pattern TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS plane_templates (
+    plane_id TEXT PRIMARY KEY,
+    spec_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workspace_planes (
+    workspace_key TEXT PRIMARY KEY,
+    plane_id TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS plane_router_meta (
+    meta_key TEXT PRIMARY KEY,
+    meta_value TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS plane_session_bindings (
+    session_id TEXT PRIMARY KEY,
+    specs_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS driver_known_sessions (
     scope_key TEXT NOT NULL,
     session_id TEXT NOT NULL,
     updated_at INTEGER NOT NULL,
+    external_id TEXT,
     PRIMARY KEY (scope_key, session_id)
 );
 
@@ -297,7 +322,18 @@ fn json_err(err: serde_json::Error) -> io::Error {
 }
 
 fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(STATE_DB_SCHEMA_SQL)
+    conn.execute_batch(STATE_DB_SCHEMA_SQL)?;
+    let has_external_id = {
+        let mut stmt = conn.prepare("PRAGMA table_info(driver_known_sessions)")?;
+        let cols = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        cols.iter().any(|col| col == "external_id")
+    };
+    if !has_external_id {
+        conn.execute_batch("ALTER TABLE driver_known_sessions ADD COLUMN external_id TEXT;")?;
+    }
+    Ok(())
 }
 
 fn compress_gzip(input: &[u8]) -> io::Result<Vec<u8>> {
@@ -676,6 +712,277 @@ impl StateDb {
         })
     }
 
+    pub fn load_driver_known_session_map(
+        &self,
+        scope_key: &str,
+    ) -> io::Result<BTreeMap<String, Option<String>>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT session_id, external_id FROM driver_known_sessions
+                 WHERE scope_key = ?1
+                 ORDER BY session_id ASC",
+            )?;
+            let rows = stmt.query_map(params![scope_key], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })?;
+            rows.collect::<rusqlite::Result<BTreeMap<String, Option<String>>>>()
+        })
+    }
+
+    pub fn upsert_driver_known_session_with_external_id(
+        &self,
+        scope_key: &str,
+        session_id: &str,
+        external_id: Option<&str>,
+    ) -> io::Result<()> {
+        let now = now_ms();
+        self.with_tx(|tx| {
+            tx.execute(
+                "INSERT INTO driver_known_sessions (scope_key, session_id, updated_at, external_id)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(scope_key, session_id) DO UPDATE SET
+                     updated_at = excluded.updated_at,
+                     external_id = excluded.external_id",
+                params![scope_key, session_id, now, external_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn get_driver_known_session_external_id(
+        &self,
+        scope_key: &str,
+        session_id: &str,
+    ) -> io::Result<Option<String>> {
+        self.with_conn(|conn| {
+            let raw = conn
+                .query_row(
+                    "SELECT external_id FROM driver_known_sessions
+                     WHERE scope_key = ?1 AND session_id = ?2",
+                    params![scope_key, session_id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?;
+            Ok(raw.flatten())
+        })
+    }
+
+    pub fn load_plane_templates_json(&self) -> io::Result<BTreeMap<String, String>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT plane_id, spec_json FROM plane_templates ORDER BY plane_id ASC")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            rows.collect::<rusqlite::Result<BTreeMap<String, String>>>()
+        })
+    }
+
+    pub fn upsert_plane_template_json(&self, plane_id: &str, spec_json: &str) -> io::Result<()> {
+        let now = now_ms();
+        self.with_tx(|tx| {
+            tx.execute(
+                "INSERT INTO plane_templates (plane_id, spec_json, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(plane_id) DO UPDATE SET
+                     spec_json = excluded.spec_json,
+                     updated_at = excluded.updated_at",
+                params![plane_id, spec_json, now],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn delete_plane_template(&self, plane_id: &str) -> io::Result<bool> {
+        self.with_tx(|tx| {
+            let deleted = tx.execute(
+                "DELETE FROM plane_templates WHERE plane_id = ?1",
+                params![plane_id],
+            )?;
+            Ok(deleted > 0)
+        })
+    }
+
+    pub fn load_workspace_planes(&self) -> io::Result<BTreeMap<String, String>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT workspace_key, plane_id FROM workspace_planes ORDER BY workspace_key ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            rows.collect::<rusqlite::Result<BTreeMap<String, String>>>()
+        })
+    }
+
+    pub fn upsert_workspace_plane(&self, workspace_key: &str, plane_id: &str) -> io::Result<()> {
+        let now = now_ms();
+        self.with_tx(|tx| {
+            tx.execute(
+                "INSERT INTO workspace_planes (workspace_key, plane_id, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(workspace_key) DO UPDATE SET
+                     plane_id = excluded.plane_id,
+                     updated_at = excluded.updated_at",
+                params![workspace_key, plane_id, now],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn delete_workspace_plane(&self, workspace_key: &str) -> io::Result<bool> {
+        self.with_tx(|tx| {
+            let deleted = tx.execute(
+                "DELETE FROM workspace_planes WHERE workspace_key = ?1",
+                params![workspace_key],
+            )?;
+            Ok(deleted > 0)
+        })
+    }
+
+    pub fn get_plane_router_meta(&self, key: &str) -> io::Result<Option<String>> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT meta_value FROM plane_router_meta WHERE meta_key = ?1",
+                params![key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+        })
+    }
+
+    pub fn set_plane_router_meta(&self, key: &str, value: Option<&str>) -> io::Result<()> {
+        let now = now_ms();
+        self.with_tx(|tx| {
+            match value {
+                Some(meta_value) => {
+                    tx.execute(
+                        "INSERT INTO plane_router_meta (meta_key, meta_value, updated_at)
+                         VALUES (?1, ?2, ?3)
+                         ON CONFLICT(meta_key) DO UPDATE SET
+                             meta_value = excluded.meta_value,
+                             updated_at = excluded.updated_at",
+                        params![key, meta_value, now],
+                    )?;
+                }
+                None => {
+                    tx.execute(
+                        "DELETE FROM plane_router_meta WHERE meta_key = ?1",
+                        params![key],
+                    )?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn load_plane_session_bindings_json(&self) -> io::Result<BTreeMap<String, String>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT session_id, specs_json FROM plane_session_bindings ORDER BY session_id ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            rows.collect::<rusqlite::Result<BTreeMap<String, String>>>()
+        })
+    }
+
+    pub fn upsert_plane_session_binding_json(
+        &self,
+        session_id: &str,
+        specs_json: &str,
+    ) -> io::Result<()> {
+        let now = now_ms();
+        self.with_tx(|tx| {
+            tx.execute(
+                "INSERT INTO plane_session_bindings (session_id, specs_json, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(session_id) DO UPDATE SET
+                     specs_json = excluded.specs_json,
+                     updated_at = excluded.updated_at",
+                params![session_id, specs_json, now],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn delete_plane_session_binding(&self, session_id: &str) -> io::Result<bool> {
+        self.with_tx(|tx| {
+            let deleted = tx.execute(
+                "DELETE FROM plane_session_bindings WHERE session_id = ?1",
+                params![session_id],
+            )?;
+            Ok(deleted > 0)
+        })
+    }
+
+    /// Atomically replaces `plane_templates`, `plane_session_bindings`, `workspace_planes`,
+    /// and the `default_plane` entry in `plane_router_meta` within a single transaction.
+    pub fn import_plane_router_state(
+        &self,
+        templates: &BTreeMap<String, String>,
+        sessions: &BTreeMap<String, String>,
+        workspaces: &BTreeMap<String, String>,
+        default_plane: Option<&str>,
+    ) -> io::Result<()> {
+        let now = now_ms();
+        self.with_tx(|tx| {
+            tx.execute("DELETE FROM plane_templates", [])?;
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT INTO plane_templates (plane_id, spec_json, updated_at)
+                     VALUES (?1, ?2, ?3)",
+                )?;
+                for (plane_id, spec_json) in templates {
+                    stmt.execute(params![plane_id, spec_json, now])?;
+                }
+            }
+
+            tx.execute("DELETE FROM plane_session_bindings", [])?;
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT INTO plane_session_bindings (session_id, specs_json, updated_at)
+                     VALUES (?1, ?2, ?3)",
+                )?;
+                for (session_id, specs_json) in sessions {
+                    stmt.execute(params![session_id, specs_json, now])?;
+                }
+            }
+
+            tx.execute("DELETE FROM workspace_planes", [])?;
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT INTO workspace_planes (workspace_key, plane_id, updated_at)
+                     VALUES (?1, ?2, ?3)",
+                )?;
+                for (workspace_key, plane_id) in workspaces {
+                    stmt.execute(params![workspace_key, plane_id, now])?;
+                }
+            }
+
+            match default_plane {
+                Some(meta_value) => {
+                    tx.execute(
+                        "INSERT INTO plane_router_meta (meta_key, meta_value, updated_at)
+                         VALUES ('default_plane', ?1, ?2)
+                         ON CONFLICT(meta_key) DO UPDATE SET
+                             meta_value = excluded.meta_value,
+                             updated_at = excluded.updated_at",
+                        params![meta_value, now],
+                    )?;
+                }
+                None => {
+                    tx.execute(
+                        "DELETE FROM plane_router_meta WHERE meta_key = 'default_plane'",
+                        [],
+                    )?;
+                }
+            }
+            Ok(())
+        })
+    }
+
     pub fn load_backend_cooldown(&self, slot_key: &str) -> io::Result<Option<(i64, String, i64)>> {
         self.with_conn(|conn| {
             conn.query_row(
@@ -961,6 +1268,10 @@ mod tests {
         "vault_handles",
         "vault_policies",
         "vault_custom_rules",
+        "plane_templates",
+        "workspace_planes",
+        "plane_router_meta",
+        "plane_session_bindings",
         "driver_known_sessions",
         "backend_cooldowns",
     ];
@@ -984,7 +1295,7 @@ mod tests {
     }
 
     #[test]
-    fn state_db_open_sets_0600_wal_and_creates_all_19_tables() {
+    fn state_db_open_sets_0600_wal_and_creates_all_23_tables() {
         let tmp = tempdir().expect("tempdir");
         let db = StateDb::open(tmp.path()).expect("open state db");
         assert!(db.path().is_file());
@@ -1482,5 +1793,340 @@ mod tests {
                 .contains_key("beta"),
             "clear_catalog=true must delete plane_catalogs row"
         );
+    }
+
+    #[test]
+    fn state_db_migrates_legacy_driver_known_sessions_and_tracks_external_id() {
+        let tmp = tempdir().expect("tempdir");
+        let db_path = state_db_path(tmp.path());
+        {
+            let conn = Connection::open(&db_path).expect("open legacy sqlite");
+            conn.execute_batch(
+                "CREATE TABLE driver_known_sessions (
+                     scope_key TEXT NOT NULL,
+                     session_id TEXT NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     PRIMARY KEY (scope_key, session_id)
+                 );
+                 INSERT INTO driver_known_sessions (scope_key, session_id, updated_at)
+                 VALUES ('codex::slot-a', 'sess-legacy', 1000),
+                        ('codex::slot-b', 'sess-other', 2000);",
+            )
+            .expect("seed legacy driver_known_sessions");
+        }
+
+        {
+            let db = StateDb::open(tmp.path()).expect("open and migrate state db");
+            let cols: Vec<String> = db
+                .with_conn(|conn| {
+                    let mut stmt = conn.prepare("PRAGMA table_info(driver_known_sessions)")?;
+                    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+                    rows.collect()
+                })
+                .expect("inspect table_info");
+            assert!(
+                cols.iter().any(|col| col == "external_id"),
+                "expected migrated external_id column, got {cols:?}"
+            );
+
+            assert_eq!(
+                db.load_driver_known_session_map("codex::slot-a")
+                    .expect("load slot-a map"),
+                BTreeMap::from([("sess-legacy".to_string(), None)])
+            );
+            assert_eq!(
+                db.get_driver_known_session_external_id("codex::slot-a", "sess-legacy")
+                    .expect("get legacy external_id"),
+                None
+            );
+            assert_eq!(
+                db.get_driver_known_session_external_id("codex::slot-a", "missing")
+                    .expect("get missing external_id"),
+                None
+            );
+
+            db.upsert_driver_known_session_with_external_id(
+                "codex::slot-a",
+                "sess-1",
+                Some("thread-1"),
+            )
+            .expect("insert with external_id");
+            db.upsert_driver_known_session_with_external_id(
+                "codex::slot-a",
+                "sess-1",
+                Some("thread-2"),
+            )
+            .expect("update external_id");
+            db.insert_driver_known_session("codex::slot-a", "sess-1")
+                .expect("touch session without clearing external_id");
+            assert_eq!(
+                db.get_driver_known_session_external_id("codex::slot-a", "sess-1")
+                    .expect("get updated external_id"),
+                Some("thread-2".to_string())
+            );
+            db.upsert_driver_known_session_with_external_id("codex::slot-a", "sess-2", None)
+                .expect("insert null external_id");
+            assert_eq!(
+                db.load_driver_known_sessions("codex::slot-a")
+                    .expect("load legacy set"),
+                BTreeSet::from([
+                    "sess-1".to_string(),
+                    "sess-2".to_string(),
+                    "sess-legacy".to_string(),
+                ])
+            );
+        }
+
+        // Drop and reopen verifies migration idempotency and persistence.
+        {
+            let db = StateDb::open(tmp.path()).expect("reopen migrated state db");
+            assert_eq!(
+                db.load_driver_known_session_map("codex::slot-a")
+                    .expect("reload slot-a map"),
+                BTreeMap::from([
+                    ("sess-1".to_string(), Some("thread-2".to_string())),
+                    ("sess-2".to_string(), None),
+                    ("sess-legacy".to_string(), None),
+                ])
+            );
+            assert_eq!(
+                db.load_driver_known_session_map("codex::slot-b")
+                    .expect("reload slot-b map"),
+                BTreeMap::from([("sess-other".to_string(), None)])
+            );
+            db.upsert_driver_known_session_with_external_id("codex::slot-a", "sess-1", None)
+                .expect("clear external_id");
+            assert_eq!(
+                db.get_driver_known_session_external_id("codex::slot-a", "sess-1")
+                    .expect("verify cleared external_id"),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn state_db_plane_router_tables_crud_and_import_tx_atomicity() {
+        let tmp = tempdir().expect("tempdir");
+        {
+            let db = StateDb::open(tmp.path()).expect("open state db");
+            assert!(
+                db.load_plane_templates_json()
+                    .expect("empty templates")
+                    .is_empty()
+            );
+            assert!(
+                db.load_workspace_planes()
+                    .expect("empty workspaces")
+                    .is_empty()
+            );
+            assert!(
+                db.load_plane_session_bindings_json()
+                    .expect("empty session bindings")
+                    .is_empty()
+            );
+            assert_eq!(
+                db.get_plane_router_meta("default_plane")
+                    .expect("empty meta"),
+                None
+            );
+
+            db.upsert_plane_template_json("gpu", r#"{"id":"gpu","v":1}"#)
+                .expect("insert template");
+            db.upsert_plane_template_json("gpu", r#"{"id":"gpu","v":2}"#)
+                .expect("update template");
+            db.upsert_plane_template_json("temp", r#"{"id":"temp"}"#)
+                .expect("insert temp template");
+            assert!(db.delete_plane_template("temp").expect("delete temp"));
+            assert!(
+                !db.delete_plane_template("temp")
+                    .expect("delete missing temp")
+            );
+
+            db.upsert_workspace_plane("/repo/a", "gpu")
+                .expect("insert workspace");
+            db.upsert_workspace_plane("/repo/a", "cpu")
+                .expect("update workspace");
+            db.upsert_workspace_plane("/repo/tmp", "gpu")
+                .expect("insert tmp workspace");
+            assert!(
+                db.delete_workspace_plane("/repo/tmp")
+                    .expect("delete tmp workspace")
+            );
+            assert!(
+                !db.delete_workspace_plane("/repo/tmp")
+                    .expect("delete missing workspace")
+            );
+
+            db.upsert_plane_session_binding_json("sess-a", r#"[{"id":"gpu"}]"#)
+                .expect("insert session binding");
+            db.upsert_plane_session_binding_json("sess-a", r#"[{"id":"cpu"}]"#)
+                .expect("update session binding");
+            db.upsert_plane_session_binding_json("sess-tmp", r#"[]"#)
+                .expect("insert tmp session binding");
+            assert!(
+                db.delete_plane_session_binding("sess-tmp")
+                    .expect("delete tmp session binding")
+            );
+            assert!(
+                !db.delete_plane_session_binding("sess-tmp")
+                    .expect("delete missing session binding")
+            );
+
+            db.set_plane_router_meta("default_plane", Some("cpu"))
+                .expect("set default_plane");
+            db.set_plane_router_meta("legacy_import_marker", Some("v1"))
+                .expect("set marker");
+            db.set_plane_router_meta("obsolete_key", Some("old"))
+                .expect("set obsolete");
+            db.set_plane_router_meta("obsolete_key", None)
+                .expect("clear obsolete");
+        }
+
+        let imported_templates = BTreeMap::from([
+            ("edge".to_string(), r#"{"id":"edge"}"#.to_string()),
+            ("gpu-2".to_string(), r#"{"id":"gpu-2"}"#.to_string()),
+        ]);
+        let imported_sessions = BTreeMap::from([(
+            "sess-imported".to_string(),
+            r#"[{"id":"edge"}]"#.to_string(),
+        )]);
+        let imported_workspaces =
+            BTreeMap::from([("/repo/imported".to_string(), "edge".to_string())]);
+
+        {
+            let db = StateDb::open(tmp.path()).expect("reopen state db");
+            assert_eq!(
+                db.load_plane_templates_json().expect("reload templates"),
+                BTreeMap::from([("gpu".to_string(), r#"{"id":"gpu","v":2}"#.to_string())])
+            );
+            assert_eq!(
+                db.load_workspace_planes().expect("reload workspaces"),
+                BTreeMap::from([("/repo/a".to_string(), "cpu".to_string())])
+            );
+            assert_eq!(
+                db.load_plane_session_bindings_json()
+                    .expect("reload session bindings"),
+                BTreeMap::from([("sess-a".to_string(), r#"[{"id":"cpu"}]"#.to_string())])
+            );
+            assert_eq!(
+                db.get_plane_router_meta("default_plane")
+                    .expect("reload default_plane"),
+                Some("cpu".to_string())
+            );
+            assert_eq!(
+                db.get_plane_router_meta("obsolete_key")
+                    .expect("reload cleared meta"),
+                None
+            );
+
+            // Failing mid-transaction must roll back all tables and default_plane.
+            db.with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER fail_workspace_ins BEFORE INSERT ON workspace_planes
+                     BEGIN SELECT RAISE(ABORT, 'workspace_import_fail'); END;",
+                )
+            })
+            .expect("install rollback trigger");
+            let err = db
+                .import_plane_router_state(
+                    &imported_templates,
+                    &imported_sessions,
+                    &imported_workspaces,
+                    Some("edge"),
+                )
+                .expect_err("trigger failure must roll back import");
+            assert!(
+                err.to_string().contains("workspace_import_fail"),
+                "unexpected error: {err}"
+            );
+            assert_eq!(
+                db.load_plane_templates_json().expect("templates intact"),
+                BTreeMap::from([("gpu".to_string(), r#"{"id":"gpu","v":2}"#.to_string())])
+            );
+            assert_eq!(
+                db.load_plane_session_bindings_json()
+                    .expect("sessions intact"),
+                BTreeMap::from([("sess-a".to_string(), r#"[{"id":"cpu"}]"#.to_string())])
+            );
+            assert_eq!(
+                db.load_workspace_planes().expect("workspaces intact"),
+                BTreeMap::from([("/repo/a".to_string(), "cpu".to_string())])
+            );
+            assert_eq!(
+                db.get_plane_router_meta("default_plane")
+                    .expect("default_plane intact"),
+                Some("cpu".to_string())
+            );
+
+            db.with_conn(|conn| conn.execute_batch("DROP TRIGGER fail_workspace_ins;"))
+                .expect("drop rollback trigger");
+            db.import_plane_router_state(
+                &imported_templates,
+                &imported_sessions,
+                &imported_workspaces,
+                Some("edge"),
+            )
+            .expect("atomic import succeeds");
+        }
+
+        {
+            let db = StateDb::open(tmp.path()).expect("reopen after import");
+            assert_eq!(
+                db.load_plane_templates_json().expect("imported templates"),
+                imported_templates
+            );
+            assert_eq!(
+                db.load_plane_session_bindings_json()
+                    .expect("imported sessions"),
+                imported_sessions
+            );
+            assert_eq!(
+                db.load_workspace_planes().expect("imported workspaces"),
+                imported_workspaces
+            );
+            assert_eq!(
+                db.get_plane_router_meta("default_plane")
+                    .expect("imported default_plane"),
+                Some("edge".to_string())
+            );
+            assert_eq!(
+                db.get_plane_router_meta("legacy_import_marker")
+                    .expect("unrelated meta preserved"),
+                Some("v1".to_string())
+            );
+
+            db.import_plane_router_state(
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                None,
+            )
+            .expect("import empty snapshot clears default_plane");
+            assert!(
+                db.load_plane_templates_json()
+                    .expect("cleared templates")
+                    .is_empty()
+            );
+            assert!(
+                db.load_plane_session_bindings_json()
+                    .expect("cleared sessions")
+                    .is_empty()
+            );
+            assert!(
+                db.load_workspace_planes()
+                    .expect("cleared workspaces")
+                    .is_empty()
+            );
+            assert_eq!(
+                db.get_plane_router_meta("default_plane")
+                    .expect("cleared default_plane"),
+                None
+            );
+            assert_eq!(
+                db.get_plane_router_meta("legacy_import_marker")
+                    .expect("unrelated meta still preserved"),
+                Some("v1".to_string())
+            );
+        }
     }
 }

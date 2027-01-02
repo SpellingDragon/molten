@@ -2,33 +2,39 @@
 
 ## 部署定位与信任边界
 
-`molten` 面向单机个人开发与受控内网研发环境，用于通过官方 ACP、stdio MCP 与 Hooks 契约实现本地多协议编码客户端与有状态推理运行时的分平面互操作，不作为面向不可信公网用户的多租户网关设计。
+`molten` 面向单机个人开发与受控内网研发环境，用于通过官方 ACP、stdio/HTTP MCP 与 Hooks 契约实现本地多协议编码客户端与有状态推理运行时的分平面互操作，不作为面向不可信公网用户的多租户网关设计。
 
 默认配置下服务仅绑定本机回环地址 `127.0.0.1:8318`。跨机、跨容器或经反向代理暴露时，**所有非本地流量一律强制要求 GitHub 风格 SSH 公钥认证**（拒绝静态 `key` 返回 `401`），仅经 `molten auth add-key` 登记在 `authorized_keys` 中的公钥方可通过标准 HTTP/HTTPS 完成挑战-签名换票，并建议前置 TLS 反向代理或私有网络边界。
 
 ## 内建安全防线
 
-- **Fail-Closed 启动阻断与非本地 SSH 强鉴权**：
-  - 配置加载阶段若 `key` 为空白且未配置受信任 SSH 公钥，或在非回环 `host`（非 `localhost` / `127.x.x.x` / `::1`）上仍保留示例占位值 `CHANGE_ME` 且未配置 SSH 公钥，进程直接拒绝启动。`acp` 或 `dsh` 启用 `mcp_only = true` 时，若钩子文件（`hooks.json`）或原生插件禁用补丁（`dsh-molten.patch.yml`）写盘失败，同样阻断启动。
-  - **统一非本地 SSH 公钥边界（Hub 与 `molten mcp-serve` 共用）**：只要满足任一条件——监听非回环地址、显式开启 `auth.require_ssh_auth = true` / `--require-ssh-auth`、TCP 对端 IP 非回环、或请求携带非回环 `X-Forwarded-For` / `Forwarded` / `X-Real-IP` 代理头（代理头仅能提权触发强鉴权，永不降权）——服务端一律拒绝静态 `key`（`401`），强制执行 `POST /v1/auth/ssh/challenge` -> 系统 `ssh-keygen -Y sign` -> `POST /v1/auth/ssh/verify`（`ssh-keygen -Y verify` 验签，零自研密码学、无需 SSH 隧道），签发短期标准 `Bearer molten_ssh_<hex>` 令牌（默认 `3600s`，缓存于 `0600` 权限的 `<state-dir>/ssh_tokens.json`）；调用 `molten auth remove-key` 删除公钥后，对应指纹下已签发的全部会话令牌立即吊销失效。
+- **Fail-Closed 启动阻断与非本地纯 Rust SSH 强鉴权**：
+  - 配置校验（`MoltenConfig::validate_with_state_dir`）识别显式 `key`、inline `authorized_keys`、`authorized_keys_file` 以及状态目录盘上既有的 `authorized_keys` 文件；若全部缺失，或在非回环 `host`（非 `localhost` / `127.x.x.x` / `::1`）上仍保留占位值 `CHANGE_ME` 且无有效 SSH 公钥，进程直接拒绝启动。`acp` 或 `dsh` 启用 `mcp_only = true` 时，若钩子文件（`hooks.json`）或原生插件禁用补丁（`dsh-molten.patch.yml`）写盘失败，同样阻断启动。
+  - **统一非本地 SSH 公钥边界（Hub 与 `molten mcp-serve` 共用）**：只要满足任一条件——监听非回环地址、显式开启 `auth.require_ssh_auth = true` / `--require-ssh-auth`、TCP 对端 IP 非回环、或请求携带非回环 `X-Forwarded-For` / `Forwarded` / `X-Real-IP` 代理头（代理头仅能提权触发强鉴权，永不降权）——服务端一律拒绝静态 `key`（`401`），强制执行 `POST /v1/auth/ssh/challenge` -> `POST /v1/auth/ssh/verify`（服务端使用纯 Rust `ssh-key` 库在内存中完成 SSHSIG `namespace = "molten"` 验签；客户端常规私钥同样纯 Rust 签名，仅硬件 `sk-*` 密钥、加密私钥与 `ssh-agent` 回退系统 `ssh-keygen -Y sign`）。签发的标准 `Bearer molten_ssh_<hex>` 令牌持久化于 `0600` 权限的 `<state-dir>/state.db`（`ssh_issued_tokens` / `ssh_client_tokens` 表），默认 `token_ttl_secs = 0`（随公钥保留在 `authorized_keys` 中持久有效，也可配置正数 TTL）；调用 `molten auth remove-key` 删除公钥后，对应指纹下已签发的全部会话令牌立即吊销失效。
 - **回环内部端点与会话令牌隔离**：`POST /internal/mcp` 与 `POST /internal/hook` 强制校验连接来源 IP 必须为回环地址；回环 MCP 通道使用高熵随机令牌（`x-molten-mcp-token`）鉴权，并在多后端与无 `_meta` 客户端场景下实行按后端、按会话 1:1 令牌隔离，杜绝跨会话串流。
-- **各上游推理驱动原生工具封锁（执行权留客户端）**：
+- **全驱动上游原生工具封锁（执行权留客户端）**：
   - `acp` 驱动默认 `mcp_only = true`，通过静态自举的 `molten hook-gate` 校验 `PreToolUse` 事件：仅放行 `call_mcp_tool`、`mcp_*` 以及经路径规范化反穿越校验（拒绝 `..`、空字节、相对路径与目录尾斜杠）的 `/antigravity-cli/mcp/<server>/<file>` schema 读取，其余上游原生文件/Shell/子代理工具一律拒绝。
   - `dsh` 驱动（`dsh --profile acp`）默认 `mcp_only = true`，自动生成 `<state-dir>/dsh-molten.patch.yml` 禁用全部 15 个内置 `tool-*` 原生插件，并同步在隔离工作区写入 `workspace/hooks.json` 双重兜底。
   - `claude-code` 驱动默认启用 `--tools ""`、`--strict-mcp-config` 与 `--mcp-config <loopback.json>`，从 CLI 参数层彻底关闭原生工具集。
   - `codex` 驱动默认保留本地 `config.toml`（不用 `--ignore-user-config`/`--strict-config`，保留 `memory`/`notify` 等配置），注入 `sandbox_mode="read-only"`、`approval_policy="never"`、`features.shell_tool=false`、`agents.enabled=false` 等 29 项 `-c` 覆盖，并注入带预置 `trusted_hash`（`hooks.state` 固定 session-flags key）的 `PreToolUse` hook 执行 `molten hook-gate --dialect codex`（`onFailure="block"`、超时 10s，hook 本地裁决失败关闭）。门禁精确匹配回环 MCP 前缀（`mcp__<server>__<非空工具名>`），拒绝原生工具与未授权 MCP（含 `read_mcp_resource`）；`strict_mcp = true` 时额外以 `enabled=false` 禁用 `CODEX_HOME/config.toml` 顶层非回环 MCP server。回环 MCP 经 `-c mcp_servers.*` 注入并按会话绑定 `--session-id`。
-- **控制标签防注入与防路由自环**：
+- **控制标签防注入、模型路由隔离与防自环**：
   - 历史解析层对用户输入中的伪造控制标记（`<system-reminder>`、`<task-notification>`、`[context-block]`、`[omitted]`）执行转义，并对行首裸 `/` 插入 `U+200B` 防止触发上游 CLI 斜杠命令。
-  - 多后端模型目录摄入自动剔除 `exclude_providers` 前缀族（`magpie`、`magpie-*`、`magpie_*`）与 `molten/*` 自引用条目，防止本地网关双向同步导致请求放大死循环。
-- **最小权限落盘与有界自动回收**：状态目录（默认 `~/.config/molten`）按 `0700` 创建，配置、会话索引、外置上下文块（`context/`）、溢写输出（`spill/`）、冷却账本与 trace 快照在 Unix 平台上以原子写配合 `0600` 权限落盘，并受文件数、总字节数与 TTL 定期回收约束。
-- **控制面 MCP 与标准 `molten mcp-serve` 零信任边界**：
-  - `[features]`（`multi_plane`、`syscall_interceptors`、`vault_redaction`、`distributed_fabric`）默认全部 `false`；关闭状态下 `POST /v1/mcp/control` 与 `/v1/fabric/*` 返回 `404`。
-  - 开启时遵循统一鉴权边界（本机回环接受常量时间静态 `key` 或 SSH `Bearer` 令牌，非本地强制 SSH 公钥认证）；执行面 ID 强制校验 `^[a-z0-9][a-z0-9_-]{0,31}$` 且受各驱动 `allowed_planes` 交集白名单上限约束，`molten_plane_list` 绝不回显模板内锁定的 `params` 值。
+  - 多后端模型目录摄入自动剔除 `exclude_providers` 前缀族（`magpie`、`magpie-*`、`magpie_*`）与 `molten/*` 自引用条目，防止本地网关双向同步导致请求放大死循环；未命中任何已配置槽位的未知模型直接返回 `400 invalid_request_error`，绝不误泄漏至无关的外部 `gemini-api` 端点。
+- **最小权限落盘、统一 SQLite 单真相与跨会话访问隔离**：
+  - 状态目录（默认 `~/.config/molten`）按 `0700` 创建，核心状态集中落盘于 `0600` 权限的单一 SQLite WAL 数据库 `<state-dir>/state.db` 与 `0600` 权限的 `vault.key`、`config.toml`、`authorized_keys`，并由仓库 `.gitignore` 默认忽略防止运行态产物误提交。
+  - 外置上下文块（`context/`）、溢写输出（`spill/`）与 trace 快照在 Unix 平台上以原子写配合 `0600` 权限落盘，受文件数、总字节数与 TTL 定期回收约束。
+  - `GET /v1/sessions/:session_id/context/:block_id` 对 `spill-*` 溢写块强制校验目标会话归属权（基于会话真实引用的溢写清单），跨会话或孤儿 `spill-*` 读取一律 fail-closed 返回 `404`。
+- **统一认证 MCP 总线与零信任执行面边界**：
+  - `[features]` 四项核心能力（`multi_plane`、`syscall_interceptors`、`vault_redaction`、`distributed_fabric`）默认全开为 `true`（可显式配置 `false` 关闭）。
+  - 统一自描述总线 `POST /v1/mcp` 与兼容路由 `POST /v1/planes/:plane_id/mcp` 均由 `control_mcp` 统一认证处理链承接（不存在平行无鉴权平面路由），遵循同一鉴权边界（本机回环接受常量时间静态 `key` 或 SSH `Bearer` 令牌，非本地强制 SSH 公钥认证）；纯本地无分离平面时不暴露占位工作区工具。
+  - 执行面 ID 强制校验 `^[a-z0-9][a-z0-9_-]{0,31}$` 且受各驱动 `allowed_planes` 交集白名单上限约束，`molten_plane_list` 绝不回显模板内锁定的 `params` 值；分离平面运行期自动剥离模型误传的子代理 `isolation` 参数，防止在控制端误创本地工作树。
   - 独立发布执行端标准 MCP 的 `molten mcp-serve` 共用同一非本地 SSH 公钥认证边界，绝不内置任意远程 Shell/文件执行器，仅桥接宿主显式声明的本地 stdio/HTTP 标准 MCP 服务。
-  - 模型可见的控制面工具（14 项 `molten_*` 工具）绝不在网关内部静默自执行，一律豁免执行面参数注入并经 `tool_suspend` 退回下游控制客户端走权限审批。
-- **写盘前对称 `$MOLTEN_VAULT` 盲态脱敏与已知局限**：
-  - 启用 `features.vault_redaction = true` 时，`VaultSyscallInterceptor` 基于 9 类内置凭据规则与自定义线性 DFA 正则（编译状态机上限 `1 MiB`，防范正则回溯 DoS），**在写入 `spill/` 磁盘文件之前**将敏感文本置换为定长 `$MOLTEN_VAULT_<16-hex>` 句柄，并在出站 `tool_suspend` 前递归还原嵌套 JSON 参数；`molten_vault_status` 仅返回规则名与掩码 SHA-256 摘要，永不回流明文。
-  - **已知局限**：句柄表仅驻留进程内存（单会话上限 `4,096` 句柄，进程重启即清空以杜绝秘密落盘），且仅针对 UTF-8 文本输出做确定性模式匹配，不覆盖图片/二进制流或未注册规则的非结构化自然语言秘密。
+  - 模型可见的 17 项 `molten_*` 控制工具绝不在网关内部静默自执行，一律豁免执行面参数注入并经 `tool_suspend` 退回下游控制客户端走权限审批。
+- **单源、重启安全的 AEAD `$MOLTEN_VAULT` 盲态脱敏与已知局限**：
+  - `TurnEngine`、`McpPoolManager` 与统一 `ControlMcpState` 共享唯一 `Arc<SessionVaultStore>` 与 `Arc<InterceptorChain>` 实例，消除跨路径裂脑。
+  - `VaultSyscallInterceptor` 基于 9 类内置凭据规则与自定义线性 DFA 正则（编译状态机上限 `1 MiB`，防范正则回溯 DoS），将敏感文本置换为定长 `$MOLTEN_VAULT_<16-hex>` 句柄，并在以下全部落盘/转发路径生效：**写入 `spill/` 磁盘文件前、写入 `>32 KiB` 外置上下文块 `cb-*.txt` 前、以及故障转移/冷重建重放合成消息发往备用上游前**；子代理会话自动继承父会话 Vault 作用域，共享同一句柄池且删除子代理不会误清父会话句柄。
+  - 句柄映射使用 `ChaCha20-Poly1305` AEAD 配合 `0600` 权限 `<state-dir>/vault.key` 加密持久化于 `state.db`（`vault_handles` 表），中枢重启后仍可安全还原而不落盘明文；`molten_vault_status` 仅返回规则名与掩码 SHA-256 摘要，永不回流明文；遇到未知或已失效句柄时严格 fail-closed 拒绝外发。
+  - **已知局限**：脱敏仅针对 UTF-8 文本与 JSON 参数做确定性模式匹配，不覆盖图片/二进制流或未注册规则的非结构化自然语言秘密；若需隔离本地磁盘风险，务必妥善保护 `<state-dir>/vault.key` 与 `state.db` 的宿主用户权限。
 - **受控远程媒体抓取**：下游 `image_url` 远程抓取限制传输协议、MIME 白名单（`png`/`jpeg`/`gif`/`webp`）、连接超时与 `max_image_bytes` / `max_turn_media_bytes` 字节上限。
 
 ## Trace 调试快照风险提示

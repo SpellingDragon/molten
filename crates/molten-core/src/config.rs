@@ -12,7 +12,7 @@ use crate::planes::{
     ExecutionPlaneSpec, PlaneEndpointSpec, is_valid_http_mcp_url, is_valid_plane_id,
     validate_plane_endpoints,
 };
-use crate::ssh_auth::DEFAULT_SSH_TOKEN_TTL_SECS;
+use crate::ssh_auth::{DEFAULT_SSH_TOKEN_TTL_SECS, resolve_authorized_keys_path};
 use crate::store::is_loopback_host;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -613,7 +613,7 @@ impl Default for AuthConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct FeaturesConfig {
     #[serde(alias = "multi_plane")]
@@ -624,6 +624,17 @@ pub struct FeaturesConfig {
     pub vault_redaction: bool,
     #[serde(alias = "distributed_fabric")]
     pub distributed_fabric: bool,
+}
+
+impl Default for FeaturesConfig {
+    fn default() -> Self {
+        Self {
+            multi_plane: true,
+            syscall_interceptors: true,
+            vault_redaction: true,
+            distributed_fabric: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -904,18 +915,37 @@ impl MoltenConfig {
     }
 
     pub fn validate(&self) -> Result<Vec<String>, String> {
+        self.validate_with_state_dir(None)
+    }
+
+    pub fn validate_with_state_dir(&self, state_dir: Option<&Path>) -> Result<Vec<String>, String> {
         let key = self.key.trim();
-        let has_inline_ssh_keys = !self.auth.authorized_keys.is_empty()
+        let has_configured_ssh_keys = !self.auth.authorized_keys.is_empty()
             || self
                 .auth
                 .authorized_keys_file
                 .as_deref()
                 .is_some_and(|p| !p.trim().is_empty());
-        if key.is_empty() && !has_inline_ssh_keys {
+        let has_disk_ssh_keys = match state_dir {
+            Some(base_dir)
+                if !has_configured_ssh_keys && (key.is_empty() || key == "CHANGE_ME") =>
+            {
+                let authorized_keys_path = resolve_authorized_keys_path(base_dir, None);
+                fs::read_to_string(authorized_keys_path).is_ok_and(|contents| {
+                    contents.lines().any(|line| {
+                        let trimmed = line.trim();
+                        !trimmed.is_empty() && !trimmed.starts_with('#')
+                    })
+                })
+            }
+            _ => false,
+        };
+        let has_ssh_keys = has_configured_ssh_keys || has_disk_ssh_keys;
+        if key.is_empty() && !has_ssh_keys {
             return Err("invalid config: key must be a non-empty string".to_string());
         }
         if key == "CHANGE_ME" {
-            if !is_loopback_host(Some(&self.host)) && !has_inline_ssh_keys {
+            if !is_loopback_host(Some(&self.host)) && !has_ssh_keys {
                 return Err(format!(
                     "refusing default CHANGE_ME key on non-loopback host \"{}\"",
                     self.host
@@ -1554,6 +1584,191 @@ default_planes = ["local", "gpu"]
             .expect("claude object");
         assert!(claude.get("defaultPlanes").is_none());
         assert!(claude.get("allowedPlanes").is_none());
+    }
+}
+
+#[cfg(test)]
+mod wo_01_4_tests {
+    use super::*;
+
+    const SAMPLE_PUBKEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockPublicKeyFixtureForUnitTests0123456789 test@molten";
+
+    #[test]
+    fn features_config_defaults_all_enabled() {
+        let expected = FeaturesConfig {
+            multi_plane: true,
+            syscall_interceptors: true,
+            vault_redaction: true,
+            distributed_fabric: true,
+        };
+        assert_eq!(FeaturesConfig::default(), expected);
+        assert_eq!(MoltenConfig::default().features, expected);
+    }
+
+    #[test]
+    fn features_config_serde_inherits_true_defaults_and_respects_false_overrides() {
+        let empty_toml = MoltenConfig::parse_str("", Some("toml")).expect("parse empty TOML");
+        assert!(empty_toml.features.multi_plane);
+        assert!(empty_toml.features.syscall_interceptors);
+        assert!(empty_toml.features.vault_redaction);
+        assert!(empty_toml.features.distributed_fabric);
+
+        let empty_json = MoltenConfig::parse_str("{}", Some("json")).expect("parse empty JSON");
+        assert!(empty_json.features.multi_plane);
+        assert!(empty_json.features.syscall_interceptors);
+        assert!(empty_json.features.vault_redaction);
+        assert!(empty_json.features.distributed_fabric);
+
+        let partial_toml = MoltenConfig::parse_str(
+            r#"
+[features]
+vault_redaction = false
+"#,
+            Some("toml"),
+        )
+        .expect("parse partial TOML features");
+        assert!(partial_toml.features.multi_plane);
+        assert!(partial_toml.features.syscall_interceptors);
+        assert!(!partial_toml.features.vault_redaction);
+        assert!(partial_toml.features.distributed_fabric);
+
+        let partial_json = MoltenConfig::parse_str(
+            r#"{"features": {"distributedFabric": false}}"#,
+            Some("json"),
+        )
+        .expect("parse partial JSON camelCase features");
+        assert!(partial_json.features.multi_plane);
+        assert!(partial_json.features.syscall_interceptors);
+        assert!(partial_json.features.vault_redaction);
+        assert!(!partial_json.features.distributed_fabric);
+    }
+
+    #[test]
+    fn validate_with_state_dir_accepts_on_disk_authorized_keys() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            dir.path().join("authorized_keys"),
+            format!("\n# registered operator key\n   \n{SAMPLE_PUBKEY}\n"),
+        )
+        .expect("write authorized_keys");
+
+        let mut cfg = MoltenConfig {
+            key: "   ".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            cfg.validate_with_state_dir(Some(dir.path())),
+            Ok(Vec::new())
+        );
+
+        cfg.key = "CHANGE_ME".to_string();
+        cfg.host = "0.0.0.0".to_string();
+        assert_eq!(
+            cfg.validate_with_state_dir(Some(dir.path())),
+            Ok(Vec::new())
+        );
+
+        cfg.host = "127.0.0.1".to_string();
+        let warnings = cfg
+            .validate_with_state_dir(Some(dir.path()))
+            .expect("loopback CHANGE_ME remains allowed with warning");
+        assert!(!warnings.is_empty());
+    }
+
+    #[test]
+    fn validate_with_state_dir_rejects_missing_empty_or_comment_only_authorized_keys() {
+        let cases: &[(&str, Option<&str>)] = &[
+            ("missing", None),
+            ("empty", Some("")),
+            ("comments_only", Some("\n  # comment line\n\t\n# another\n")),
+        ];
+        for (label, contents) in cases {
+            let dir = tempfile::tempdir().expect("tempdir");
+            if let Some(body) = contents {
+                fs::write(dir.path().join("authorized_keys"), body).expect("write authorized_keys");
+            }
+
+            let mut cfg = MoltenConfig {
+                key: String::new(),
+                ..Default::default()
+            };
+            assert_eq!(
+                cfg.validate_with_state_dir(Some(dir.path())),
+                Err("invalid config: key must be a non-empty string".to_string()),
+                "case={label}"
+            );
+
+            cfg.key = "CHANGE_ME".to_string();
+            cfg.host = "0.0.0.0".to_string();
+            let err = cfg
+                .validate_with_state_dir(Some(dir.path()))
+                .expect_err("non-loopback CHANGE_ME must fail without keys");
+            assert!(
+                err.contains("CHANGE_ME") && err.contains("0.0.0.0"),
+                "case={label}, unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_with_state_dir_keeps_configured_ssh_keys_precedence() {
+        let empty_dir = tempfile::tempdir().expect("tempdir");
+
+        let mut cfg = MoltenConfig {
+            key: String::new(),
+            ..Default::default()
+        };
+        cfg.auth.authorized_keys = vec![SAMPLE_PUBKEY.to_string()];
+        assert_eq!(
+            cfg.validate_with_state_dir(Some(empty_dir.path())),
+            Ok(Vec::new())
+        );
+
+        cfg.key = "CHANGE_ME".to_string();
+        cfg.host = "0.0.0.0".to_string();
+        cfg.auth.authorized_keys.clear();
+        cfg.auth.authorized_keys_file = Some("/nonexistent/custom_authorized_keys".to_string());
+        assert_eq!(
+            cfg.validate_with_state_dir(Some(empty_dir.path())),
+            Ok(Vec::new())
+        );
+    }
+
+    #[test]
+    fn validate_without_state_dir_is_pure_and_fails_closed() {
+        let mut cfg = MoltenConfig::default();
+        let warnings = cfg
+            .validate()
+            .expect("loopback CHANGE_ME remains allowed with warning");
+        assert!(!warnings.is_empty());
+
+        cfg.key = "   ".to_string();
+        assert_eq!(
+            cfg.validate(),
+            Err("invalid config: key must be a non-empty string".to_string())
+        );
+        assert_eq!(
+            cfg.validate_with_state_dir(None),
+            Err("invalid config: key must be a non-empty string".to_string())
+        );
+
+        cfg.key = "CHANGE_ME".to_string();
+        cfg.host = "0.0.0.0".to_string();
+        let err = cfg
+            .validate()
+            .expect_err("non-loopback CHANGE_ME must fail without configured keys");
+        assert!(
+            err.contains("CHANGE_ME") && err.contains("0.0.0.0"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(cfg.validate_with_state_dir(None), Err(err));
+
+        cfg.auth.authorized_keys = vec![SAMPLE_PUBKEY.to_string()];
+        assert_eq!(cfg.validate(), Ok(Vec::new()));
+
+        cfg.auth.authorized_keys.clear();
+        cfg.auth.authorized_keys_file = Some("/nonexistent/custom_authorized_keys".to_string());
+        assert_eq!(cfg.validate(), Ok(Vec::new()));
     }
 }
 

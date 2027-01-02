@@ -24,3 +24,12 @@ requests.jsonl
 .env.*
 __pycache__/
 *.py[cod]
+state.db
+state.db-wal
+state.db-shm
+vault.key
+authorized_keys
+autowake-serve.pid
+autowake-serve.lock
+codex-known-sessions.json
+ssh_issued_tokens.json

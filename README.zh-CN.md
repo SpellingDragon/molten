@@ -39,14 +39,14 @@
 | **1. 四端自由拓扑与执行面双向纯 MCP 互联** | 支持同机共驻或独立部署为**第四端会话中枢**；`ExecutionPlaneSpec` + `local_mcp_<env>` + `plane_endpoints` 直连 HTTP MCP + 内网零密钥主机 `molten plane-worker` 出站桥接（未挂载平面自动回退控制端；**远端零大模型 API Key，绝不内置远程命令执行器**） | 面向大规模集群的多审批人团队 RBAC 策略与硬件证明级 mTLS 节点身份轮换 |
 | **2. 多专长模型在“各自原生循环”内跨网协同与容灾** | 单机共驻与跨机 `reasoning_slots`（`local` / `remote-peer` / `molten reasoning-worker` 出站注册）、独立限流冷却账本、同会话 `backend-switch` 热迁移以及首包前 `fallback_slots` 自动容灾重放 | 单回合内基于共享 `cb-*` 记忆块的多槽并发扇出与合流（规划模型、高吞吐改码模型与异构挑刺模型在同一轮内并行分工） |
 | **3. 落盘与弹窗前的总线级跨模型自检与卡死自动换脑** | 覆盖本机与分布式执行面的双向 `SyscallInterceptor` 拦截链（支持当轮直接原路打回 `ShortCircuit`）与首包前 `fallback_slots` 故障转移 | 可插拔的高危 `Edit`/`Bash` 写盘前异构快审策略，以及连续重复命中同一测试失败指纹时的自动换脑破局器 |
-| **4. `tmux` 式跨客户端零前缀热接管与代码快照同步回滚** | 内核持久化 `BranchBook v=2` + `session_transcripts.json` 侧车账本、凭 `x-molten-session-id` 跨 OpenAI <-> Anthropic 方言**零历史前缀热接管**、`kept-reply.txt` 断流重放与后台长任务台账 | 对话分支回退与 `git` / Jujutsu（`jj`）工作树代码快照原子同步回滚，以及多分支并发修改同一文件行时的写盘前冲突预警 |
-| **5. 零明文“盲态编码”与防外泄策略保险箱** | 在写入本地临时文件或跨网分发前完成 `$MOLTEN_VAULT_<16-hex>` 定长句柄置换，并在控制端挂起或 Fabric 远程工具调用前递归还原 JSON 参数 | 按目标环境与路径白名单的细粒度受控还原策略，直接 `ShortCircuit` 拦截携带 `$MOLTEN_VAULT_*` 占位符调用 `curl` / Webhook 等向公网外泄的命令 |
+| **4. `tmux` 式跨客户端零前缀热接管与一轮尾部追平** | 统一 SQLite WAL 内核（`state.db` 按会话增量 `UPSERT` `session_branches` 与无限单调 `session_events`）、凭 `x-molten-session-id` 或多轮窗口 `/activate` 跨 OpenAI <-> Anthropic 方言**零历史前缀热接管**、`molten_session_sync` 首拉尾部窗口一轮追平与持久化后台任务台账 | 对话分支回退与 `git` / Jujutsu（`jj`）工作树代码快照原子同步回滚，以及多分支并发修改同一文件行时的写盘前冲突预警 |
+| **5. 零明文“盲态编码”与重启安全的 AEAD 密钥保险箱** | 单源 `SessionVaultStore`（`state.db` + `0600` `vault.key` 的 `ChaCha20-Poly1305` AEAD 持久化）与 `InterceptorChain`，父子代理共享 Vault 作用域；`spill/`、外置 `>32 KiB` `cb-*.txt` 与 failover 重放消息写盘/转发前全脱敏，跨会话 `spill-*` 读取严格校验归属权 | 按目标环境与路径白名单的细粒度受控还原策略，直接 `ShortCircuit` 拦截携带 `$MOLTEN_VAULT_*` 占位符调用 `curl` / Webhook 等向公网外泄的命令 |
 
 ---
 
 ## 60 秒快速上手
 
-### 1. 安装并启动本地内核
+### 1. 安装并一键接入（零配置、零 `401`）
 
 ```sh
 # macOS / Linux（SHA-256 校验预编译二进制，无预编译包时自动回退 cargo 编译）
@@ -58,20 +58,29 @@ curl -fsSL https://raw.githubusercontent.com/SpellingDragon/molten/main/scripts/
 # 或使用 Cargo 从源码构建（需 Rust 1.85+）
 # cargo install --git https://github.com/SpellingDragon/molten.git --locked molten
 
-mkdir -p ~/.config/molten && [ -f ~/.config/molten/config.toml ] || cp config.example.toml ~/.config/molten/config.toml
-molten set-key --generate-gateway-key && molten doctor && molten serve
+# 新机自动自举持久化 `molten_<hex>` 密钥（0600）并一次性接入统一 `molten mcp` 总线：
+molten connect qoder     # 或：molten connect claude | molten connect dsh
+# 若仅想挂载统一 `/v1/mcp` 总线并保留客户端原有模型供应商，可追加 `--mcp-only`。
+
+molten doctor && molten up   # 或：molten serve
 ```
 
-### 2. 接入你的客户端
+### 2. 客户端接入落点与手动配置
 
-将下方示例中的 `molten_CHANGE_ME` 替换为 `molten set-key` 生成在 `~/.config/molten/config.toml` 中的本地密钥。
+`molten connect <client>` 会自动在 `~/.config/molten/config.toml` 生成并持久化一致密钥（四项核心 `[features]` 默认全开），全场景（含 `--plane <id>` 与 `--session <id>`）统一写入单总线 `molten mcp`，并落盘到各客户端真实读取路径：
+
+- **Claude Code**：MCP 写入 `~/.claude.json` 顶层 `mcpServers`，Anthropic 环境变量写入 `~/.claude/settings.json` 的 `env`。
+- **Qoder Desktop**：写入 `~/.qoder/settings.json` 与 `~/.qoder/mcp.json`（可选同步工作区 `.mcp.json`）。
+- **DeepSeek Harness (`dsh`)**：写入 `~/.dsh/molten.patch.yml` 与 `~/.dsh/mcp.json`。
+
+如需手工或无头 SDK 接入（将 `molten_CHANGE_ME` 替换为 `~/.config/molten/config.toml` 中的本地密钥）：
 
 **Claude Code**（Anthropic Messages 协议）：
 
 ```sh
 export ANTHROPIC_BASE_URL="http://127.0.0.1:8318"
 export ANTHROPIC_API_KEY="molten_CHANGE_ME"
-claude --model gemini-3.1-pro-high
+claude --model auto   # 支持 auto / default、-YYYYMMDD 日期后缀与精确同族模型名
 ```
 
 **OpenAI Codex CLI**（OpenAI Responses 协议）：
@@ -120,9 +129,9 @@ providers:
 | 常见场景 | 一句话实现方式 | 直达食谱 |
 | :--- | :--- | :--- |
 | **远端 Linux / GPU / 容器（零 API Key、空闲 0 驻留进程）** | 在远端执行 `molten plane-worker --hub https://<hub> --plane gpu_box --harness claude`（SSH 公钥鉴权，空闲自动回收到 0 进程），本地客户端 Base URL 指向 `https://<hub>/p/gpu_box` | **[食谱 2](docs/USER_GUIDE.zh-CN.md#食谱-2远端开发机与容器零-api-key零空闲驻留进程--harness)** |
-| **四端分离执行（`控制端 A -> 中枢 -> 推理端 B -> 冷执行端 C`）** | 控制端挂载 `molten plane-mcp --plane target_repo` 并走 `/p/target_repo/v1`：工作区读写命令在冷节点 `C` 执行，`AskUserQuestion` / `ExitPlanMode` 等交互工具自动回退给 `A` | **[食谱 3](docs/USER_GUIDE.zh-CN.md#食谱-3四端分离执行pplanev1--molten-plane-mcp)** |
-| **`tmux` 式跨客户端、跨协议实时会话接力** | 任意第二客户端将 Base URL 指向 `http://127.0.0.1:8318/s/latest/v1`（或携带 `x-molten-session-id`），即可在 OpenAI <-> Anthropic 协议间零历史重传无缝接管热会话 | **[食谱 4](docs/USER_GUIDE.zh-CN.md#食谱-4tmux-式跨客户端跨协议实时会话接力)** |
-| **主备容灾、单会话自愈与 `$MOLTEN_VAULT` 可逆脱敏** | 单会话偶发中断在同槽位静默重建重试 1 次（不误伤槽位冷却）；真实配额/连续超时故障自动切向 `fallback_slots`；敏感凭据经 `$MOLTEN_VAULT_<16-hex>` 双向无损还原 | **[食谱 5](docs/USER_GUIDE.zh-CN.md#食谱-5主备自动容灾单会话静默自愈与可逆密钥保险箱)** |
+| **四端分离执行（`控制端 A -> 中枢 -> 推理端 B -> 冷执行端 C`）** | 控制端通过统一单总线 `molten connect qoder --plane target_repo` 挂载 `molten mcp` 并走 `/p/target_repo/v1`：工作区读写命令在冷节点 `C` 执行，`AskUserQuestion` / `ExitPlanMode` 等交互工具自动回退给 `A` | **[食谱 3](docs/USER_GUIDE.zh-CN.md#食谱-3四端分离执行pplanev1--统一-molten-mcp)** |
+| **`tmux` 式跨客户端、跨协议实时会话接力** | 任意第二客户端将 Base URL 指向 `http://127.0.0.1:8318/s/latest/v1`，或经 `molten_session_sync` 首拉尾部窗口一轮追平、多轮窗口 `/activate` 夺回，在 OpenAI <-> Anthropic 间零历史重传续接 | **[食谱 4](docs/USER_GUIDE.zh-CN.md#食谱-4tmux-式跨客户端跨协议实时会话接力)** |
+| **粘性主备容灾、单会话自愈与重启安全 `$MOLTEN_VAULT`** | 单会话偶发中断在同槽位静默自愈；真实配额/连续超时故障切换至健康 `fallback_slots` 后保持槽位粘性不毁暖上下文；AEAD `$MOLTEN_VAULT_<16-hex>` 跨重启与父子代理无损还原 | **[食谱 5](docs/USER_GUIDE.zh-CN.md#食谱-5主备自动容灾单会话静默自愈与可逆密钥保险箱)** |
 
 ---
 
@@ -150,7 +159,7 @@ providers:
 
 ---
 
-## 核心机制与可选进阶能力
+## 核心机制与默认开启能力
 
 ```mermaid
 sequenceDiagram
@@ -222,11 +231,11 @@ params = { target = "gpu-dev-01", workdir = "/workspace/repo" }
 # models = ["deepseek-flash", "deepseek-v4-pro"]
 ```
 
-- **四端自由拓扑、标准 `mcp-serve` 与跨机 SSH 强鉴权（`distributed_fabric = true`）**：`molten` 既可与任一端同机共驻，也可独立部署为第四端会话中枢。网络可达的零密钥执行主机通过 `molten mcp-serve --host 0.0.0.0 --port 8320 --mcp-stdio <cmd...>` 发布标准 HTTP(S) MCP 并在中枢以 `[[plane_endpoints]]` 直连，NAT/容器主机通过 `molten plane-worker --hub https://<hub> --plane gpu_linux --mcp-stdio <cmd...>` 主动出站注册；Hub、`mcp-serve`、各类 Worker 与控制面 CLI 的所有非本地请求均自动走 **GitHub 风格 SSH 公钥认证**（`molten auth add-key` + `ssh-keygen -Y` 经 HTTP/HTTPS 换票，拒用静态密钥且无需 SSH 隧道）。推理节点支持 `local`、`remote-peer` 与 `molten reasoning-worker` 及首包前 `fallback_slots` 自动重放，未挂载执行面平滑回退给发起请求的控制端。
-- **零历史前缀跨协议热接管（`x-molten-session-id`）**：每次流式或非流式响应均返回 `x-molten-session-id` 与 `x-molten-backend-slot` 响应头。任意第二客户端（即使在 OpenAI Chat/Responses 与 Anthropic Messages 协议间切换）无需重传历史消息，仅需携带 `x-molten-session-id` 与最新一条用户消息即可无缝续接同一热会话。
-- **零工具膨胀的多环境路由（`multi_plane = true`）**：无需把 25 个工具复制成 75 个改名工具（`local_bash`、`docker_bash`、`gpu_bash`）。`molten` 为每个环境挂载独立的 `local_mcp_<环境名>`，对模型隐藏锁定的路由参数键，并在分发执行前强制注入锁定的目标环境参数（支持 `x-molten-planes: local,gpu_linux` 请求头或 MCP 动态改绑）。
-- **可逆密钥脱敏（`vault_redaction = true`）**：单向脱敏把密钥替换成 `<REDACTED>` 后，模型下一步改文件极易把 `<REDACTED>` 字面量写进源码造成损坏。`molten` 在输出写入本地临时文件或发上云端前将其替换为定长 `$MOLTEN_VAULT_<16位十六进制>` 占位符，模型在后续工具参数中传回占位符时再于本地内存中精准还原。
-- **必经客户端批准的动态管理（`molten control-mcp`）**：在客户端 MCP 配置中挂载 `"command": "molten", "args": ["control-mcp"]` 即可查询活跃会话、切换环境或增补脱敏正则。若**模型自己**尝试调用任何 `molten_*` 控制工具，`molten` 绝不静默自执行，一律原样退回客户端走你的权限审批弹窗。
+- **四端自由拓扑、标准 `mcp-serve` 与纯 Rust SSH 强鉴权（`distributed_fabric = true`，默认开启）**：`molten` 既可与任一端同机共驻，也可独立部署为第四端会话中枢。网络可达的零密钥执行主机通过 `molten mcp-serve --host 0.0.0.0 --port 8320 --mcp-stdio <cmd...>` 发布标准 HTTP(S) MCP 并在中枢以 `[[plane_endpoints]]`（或零常驻 `ssh://`）直连，NAT/容器主机通过 `molten plane-worker --hub https://<hub> --plane gpu_linux --mcp-stdio <cmd...>` 主动出站注册；Hub、`mcp-serve`、各类 Worker 与控制面 CLI 的所有非本地请求均自动走 **GitHub 风格 SSH 公钥认证**（纯 Rust `ssh-key` 内存 SSHSIG 验签，默认 `token_ttl_secs = 0` 持久化于 `state.db`，删公钥即吊销）。推理节点支持 `local`、`remote-peer` 与 `molten reasoning-worker`，具备**健康 failover 槽位粘性**（主槽位冷却到期后仍沿用健康备用暖会话不毁上下文）、`auto`/`default` 与 `-YYYYMMDD` 日期后缀解析以及无竞态取消收敛。
+- **零历史前缀跨协议热接管与一轮尾部追平（`x-molten-session-id`、`molten_session_sync`）**：每次流式或非流式响应均返回 `x-molten-session-id` 与 `x-molten-backend-slot` 响应头。任意第二客户端（即使在 OpenAI Chat/Responses 与 Anthropic Messages 间切换）可通过 `molten_session_sync` 省略 `since_seq` 一轮拉回最新尾部窗口与冷会话 `openingSummary`，或发 `/activate` 夺回多轮桌面窗口，实现零历史重传无缝续接。
+- **纯本地零占位工具的多环境路由（`multi_plane = true`，默认开启）**：纯本地 `/v1/mcp` 仅暴露干净控制工具（不再吐出 8 个必报错占位工作区工具）。当会话绑定分离远端平面时，`molten` 按需自动刷新冷端点远端目录，并在运行期剥离模型误传的子代理 `isolation` 参数，同时把客户端专属交互工具原路回退给活跃控制端。
+- **重启安全的 AEAD 可逆密钥脱敏（`vault_redaction = true`，默认开启）**：单向脱敏把密钥替换成 `<REDACTED>` 后，模型下一步改文件极易把 `<REDACTED>` 字面量写进源码造成损坏。`molten` 在引擎、工具池与统一总线间共享唯一 `SessionVaultStore`（`state.db` + `0600` `vault.key` 的 `ChaCha20-Poly1305` AEAD 加密存储）与 `InterceptorChain`，父子代理自动共享 Vault 作用域；`spill/`、外置 `>32 KiB` `cb-*.txt` 与 failover 重放消息写盘或转发前全部脱敏为 `$MOLTEN_VAULT_<16-hex>`，出站执行前再于内存精准还原。
+- **统一自描述 MCP 总线（`molten mcp` / `POST /v1/mcp`）**：在客户端配置中挂载单一入口（`"command": "molten", "args": ["mcp"]`，由 `molten connect` 自动写入）即可使用全部 17 项控制工具、一轮 `molten_session_sync`、运行时上下文与远端平面工具调用（兼容路由 `/v1/planes/:plane_id/mcp` 同样强制走统一认证总线），并支持基于 `fs4` 内核文件锁按需自唤醒本机中枢。若**模型自己**尝试调用任何 `molten_*` 控制工具，`molten` 绝不静默自执行，一律原样退回客户端走你的权限审批弹窗。
 
 ---
 
@@ -285,7 +294,7 @@ params = { target = "gpu-dev-01", workdir = "/workspace/repo" }
 | :--- | :--- |
 | **[docs/USER_GUIDE.zh-CN.md](docs/USER_GUIDE.zh-CN.md)** | **推荐先读**：30 秒场景选型表、5 个复制即用食谱（单机即插即用、远端零密钥 `--harness`、四端 `/p/<plane>/v1` 分离、`tmux` 式 `/s/latest/v1` 接力、容灾与 `$MOLTEN_VAULT`）、同类项目选型矩阵与常见问题 FAQ |
 | **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | 四端自由拓扑设计、执行面与推理面双向互联、5-crate Rust 模块拓扑、MCP 总线生命周期与五大演进图景 |
-| **[docs/OPERATIONS.md](docs/OPERATIONS.md)** | CLI 命令（`serve`、`auth`、`mcp-serve`、`plane-mcp`、`mcp-harness`、`state`/`session`/`workspace`/`plane`、`status`、`doctor`、`set-key`、`control-mcp`、`plane-worker`、`reasoning-worker`）、`[auth]` 与 `config.toml`、`/v1/auth/ssh/*` 与 `/v1/fabric/*` 参考、`/health` 及结构化日志 |
+| **[docs/OPERATIONS.md](docs/OPERATIONS.md)** | CLI 命令（`connect`、`up`、`mcp`、`serve`、`auth`、`mcp-serve`、`mcp-harness`、`state`/`session`/`workspace`/`plane`、`status`、`doctor`、`set-key`、`plane-worker`、`reasoning-worker`）、`[auth]` 与 `config.toml`、`state.db`、`/v1/mcp`、`/v1/auth/ssh/*` 与 `/v1/fabric/*` 参考、`/health` 及结构化日志 |
 | **[docs/DRIVERS.md](docs/DRIVERS.md)** | `acp`（`agy`）、`dsh`、`claude-code`、`gemini-api`、`codex` 五大后端驱动机制、原生工具物理封锁与同端口多后端共驻 |
 | **[docs/harnesses/README.md](docs/harnesses/README.md)** | 客户端协议锚点校准档案（[Qoder](docs/harnesses/qoder.md) · [`dsh`](docs/harnesses/dsh.md)） |
 | **[docs/PROTOCOLS.md](docs/PROTOCOLS.md)** | OpenAI Chat / Responses 与 Anthropic Messages 归一化映射、会话前缀匹配状态机与 HTTP 状态码契约 |

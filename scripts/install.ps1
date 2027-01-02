@@ -118,9 +118,9 @@ try {
     Write-Info "Installed molten to $(Join-Path $InstallDir 'molten.exe')"
     Write-Host ""
     Write-Host "Next steps:"
-    Write-Host "  molten set-key --generate-gateway-key"
+    Write-Host "  molten connect qoder   # or: claude | dsh (add --mcp-only to keep your native model provider)"
     Write-Host "  molten doctor"
-    Write-Host "  molten serve"
+    Write-Host "  molten up              # or: molten serve"
 } finally {
     Remove-Item -Recurse -Force $TmpDir -ErrorAction SilentlyContinue
 }

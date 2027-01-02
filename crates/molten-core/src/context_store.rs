@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,6 +14,7 @@ use crate::history::ExtractedBlock;
 use crate::session::BranchRecord;
 use crate::spill::cap_json_string;
 use crate::store::{STATE_DB_FILENAME, StateDb, now_ms, write_bytes_atomic_0600};
+use crate::vault::SessionVaultStore;
 
 const MAX_PAGE_BYTES: usize = 8192;
 const MIN_LIMIT_BYTES: usize = 32;
@@ -143,6 +145,22 @@ fn rollback_created_files(paths: &[PathBuf]) {
     }
 }
 
+fn scrub_for_context<'a>(
+    text: &'a str,
+    session_id: &str,
+    tool_name: &str,
+    vault: Option<&SessionVaultStore>,
+    vault_scope_session_id: Option<&str>,
+) -> Cow<'a, str> {
+    let Some(store) = vault else {
+        return Cow::Borrowed(text);
+    };
+    let effective_scope = vault_scope_session_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(session_id);
+    Cow::Owned(store.scrub_inbound_text(effective_scope, tool_name, text))
+}
+
 #[derive(Debug)]
 pub struct ContextStore {
     dir: PathBuf,
@@ -199,10 +217,27 @@ impl ContextStore {
     }
 
     pub fn write_kept_reply(&self, session_id: &str, text: &str) -> bool {
+        self.write_kept_reply_with_vault(session_id, text, None, None)
+    }
+
+    pub fn write_kept_reply_with_vault(
+        &self,
+        session_id: &str,
+        text: &str,
+        vault: Option<&SessionVaultStore>,
+        vault_scope_session_id: Option<&str>,
+    ) -> bool {
         let Some(path) = kept_reply_path_for(&self.dir, session_id) else {
             return false;
         };
-        if write_bytes_atomic_0600(&path, text.as_bytes()).is_ok() {
+        let payload = scrub_for_context(
+            text,
+            session_id,
+            "kept_reply",
+            vault,
+            vault_scope_session_id,
+        );
+        if write_bytes_atomic_0600(&path, payload.as_bytes()).is_ok() {
             true
         } else {
             self.delete_kept_reply(session_id);
@@ -235,6 +270,26 @@ impl ContextStore {
         blocks: &[ExtractedBlock],
         rid: &str,
     ) -> Option<(usize, u64)> {
+        self.persist_context_blocks_with_vault(session_id, blocks, rid, None, None)
+    }
+
+    pub fn persist_context_blocks_with_vault(
+        &self,
+        session_id: &str,
+        blocks: &[ExtractedBlock],
+        rid: &str,
+        vault: Option<&SessionVaultStore>,
+        vault_scope_session_id: Option<&str>,
+    ) -> Option<(usize, u64)> {
+        struct PreparedBlock<'a> {
+            block_id: &'a str,
+            kind: &'a str,
+            scope: Option<&'a str>,
+            label: Option<String>,
+            bytes: usize,
+            file_path: PathBuf,
+        }
+
         if session_id.is_empty() || blocks.is_empty() {
             return None;
         }
@@ -244,16 +299,41 @@ impl ContextStore {
         let mut written_files = 0usize;
         let mut written_bytes = 0u64;
         let mut created_files: Vec<PathBuf> = Vec::new();
-        let mut valid_blocks: Vec<(&ExtractedBlock, PathBuf)> = Vec::with_capacity(blocks.len());
+        let mut valid_blocks: Vec<PreparedBlock<'_>> = Vec::with_capacity(blocks.len());
 
         for blk in blocks {
             if blk.block_id.is_empty() || !BLOCK_ID_RE.is_match(&blk.block_id) {
                 continue;
             }
             let file_path = ctx_dir.join(format!("{}.txt", blk.block_id));
-            let bytes = blk.raw.len();
-            if !file_path.exists() {
-                if let Err(err) = write_bytes_atomic_0600(&file_path, blk.raw.as_bytes()) {
+            let redacted_raw = scrub_for_context(
+                &blk.raw,
+                session_id,
+                "context_block",
+                vault,
+                vault_scope_session_id,
+            );
+            let redacted_label = blk.label.as_deref().map(|label| {
+                scrub_for_context(
+                    label,
+                    session_id,
+                    "context_block",
+                    vault,
+                    vault_scope_session_id,
+                )
+                .into_owned()
+            });
+            let bytes = redacted_raw.len();
+            let exists = file_path.exists();
+            let should_write = if !exists {
+                true
+            } else if vault.is_some() {
+                fs::read(&file_path).ok().as_deref() != Some(redacted_raw.as_bytes())
+            } else {
+                false
+            };
+            if should_write {
+                if let Err(err) = write_bytes_atomic_0600(&file_path, redacted_raw.as_bytes()) {
                     tracing::warn!(
                         error = %err,
                         session_id,
@@ -263,11 +343,20 @@ impl ContextStore {
                     rollback_created_files(&created_files);
                     return None;
                 }
-                created_files.push(file_path.clone());
+                if !exists {
+                    created_files.push(file_path.clone());
+                }
                 written_files += 1;
                 written_bytes += bytes as u64;
             }
-            valid_blocks.push((blk, file_path));
+            valid_blocks.push(PreparedBlock {
+                block_id: blk.block_id.as_str(),
+                kind: blk.kind.as_str(),
+                scope: blk.scope.as_deref(),
+                label: redacted_label,
+                bytes,
+                file_path,
+            });
         }
 
         if valid_blocks.is_empty() {
@@ -299,9 +388,9 @@ impl ContextStore {
             }
 
             let mut upserts: Vec<(i64, String, String)> = Vec::new();
-            for (blk, file_path) in &valid_blocks {
-                let bytes = blk.raw.len();
-                let prev = map.get(&blk.block_id);
+            for blk in &valid_blocks {
+                let bytes = blk.bytes;
+                let prev = map.get(blk.block_id);
                 let next_rid = prev
                     .map(|(_, p)| p.rid.as_str())
                     .filter(|r| !r.is_empty() && *r != "-")
@@ -314,14 +403,14 @@ impl ContextStore {
                         }
                     });
                 let next_kind = if !blk.kind.is_empty() {
-                    blk.kind.clone()
+                    blk.kind.to_string()
                 } else {
                     prev.map(|(_, p)| p.kind.clone())
                         .unwrap_or_else(|| "system-reminder".to_string())
                 };
                 let next_scope = blk
                     .scope
-                    .clone()
+                    .map(ToOwned::to_owned)
                     .or_else(|| prev.and_then(|(_, p)| p.scope.clone()));
                 let next_label = blk
                     .label
@@ -347,19 +436,19 @@ impl ContextStore {
                         }
                     };
                     let entry = ContextIndexEntry {
-                        block_id: blk.block_id.clone(),
+                        block_id: blk.block_id.to_string(),
                         kind: next_kind,
                         scope: next_scope,
                         label: next_label,
                         bytes,
                         rid: next_rid,
                         extracted_at,
-                        file_path: file_path.to_string_lossy().to_string(),
+                        file_path: blk.file_path.to_string_lossy().to_string(),
                     };
                     let entry_json = serde_json::to_string(&entry)
                         .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-                    upserts.push((ord, blk.block_id.clone(), entry_json));
-                    map.insert(blk.block_id.clone(), (ord, entry));
+                    upserts.push((ord, blk.block_id.to_string(), entry_json));
+                    map.insert(blk.block_id.to_string(), (ord, entry));
                 }
             }
 
@@ -1609,5 +1698,235 @@ mod tests {
         assert_eq!(stats.orphans_removed, 1);
         assert_eq!(stats.kept, 0);
         assert!(!empty_dir.exists());
+    }
+
+    #[test]
+    fn persist_context_blocks_with_vault_redacts_parent_scope_label_and_pages_consistently() {
+        let tmp = tempdir().expect("tempdir");
+        let store = ContextStore::new(tmp.path(), None, None, None);
+        let vault = SessionVaultStore::new();
+        let sk_secret = "sk-testvault000000000001";
+        let gh_secret = "ghp_testvault0000000000000001";
+        let aws_secret = ["AKIA", "EXAMPLE000000001"].concat();
+        let filler = "context-line-中文填充内容\n".repeat(1200);
+        let raw_body =
+            format!("header api={sk_secret}\n{filler}gh={gh_secret}\naws={aws_secret}\n");
+        assert!(raw_body.len() > 32 * 1024);
+        let raw_label = format!("diag {sk_secret}");
+        let blk = sample_block(
+            "cb-secret-large",
+            "system-reminder",
+            Some("env"),
+            Some(&raw_label),
+            &raw_body,
+        );
+
+        let (written_files, written_bytes) = store
+            .persist_context_blocks_with_vault(
+                "child-sess",
+                &[blk],
+                "rid-vault",
+                Some(&vault),
+                Some("parent-sess"),
+            )
+            .expect("persist with vault");
+
+        let file_path = context_dir_for(tmp.path(), "child-sess")
+            .expect("ctx dir")
+            .join("cb-secret-large.txt");
+        let disk_text = fs::read_to_string(&file_path).expect("read persisted block");
+        let disk_len = disk_text.len();
+        assert_eq!(written_files, 1);
+        assert_eq!(written_bytes, disk_len as u64);
+        assert!(disk_text.contains("$MOLTEN_VAULT_"));
+        for secret in [sk_secret, gh_secret, aws_secret.as_str()] {
+            assert!(
+                !disk_text.contains(secret),
+                "disk file leaked plaintext credential"
+            );
+        }
+
+        let rows = db_rows_for(tmp.path(), "child-sess");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].2["bytes"], json!(disk_len));
+        let stored_label = rows[0].2["label"].as_str().expect("stored label");
+        assert!(stored_label.contains("$MOLTEN_VAULT_"));
+        assert!(!stored_label.contains(sk_secret));
+
+        let catalog = store.read_context_block_response("child-sess", &json!({ "limit": 4096 }));
+        assert!(!catalog.is_error, "catalog error: {}", catalog.text);
+        assert!(!catalog.text.contains(sk_secret));
+        let catalog_json: Value = serde_json::from_str(&catalog.text).expect("valid catalog json");
+        assert_eq!(catalog_json["blocks"][0]["bytes"], json!(disk_len));
+        assert_eq!(catalog_json["blocks"][0]["label"], json!(stored_label));
+
+        let mut offset = Some(0usize);
+        let mut reassembled = String::new();
+        let mut pages = 0usize;
+        while let Some(off) = offset {
+            let page = store.read_context_block_response(
+                "child-sess",
+                &json!({ "block_id": "cb-secret-large", "offset": off, "limit": 4096 }),
+            );
+            assert!(!page.is_error, "page error: {}", page.text);
+            let pj: Value = serde_json::from_str(&page.text).expect("valid page json");
+            assert_eq!(pj["offset"], json!(off));
+            assert_eq!(pj["total_bytes"], json!(disk_len));
+            assert_eq!(pj["label"], json!(stored_label));
+            let chunk = pj["content"].as_str().expect("page content");
+            for secret in [sk_secret, gh_secret, aws_secret.as_str()] {
+                assert!(!chunk.contains(secret), "page leaked plaintext credential");
+            }
+            reassembled.push_str(chunk);
+            offset = pj["next_offset"].as_u64().map(|n| n as usize);
+            pages += 1;
+        }
+        assert!(pages > 1);
+        assert_eq!(reassembled, disk_text);
+
+        let mut child_payload = json!({ "content": reassembled, "label": stored_label });
+        assert_eq!(
+            vault.rehydrate_outbound_json("child-sess", &mut child_payload),
+            0
+        );
+        assert_eq!(child_payload["content"], json!(disk_text));
+        assert_eq!(child_payload["label"], json!(stored_label));
+
+        let mut parent_payload = json!({ "content": disk_text, "label": stored_label });
+        assert!(vault.rehydrate_outbound_json("parent-sess", &mut parent_payload) >= 4);
+        assert_eq!(parent_payload["content"], json!(raw_body));
+        assert_eq!(parent_payload["label"], json!(raw_label));
+    }
+
+    #[test]
+    fn persist_context_blocks_with_vault_overwrites_plaintext_and_handles_scope_fallback_and_kept_reply()
+     {
+        let tmp = tempdir().expect("tempdir");
+        let store = ContextStore::new(tmp.path(), None, None, None);
+        let vault = SessionVaultStore::new();
+        let sk_secret = "sk-testvault000000000002";
+        let gh_secret = "ghp_testvault0000000000000002";
+        let raw_body = format!("old {sk_secret} and {gh_secret}");
+        let raw_label = format!("lbl {sk_secret}");
+        let blk = sample_block(
+            "cb-overwrite",
+            "system-reminder",
+            None,
+            Some(&raw_label),
+            &raw_body,
+        );
+
+        // Seed plaintext file via legacy method.
+        store
+            .persist_context_blocks("sess-ow", std::slice::from_ref(&blk), "rid-plain")
+            .expect("seed plaintext block");
+        let file_path = context_dir_for(tmp.path(), "sess-ow")
+            .expect("ctx dir")
+            .join("cb-overwrite.txt");
+        assert_eq!(
+            fs::read_to_string(&file_path).expect("read plaintext"),
+            raw_body
+        );
+
+        // Whitespace-only vault scope falls back to session_id and overwrites plaintext on disk.
+        let (wf_redacted, wb_redacted) = store
+            .persist_context_blocks_with_vault(
+                "sess-ow",
+                std::slice::from_ref(&blk),
+                "rid-redacted",
+                Some(&vault),
+                Some("   "),
+            )
+            .expect("overwrite with vault");
+        let redacted_disk = fs::read_to_string(&file_path).expect("read redacted");
+        assert_eq!(wf_redacted, 1);
+        assert_eq!(wb_redacted, redacted_disk.len() as u64);
+        assert!(redacted_disk.contains("$MOLTEN_VAULT_"));
+        assert!(!redacted_disk.contains(sk_secret));
+        assert!(!redacted_disk.contains(gh_secret));
+        let rows = db_rows_for(tmp.path(), "sess-ow");
+        assert_eq!(rows[0].2["bytes"], json!(redacted_disk.len()));
+        assert!(
+            !rows[0].2["label"]
+                .as_str()
+                .expect("label")
+                .contains(sk_secret)
+        );
+
+        let mut restored = json!({
+            "content": redacted_disk,
+            "label": rows[0].2["label"].clone(),
+        });
+        assert!(vault.rehydrate_outbound_json("sess-ow", &mut restored) >= 3);
+        assert_eq!(restored["content"], json!(raw_body));
+        assert_eq!(restored["label"], json!(raw_label));
+
+        // Re-persisting the same redacted block with vault_scope_session_id = None is a no-op.
+        let meta_before = fs::metadata(&file_path).expect("meta before");
+        let (wf_noop, wb_noop) = store
+            .persist_context_blocks_with_vault("sess-ow", &[blk], "rid-noop", Some(&vault), None)
+            .expect("idempotent vault persist");
+        assert_eq!((wf_noop, wb_noop), (0, 0));
+        let meta_after = fs::metadata(&file_path).expect("meta after");
+        assert_eq!(
+            meta_after.modified().expect("mtime after"),
+            meta_before.modified().expect("mtime before")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(meta_after.ino(), meta_before.ino());
+        }
+
+        // write_kept_reply_with_vault redacts kept-reply.txt under the effective parent scope.
+        let reply = format!("kept {sk_secret} {gh_secret}");
+        assert!(store.write_kept_reply_with_vault(
+            "sess-kr-child",
+            &reply,
+            Some(&vault),
+            Some("sess-kr-parent"),
+        ));
+        let kept_disk = store
+            .read_kept_reply("sess-kr-child")
+            .expect("read redacted kept reply");
+        assert!(kept_disk.contains("$MOLTEN_VAULT_"));
+        assert!(!kept_disk.contains(sk_secret));
+        assert!(!kept_disk.contains(gh_secret));
+        let mut child_reply = json!({ "reply": kept_disk });
+        assert_eq!(
+            vault.rehydrate_outbound_json("sess-kr-child", &mut child_reply),
+            0
+        );
+        let mut parent_reply = json!({ "reply": kept_disk });
+        assert_eq!(
+            vault.rehydrate_outbound_json("sess-kr-parent", &mut parent_reply),
+            2
+        );
+        assert_eq!(parent_reply["reply"], json!(reply));
+
+        // Invalid session_id or block_id must not mint vault handles.
+        let invalid_blk = sample_block("cb.bad", "system-reminder", None, None, &raw_body);
+        assert!(
+            store
+                .persist_context_blocks_with_vault(
+                    "../evil",
+                    std::slice::from_ref(&invalid_blk),
+                    "rid-x",
+                    Some(&vault),
+                    Some("unused-scope"),
+                )
+                .is_none()
+        );
+        assert_eq!(
+            store.persist_context_blocks_with_vault(
+                "sess-skip-vault",
+                &[invalid_blk],
+                "rid-skip",
+                Some(&vault),
+                Some("unused-scope"),
+            ),
+            Some((0, 0))
+        );
+        assert!(vault.status_snapshot("unused-scope").is_empty());
     }
 }

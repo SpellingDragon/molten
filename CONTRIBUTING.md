@@ -11,9 +11,9 @@
 ## 分支与改动边界
 
 - 保持每个 PR 聚焦单一明确目标，避免顺带格式化或重构无关模块。
-- 严守 5-crate 单向依赖拓扑：`molten-core` -> `molten-mcp` -> `molten-drivers` -> `molten-server` -> `molten-cli`，不得将 HTTP 路由或子进程细节回流至 `molten-core`。
+- 严守 5-crate 单向依赖拓扑：`molten-core` -> `molten-mcp` / `molten-drivers` -> `molten-server` -> `molten-cli`，不得将 HTTP 路由或子进程细节回流至 `molten-core`；全部运行态持久化统一落盘至 `StateDb`（`<state-dir>/state.db`），禁止新增模块外隐藏表或独立 JSON 会话账本。
 - 禁止引入按客户端品牌名或 `User-Agent` 硬编码分发的路由层；下游客户端协议特征统一沉淀为 `molten-core::anchors` 与 `molten-core::history` 中的可泛化结构锚点。
-- 遵守工作区静态检查红线：`unsafe_code = "deny"`（除 `molten-drivers::proc_group` Unix 进程组信号封装外），提交代码中不得残留 `dbg!` 或 `todo!`。
+- 遵守工作区静态检查红线：`unsafe_code = "deny"`（除 `molten-drivers::proc_group` 等受控 Unix 进程组信号封装外），提交代码中不得残留 `dbg!` 或 `todo!`。
 
 ## 本地质量门禁
 
@@ -21,13 +21,13 @@
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo test -p molten --test ci_guards
-cargo test -p molten --test driver_contracts
-cargo test -p molten --test harness_contracts
-cargo test -p molten --test contracts
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo test --locked -p molten --test ci_guards
+cargo test --locked -p molten --test driver_contracts
+cargo test --locked -p molten --test harness_contracts
+cargo test --locked -p molten --test contracts
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 ```
 
 若需针对本机真实上游 CLI（如 `agy`、`dsh --profile acp` 或 `claude`）做端到端联调，必须指定独立的临时 `MOLTEN_DIR` 与临时回环端口，严禁覆写或未经授权重启本机正在服务的主实例。

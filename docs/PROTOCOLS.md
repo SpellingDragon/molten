@@ -1,6 +1,6 @@
 # 协议与核心管线规范
 
-本文定义 `molten` 的下游三协议归一化、模型与后端前缀解析、`BranchBook` `v=2` 状态机、32 KiB / 8 KiB 双守卫、回环 MCP 聚合与工具挂起恢复、4 个内建按需读取工具、按需启用的双面 MCP 多执行面与 `$MOLTEN_VAULT` 拦截协议、双账本用量对账以及 HTTP 错误状态码契约。架构概览见 [ARCHITECTURE.md](ARCHITECTURE.md)，上游驱动细节见 [DRIVERS.md](DRIVERS.md)。
+本文定义 `molten` 的下游三协议归一化、模型与后端前缀解析、`BranchBook` `v=2` 状态机、32 KiB / 8 KiB 双守卫、回环 MCP 聚合与工具挂起恢复、4 个内建按需读取工具、默认开启的统一鉴权单总线 MCP 多执行面与重启安全 AEAD `$MOLTEN_VAULT` 拦截协议、双账本用量对账以及 HTTP 错误状态码契约。架构概览见 [ARCHITECTURE.md](ARCHITECTURE.md)，上游驱动细节见 [DRIVERS.md](DRIVERS.md)。
 
 ## 1. 下游多协议投影
 
@@ -14,10 +14,13 @@
 
 ### 模型名、后端前缀与思考档位解析
 
-入站 `model` 支持以下组合形式：
-- **显式后端前缀**：`acp/<model>` 或 `dsh/<model>`（单进程多后端模式下直接指定目标 `BackendSlot`，随后剥离后端前缀继续解析模型与档位）。
+入站 `model` 支持以下确定性解析规则（绝不做跨厂商档位猜测）：
+- **主槽位占位名**：`auto` 或 `default` 直接命中当前主推理槽位（`primary = true`）的默认模型。
+- **显式后端前缀**：`acp/<model>`、`dsh/<model>`、`claude/<model>`、`codex/<model>` 等（单进程多后端模式下直接指定目标 `BackendSlot`，随后剥离后端前缀继续解析模型与档位）。
 - **网关/提供方前缀**：形如 `molten/<model>` 或 `<provider>/<model>`，解析基础模型名时提取末段，同时在 `dsh` 选择器映射表中保留 `<provider>/<model>` 精确匹配能力。
+- **日期后缀剥离与同家族透传**：自动剥离 `-YYYYMMDD` 日期后缀（如 `claude-sonnet-4-6-20260115` -> `claude-sonnet-4-6`），并支持点号与连字符同家族透传（如 `claude-sonnet-4.6` <-> `claude-sonnet-4-6`）。
 - **思考档位后缀**：识别并剥离后缀 `-(none|off|low|medium|high|xhigh|max)` 得到基础模型名。
+- **防误漏至 `gemini-api`**：当某未知模型名未命中任何后端目录时，绝不将其泄漏给无状态 `gemini-api` 槽位。
 
 目标思考档位优先级为：
 1. 请求体显式 `reasoning_effort`（或 Responses `reasoning.effort`、Anthropic `thinking` 映射档位）。
@@ -36,11 +39,12 @@
 
 复合作用域定义为 `conversation_scope(opening, client_session_fp)`：当 `client_session_fp` 非空时拼接为 `{opening}:{client_session_fp}`；否则退化为 `opening`（首条 `user` 完整投影摘要，包含多模态 `sortKeys` 内容短哈希以防同文案换图碰撞；无 `user` 消息时散列完整消息表）。
 
-### `x-molten-session-id` 零前缀跨协议热接管与首包前 `fallback_slots` 容灾
+### `x-molten-session-id` 零前缀跨协议热接管、多轮 `/activate` 与粘性 `fallback_slots` 容灾
 
 - **统一会话与槽位响应头**：`/v1/chat/completions`、`/v1/responses` 与 `/v1/messages` 的流式及非流式响应均返回 `x-molten-session-id`（内核 `BranchRecord` 权威会话 ID）与 `x-molten-backend-slot`（实际承接本轮的推理槽位 ID）。
-- **零历史前缀跨协议热接管**：任何客户端在请求头携带合法的 `x-molten-session-id`（未知或格式非法 ID 返回 `400`/`404`，在途忙会话并发冲突返回 `429`）时，可完全省略前序历史对话，仅提交最新增量 `user`（或 `tool_result`）消息；`TurnEngine` 直接定位热会话续接，或在发生跨协议/跨后端切换时从侧车累积转录账本 `session_transcripts.json` 自动重放完整规范化历史。
-- **首包前故障自动转移**：当目标推理槽配置了 `fallback_slots` 且主槽位处于冷却期或在**首个输出块发出前**返回可转移错误（`DriverError::is_failover_eligible`）时，内核按序切换至健康备槽并以 `session_transcripts.json` 重放完整上下文；一旦已向下游发送首包流式片段则禁止中途切槽以防撕裂输出。
+- **零历史前缀跨协议热接管**：任何客户端在请求头携带合法的 `x-molten-session-id`（或经 `/s/:session_id/v1` 路径接管；未知或格式非法 ID 返回 `400`/`404`，在途忙会话并发冲突返回 `429`）时，可完全省略前序历史对话，仅提交最新增量 `user`（或 `tool_result`）消息；`TurnEngine` 直接定位热会话续接，或在发生跨协议/跨后端切换时从 `state.db` 的 `session_transcripts` 表自动重放完整规范化历史。
+- **多轮窗口 `/activate` 夺回与首拉尾窗同步**：`molten_session_activate` 支持任意多轮对话窗口夺回活跃控制权（不再受历史 `dialogue_count <= 1` 限制），支持将当前 `client_scope` 嫁接至目标会话并在 `session_events` 追加 `SessionPreempted` 事件通知被顶替端；`molten_session_sync` 在省略 `since_seq` 或显式传入 `tail: true` 时默认返回最近 1 轮尾部窗口（一轮追平），并对冷会话从 `branch.opening` 回填 `openingSummary`。
+- **首包前粘性故障自动转移**：当目标推理槽配置了 `fallback_slots` 且主槽位处于冷却期或在**首个输出块发出前**返回可转移错误（`DriverError::is_failover_eligible`）时，内核按序切换至健康备槽，将 `state.db`（`session_transcripts`）中的完整上下文经 `SessionVaultStore` 脱敏后重放至备槽；切换成功后，该会话在备槽健康期间保持粘性续接，不因主槽冷却到期而强行倒切毁坏暖上下文。一旦已向下游发送首包流式片段则禁止中途切槽以防撕裂输出。
 
 ### 易变 `<system-reminder>` 与环境块平衡剥离
 
@@ -55,16 +59,16 @@
 
 ### `BranchBook` 持久化与状态转移规则
 
-`BranchBook` 维护活跃索引 `sessions.json` 与过期压缩归档 `sessions.archive.gz`。
+`BranchBook` 将活跃分支（`session_branches` 按 `session_id` 增量 UPSERT，不再整表 `DELETE` 重写）、事件流（`session_events`）与转录账本（`session_transcripts`）统一事务持久化在单一 SQLite WAL 数据库 `state.db` 中，过期分支归档至 `sessions.archive.gz`。
 
 | 规则 / 动作 | 触发条件与行为 |
 |---|---|
 | `v=2` 双链兼容匹配 | `v=2` 记录比对剥离易变块后的本体对话链（`chain`）与 `turnItems`；历史无 `v` 记录回退比对完整投影链并命中后自动升级写回 `v=2` |
 | 归属与忙锁隔离 | 请求携带非空 `client_session_fp` 时，跳过归属方不匹配的分支，亦跳过归属方为空但当前正忙的分支；多候选时优先已归属分支，再取最大 `items` 与最新 `at` |
-| `continue` | 命中严格前缀、目标 `BackendSlot` 一致且未处于 `kept` 状态时，仅将增量轮次发往已有上游会话（非 live 会话先执行 `session/load` 或 `session/resume` 热恢复，失败则自动无缝回退全量重建） |
+| `continue` | 命中严格前缀、目标 `BackendSlot` 一致（或处于健康粘性备槽）且未处于 `kept` 状态时，仅将增量轮次发往已有上游会话（非 live 会话先执行 `session/load` 或 `session/resume` 热恢复，失败则自动无缝回退全量重建） |
 | `replay` | 同长同链且 `kept = true` 时，从 `context/<sessionId>/kept-reply.txt` 直接无损回放断连前已生成的完整答复，并立即清除侧文件与 `kept` 标记 |
-| `branch`（`new` / `fork` / `backend-switch`） | 未命中前缀（`new`）、正常 `200` 完成后原样重发或同 `opening` 分叉（`fork`，回收被取代旧分支）、或同一会话切换到另一推理后端（`backend-switch`，关闭旧后端分支并在目标后端重灌完整规范化历史） |
-| `ephemeral` | 末条 `user` 首 1-2 非空段命中通用旁路锚点（`session-title`、`suggestion`、`skill-suggestion`、`session-recap`、`compaction`、`timeline-report`、`auto-review`）或携带真值头 `x-deepseek-harness-compact` 时，在独立临时会话执行并在响应结束后立即销毁，绝不写入 `BranchBook` |
+| `branch`（`new` / `fork` / `backend-switch`） | 未命中前缀（`new`）、正常 `200` 完成后原样重发或同 `opening` 分叉（`fork`，回收被取代旧分支）、或同一会话主动切换到另一推理后端（`backend-switch`，关闭旧后端分支并在目标后端重灌完整规范化历史） |
+| `ephemeral` | 末条 `user` 首 1-2 非空段命中通用旁路锚点（`session-title`、`suggestion`、`skill-suggestion`、`session-recap`、`compaction`、`timeline-report`、`auto-review`）或携带真值头 `x-deepseek-harness-compact` 时，在独立临时会话执行并在响应结束后立即销毁，绝不写入 `BranchBook`；同样响应客户端断连取消 |
 
 `kept-reply.txt` 严格遵循四路径即清：单次 `replay` 消费完成、后续非 `kept` 增量续发、写盘异常回滚、`discard_session` 销毁会话。
 
@@ -74,18 +78,19 @@
 
 ```mermaid
 flowchart TD
-  S0["Contains compaction summary or restored file/skill snapshots?"] -- "Yes (ignore 32 KiB threshold)" --> S1["Unconditionally externalize snapshots as before-compaction + emit === Compaction boundary ==="]
+  S0["Contains compaction summary or restored file/skill snapshots?"] -- "Yes (ignore 32 KiB threshold)" --> S1["Unconditionally externalize Vault-redacted snapshots as before-compaction + emit === Compaction boundary ==="]
   S0 -- "No" --> S2{"Total prompt bytes > 32,768?"}
   S1 --> S2
   S2 -- "No" --> S5["escape_leading_slash (insert U+200B before bare leading '/')"]
   S2 -- "Yes" --> S3{"Are readable MCP tools enabled?"}
   S3 -- "No (tool_choice = none)" --> S4["Render [omitted ...] notice only; zero phantom cb-* IDs"]
-  S3 -- "Yes" --> S6["Externalize older history / head -> [context-block id=cb-...], preserve live request tail (utf8_head_tail)"]
+  S3 -- "Yes" --> S6["Vault-redact & externalize older history / head -> [context-block id=cb-...], preserve live request tail"]
   S4 --> S5
   S6 --> S5
 ```
 
 - **压缩边界标识**：固定输出 `=== Compaction boundary (above: earlier history summarized before last compaction; below: previous context window verbatim tail & current window) ===`，明确区分 `before-compaction` 与 `after-compaction` 块作用域。
+- **外置块写盘前脱敏**：`ContextStore::persist_context_blocks_with_vault` 与 `write_kept_reply_with_vault` 在落盘 `cb-*.txt` 之前经过当前会话（或父会话共享）的 `SessionVaultStore` 执行凭据脱敏，确保磁盘外置块零明文泄露。
 - **只读压缩 MCP（`local_mcp_ro`）**：大型压缩分叉请求仅挂载只读 `get_context_block` 工具（默认单次压缩最多允许读取 `compaction_max_block_reads = 8` 块），从根源阻断压缩任务触发宿主文件修改或命令执行。
 - **`tool_choice = "none"` 零幽灵 ID（C8）**：当客户端要求禁用工具时，MCP 工具列表清空为 0 工具（含 4 个内建工具），超预算历史仅输出 `[omitted ...]` 说明，绝不生成模型无法调用 `get_context_block` 读取的幽灵 `cb-*` 指针。
 - **前导 `/` 零宽转义**：`escape_leading_slash` 在行首裸 `/` 前插入零宽空格 `U+200B`，防止用户消息中的路径或命令（如 `/compact`、`/path/to/file`）误触上游 CLI 的内置斜杠命令。
@@ -96,7 +101,7 @@ flowchart TD
 
 `molten mcp-stdio` 子进程通过 `POST http://127.0.0.1:<port>/internal/mcp` 与主进程通信，请求头携带 `x-molten-mcp-token`（同时兼容旧头 `x-bridge-mcp-token`），且服务端强制校验来源 IP 为回环地址：
 - **共享池 + `_meta` 路由模式**（如 `acp` `agy` profile）：多个会话可复用同一控制面指纹下的 `molten mcp-stdio` 池，通过每次 `tools/call` 载荷中的 `_meta` 会话标识精确路由至对应挂起轮次。
-- **按会话 1:1 令牌绑定模式**（如 `dsh --profile acp`、`claude-code`）：针对不在 `tools/call` 中附带 `_meta` 的运行时，每个会话派生绑定 `--session-id <sid>` 的专属令牌池，并原生响应 JSON-RPC `ping` 心跳请求。
+- **按会话 1:1 令牌绑定模式**（如 `dsh --profile acp`、`claude-code`、`codex`）：针对不在 `tools/call` 中附带 `_meta` 的运行时，每个会话派生绑定 `--session-id <sid>` 的专属令牌池，并原生响应 JSON-RPC `ping` 心跳请求。
 
 ### 4 个内建 `local_mcp` 控制面工具
 
@@ -105,7 +110,7 @@ flowchart TD
 | `harness_control_plane` | 按 `section`（`agents` / `skills` / `mcp` / `capabilities` / `rules` / `all`）按需拉取被剥离的动态控制面目录，消除每轮重复内联开销 |
 | `get_runtime_context` | 按 `section`（`environment` / `memory` / `all`）按需读取当前生效的工作区规则、环境快照与召回记忆 |
 | `get_context_block` | 按 `block_id`、`offset`、`limit` 分页读取外置 `[context-block id=cb-...]` 正文（单页上限 `8,192 B`，最小 `limit = 32 B`） |
-| `task_result` | 查询 `tasks.json` 后台任务状态与落盘输出（默认等待 `15,000 ms`，上限 `30,000 ms`）；服务重启后遗留的 `running` 记录诚实返回 `unknown` |
+| `task_result` | 查询 `state.db`（`tasks` 表）后台任务状态与落盘输出（默认等待 `15,000 ms`，上限 `30,000 ms`）；服务重启后遗留的 `running` 记录诚实返回 `unknown` |
 
 ### 并行工具聚合与挂起恢复状态机
 
@@ -126,32 +131,32 @@ stateDiagram-v2
 ```
 
 - **自适应并行聚合窗**：默认 `50 ms` 总窗口上限 / `25 ms` 静默滑窗（可通过 `acp.mcp_tool_window_ms` 固定），将上游同轮并发发出的多个 `tools/call` 合并为单次下游响应。
-- **`>8 KiB` 溢写小票（C5）**：`SPILL_INLINE_MAX_BYTES = 8,192`，头尾预览各 `PREVIEW_BYTES = 1,200`。超过 8 KiB 的工具结果原子写入 `spill/spill-<hash>.txt`，向 `local_mcp` 返回严格 `<= 8,192 B` 的 JSON 小票，包含 `status`、`output_file`、`bytes`、`total_lines`、`omitted_lines`、`head`、`tail` 以及扫描中段（上限 `4 MiB`）提取的错误/失败行 `diagnostics`。
-- **任务通知搭车送达**：入站请求中的 `<task-notification>` 先更新 `tasks.json` 台账；若 `tool_resume` 请求仅额外携带纯 `<task-notification>` 而无真实新用户发言，绝不误判打断当前工具链，而是随首个存活工具结果附带独立有界通知块当轮单次送达（日志记 `resumed_notices`）。
+- **`>8 KiB` 溢写小票（C5）与归属隔离**：`SPILL_INLINE_MAX_BYTES = 8,192`，头尾预览各 `PREVIEW_BYTES = 1,200`。超过 8 KiB 的工具结果经 Vault 脱敏后原子写入 `spill/spill-<hash>.txt`，向 `local_mcp` 返回严格 `<= 8,192 B` 的 JSON 小票，包含 `status`、`output_file`、`bytes`、`total_lines`、`omitted_lines`、`head`、`tail` 以及扫描中段（上限 `4 MiB`）提取的错误/失败行 `diagnostics`。通过 `state_api` 读取 `spill-*` 时强制核验该文件归属当前 `session_id`（越权跨会话读取一律 fail-closed 返回 `404`）。
+- **任务通知搭车送达**：入站请求中的 `<task-notification>` 先更新 `state.db` 的 `tasks` 表；若 `tool_resume` 请求仅额外携带纯 `<task-notification>` 而无真实新用户发言，绝不误判打断当前工具链，而是随首个存活工具结果附带独立有界通知块当轮单次送达（日志记 `resumed_notices`）。
 - **工具读图分类（C6）**：识别 `read_image` / `read_file` 及客户端合成追问（如 `Attached image(s) from tool result:`）。当驱动 `image_direct = true` 时直接经 `tool_resume` 带图回传；当 `image_direct = false` 时分类为 `tool_interrupt`（`why = "tool-image"`），避免误归类为普通 `queued-user` 打断。
 - **长耗时工具 120s 护栏（C7）**：`molten-core::anchors::async_tool_args` 自动将 `Agent` 与 `workflow` 置为 `run_in_background: true`；`Bash` 超 `120,000 ms` 且支持后台参数时转后台，缺省或超限超时统一钳制至 `120,000 ms`；`bash` / `pwsh` 的 `timeoutMs`、`wait_agent` 与 `job_output(wait:true)` 的 `timeout_ms` 均钳制至 `<= 120,000 ms`。只读与编辑工具位于 `NON_BG_TOOLS` 白名单（`Read`、`Read_Image`、`Grep`、`Glob`、`Edit`、`Write`、`Str_Replace_Editor`、`Apply_Patch`、`NotebookEdit`、`WebFetch`、`Web_Fetch`、`WebSearch`、`Web_Search`），绝不被篡改为后台任务。
 
-## 5. 双面 MCP 多执行面路由、`SyscallInterceptor` 与 `$MOLTEN_VAULT` 协议（按需启用）
+## 5. 统一鉴权单总线 MCP 多执行面、`SyscallInterceptor` 与 AEAD `$MOLTEN_VAULT`（默认全开）
 
-当通过 `[features]`（或 `MOLTEN_FEATURE_*` 环境变量）显式启用 `multi_plane`、`syscall_interceptors` 或 `vault_redaction` 时，协议层扩展如下（默认全 `false` 时保持单一匿名 `local_mcp_{hash}` 直通，零行为差异）：
+`[features]` 中的 `multi_plane`、`syscall_interceptors`、`vault_redaction` 与 `distributed_fabric` 默认均为 `true`（可通过配置文件或 `MOLTEN_FEATURE_*` 环境变量按项关闭）：
 
-### 北向多执行面 `local_mcp_{plane}` 与请求头约定（`features.multi_plane`）
+### 北向多执行面 `local_mcp_{plane}`、请求头约定与分离面约束（`features.multi_plane`）
 
-- **执行面声明优先级**：单次请求头 `x-molten-planes-json`（内联 `ExecutionPlaneSpec` 数组）或 `x-molten-planes`（逗号分隔模板 ID，如 `local,gpu_linux`） -> 会话持久化绑定（`session_planes.json`） -> 目标驱动 `default_planes`；所有平面 ID 必须匹配 `^[a-z0-9][a-z0-9_-]{0,31}$` 且位于驱动 `allowed_planes` 白名单上限内（越界或未知模板返回 `400 Bad Request`）。
-- **Schema 净化与 `tool_suspend` 参数锁定**：对每个绑定的 `ExecutionPlaneSpec { id, description, params, inject_plane_key }`（`inject_plane_key` 默认 `true`），`McpPoolManager` 从常规客户端工具 `inputSchema` 中剥离 `_molten_plane` 与锁定的 `params` 键；在工具分发或 `tool_suspend` 回传控制客户端时强制覆盖写入 `params`，并在 `inject_plane_key = true` 且原始 `inputSchema` 未以 `additionalProperties: false` 禁止未声明字段时注入 `"_molten_plane": "{id}"`（若 `inject_plane_key = false` 或工具原始 Schema 声明 `additionalProperties: false` 且未列明 `_molten_plane`，则自动省略该键以兼容 Qoder/Claude Code 及 Zod 标准 MCP 服务等严格 Schema 校验方）。
+- **执行面声明优先级**：单次请求头 `x-molten-planes-json`（内联 `ExecutionPlaneSpec` 数组）或 `x-molten-planes`（逗号分隔模板 ID，如 `local,gpu_linux`） -> 会话持久化绑定（`state.db` `plane_session_bindings` 表） -> 工作区最长路径前缀绑定（`workspace_planes` 表） -> 全局 `default_plane` / 目标驱动 `default_planes`；所有平面 ID 必须匹配 `^[a-z0-9][a-z0-9_-]{0,31}$` 且位于驱动 `allowed_planes` 白名单上限内（越界或未知模板返回 `400 Bad Request`）。
+- **Schema 净化、参数锁定与子代理 `isolation` 剥离**：对每个绑定的 `ExecutionPlaneSpec { id, description, params, inject_plane_key }`（`inject_plane_key` 默认 `true`），`McpPoolManager` 从常规客户端工具 `inputSchema` 中剥离 `_molten_plane` 与锁定的 `params` 键；在工具分发或 `tool_suspend` 回传控制客户端时强制覆盖写入 `params`，并在 `inject_plane_key = true` 且原始 `inputSchema` 未以 `additionalProperties: false` 禁止未声明字段时注入 `"_molten_plane": "{id}"`。当会话处于分离执行面时，`McpPoolManager` 在运行时剥离子代理调用参数中的 `isolation` 字段，防止子代理脱离目标执行面。
 
-### 南向统一控制面 MCP（`POST /v1/mcp/control` 与 `molten control-mcp`）
+### 南向统一鉴权单总线 MCP（`POST /v1/mcp` 与 `molten mcp`）
 
-- **鉴权与开关退化**：`POST /v1/mcp/control` 接受标准 JSON-RPC 2.0 请求（`initialize`、`ping`、`tools/list`、`tools/call`），遵循统一鉴权边界（本机回环接受网关 `key` 或 SSH `Bearer` 令牌，非本地强制 SSH 公钥认证；请求体上限 `1 MiB`）。当 `multi_plane` 与 `vault_redaction` 均关闭时返回 HTTP `404`；`molten control-mcp` stdio 子命令遇到 `404` 时平滑返回空 `tools: []`，并在指向非本地 `--hub` 时自动执行 SSH 公钥登录与令牌续期。
-- **14 项状态工具与零信任审批回弹**：
-  - `multi_plane = true` 时暴露执行面、会话与工作区路由管理工具：`molten_plane_list`（绝不回显 `params` 值）、`molten_plane_upsert`、`molten_plane_delete`、`molten_session_list`、`molten_session_bind_planes`（在途 `tool_suspend` 期间调用返回 `stagedForReload: true`，待下一轮入口热重挂）、`molten_state_get`、`molten_session_get`、`molten_session_context_get`、`molten_workspace_list`、`molten_workspace_bind`、`molten_workspace_unbind`。
-  - `vault_redaction = true` 时暴露：`molten_vault_status`（仅返回句柄名、规则名与掩码 SHA-256 摘要，零秘密明文）、`molten_vault_add_pattern`（`1 MiB` 线性 DFA 上限）、`molten_vault_set_policy`（会话开关与 `exempt_tools`）。
-  - 当客户端挂载了 `molten control-mcp` 并将上述 14 项工具随 `body.tools` 发往北向推理模型时，内核识别 `is_molten_control_tool`：原样保留其 Schema、豁免注入 `_molten_plane` 与 `params`，并在模型调用时经 `tool_suspend` 原样退回客户端走人类审批 UI，绝不在网关内静默自执行。
+- **单总线鉴权与兼容路由**：`POST /v1/mcp`（以及共用同一鉴权与拦截器的兼容别名 `POST /v1/mcp/control` 与 `POST /v1/planes/:plane_id/mcp`）接受标准 JSON-RPC 2.0 请求（`initialize`、`ping`、`tools/list`、`tools/call`），严格遵循统一鉴权边界（本机回环接受网关 `key` 或 SSH `Bearer` 令牌，非本地强制 SSH 公钥认证；请求体上限 `1 MiB`）。客户端通过 `molten mcp [--plane <id>] [--session <sid>]` 单一入口接入；纯本地模式下 `/v1/mcp` 仅暴露控制面工具，不再暴露 8 个恒报错的占位工作区工具；挂载冷远端 HTTP/worker 平面时，`tools/list` 自动按需异步刷新平面工具目录。
+- **17 项 `molten_*` 状态与总线工具与零信任审批回弹**：
+  - `multi_plane = true` 时暴露 14 项执行面、会话、工作区路由与代理工具：`molten_plane_list`（仅返回去重后的 `planes` 数组且绝不回显 `params` 值）、`molten_plane_upsert`、`molten_plane_delete`、`molten_session_list`、`molten_session_bind_planes`（在途 `tool_suspend` 期间调用返回 `stagedForReload: true`，待下一轮入口热重挂）、`molten_session_activate`（支持多轮窗口夺回、`client_scope` 嫁接与 `SessionPreempted` 事件记录）、`molten_session_sync`（省略 `since_seq` 或设 `tail: true` 默认返回 1 轮尾窗，冷会话回填 `openingSummary`）、`molten_state_get`、`molten_session_get`、`molten_session_context_get`、`molten_workspace_list`、`molten_workspace_bind`、`molten_workspace_unbind`、`molten_call`。
+  - `vault_redaction = true` 时暴露 3 项保险箱策略工具：`molten_vault_status`（仅返回句柄名、规则名与掩码 SHA-256 摘要，零秘密明文）、`molten_vault_add_pattern`（`1 MiB` 线性 DFA 上限）、`molten_vault_set_policy`（会话开关与 `exempt_tools`）。
+  - 当客户端挂载 `molten mcp` 并将上述 `molten_*` 工具随 `body.tools` 发往北向推理模型时，内核识别 `is_molten_control_tool`：原样保留其 Schema、豁免注入 `_molten_plane` 与 `params`，并在模型调用时经 `tool_suspend` 原样退回客户端走人类审批 UI，绝不在网关内静默自执行。
 
-### `SyscallInterceptor` 链与写盘前 `$MOLTEN_VAULT`（`features.syscall_interceptors` / `vault_redaction`）
+### 单源 `SyscallInterceptor` 链与重启安全 AEAD `$MOLTEN_VAULT`（`features.syscall_interceptors` / `vault_redaction`）
 
-- **双向拦截钩子**：出站 `on_tool_call(&SyscallContext, &mut Value)` 在工具挂起前运行（可改写参数，或返回 `InterceptDecision::ShortCircuit` 当轮直接以结构化 MCP 结果打回 `mcp-stdio`）；入站 `on_tool_result(&SyscallContext, &mut ToolResultMutation)` 在 `format_tool_output` 写 `spill/` 文件之前运行。
-- **定长句柄盲化与递归还原**：`VaultSyscallInterceptor` 对非豁免工具的入站 UTF-8 文本扫描 9 类内置凭据格式（PEM 私钥、URL Basic Auth、`sk-*`、`AIza*`、AWS `AKIA*`、GitHub `ghp_*`/`github_pat_*`、Slack `xox*`、JWT、`Bearer`）及自定义正则，在写 `spill/` 前置换为定长 16 位大写十六进制句柄 `$MOLTEN_VAULT_<16-hex>`（单会话跨执行面共享、上限 `4,096` 个纯内存句柄，无前缀碰撞），并在出站 `on_tool_call` 递归还原嵌套 JSON 字符串中的句柄。
+- **单源双向拦截钩子**：全进程统一装配单一 `InterceptorChain` 与 `SessionVaultStore`。出站 `on_tool_call(&SyscallContext, &mut Value)` 在工具挂起或远端分发前运行（可改写参数，或返回 `InterceptDecision::ShortCircuit` 当轮直接以结构化 MCP 结果打回 `mcp-stdio`）；入站 `on_tool_result(&SyscallContext, &mut ToolResultMutation)` 在 `format_tool_output` 写 `spill/` 文件之前运行。
+- **定长句柄盲化、父子代理共享与重启无损还原**：`VaultSyscallInterceptor` 与 `ContextStore` 对非豁免工具的入站 UTF-8 文本、`>32 KiB` 外置块 `cb-*.txt` 以及容灾重放正文扫描 9 类内置凭据格式（PEM 私钥、URL Basic Auth、`sk-*`、`AIza*`、AWS `AKIA*`、GitHub `ghp_*`/`github_pat_*`、Slack `xox*`、JWT、`Bearer`）及自定义线性正则，在落盘前置换为定长 16 位大写十六进制句柄 `$MOLTEN_VAULT_<16-hex>`（单会话上限 `4,096` 个，以 `ChaCha20-Poly1305` AEAD 加密持久化至 `state.db` `vault_handles` 表并由 `0600` `vault.key` 保护，重启后仍可无损还原），并在出站 `on_tool_call` 递归还原嵌套 JSON 字符串中的句柄。子代理通过 `ledger_parent_session` 自动解析并共享父会话 Vault 作用域，子会话销毁不清除父会话句柄。
 
 ## 6. 双账本用量对账（C9）
 
@@ -169,13 +174,13 @@ stateDiagram-v2
 | HTTP 状态码 | 触发条件 | 下游/网关处理语义 |
 |---|---|---|
 | `400 Bad Request` | 非法 JSON、缺少必填协议字段、请求 `n > 1` 或 `x-molten-planes*` 引用未知/越界执行面 | 客户端修正请求参数，不可原样重试 |
-| `401 Unauthorized` | 缺失或错误的鉴权凭据（本机回环接受网关 `key` 或 SSH 令牌；非本地访问若使用静态 `key`、令牌过期或对应 SSH 公钥已被 `molten auth remove-key` 吊销则一律拒绝） | 本机检查网关 `key`；非本地请执行 `molten auth add-key` 登记公钥并通过 `POST /v1/auth/ssh/{challenge,verify}`（或 `molten auth login`）换取短期 SSH `Bearer` 令牌 |
+| `401 Unauthorized` | 缺失或错误的鉴权凭据（本机回环接受网关 `key` 或 SSH 令牌；非本地访问若使用静态 `key`、令牌过期或对应 SSH 公钥已被 `molten auth remove-key` 吊销则一律拒绝） | 本机检查网关 `key`；非本地请执行 `molten auth add-key` 登记公钥并通过 `POST /v1/auth/ssh/{challenge,verify}`（或 `molten auth login`）换取 SSH `Bearer` 令牌 |
 | `403 Forbidden` | 非回环 IP 访问 `/internal/mcp` 或 `/internal/hook` | 内部端点仅限本机回环子进程调用 |
-| `404 Not Found` | 在无状态 `gemini-api` 模式下请求 `GET /v1/quota`，`GET /v1/quota?backend=` 或 `?model=` 未命中任何已挂载后端槽位，或在未启用 `multi_plane` / `vault_redaction` 时请求 `POST /v1/mcp/control` | 当前驱动、槽位或特性开关未开启对应端点 |
+| `404 Not Found` | 在无状态 `gemini-api` 模式下请求 `GET /v1/quota`，`GET /v1/quota?backend=` 或 `?model=` 未命中任何已挂载后端槽位，跨会话越权读取 `spill-*` 文件，或在手动同时关闭 `multi_plane` 与 `vault_redaction` 后请求 `/v1/mcp`（含 `/v1/mcp/control`） | 当前驱动、槽位、会话归属或特性开关不允许访问该资源 |
 | `413 Payload Too Large` | 入站请求体超过 `max_inbound_bytes`（默认 `256 MiB`） | 缩减单次请求历史或媒体体积 |
 | `424 Failed Dependency` | 上游运行时缺失 API Key / 未登录（`no api key`、`missing_credential`、`not authenticated`）或上游返回 `401`/`403` 账号拒绝 | **快速失败不盲目重试**；对 `401`/`403` 对该后端槽位冷却 `600s`，前置网关应立即告警或切流至其他提供方 |
 | `429 Too Many Requests` | 同会话并发门禁冲突、节流排队超过 `queue_timeout_ms` 或上游触发速率/配额限制（附 `Retry-After` 头） | 按 `Retry-After` 秒数退避重试或切换模型/后端 |
-| `499`（仅日志记录） | 客户端在流式或排队期间主动断开连接（`client_gone`） | 服务端自动向在途上游发送 `cancel`（若上游已完成则转存 `kept-reply.txt`） |
+| `499`（仅日志记录） | 客户端在流式或排队期间主动断开连接（`client_gone`） | 服务端自动向在途上游发送 `cancel`（含 `ephemeral` 旁路与刚建好的会话；若上游已完成则转存 `kept-reply.txt`） |
 | `502 Bad Gateway` | 上游子进程启动失败、JSON-RPC 异常中断或连续上游执行错误（连续 3 次触发该后端 `60s` 冷却） | 检查 `molten doctor` 与 `molten.log` 中的 `err` 字段 |
 | `503 Service Unavailable` | `local_mcp` 就绪握手超时（`Retry-After: 2`）或进程处于优雅重启排空阶段（`draining = true`，`Retry-After: 3`） | 短暂退避后安全重发 |
 | `504 Gateway Timeout` | 上游推理超时或非客户端断连导致的 `cancelled` 终态 | 检查上游网络连通性或拆小单轮任务 |

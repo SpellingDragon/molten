@@ -752,32 +752,211 @@ pub fn legacy_chain_of(messages: &[Value]) -> Vec<String> {
     chain_of(&fps)
 }
 
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(n.len())
+        .any(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn find_tag_ascii_ci(src: &str, tag: &str, from: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let tag_bytes = tag.as_bytes();
+    if tag_bytes.is_empty() || from + tag_bytes.len() > bytes.len() {
+        return None;
+    }
+    let mut cursor = from;
+    while let Some(rel) = bytes
+        .get(cursor..)?
+        .windows(tag_bytes.len())
+        .position(|w| w.eq_ignore_ascii_case(tag_bytes))
+    {
+        let pos = cursor + rel;
+        let quoted =
+            pos > 0 && bytes[pos - 1] == b'`' && bytes.get(pos + tag_bytes.len()) == Some(&b'`');
+        if quoted {
+            cursor = pos + tag_bytes.len();
+            continue;
+        }
+        return Some(pos);
+    }
+    None
+}
+
+fn find_balanced_tag_spans_ci(src: &str, open_tag: &str, close_tag: &str) -> Vec<(usize, usize)> {
+    let Some(first_open) = find_tag_ascii_ci(src, open_tag, 0) else {
+        return Vec::new();
+    };
+    let mut next_open = Some(first_open);
+    let mut next_close = find_tag_ascii_ci(src, close_tag, first_open + open_tag.len());
+    if next_close.is_none() {
+        return Vec::new();
+    }
+    let mut open_stack = Vec::new();
+    let mut outer: Vec<(usize, usize)> = Vec::new();
+    while let Some(c_pos) = next_close {
+        if let Some(o_pos) = next_open
+            && o_pos < c_pos
+        {
+            open_stack.push(o_pos);
+            let after = o_pos + open_tag.len();
+            next_open = find_tag_ascii_ci(src, open_tag, after);
+            if c_pos < after {
+                next_close = find_tag_ascii_ci(src, close_tag, after);
+            }
+        } else {
+            let end = c_pos + close_tag.len();
+            if let Some(start) = open_stack.pop() {
+                while outer.last().is_some_and(|&(s, _)| s > start) {
+                    outer.pop();
+                }
+                outer.push((start, end));
+            }
+            next_close = find_tag_ascii_ci(src, close_tag, end);
+            if let Some(o_pos) = next_open
+                && o_pos < end
+            {
+                next_open = find_tag_ascii_ci(src, open_tag, end);
+            }
+        }
+    }
+    outer
+}
+
+pub fn extract_trailing_tool_task_notifications(raw: &str) -> (String, Vec<ExtractedBlock>) {
+    const SYSTEM_NOTIFICATION_MARKER: &str = "[SYSTEM NOTIFICATION - NOT USER INPUT]";
+    const SR_OPEN_TAG: &str = "<system-reminder>";
+    const SR_CLOSE_TAG: &str = "</system-reminder>";
+    const TN_OPEN_TAG: &str = "<task-notification>";
+    const TN_CLOSE_TAG: &str = "</task-notification>";
+
+    let reminder_spans = find_balanced_tag_spans_ci(raw, SR_OPEN_TAG, SR_CLOSE_TAG);
+    if reminder_spans.is_empty() {
+        return (raw.to_string(), Vec::new());
+    }
+    let mut cursor = raw.trim_end().len();
+    let mut removed_groups: Vec<((usize, usize), Vec<ExtractedBlock>)> = Vec::new();
+    for &(start, end) in reminder_spans.iter().rev() {
+        if end > cursor || !raw[end..cursor].trim().is_empty() {
+            break;
+        }
+        let inner = &raw[start + SR_OPEN_TAG.len()..end - SR_CLOSE_TAG.len()];
+        let tn_spans = find_balanced_tag_spans_ci(inner, TN_OPEN_TAG, TN_CLOSE_TAG);
+        if !tn_spans.is_empty()
+            && contains_ascii_ci(&inner[..tn_spans[0].0], SYSTEM_NOTIFICATION_MARKER)
+        {
+            let mut valid_blocks = Vec::new();
+            for (ts, te) in tn_spans {
+                let whole = &inner[ts..te];
+                let tid = TASK_ID_TAG_RE
+                    .captures(whole)
+                    .and_then(|c| c.get(1))
+                    .map(|m| m.as_str().trim())
+                    .filter(|s| !s.is_empty());
+                let st = STATUS_TAG_RE
+                    .captures(whole)
+                    .and_then(|c| c.get(1))
+                    .map(|m| m.as_str().trim())
+                    .filter(|s| !s.is_empty());
+                if let (Some(t), Some(s)) = (tid, st) {
+                    let task_label = format!("Task notification {t} ({s})");
+                    valid_blocks.push(ExtractedBlock {
+                        block_id: format!("tn-{}", &digest16(whole)[..12]),
+                        kind: "task-notice".to_string(),
+                        scope: Some("task".to_string()),
+                        label: Some(utf8_head_bytes(&task_label, 80).to_string()),
+                        bytes: whole.len(),
+                        raw: whole.to_string(),
+                    });
+                }
+            }
+            if !valid_blocks.is_empty() {
+                removed_groups.push(((start, end), valid_blocks));
+            }
+        }
+        cursor = start;
+    }
+    if removed_groups.is_empty() {
+        return (raw.to_string(), Vec::new());
+    }
+    removed_groups.reverse();
+
+    let mut clean = String::with_capacity(raw.len());
+    let mut notices = Vec::new();
+    let mut pos = 0usize;
+    let mut after_removed = false;
+    for ((start, end), mut blocks) in removed_groups {
+        let seg = &raw[pos..start];
+        if after_removed {
+            let seg_trimmed = seg.trim_start();
+            if !seg_trimmed.is_empty() {
+                let trimmed_len = clean.trim_end().len();
+                clean.truncate(trimmed_len);
+                if !clean.is_empty() {
+                    clean.push('\n');
+                }
+                clean.push_str(seg_trimmed);
+            }
+        } else {
+            clean.push_str(seg);
+        }
+        notices.append(&mut blocks);
+        pos = end;
+        after_removed = true;
+    }
+    let tail_trimmed = raw[pos..].trim_start();
+    let trimmed_len = clean.trim_end().len();
+    clean.truncate(trimmed_len);
+    if !tail_trimmed.is_empty() {
+        if !clean.is_empty() {
+            clean.push('\n');
+        }
+        clean.push_str(tail_trimmed);
+    }
+    (clean, notices)
+}
+
 pub fn extract_context_blocks(messages: &[Value]) -> Vec<ExtractedBlock> {
     let mut order = Vec::new();
     let mut seen = HashMap::new();
-    for m in body_messages(messages) {
-        if m.get("role").and_then(Value::as_str) != Some("user") {
-            continue;
+    let mut push_block = |blk: ExtractedBlock| {
+        if !seen.contains_key(&blk.block_id) {
+            order.push(blk.block_id.clone());
+            seen.insert(blk.block_id.clone(), blk);
         }
-        match m.get("content") {
-            Some(Value::String(s)) => {
-                for blk in split_runtime(s).blocks {
-                    if !seen.contains_key(&blk.block_id) {
-                        order.push(blk.block_id.clone());
-                        seen.insert(blk.block_id.clone(), blk);
+    };
+    for m in body_messages(messages) {
+        match m.get("role").and_then(Value::as_str) {
+            Some("user") => match m.get("content") {
+                Some(Value::String(s)) => {
+                    for blk in split_runtime(s).blocks {
+                        push_block(blk);
                     }
                 }
-            }
-            Some(Value::Array(arr)) => {
-                for p in arr {
-                    if is_text_part(p)
-                        && let Some(t) = p.get("text").and_then(Value::as_str)
-                    {
-                        for blk in split_runtime(t).blocks {
-                            if !seen.contains_key(&blk.block_id) {
-                                order.push(blk.block_id.clone());
-                                seen.insert(blk.block_id.clone(), blk);
+                Some(Value::Array(arr)) => {
+                    for p in arr {
+                        if is_text_part(p)
+                            && let Some(t) = p.get("text").and_then(Value::as_str)
+                        {
+                            for blk in split_runtime(t).blocks {
+                                push_block(blk);
                             }
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Some("tool") => {
+                if let Some(content) = m.get("content") {
+                    let text = text_of_content(content);
+                    if !text.is_empty() {
+                        let (_, blocks) = extract_trailing_tool_task_notifications(&text);
+                        for blk in blocks {
+                            push_block(blk);
                         }
                     }
                 }
@@ -1048,7 +1227,71 @@ pub fn client_session_of(headers: &BTreeMap<String, String>, body: &Value) -> St
             }
         }
     }
+    if let Some(user_id) = body
+        .get("metadata")
+        .and_then(|m| m.get("user_id"))
+        .and_then(Value::as_str)
+    {
+        let trimmed = user_id.trim();
+        if trimmed.starts_with('{')
+            && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed)
+        {
+            for key in ["session_id", "sessionId"] {
+                if let Some(sid) = map.get(key).and_then(Value::as_str) {
+                    let sid = sid.trim();
+                    if !sid.is_empty() {
+                        return sid.chars().take(128).collect();
+                    }
+                }
+            }
+            return String::new();
+        }
+        if let Some((_, tail)) = trimmed.rsplit_once("_session_") {
+            let sid = tail.trim();
+            if !sid.is_empty() {
+                return sid.chars().take(128).collect();
+            }
+        }
+    }
     String::new()
+}
+
+/// Scans only the trailing contiguous `role == "tool"` messages (newest first)
+/// for a word-bounded `mgraft_<24 lowercase hex>` token, returning the last valid
+/// token found in the newest matching tool message.
+pub fn extract_trailing_tool_graft_token(messages: &[Value]) -> Option<String> {
+    const PREFIX: &str = "mgraft_";
+    const HEX_LEN: usize = 24;
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+
+    for msg in messages.iter().rev() {
+        if msg.get("role").and_then(Value::as_str) != Some("tool") {
+            break;
+        }
+        let text = text_of_content(msg.get("content").unwrap_or(&Value::Null));
+        let bytes = text.as_bytes();
+        for (start, _) in text.rmatch_indices(PREFIX) {
+            if start > 0 && is_word(bytes[start - 1]) {
+                continue;
+            }
+            let hex_start = start + PREFIX.len();
+            let end = hex_start + HEX_LEN;
+            if end > bytes.len() {
+                continue;
+            }
+            if !bytes[hex_start..end]
+                .iter()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+            {
+                continue;
+            }
+            if end < bytes.len() && is_word(bytes[end]) {
+                continue;
+            }
+            return Some(text[start..end].to_string());
+        }
+    }
+    None
 }
 
 pub fn conversation_scope(opening: &str, client_session_fp: &str) -> String {
@@ -1696,7 +1939,26 @@ pub async fn build_turn(
         if role == "tool" {
             let content = msg.get("content").unwrap_or(&Value::Null);
             let (marks, notes) = take_media(content, &mut candidates, budgets).await;
-            let text = text_of_content(content);
+            let raw_text = text_of_content(content);
+            let (clean_text, tool_notices) = extract_trailing_tool_task_notifications(&raw_text);
+            let text = if tool_notices.is_empty() {
+                clean_text
+            } else {
+                let ptr_lines: Vec<String> = if opts.context_block_available {
+                    tool_notices
+                        .iter()
+                        .map(|b| format!("[task-notification block={}]", b.block_id))
+                        .collect()
+                } else {
+                    vec!["[omitted background task notification]".to_string(); tool_notices.len()]
+                };
+                let ptr_suffix = ptr_lines.join("\n");
+                if clean_text.is_empty() {
+                    ptr_suffix
+                } else {
+                    format!("{clean_text}\n{ptr_suffix}")
+                }
+            };
             let scope = has_compaction.then(|| "after-compaction".to_string());
             let tcid = msg
                 .get("tool_call_id")
@@ -3003,6 +3265,618 @@ mod tests {
         assert_eq!(
             project_with_plane_workspace(&array_msg, Some("/remote/c")),
             "user\0Working directory: /remote/c\nInline <cwd>/remote/c</cwd>\0"
+        );
+    }
+
+    fn four_line_task_reminder(inner_xmls: &str) -> String {
+        format!(
+            "<system-reminder>\n[SYSTEM NOTIFICATION - NOT USER INPUT]\nThis is an automated background-task event, NOT a message from the user.\nDo NOT interpret this as user acknowledgement, confirmation, or response to any pending question.\nNo human input has been received; continue only if needed.\n{inner_xmls}\n</system-reminder>"
+        )
+    }
+
+    #[test]
+    fn wo_01_8_strips_4line_preamble_10k_notification_after_4k_read() {
+        let mut read_body = String::new();
+        let mut line = 1usize;
+        while read_body.len() < 4096 {
+            read_body.push_str(&format!(
+                "{line}\tpub fn sample_{line}() {{ /* read payload */ }}\n"
+            ));
+            line += 1;
+        }
+        let read_body = read_body.trim_end().to_string();
+        assert!(read_body.len() >= 4096);
+
+        let padding = "x".repeat(10_240);
+        let tn_xml = format!(
+            "<task-notification><task-id>task-123</task-id><status>completed</status><summary>done {padding}</summary></task-notification>"
+        );
+        assert!(tn_xml.len() > 10_240);
+
+        let raw = format!("{read_body}\n\n{}\n", four_line_task_reminder(&tn_xml));
+        let (clean, notices) = extract_trailing_tool_task_notifications(&raw);
+        assert_eq!(clean, read_body);
+        assert_eq!(notices.len(), 1);
+        let blk = &notices[0];
+        assert_eq!(blk.block_id, format!("tn-{}", &digest16(&tn_xml)[..12]));
+        assert_eq!(blk.kind, "task-notice");
+        assert_eq!(blk.scope.as_deref(), Some("task"));
+        assert_eq!(
+            blk.label.as_deref(),
+            Some("Task notification task-123 (completed)")
+        );
+        assert_eq!(blk.bytes, tn_xml.len());
+        assert_eq!(blk.raw, tn_xml);
+
+        let mixed_tn = "<TASK-NOTIFICATION><TASK-ID>task-ci</TASK-ID><STATUS>failed</STATUS><SUMMARY>boom</SUMMARY></TASK-NOTIFICATION>";
+        let mixed_raw = format!(
+            "ok\n<SYSTEM-REMINDER>\n[system notification - not user input]\n{mixed_tn}\n</System-Reminder>"
+        );
+        let (mixed_clean, mixed_notices) = extract_trailing_tool_task_notifications(&mixed_raw);
+        assert_eq!(mixed_clean, "ok");
+        assert_eq!(mixed_notices.len(), 1);
+        assert_eq!(
+            mixed_notices[0].label.as_deref(),
+            Some("Task notification task-ci (failed)")
+        );
+        assert_eq!(mixed_notices[0].raw, mixed_tn);
+    }
+
+    #[test]
+    fn wo_01_8_strips_multiple_trailing_task_notifications_in_order() {
+        let tn1 = "<task-notification><task-id>task-1</task-id><status>completed</status><summary>first</summary></task-notification>";
+        let tn2 = "<task-notification><task-id>task-2</task-id><status>failed</status><summary>second</summary></task-notification>";
+        let body = "1\talpha\n2\tbeta";
+        let raw = format!(
+            "{body}\n\n{}\n\n{}\n",
+            four_line_task_reminder(tn1),
+            four_line_task_reminder(tn2)
+        );
+        let (clean, notices) = extract_trailing_tool_task_notifications(&raw);
+        assert_eq!(clean, body);
+        assert_eq!(notices.len(), 2);
+        assert_eq!(notices[0].raw, tn1);
+        assert_eq!(notices[1].raw, tn2);
+        assert_eq!(notices[0].block_id, format!("tn-{}", &digest16(tn1)[..12]));
+        assert_eq!(notices[1].block_id, format!("tn-{}", &digest16(tn2)[..12]));
+
+        let invalid_tn = "<task-notification><task-id>task-missing-status</task-id><summary>skip</summary></task-notification>";
+        let grouped_raw = format!(
+            "{body}\n{}",
+            four_line_task_reminder(&format!("{tn1}\n{invalid_tn}\n{tn2}"))
+        );
+        let (grouped_clean, grouped_notices) =
+            extract_trailing_tool_task_notifications(&grouped_raw);
+        assert_eq!(grouped_clean, body);
+        assert_eq!(grouped_notices.len(), 2);
+        assert_eq!(grouped_notices[0].raw, tn1);
+        assert_eq!(grouped_notices[1].raw, tn2);
+    }
+
+    #[test]
+    fn wo_01_8_preserves_trailing_post_tool_use_reminder_and_strips_preceding_notice() {
+        let body = "1\tcommand output";
+        let tn = "<task-notification><task-id>task-post</task-id><status>completed</status><summary>ok</summary></task-notification>";
+        let post_hook = "<system-reminder>\nPostToolUse hook additional context: lint passed\n</system-reminder>";
+        let raw = format!("{body}\n\n{}\n{post_hook}\n", four_line_task_reminder(tn));
+        let (clean, notices) = extract_trailing_tool_task_notifications(&raw);
+        assert_eq!(clean, format!("{body}\n{post_hook}\n"));
+        assert!(!clean.contains("<task-notification>"));
+        assert!(!clean.contains("NOT USER INPUT"));
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].raw, tn);
+
+        let no_marker = format!("{body}\n<system-reminder>\n{tn}\n</system-reminder>\n{post_hook}");
+        let (nm_clean, nm_notices) = extract_trailing_tool_task_notifications(&no_marker);
+        assert_eq!(nm_clean, no_marker);
+        assert!(nm_notices.is_empty());
+
+        let blank_status = "<task-notification><task-id>task-blank</task-id><status>   </status></task-notification>";
+        let invalid_only = format!("{body}\n{}", four_line_task_reminder(blank_status));
+        let (inv_clean, inv_notices) = extract_trailing_tool_task_notifications(&invalid_only);
+        assert_eq!(inv_clean, invalid_only);
+        assert!(inv_notices.is_empty());
+
+        let mid_notice = format!(
+            "{body}\n{}\ntrailing tool stdout",
+            four_line_task_reminder(tn)
+        );
+        let (mid_clean, mid_notices) = extract_trailing_tool_task_notifications(&mid_notice);
+        assert_eq!(mid_clean, mid_notice);
+        assert!(mid_notices.is_empty());
+
+        let unclosed_prefix = format!(
+            "// literal <system-reminder> without close\n{body}\n{}",
+            four_line_task_reminder(tn)
+        );
+        let (up_clean, up_notices) = extract_trailing_tool_task_notifications(&unclosed_prefix);
+        assert_eq!(
+            up_clean,
+            format!("// literal <system-reminder> without close\n{body}")
+        );
+        assert_eq!(up_notices.len(), 1);
+        assert_eq!(up_notices[0].raw, tn);
+    }
+
+    #[test]
+    fn wo_01_8_does_not_misclassify_source_code_literal_task_notification() {
+        let source = concat!(
+            "1\t#[test]\n",
+            "2\tfn keeps_task_pointer_literal() {\n",
+            "3\t    let doc = \"Use `<system-reminder>` for hooks\";\n",
+            "4\t    let ptr = \"[task-notification block=tn-edb5ea2bb17b]\";\n",
+            "5\t    let xml = \"<system-reminder>\\n[SYSTEM NOTIFICATION - NOT USER INPUT]\\n<task-notification><task-id>fake</task-id><status>completed</status></task-notification>\\n</system-reminder>\";\n",
+            "6\t    assert!(ptr.contains(\"tn-edb5ea2bb17b\") && !doc.is_empty() && !xml.is_empty());\n",
+            "7\t}"
+        );
+        let (clean, notices) = extract_trailing_tool_task_notifications(source);
+        assert_eq!(clean, source);
+        assert!(notices.is_empty());
+    }
+
+    #[test]
+    fn wo_01_8_extract_context_blocks_collects_and_dedups_tool_and_user_notices() {
+        let tn1 = "<task-notification><task-id>t1</task-id><status>completed</status><summary>one</summary></task-notification>";
+        let tn2 = "<task-notification><task-id>t2</task-id><status>failed</status><summary>two</summary></task-notification>";
+        let tn3 = "<task-notification><task-id>t3</task-id><status>completed</status><summary>three</summary></task-notification>";
+        let messages = vec![
+            json!({
+                "role": "user",
+                "content": format!("Check status\n{}", four_line_task_reminder(tn1))
+            }),
+            json!({
+                "role": "tool",
+                "content": format!("1\tread\n{}\n{}", four_line_task_reminder(tn1), four_line_task_reminder(tn2))
+            }),
+            json!({
+                "role": "tool",
+                "content": [
+                    { "type": "text", "text": "2\tpart-a" },
+                    { "type": "text", "text": format!("{}\n{}", four_line_task_reminder(tn2), four_line_task_reminder(tn3)) }
+                ]
+            }),
+            json!({
+                "role": "tool",
+                "content": "3\tlet ptr = \"[task-notification block=tn-edb5ea2bb17b]\";"
+            }),
+        ];
+        let blocks = extract_context_blocks(&messages);
+        let ids: Vec<String> = blocks.iter().map(|b| b.block_id.clone()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                format!("tn-{}", &digest16(tn1)[..12]),
+                format!("tn-{}", &digest16(tn2)[..12]),
+                format!("tn-{}", &digest16(tn3)[..12]),
+            ]
+        );
+        assert!(blocks.iter().all(|b| b.kind == "task-notice"));
+    }
+
+    #[tokio::test]
+    async fn wo_01_8_build_turn_renders_tool_notice_pointer_without_ghost_refs() {
+        let padding = "p".repeat(1024);
+        let tn1 = format!(
+            "<task-notification><task-id>bg-1</task-id><status>completed</status><summary>matched {padding}</summary></task-notification>"
+        );
+        let tn2 = format!(
+            "<task-notification><task-id>bg-2</task-id><status>failed</status><summary>orphan {padding}</summary></task-notification>"
+        );
+        let id1 = format!("tn-{}", &digest16(&tn1)[..12]);
+        let id2 = format!("tn-{}", &digest16(&tn2)[..12]);
+        let body = json!({
+            "messages": [
+                { "role": "user", "content": "Run checks" },
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": { "name": "Read", "arguments": "{\"path\":\"a.rs\"}" }
+                        }
+                    ]
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_1",
+                    "content": format!("1\tpub fn a() {{}}\n\n{}", four_line_task_reminder(&tn1))
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "orphan_call",
+                    "content": format!("2\tpub fn b() {{}}\n\n{}", four_line_task_reminder(&tn2))
+                }
+            ]
+        });
+
+        let with_cb = build_turn(
+            &body,
+            &TurnBuildOptions {
+                context_block_available: true,
+                ..Default::default()
+            },
+            &MediaBudgets::default(),
+        )
+        .await;
+        let with_cb_text = joined_text(&with_cb);
+        assert!(with_cb_text.contains("1\tpub fn a() {}"));
+        assert!(with_cb_text.contains("2\tpub fn b() {}"));
+        assert!(with_cb_text.contains(&format!("[task-notification block={id1}]")));
+        assert!(with_cb_text.contains(&format!("[task-notification block={id2}]")));
+        assert!(!with_cb_text.contains(&padding));
+        assert!(!with_cb_text.contains("<task-notification>"));
+        assert!(!with_cb_text.contains("NOT USER INPUT"));
+        let extracted_ids: HashSet<&str> = with_cb
+            .extracted_blocks
+            .iter()
+            .map(|b| b.block_id.as_str())
+            .collect();
+        assert!(extracted_ids.contains(id1.as_str()));
+        assert!(extracted_ids.contains(id2.as_str()));
+
+        let without_cb = build_turn(
+            &body,
+            &TurnBuildOptions {
+                context_block_available: false,
+                ..Default::default()
+            },
+            &MediaBudgets::default(),
+        )
+        .await;
+        let without_cb_text = joined_text(&without_cb);
+        assert!(without_cb_text.contains("1\tpub fn a() {}"));
+        assert!(without_cb_text.contains("2\tpub fn b() {}"));
+        assert!(without_cb_text.contains("[omitted background task notification]"));
+        assert!(!without_cb_text.contains("[task-notification block="));
+        assert!(!without_cb_text.contains("tn-"));
+        assert!(!without_cb_text.contains("cb-"));
+        assert!(!without_cb_text.contains(&padding));
+        assert!(!without_cb_text.contains("<task-notification>"));
+        assert!(!without_cb_text.contains("NOT USER INPUT"));
+    }
+
+    #[test]
+    fn wo_01_8_contains_ascii_ci_empty_needle_and_overlapping_balanced_tags() {
+        assert!(contains_ascii_ci("abc", ""));
+        assert!(contains_ascii_ci("", ""));
+        assert_eq!(find_balanced_tag_spans_ci("axaxa", "a", "xa"), vec![(0, 3)]);
+    }
+
+    #[test]
+    fn wo_01_8_strips_surrounding_notices_around_preserved_reminder() {
+        let tn1 = "<task-notification><task-id>s1</task-id><status>completed</status><summary>first</summary></task-notification>";
+        let tn2 = "<task-notification><task-id>s2</task-id><status>failed</status><summary>second</summary></task-notification>";
+        let post_hook =
+            "<system-reminder>\nPostToolUse hook additional context: ok\n</system-reminder>";
+
+        let raw = format!(
+            "  1\talpha\n\n{}\n{post_hook}\n{}\n",
+            four_line_task_reminder(tn1),
+            four_line_task_reminder(tn2)
+        );
+        let (clean, notices) = extract_trailing_tool_task_notifications(&raw);
+        assert_eq!(clean, format!("  1\talpha\n{post_hook}"));
+        assert_eq!(notices.len(), 2);
+        assert_eq!(notices[0].raw, tn1);
+        assert_eq!(notices[1].raw, tn2);
+
+        let leading_removed = format!(
+            "{}\n{post_hook}\n{}\n",
+            four_line_task_reminder(tn1),
+            four_line_task_reminder(tn2)
+        );
+        let (lead_clean, lead_notices) = extract_trailing_tool_task_notifications(&leading_removed);
+        assert_eq!(lead_clean, post_hook);
+        assert_eq!(lead_notices.len(), 2);
+    }
+
+    #[test]
+    fn wo_01_8_extract_context_blocks_reads_unique_user_string_and_text_parts() {
+        let tn_str = "<task-notification><task-id>u-str</task-id><status>completed</status><summary>from string</summary></task-notification>";
+        let tn_arr = "<task-notification><task-id>u-arr</task-id><status>failed</status><summary>from text part</summary></task-notification>";
+        let tn_skip = "<task-notification><task-id>u-skip</task-id><status>completed</status><summary>from non-text part</summary></task-notification>";
+        let messages = vec![
+            json!({
+                "role": "user",
+                "content": four_line_task_reminder(tn_str)
+            }),
+            json!({
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": four_line_task_reminder(tn_arr) },
+                    { "type": "image_url", "text": four_line_task_reminder(tn_skip) }
+                ]
+            }),
+        ];
+        let ids: Vec<String> = extract_context_blocks(&messages)
+            .into_iter()
+            .map(|b| b.block_id)
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                format!("tn-{}", &digest16(tn_str)[..12]),
+                format!("tn-{}", &digest16(tn_arr)[..12]),
+            ]
+        );
+    }
+
+    #[test]
+    fn wo_01_8_client_session_of_extracts_anthropic_metadata_session_id() {
+        let empty = BTreeMap::new();
+
+        // JSON metadata.user_id with session_id / sessionId / fallback / trim.
+        assert_eq!(
+            client_session_of(
+                &empty,
+                &json!({
+                    "metadata": {
+                        "user_id": "{\"device_id\":\"d1\",\"session_id\":\"sess-json-123\"}"
+                    }
+                })
+            ),
+            "sess-json-123"
+        );
+        assert_eq!(
+            client_session_of(
+                &empty,
+                &json!({
+                    "metadata": {
+                        "user_id": "{\"device_id\":\"d1\",\"sessionId\":\"sess-camel-456\"}"
+                    }
+                })
+            ),
+            "sess-camel-456"
+        );
+        assert_eq!(
+            client_session_of(
+                &empty,
+                &json!({
+                    "metadata": {
+                        "user_id": "  {\"session_id\":\"  \",\"sessionId\":\"  sess-fb  \"}  "
+                    }
+                })
+            ),
+            "sess-fb"
+        );
+
+        // Legacy Claude Code format: last `_session_` segment wins.
+        assert_eq!(
+            client_session_of(
+                &empty,
+                &json!({
+                    "metadata": {
+                        "user_id": "user_abc_account_123_session_550e8400-e29b"
+                    }
+                })
+            ),
+            "550e8400-e29b"
+        );
+        assert_eq!(
+            client_session_of(
+                &empty,
+                &json!({
+                    "metadata": {
+                        "user_id": "user_abc_session_old_session_new-uuid"
+                    }
+                })
+            ),
+            "new-uuid"
+        );
+
+        // Reject account-only or blank session_id values (avoid cross-chat collision).
+        for bad in [
+            json!({ "metadata": { "user_id": "user_only_no_session" } }),
+            json!({ "metadata": { "user_id": "{\"session_id\":\"   \"}" } }),
+            json!({ "metadata": { "user_id": "{\"device_id\":\"d_session_leak\"}" } }),
+            json!({ "metadata": { "user_id": "{\"session_id\":123}" } }),
+            json!({ "metadata": { "user_id": "user_abc_session_   " } }),
+            json!({ "metadata": { "user_id": 42 } }),
+            json!({ "metadata": "not-an-object" }),
+            json!({}),
+        ] {
+            assert_eq!(client_session_of(&empty, &bad), "", "body={bad}");
+        }
+
+        // Preserve existing header and top-level precedence over metadata.user_id.
+        let mut headers = BTreeMap::new();
+        headers.insert("x-session-id".to_string(), "hdr-sess".to_string());
+        let with_all = json!({
+            "prompt_cache_key": "pck-sess",
+            "user": "top-user",
+            "metadata": { "user_id": "{\"session_id\":\"meta-sess\"}" }
+        });
+        assert_eq!(client_session_of(&headers, &with_all), "hdr-sess");
+        assert_eq!(client_session_of(&empty, &with_all), "pck-sess");
+        assert_eq!(
+            client_session_of(
+                &empty,
+                &json!({
+                    "user": "top-user",
+                    "metadata": { "user_id": "{\"session_id\":\"meta-sess\"}" }
+                })
+            ),
+            "top-user"
+        );
+
+        // Truncate extracted session_id to 128 chars (both JSON and legacy paths, UTF-8 safe).
+        let long_ascii = "a".repeat(150);
+        let long_utf8 = "界".repeat(140);
+        let expected_ascii: String = long_ascii.chars().take(128).collect();
+        let expected_utf8: String = long_utf8.chars().take(128).collect();
+        assert_eq!(
+            client_session_of(
+                &empty,
+                &json!({
+                    "metadata": {
+                        "user_id": json!({ "session_id": long_ascii }).to_string()
+                    }
+                })
+            ),
+            expected_ascii
+        );
+        assert_eq!(
+            client_session_of(
+                &empty,
+                &json!({
+                    "metadata": {
+                        "user_id": format!("user_abc_session_{long_utf8}")
+                    }
+                })
+            ),
+            expected_utf8
+        );
+    }
+
+    #[test]
+    fn wo_01_8_extract_trailing_tool_graft_token_basic_and_priority() {
+        let t1 = "mgraft_0123456789abcdef01234567";
+        let t2 = "mgraft_fedcba9876543210fedcba98";
+
+        // Single trailing tool message with string JSON content.
+        assert_eq!(
+            extract_trailing_tool_graft_token(&[
+                json!({ "role": "user", "content": "hi" }),
+                json!({
+                    "role": "tool",
+                    "content": format!(r#"{{"activated":true,"graftToken":"{t1}"}}"#)
+                }),
+            ]),
+            Some(t1.to_string())
+        );
+
+        // Content block array: reads text parts, ignores non-text parts.
+        assert_eq!(
+            extract_trailing_tool_graft_token(&[json!({
+                "role": "tool",
+                "content": [
+                    { "type": "text", "text": format!("token: {t1}") },
+                    { "type": "image_url", "text": t2 }
+                ]
+            })]),
+            Some(t1.to_string())
+        );
+        assert_eq!(
+            extract_trailing_tool_graft_token(&[json!({
+                "role": "tool",
+                "content": [{ "type": "image_url", "text": t1 }]
+            })]),
+            None
+        );
+
+        // Multiple valid tokens in one message: last (newest) wins; trailing invalid token skipped.
+        assert_eq!(
+            extract_trailing_tool_graft_token(&[json!({
+                "role": "tool",
+                "content": format!("first={t1} second={t2}")
+            })]),
+            Some(t2.to_string())
+        );
+        assert_eq!(
+            extract_trailing_tool_graft_token(&[json!({
+                "role": "tool",
+                "content": format!("valid={t1} bad=mgraft_0123")
+            })]),
+            Some(t1.to_string())
+        );
+
+        // Two trailing tool messages: newest message wins; falls back to earlier trailing tool message.
+        assert_eq!(
+            extract_trailing_tool_graft_token(&[
+                json!({ "role": "assistant", "content": "calling tools" }),
+                json!({ "role": "tool", "content": t1 }),
+                json!({ "role": "tool", "content": t2 }),
+            ]),
+            Some(t2.to_string())
+        );
+        assert_eq!(
+            extract_trailing_tool_graft_token(&[
+                json!({ "role": "assistant", "content": "calling tools" }),
+                json!({ "role": "tool", "content": t1 }),
+                json!({ "role": "tool", "content": "no token here" }),
+            ]),
+            Some(t1.to_string())
+        );
+
+        // Bare token and non-ASCII neighboring chars match cleanly.
+        assert_eq!(
+            extract_trailing_tool_graft_token(&[json!({ "role": "tool", "content": t1 })]),
+            Some(t1.to_string())
+        );
+        assert_eq!(
+            extract_trailing_tool_graft_token(&[json!({
+                "role": "tool",
+                "content": format!("令牌{t1}已激活")
+            })]),
+            Some(t1.to_string())
+        );
+    }
+
+    #[test]
+    fn wo_01_8_extract_trailing_tool_graft_token_rejects_non_trailing_and_bad_boundaries() {
+        let valid = "mgraft_0123456789abcdef01234567";
+
+        // Empty slice and non-trailing/non-tool roles.
+        assert_eq!(extract_trailing_tool_graft_token(&[]), None);
+        assert_eq!(
+            extract_trailing_tool_graft_token(&[
+                json!({ "role": "tool", "content": valid }),
+                json!({ "role": "user", "content": "next turn" }),
+            ]),
+            None
+        );
+        assert_eq!(
+            extract_trailing_tool_graft_token(&[
+                json!({ "role": "tool", "content": valid }),
+                json!({ "role": "assistant", "content": "done" }),
+            ]),
+            None
+        );
+        assert_eq!(
+            extract_trailing_tool_graft_token(&[json!({ "role": "user", "content": valid })]),
+            None
+        );
+        assert_eq!(
+            extract_trailing_tool_graft_token(&[json!({ "role": "assistant", "content": valid })]),
+            None
+        );
+        // Must not cross an intervening non-tool message into older tool history.
+        assert_eq!(
+            extract_trailing_tool_graft_token(&[
+                json!({ "role": "tool", "content": valid }),
+                json!({ "role": "assistant", "content": "old turn" }),
+                json!({ "role": "tool", "content": "unrelated output" }),
+            ]),
+            None
+        );
+
+        // Invalid length, case, non-hex chars, missing content, and word boundaries.
+        for bad in [
+            "mgraft_0123456789abcdef0123456",   // 23 hex chars
+            "mgraft_0123456789abcdef012345678", // 25 hex chars
+            "mgraft_0123456789ABCDEF01234567",  // uppercase hex
+            "mgraft_0123456789abcdef0123456g",  // non-hex char
+            "xmgraft_0123456789abcdef01234567", // leading letter
+            "0mgraft_0123456789abcdef01234567", // leading digit
+            "_mgraft_0123456789abcdef01234567", // leading underscore
+            "mgraft_0123456789abcdef01234567_", // trailing underscore
+            "mgraft_0123456789abcdef01234567g", // trailing letter
+        ] {
+            assert_eq!(
+                extract_trailing_tool_graft_token(&[json!({ "role": "tool", "content": bad })]),
+                None,
+                "bad={bad}"
+            );
+        }
+        assert_eq!(
+            extract_trailing_tool_graft_token(&[json!({ "role": "tool" })]),
+            None
+        );
+        assert_eq!(
+            extract_trailing_tool_graft_token(&[json!({ "role": "tool", "content": null })]),
+            None
         );
     }
 }

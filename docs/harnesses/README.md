@@ -1,13 +1,13 @@
 # Harness 接入说明
 
-`molten` 在入口层统一接受 OpenAI Chat Completions、OpenAI Responses 与 Anthropic Messages 三种协议，投影至单一规范化轮次表示，并调度至单后端或同进程双后端推理运行时（`acp`、`dsh --profile acp`、`claude-code`、`gemini-api`）。本目录登记已完成结构锚点校准与离线契约验证的下游编码客户端。核心协议规范见 [PROTOCOLS.md](../PROTOCOLS.md)，上游驱动与双后端并存规范见 [DRIVERS.md](../DRIVERS.md)。
+`molten` 在入口层统一接受 OpenAI Chat Completions、OpenAI Responses 与 Anthropic Messages 三种协议，投影至单一规范化轮次表示，并调度至单后端或同进程多后端推理运行时（`acp`、`dsh --profile acp`、`claude-code`、`gemini-api`、`codex`）。本目录登记已完成结构锚点校准与离线契约验证的下游编码客户端。核心协议规范见 [PROTOCOLS.md](../PROTOCOLS.md)，上游驱动与多后端并存规范见 [DRIVERS.md](../DRIVERS.md)。
 
 ```mermaid
 flowchart LR
   Q["Qoder (~/.qoder/settings.json)"] -->|"Chat Completions"| G["Optional Gateway (magpie :3425)"]
   D["dsh (~/.dsh/profiles/*/cordis.patch.yml)"] -->|"openai-completions"| G
   G -->|"127.0.0.1:8318/v1 (or :8319/v1)"| M["molten"]
-  M -->|"acp / dsh --profile acp / claude-code / gemini-api"| U["Upstream Reasoning Runtime(s)"]
+  M -->|"acp / dsh --profile acp / claude-code / gemini-api / codex"| U["Upstream Reasoning Runtime(s)"]
 ```
 
 | 维度 | [Qoder](qoder.md) | [DeepSeek Harness（dsh）](dsh.md) |

@@ -2,7 +2,7 @@
 
 This directory contains the reproducible evaluation harnesses and audited reports measuring how `molten` v0.1 orthogonally disaggregates monolithic coding harnesses (`s = (m, h)` -> `(m, h_down, h_up)`, cf. *HarnessTax* `arXiv:2612.05657`, *What Does a Harness Buy* `arXiv:2610.04433`, *MiniMax Code* `arXiv:2612.13801`) — evaluating task equivalence, `0.02x` prefix-cache & `4.00x` output economics, Eager vs. Lazy MCP client behavior, wire compression, loopback MCP latency, and zero-escape isolation on unmodified binaries under a locked base model (**DeepSeek-Flash / `DeepSeek-V4.1-Flash`**, `reasoning_effort = high`, `max_tokens = 256000`, `context_window = 1048576`, zero web tools, official `$0.30 / $0.006 / $1.20` per `1M` peak pricing).
 
-> **Scope of Accountability**: All reports in `benches/results/` strictly evaluate the empirical coding effectiveness and systems efficiency of the shipped single-host `molten` v0.1 binary, making zero claims regarding future multi-host roadmap features.
+> **Scope of Accountability**: All reports in `benches/results/` strictly evaluate the empirical coding effectiveness and systems efficiency of the single-host `molten` v0.1 release baseline; subsequent single-SQLite kernel, unified `/v1/mcp` bus, and AEAD vault convergence changes preserve the same loopback wire protocol and do not alter these recorded trial results.
 
 ## Published Reports & Datasets
 

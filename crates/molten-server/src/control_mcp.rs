@@ -32,7 +32,9 @@ use molten_mcp::fabric::{
     ExecutionFabricRegistry, FabricToolOutcome, PlaneWorkerRegistration,
     default_workspace_bootstrap_tools,
 };
-use molten_mcp::interceptor::InterceptorChain;
+use molten_mcp::interceptor::{
+    InterceptDecision, InterceptorChain, SyscallContext, ToolResultMutation,
+};
 use molten_mcp::pool::McpPoolManager;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -182,6 +184,7 @@ pub struct ControlMcpState {
     pub state_dir: PathBuf,
     pub mcp_pool: Option<Arc<McpPoolManager>>,
     pub execution_fabric: Option<Arc<ExecutionFabricRegistry>>,
+    pub interceptor_chain: Option<Arc<InterceptorChain>>,
     pub context_store: Option<Arc<ContextStore>>,
     pub models_provider: Option<Arc<dyn Fn() -> Vec<Value> + Send + Sync>>,
     static_endpoint_plane_ids: Vec<String>,
@@ -221,6 +224,7 @@ impl ControlMcpState {
             state_dir: PathBuf::new(),
             mcp_pool: None,
             execution_fabric: None,
+            interceptor_chain: None,
             context_store: None,
             models_provider: None,
             static_endpoint_plane_ids,
@@ -241,6 +245,11 @@ impl ControlMcpState {
 
     pub fn with_execution_fabric(mut self, fabric: Arc<ExecutionFabricRegistry>) -> Self {
         self.execution_fabric = Some(fabric);
+        self
+    }
+
+    pub fn with_interceptor_chain(mut self, chain: Arc<InterceptorChain>) -> Self {
+        self.interceptor_chain = Some(chain);
         self
     }
 
@@ -461,6 +470,52 @@ pub fn unified_mcp_router(state: Arc<ControlMcpState>) -> Router {
         .with_state(state)
 }
 
+/// Router exposing the authenticated per-plane MCP endpoint at `POST /v1/planes/:plane_id/mcp`.
+/// Kept separate from [`unified_mcp_router`] until callers replace the legacy plane MCP mount.
+pub fn authenticated_plane_mcp_router(state: Arc<ControlMcpState>) -> Router {
+    Router::new()
+        .route(
+            "/v1/planes/:plane_id/mcp",
+            post(handle_authenticated_plane_mcp).get(handle_mcp_get_method_not_allowed),
+        )
+        .with_state(state)
+}
+
+async fn handle_authenticated_plane_mcp(
+    State(state): State<Arc<ControlMcpState>>,
+    MaybePeerIp(peer_ip): MaybePeerIp,
+    Path(plane_id): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let decision = authorize_request(state.ssh_auth.as_deref(), &state.key, &headers, peer_ip);
+    if !decision.is_ok() {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            json!({ "error": decision.denial_reason() }),
+        );
+    }
+    let plane = plane_id.trim();
+    if !is_valid_plane_id(plane) {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            jsonrpc_error(
+                Value::Null,
+                -32602,
+                &format!("invalid execution plane id: {plane}"),
+            ),
+        );
+    }
+    handle_mcp_request(
+        state,
+        peer_ip,
+        RequestContext::with_scope(headers, Some(plane.to_string()), None),
+        body,
+        true,
+    )
+    .await
+}
+
 async fn handle_mcp_get_method_not_allowed() -> Response {
     Response::builder()
         .status(StatusCode::METHOD_NOT_ALLOWED)
@@ -625,7 +680,12 @@ async fn handle_mcp_request(
         },
         "tools/list" => {
             if unified {
-                jsonrpc_result(id, json!({ "tools": unified_tool_defs(&state, &ctx) }))
+                match refresh_plane_catalog_on_demand(&state, &ctx).await {
+                    Ok(()) => {
+                        jsonrpc_result(id, json!({ "tools": unified_tool_defs(&state, &ctx) }))
+                    }
+                    Err((code, message)) => jsonrpc_error(id, code, &message),
+                }
             } else {
                 jsonrpc_result(id, json!({ "tools": tool_defs() }))
             }
@@ -925,6 +985,66 @@ fn resolve_plane_for_dispatch(
     Ok(resolved.plane.map(|plane| plane.id))
 }
 
+fn filter_remote_plane_tools(tools: Vec<Value>) -> Vec<Value> {
+    tools
+        .into_iter()
+        .filter(|tool| {
+            tool.get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .is_some_and(|name| !is_molten_control_tool(name) && !is_filtered_plane_tool(name))
+        })
+        .collect()
+}
+
+async fn refresh_plane_catalog_on_demand(
+    state: &ControlMcpState,
+    ctx: &RequestContext,
+) -> Result<(), (i64, String)> {
+    let Some(fabric) = state.execution_fabric.as_ref() else {
+        return Ok(());
+    };
+    let session_id = resolve_existing_session_for_context(state, ctx, None, None);
+    let Some(plane_id) = resolve_plane_for_dispatch(state, ctx, None, session_id.as_deref())
+        .ok()
+        .flatten()
+    else {
+        return Ok(());
+    };
+    if plane_id == "local" {
+        return Ok(());
+    }
+    if fabric.has_live_worker(&plane_id) {
+        if filter_remote_plane_tools(fabric.plane_tools(&plane_id)).is_empty() {
+            match fabric.refresh_worker_tools(&plane_id).await {
+                Ok(tools) => {
+                    let filtered = filter_remote_plane_tools(tools);
+                    if !filtered.is_empty() {
+                        fabric.cache_plane_tools(&plane_id, filtered);
+                    }
+                }
+                Err(err) => return Err((-32603, err)),
+            }
+        }
+    } else if fabric.endpoint(&plane_id).is_some() && !fabric.has_endpoint_catalog(&plane_id) {
+        match fabric.refresh_endpoint_tools(&plane_id).await {
+            Ok(tools) => {
+                let filtered = filter_remote_plane_tools(tools);
+                if !filtered.is_empty() {
+                    fabric.cache_plane_tools(&plane_id, filtered);
+                }
+            }
+            Err(err) => {
+                if ctx.path_plane_id.is_some() {
+                    return Err((-32603, err));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn unified_tool_defs(state: &ControlMcpState, ctx: &RequestContext) -> Vec<Value> {
     let mut tools = tool_defs();
     let mut seen: BTreeSet<String> = tools
@@ -946,7 +1066,7 @@ fn unified_tool_defs(state: &ControlMcpState, ctx: &RequestContext) -> Vec<Value
                 tools
             }
         }
-        _ => default_workspace_bootstrap_tools(),
+        _ => Vec::new(),
     };
     for tool in workspace_tools {
         let Some(name) = tool
@@ -1111,12 +1231,13 @@ fn tool_definition(name: &str) -> Option<Value> {
         })),
         "molten_session_activate" => Some(json!({
             "name": name,
-            "description": "Explicitly declare activation and take over a session (defaults to 'latest' when both session_id and client_session_id are omitted) for the current control endpoint. Preempts and clears any previous in-flight turn or client-suspended tool interaction while preserving committed history and persisted plane bindings, and optionally rebinds execution planes atomically.",
+            "description": "Explicitly declare activation and take over a session (defaults to 'latest' when both session_id and client_session_id are omitted) for the current control endpoint. Preempts and clears any previous in-flight turn or client-suspended tool interaction while preserving committed history and persisted plane bindings, optionally rebinds execution planes atomically, grafts caller client_scope, and appends a session_preempted ledger event.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "session_id": { "type": "string" },
                     "client_session_id": { "type": "string" },
+                    "client_scope": { "type": "string" },
                     "planes": {
                         "type": "array",
                         "items": {
@@ -1253,13 +1374,17 @@ fn tool_definition(name: &str) -> Option<Value> {
         })),
         "molten_session_sync" => Some(json!({
             "name": name,
-            "description": "Pull-mode incremental session sync using a monotonic seq cursor. Optionally claims Active Control Endpoint authority when activate=true, preempting any in-flight turn on the displaced endpoint (409 session_preempted) and grafting the caller client scope.",
+            "description": "Pull-mode session sync over the monotonic seq ledger. Omitting since_seq automatically fetches the latest tail window in one round-trip (tail=true); passing explicit since_seq without tail=true keeps forward cursor pagination. Optionally claims Active Control Endpoint authority when activate=true, preempting any in-flight turn on the displaced endpoint (409 session_preempted) and grafting the caller client scope.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "session_id": { "type": "string" },
                     "since_seq": { "type": "integer" },
                     "limit": { "type": "integer" },
+                    "tail": {
+                        "type": "boolean",
+                        "description": "Fetch the latest tail window in a single round-trip; defaults to true when since_seq is omitted. Passing explicit since_seq without tail=true keeps forward cursor pagination."
+                    },
                     "activate": { "type": "boolean" },
                     "client_scope": { "type": "string" },
                 },
@@ -1360,7 +1485,7 @@ fn call_tool(
         "molten_plane_delete" => tool_plane_delete(state, map),
         "molten_session_list" => tool_session_list(state),
         "molten_session_bind_planes" => tool_session_bind_planes(state, map),
-        "molten_session_activate" => tool_session_activate(state, map),
+        "molten_session_activate" => tool_session_activate(state, ctx, map),
         "molten_session_sync" => tool_session_sync(state, ctx, map),
         "molten_vault_status" => tool_vault_status(state, map),
         "molten_vault_add_pattern" => tool_vault_add_pattern(state, map),
@@ -1704,6 +1829,7 @@ async fn dispatch_remote_tool_and_record(
     };
 
     let ledger_arguments = arguments.clone();
+    let syscall_ctx = SyscallContext::new(&ledger_sid, trimmed_tool).with_plane_id(&plane_id);
     let vault_redaction = state.features.vault_redaction;
     if vault_redaction {
         state
@@ -1712,17 +1838,25 @@ async fn dispatch_remote_tool_and_record(
         if let Some(sub_sid) = subagent_sid.as_deref() {
             state.vault.rehydrate_outbound_json(sub_sid, &mut arguments);
         }
-        if let Err(unresolved) = InterceptorChain::unredact_json_checked(
+    }
+    if let Some(chain) = state.interceptor_chain.as_ref()
+        && let InterceptDecision::ShortCircuit { content, is_error } =
+            chain.on_tool_call(&syscall_ctx, &mut arguments)
+    {
+        return json!({ "content": content, "isError": is_error });
+    }
+    if vault_redaction
+        && let Err(unresolved) = InterceptorChain::unredact_json_checked(
             &state.vault,
             &ledger_sid,
             trimmed_tool,
             &mut arguments,
-        ) {
-            return mcp_error_result(InterceptorChain::format_unresolved_vault_handles_error(
-                trimmed_tool,
-                &unresolved,
-            ));
-        }
+        )
+    {
+        return mcp_error_result(InterceptorChain::format_unresolved_vault_handles_error(
+            trimmed_tool,
+            &unresolved,
+        ));
     }
 
     let dispatch_sid = subagent_sid.as_deref().unwrap_or(&ledger_sid);
@@ -1751,7 +1885,8 @@ async fn dispatch_remote_tool_and_record(
             "tool '{trimmed_tool}' is not available on execution plane '{plane_id}'"
         ));
     };
-    if vault_redaction {
+    let mut result_is_error = is_error;
+    if state.interceptor_chain.is_some() || vault_redaction {
         for block in content.iter_mut() {
             let Some(block_object) = block.as_object_mut() else {
                 continue;
@@ -1762,13 +1897,22 @@ async fn dispatch_remote_tool_and_record(
             let Some(text) = block_object.get("text").and_then(Value::as_str) else {
                 continue;
             };
-            let scrubbed = state
-                .vault
-                .scrub_inbound_text(&ledger_sid, trimmed_tool, text);
-            block_object.insert("text".to_string(), Value::String(scrubbed));
+            let mut updated = text.to_string();
+            if let Some(chain) = state.interceptor_chain.as_ref() {
+                let mut mutation = ToolResultMutation::new(updated, result_is_error);
+                chain.on_tool_result(&syscall_ctx, &mut mutation);
+                updated = mutation.text;
+                result_is_error = mutation.is_error;
+            }
+            if vault_redaction {
+                updated = state
+                    .vault
+                    .scrub_inbound_text(&ledger_sid, trimmed_tool, &updated);
+            }
+            block_object.insert("text".to_string(), Value::String(updated));
         }
     }
-    let result = json!({ "content": content, "isError": is_error });
+    let result = json!({ "content": content, "isError": result_is_error });
 
     let is_error = result
         .get("isError")
@@ -2049,7 +2193,6 @@ fn tool_plane_list(state: &ControlMcpState) -> Result<Value, String> {
     Ok(json!({
         "allowedPlanes": state.allowed_planes.clone(),
         "defaultPlane": effective_default_plane(state),
-        "templates": rows,
         "planes": rows,
     }))
 }
@@ -2324,10 +2467,25 @@ fn collect_session_views(state: &ControlMcpState) -> BTreeMap<String, SessionVie
             .map(|prev| branch.at >= prev)
             .unwrap_or(true);
         if newer {
+            let summary = branch
+                .opening
+                .as_deref()
+                .map(summarize_opening)
+                .unwrap_or_default();
+            if !summary.is_empty() || view.opening_summary.is_empty() {
+                view.opening_summary = summary;
+            }
             view.client_session_fp = branch.client_session_fp.filter(|fp| !fp.is_empty());
             view.model = branch.model;
             view.backend = branch.backend;
             view.last_active_at = Some(branch.at);
+        } else if view.opening_summary.is_empty()
+            && let Some(raw) = branch.opening.as_deref()
+        {
+            let summary = summarize_opening(raw);
+            if !summary.is_empty() {
+                view.opening_summary = summary;
+            }
         }
     }
     for info in state.inspector.live_sessions() {
@@ -3088,13 +3246,91 @@ fn resolve_sync_selector(
     }
 }
 
+fn resolve_client_scope_arg(ctx: &RequestContext, map: &Map<String, Value>) -> Option<String> {
+    arg_str(map, "client_scope")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| extract_header_client_scope(ctx))
+}
+
+fn graft_scope_and_record_preemption(
+    state: &ControlMcpState,
+    scope: Option<&str>,
+    session_id: &str,
+    bound_plane: Option<String>,
+    outcome: &SessionActivationOutcome,
+    trigger_source: &str,
+    explicit_target: bool,
+) -> Result<(), String> {
+    if let Some(scope_value) = scope
+        && let Err(err) = state
+            .book
+            .bind_client_scope_to_session(scope_value, session_id)
+    {
+        return Err(format!(
+            "scope_bind_failed: session '{session_id}' takeover already executed (activated={}, preempted_in_flight={}, cleared_pending_suspend={}), but failed to bind client_scope '{scope_value}': {err}; do not blindly retry takeover",
+            outcome.activated, outcome.preempted_in_flight, outcome.cleared_pending_suspend
+        ));
+    }
+    let summary = format!(
+        "session activated and taken over (preempted_in_flight={}, cleared_pending_suspend={})",
+        outcome.preempted_in_flight, outcome.cleared_pending_suspend
+    );
+    let event_payload = json!({
+        "activated": outcome.activated,
+        "preemptedInFlight": outcome.preempted_in_flight,
+        "clearedPendingSuspend": outcome.cleared_pending_suspend,
+        "graftedClientScope": scope,
+        "initiatorScope": scope,
+        "targetSessionId": session_id,
+        "triggerSource": trigger_source,
+        "explicitTarget": explicit_target,
+    });
+    let seq = state.book.append_session_event(
+        session_id,
+        SessionEventKind::SessionPreempted,
+        bound_plane,
+        None,
+        None,
+        None,
+        summary,
+        Some(event_payload),
+    );
+    if seq == 0 {
+        return Err(format!(
+            "persist_failed: session '{session_id}' takeover already executed (activated={}, preempted_in_flight={}, cleared_pending_suspend={}, grafted_client_scope={}), but failed to persist session_preempted ledger event (seq=0); do not blindly retry takeover",
+            outcome.activated,
+            outcome.preempted_in_flight,
+            outcome.cleared_pending_suspend,
+            scope.unwrap_or("")
+        ));
+    }
+    Ok(())
+}
+
+fn load_sync_events(
+    book: &BranchBook,
+    selector: &str,
+    since_seq: u64,
+    limit: usize,
+    tail_window: bool,
+) -> Result<SessionSyncBatch, SessionSelectorError> {
+    if tail_window {
+        book.sync_session_events_tail(selector, limit)
+    } else {
+        book.sync_session_events(selector, since_seq, limit)
+    }
+}
+
 fn fetch_sync_batch(
     state: &ControlMcpState,
     selector: &str,
     since_seq: u64,
     limit: usize,
+    tail_window: bool,
 ) -> Result<(SessionSyncBatch, bool), String> {
-    match state.book.sync_session_events(selector, since_seq, limit) {
+    match load_sync_events(&state.book, selector, since_seq, limit, tail_window) {
         Ok(batch) => Ok((batch, false)),
         Err(SessionSelectorError::NotFound(_)) => {
             let resolved = resolve_session(state, Some(selector), None, true).map_err(|err| {
@@ -3104,10 +3340,13 @@ fn fetch_sync_batch(
                     err
                 }
             })?;
-            match state
-                .book
-                .sync_session_events(&resolved.session_id, since_seq, limit)
-            {
+            match load_sync_events(
+                &state.book,
+                &resolved.session_id,
+                since_seq,
+                limit,
+                tail_window,
+            ) {
                 Ok(batch) => Ok((batch, false)),
                 Err(SessionSelectorError::NotFound(_))
                     if state
@@ -3118,7 +3357,7 @@ fn fetch_sync_batch(
                     Ok((
                         SessionSyncBatch {
                             session_id: resolved.session_id.clone(),
-                            since_seq,
+                            since_seq: if tail_window { 0 } else { since_seq },
                             latest_seq: state.book.latest_session_seq(&resolved.session_id),
                             earliest_seq: 0,
                             next_since_seq: 0,
@@ -3142,6 +3381,10 @@ fn tool_session_sync(
     map: &Map<String, Value>,
 ) -> Result<Value, String> {
     let selector = resolve_sync_selector(state, ctx, map)?;
+    let explicit_since_seq = map.contains_key("since_seq");
+    let tail_param = arg_bool(map, "tail");
+    let use_tail_window =
+        tail_param == Some(true) || (tail_param != Some(false) && !explicit_since_seq);
     let since_seq = parse_non_negative_u64(map, "since_seq", 0)?;
     let raw_limit = parse_non_negative_usize(map, "limit", DEFAULT_SYNC_LIMIT)?;
     if raw_limit == 0 {
@@ -3150,7 +3393,8 @@ fn tool_session_sync(
     let limit = raw_limit.min(MAX_SYNC_LIMIT);
     let activate = arg_bool(map, "activate").unwrap_or(false);
 
-    let (mut batch, is_live_only) = fetch_sync_batch(state, &selector, since_seq, limit)?;
+    let (mut batch, is_live_only) =
+        fetch_sync_batch(state, &selector, since_seq, limit, use_tail_window)?;
 
     let bound_plane = session_bound_specs(state, &batch.session_id)
         .first()
@@ -3164,7 +3408,7 @@ fn tool_session_sync(
         .zip(state_plane_id)
         .map(|(fabric, pid)| fabric.plane_execution_state(pid));
 
-    let activation = if activate {
+    let (activation, graft_token) = if activate {
         let outcome = state.inspector.activate_session(&batch.session_id)?;
         if is_live_only {
             let opening = state
@@ -3177,76 +3421,51 @@ fn tool_session_sync(
                 .book
                 .ensure_external_session(Some(&batch.session_id), &opening);
         }
-        let scope = arg_str(map, "client_scope")
+        let scope = resolve_client_scope_arg(ctx, map);
+        let explicit_target = arg_str(map, "session_id")
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .or_else(|| extract_header_client_scope(ctx));
-        if let Some(scope_value) = scope.as_deref() {
-            if let Err(err) = state
-                .book
-                .bind_client_scope_to_session(scope_value, &batch.session_id)
-            {
-                return Err(format!(
-                    "scope_bind_failed: session '{}' takeover already executed (activated={}, preempted_in_flight={}, cleared_pending_suspend={}), but failed to bind client_scope '{scope_value}': {err}; do not blindly retry takeover",
-                    batch.session_id,
-                    outcome.activated,
-                    outcome.preempted_in_flight,
-                    outcome.cleared_pending_suspend
-                ));
-            }
-        }
-        let summary = format!(
-            "session activated and taken over (preempted_in_flight={}, cleared_pending_suspend={})",
-            outcome.preempted_in_flight, outcome.cleared_pending_suspend
-        );
-        let event_payload = json!({
-            "activated": outcome.activated,
-            "preemptedInFlight": outcome.preempted_in_flight,
-            "clearedPendingSuspend": outcome.cleared_pending_suspend,
-            "graftedClientScope": scope,
-        });
-        let seq = state.book.append_session_event(
+            .is_some_and(|sid| !sid.is_empty() && sid != "latest")
+            || ctx.path_session_id.is_some()
+            || extract_header_session_id(ctx).is_some()
+            || ctx.meta_session_id.is_some();
+        graft_scope_and_record_preemption(
+            state,
+            scope.as_deref(),
             &batch.session_id,
-            SessionEventKind::SessionPreempted,
             bound_plane.clone(),
-            None,
-            None,
-            None,
-            summary,
-            Some(event_payload),
-        );
-        if seq == 0 {
-            return Err(format!(
-                "persist_failed: session '{}' takeover already executed (activated={}, preempted_in_flight={}, cleared_pending_suspend={}, grafted_client_scope={}), but failed to persist session_preempted ledger event (seq=0); do not blindly retry takeover",
-                batch.session_id,
-                outcome.activated,
-                outcome.preempted_in_flight,
-                outcome.cleared_pending_suspend,
-                scope.as_deref().unwrap_or("")
-            ));
-        }
+            &outcome,
+            "mcp_sync",
+            explicit_target,
+        )?;
         let session_id = batch.session_id;
-        batch = state
-            .book
-            .sync_session_events(&session_id, since_seq, limit)
+        batch = load_sync_events(&state.book, &session_id, since_seq, limit, use_tail_window)
             .map_err(|err| {
                 format!(
                     "persist_failed: session '{session_id}' takeover already executed, but failed to reload event snapshot: {err}; do not blindly retry takeover"
                 )
             })?;
-        json!({
-            "activated": outcome.activated,
-            "preemptedInFlight": outcome.preempted_in_flight,
-            "clearedPendingSuspend": outcome.cleared_pending_suspend,
-            "graftedClientScope": scope,
-        })
+        let graft_token = state.book.issue_graft_token(&session_id);
+        (
+            json!({
+                "activated": outcome.activated,
+                "preemptedInFlight": outcome.preempted_in_flight,
+                "clearedPendingSuspend": outcome.cleared_pending_suspend,
+                "graftedClientScope": scope,
+                "graftToken": graft_token,
+            }),
+            Some(graft_token),
+        )
     } else {
-        Value::Null
+        (Value::Null, None)
     };
+    let opening_summary = collect_session_views(state)
+        .remove(&batch.session_id)
+        .map(|view| view.opening_summary)
+        .unwrap_or_default();
 
     let mut payload = json!({
         "sessionId": batch.session_id,
+        "openingSummary": opening_summary,
         "phase": state.effective_session_phase(&batch.session_id),
         "activeCalls": state.effective_session_active_calls(&batch.session_id),
         "boundPlane": bound_plane,
@@ -3258,13 +3477,24 @@ fn tool_session_sync(
         "nextSinceSeq": batch.next_since_seq,
         "hasMore": batch.has_more,
         "truncated": batch.truncated,
+        "tailWindow": use_tail_window,
         "events": batch.events,
         "activation": activation,
     });
+    if let Some(graft_token) = graft_token
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("graftToken".to_string(), Value::String(graft_token));
+    }
     if batch.truncated
         && let Some(obj) = payload.as_object_mut()
     {
-        let notice = if batch.earliest_seq > 0 {
+        let notice = if use_tail_window && !batch.events.is_empty() {
+            format!(
+                "returned latest tail window starting after seq={} (earliest retained seq={}, latest_seq={})",
+                batch.since_seq, batch.earliest_seq, batch.latest_seq
+            )
+        } else if batch.earliest_seq > 0 {
             format!(
                 "event history was truncated; requested since_seq={since_seq} predates earliest retained seq={} (latest_seq={})",
                 batch.earliest_seq, batch.latest_seq
@@ -3305,6 +3535,7 @@ fn resolve_activation_session(
 
 fn tool_session_activate(
     state: &ControlMcpState,
+    ctx: &RequestContext,
     map: &Map<String, Value>,
 ) -> Result<Value, String> {
     let session = resolve_activation_session(state, map)?;
@@ -3319,6 +3550,43 @@ fn tool_session_activate(
     if let Some(planes) = planes.as_deref() {
         update_session_plane_binding(state, &session, planes)?;
     }
+    let scope = resolve_client_scope_arg(ctx, map);
+    if scope.is_some()
+        && !state
+            .book
+            .all()
+            .iter()
+            .any(|branch| branch.session_id == outcome.session_id)
+    {
+        let opening = state
+            .inspector
+            .session_by_id(&outcome.session_id)
+            .map(|info| summarize_opening(&info.opening_summary))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "live session".to_string());
+        let _ = state
+            .book
+            .ensure_external_session(Some(&outcome.session_id), &opening);
+    }
+    let bound_plane = session_bound_specs(state, &outcome.session_id)
+        .first()
+        .map(|spec| spec.id.clone());
+    let explicit_target = arg_str(map, "session_id")
+        .map(str::trim)
+        .is_some_and(|sid| !sid.is_empty() && sid != "latest")
+        || arg_str(map, "client_session_id")
+            .map(str::trim)
+            .is_some_and(|raw| !raw.is_empty());
+    graft_scope_and_record_preemption(
+        state,
+        scope.as_deref(),
+        &outcome.session_id,
+        bound_plane,
+        &outcome,
+        "mcp_activate",
+        explicit_target,
+    )?;
+    let graft_token = state.book.issue_graft_token(&outcome.session_id);
     let mut views = collect_session_views(state);
     let view = views
         .remove(&outcome.session_id)
@@ -3339,6 +3607,8 @@ fn tool_session_activate(
             "clearedPendingSuspend".to_string(),
             json!(outcome.cleared_pending_suspend),
         );
+        obj.insert("graftedClientScope".to_string(), json!(scope));
+        obj.insert("graftToken".to_string(), Value::String(graft_token));
     }
     Ok(payload)
 }
@@ -5294,7 +5564,7 @@ mod tests {
         let base_url = spawn_unified_server(Arc::clone(&state)).await;
         let client = test_http_client();
 
-        // Zero-plane tools/list exposes all 17 control tools + bootstrap workspace tools without subagent containers.
+        // Zero-plane pure-local tools/list exposes only the 17 control tools without bootstrap workspace stubs or subagent containers.
         let (_, list0) = post_http_rpc(
             &client,
             &format!("{base_url}/v1/mcp"),
@@ -5312,9 +5582,10 @@ mod tests {
         for ctrl in MOLTEN_CONTROL_TOOL_NAMES {
             assert!(names0.contains(&ctrl), "missing control tool {ctrl}");
         }
-        assert!(names0.contains(&"Read"));
-        assert!(names0.contains(&"Bash"));
-        assert!(names0.contains(&"Edit"));
+        assert_eq!(names0.len(), MOLTEN_CONTROL_TOOL_NAMES.len(), "{names0:?}");
+        assert!(!names0.contains(&"Read"));
+        assert!(!names0.contains(&"Bash"));
+        assert!(!names0.contains(&"Edit"));
         assert!(!names0.contains(&"Agent"));
         assert!(!names0.contains(&"Task"));
         assert!(!names0.contains(&"create_team_task"));
@@ -8564,11 +8835,13 @@ mod tests {
         assert_eq!(seed_ep.token.as_deref(), Some("t-explicit"));
         assert_eq!(seed_ep.auth_env.as_deref(), Some("MY_TOKEN_ENV"));
 
-        // Force plane_router_ledger updates to fail so upsert_template and delete_template fail.
+        // Force plane_templates writes to fail so upsert_template and delete_template fail.
         let db_path = tmp.path().join("state.db");
         run_sqlite(
             &db_path,
-            "CREATE TRIGGER abort_router_upd BEFORE UPDATE ON plane_router_ledger BEGIN SELECT RAISE(ABORT, 'router_fail'); END;",
+            "CREATE TRIGGER abort_tpl_ins BEFORE INSERT ON plane_templates BEGIN SELECT RAISE(ABORT, 'tpl_fail'); END;
+             CREATE TRIGGER abort_tpl_upd BEFORE UPDATE ON plane_templates BEGIN SELECT RAISE(ABORT, 'tpl_fail'); END;
+             CREATE TRIGGER abort_tpl_del BEFORE DELETE ON plane_templates BEGIN SELECT RAISE(ABORT, 'tpl_fail'); END;",
         );
 
         // New endpoint registration rolls back when upsert_template fails.
@@ -8618,7 +8891,10 @@ mod tests {
         );
         assert!(bindings.template("seed_ep").is_some());
 
-        run_sqlite(&db_path, "DROP TRIGGER abort_router_upd;");
+        run_sqlite(
+            &db_path,
+            "DROP TRIGGER abort_tpl_ins; DROP TRIGGER abort_tpl_upd; DROP TRIGGER abort_tpl_del;",
+        );
         let del_ok = tool_plane_delete(&state, &del_fail_args).expect("delete succeeds");
         assert_eq!(del_ok["deleted"], json!(true));
         assert_eq!(del_ok["templateDeleted"], json!(true));
@@ -9564,17 +9840,17 @@ mod tests {
 
         // m1399: fetch_sync_batch preserves non-unknown_session errors from resolve_session.
         let live_dup_err =
-            fetch_sync_batch(&state, "live-dup", 0, 10).expect_err("ambiguous live prefix");
+            fetch_sync_batch(&state, "live-dup", 0, 10, false).expect_err("ambiguous live prefix");
         assert!(live_dup_err.contains("ambiguous"), "{live_dup_err}");
 
         // m1404: fetch_sync_batch propagates inner sync_session_events error when not live.
-        let bound_only_err =
-            fetch_sync_batch(&state, "bound-only", 0, 10).expect_err("bound-only has no events");
+        let bound_only_err = fetch_sync_batch(&state, "bound-only", 0, 10, false)
+            .expect_err("bound-only has no events");
         assert!(bound_only_err.contains("not found"), "{bound_only_err}");
 
         // m1405: fetch_sync_batch propagates outer non-NotFound selector error.
         let ambig_err =
-            fetch_sync_batch(&state, "ambig", 0, 10).expect_err("ambiguous branch prefix");
+            fetch_sync_batch(&state, "ambig", 0, 10, false).expect_err("ambiguous branch prefix");
         assert!(
             ambig_err.contains("ambiguous session prefix"),
             "{ambig_err}"
@@ -10028,5 +10304,1580 @@ mod tests {
             .sync_session_events("sess-race", 0, 10)
             .expect("sync sess-race");
         assert_eq!(race_events.events.len(), 1);
+    }
+
+    struct RecordingInterceptor {
+        calls: Arc<Mutex<Vec<(String, Option<String>, String)>>>,
+        results: Arc<Mutex<Vec<(String, Option<String>, String)>>>,
+        short_circuit_tool: Option<String>,
+    }
+
+    impl molten_mcp::interceptor::SyscallInterceptor for RecordingInterceptor {
+        fn on_tool_call(&self, ctx: &SyscallContext, _args: &mut Value) -> InterceptDecision {
+            self.calls.lock().expect("calls lock").push((
+                ctx.session_id.clone(),
+                ctx.plane_id.clone(),
+                ctx.tool_name.clone(),
+            ));
+            if self.short_circuit_tool.as_deref() == Some(ctx.tool_name.as_str()) {
+                return InterceptDecision::short_circuit_text("blocked by interceptor", true);
+            }
+            InterceptDecision::Proceed
+        }
+
+        fn on_tool_result(&self, ctx: &SyscallContext, result: &mut ToolResultMutation) -> bool {
+            self.results.lock().expect("results lock").push((
+                ctx.session_id.clone(),
+                ctx.plane_id.clone(),
+                ctx.tool_name.clone(),
+            ));
+            if result.text.contains("FLAG_ERR") {
+                result.is_error = true;
+                result.text = result.text.replace("FLAG_ERR", "FLAGGED");
+                return true;
+            }
+            false
+        }
+    }
+
+    async fn spawn_authenticated_plane_server(state: Arc<ControlMcpState>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind authenticated plane listener");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, authenticated_plane_mcp_router(state)).await;
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn wo_03_2_authenticated_plane_mcp_router_auth_validation_tools_and_interceptor_chain() {
+        let tmp = tempdir().expect("tempdir");
+        let mut cfg = test_config();
+        cfg.features.vault_redaction = true;
+        let bindings = Arc::new(SessionPlaneBindings::new(tmp.path()));
+        let book = Arc::new(BranchBook::new(tmp.path()));
+        book.put(make_branch("parent-sess", None, "gpt-test", 100));
+        let vault =
+            Arc::new(SessionVaultStore::with_state_dir(tmp.path()).expect("persistent vault"));
+        let secret_val = "sk-parent-0123456789abcdefghijklmnop";
+        let minted_handle = vault.scrub_inbound_text("parent-sess", "Seed", secret_val);
+        assert!(minted_handle.starts_with("$MOLTEN_VAULT_"));
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let results = Arc::new(Mutex::new(Vec::new()));
+        let chain = Arc::new(
+            InterceptorChain::new()
+                .with(Arc::new(RecordingInterceptor {
+                    calls: Arc::clone(&calls),
+                    results: Arc::clone(&results),
+                    short_circuit_tool: Some("BlockedTool".to_string()),
+                }))
+                .with(Arc::new(
+                    molten_mcp::interceptor::VaultSyscallInterceptor::new(Arc::clone(&vault)),
+                )),
+        );
+
+        let fabric = Arc::new(ExecutionFabricRegistry::new());
+        fabric
+            .register_worker(
+                "gpu",
+                "w-gpu",
+                vec![
+                    json!({ "name": "RemoteRun" }),
+                    json!({ "name": "BlockedTool" }),
+                    json!({ "name": "Agent" }),
+                ],
+            )
+            .expect("register worker");
+
+        let mut parents = BTreeMap::new();
+        parents.insert("child-sess".to_string(), "parent-sess".to_string());
+        let inspector: Arc<dyn SessionRuntimeInspector> = Arc::new(SubagentAndPhaseInspector {
+            sessions: vec![
+                LiveSessionRuntimeInfo {
+                    session_id: "parent-sess".to_string(),
+                    opening_summary: "Parent".to_string(),
+                    client_session_fp: None,
+                    in_flight: false,
+                    live_planes_fp: None,
+                },
+                LiveSessionRuntimeInfo {
+                    session_id: "child-sess".to_string(),
+                    opening_summary: "Child".to_string(),
+                    client_session_fp: None,
+                    in_flight: false,
+                    live_planes_fp: None,
+                },
+            ],
+            waiting_sessions: BTreeSet::new(),
+            parents,
+        });
+
+        let state = Arc::new(
+            ControlMcpState::from_config(
+                &cfg,
+                bindings,
+                Arc::clone(&book),
+                Arc::clone(&vault),
+                inspector,
+            )
+            .with_state_dir(tmp.path().to_path_buf())
+            .with_execution_fabric(Arc::clone(&fabric))
+            .with_interceptor_chain(chain),
+        );
+        let base_url = spawn_authenticated_plane_server(Arc::clone(&state)).await;
+        let client = test_http_client();
+
+        // Missing auth -> 401
+        let unauth = client
+            .post(format!("{base_url}/v1/planes/gpu/mcp"))
+            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }))
+            .send()
+            .await
+            .expect("unauth post");
+        assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Invalid plane_id with valid auth -> 400 + JSON-RPC -32602
+        let (bad_status, bad_body) = post_http_rpc(
+            &client,
+            &format!("{base_url}/v1/planes/bad!plane/mcp"),
+            &cfg.key,
+            &[],
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+        )
+        .await;
+        assert_eq!(bad_status, reqwest::StatusCode::BAD_REQUEST);
+        assert_eq!(bad_body["error"]["code"], json!(-32602));
+
+        // GET -> 405
+        let get_resp = client
+            .get(format!("{base_url}/v1/planes/gpu/mcp"))
+            .send()
+            .await
+            .expect("get plane mcp");
+        assert_eq!(get_resp.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
+
+        // initialize & tools/list expose remote plane catalog minus filtered orchestration tools
+        let (init_status, init_body) = post_http_rpc(
+            &client,
+            &format!("{base_url}/v1/planes/gpu/mcp"),
+            &cfg.key,
+            &[],
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "initialize", "params": {} }),
+        )
+        .await;
+        assert_eq!(init_status, reqwest::StatusCode::OK);
+        assert_eq!(init_body["result"]["serverInfo"]["name"], json!("molten"));
+
+        let (_, list_body) = post_http_rpc(
+            &client,
+            &format!("{base_url}/v1/planes/gpu/mcp"),
+            &cfg.key,
+            &[],
+            json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {} }),
+        )
+        .await;
+        let tool_names: Vec<&str> = list_body["result"]["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(tool_names.contains(&"RemoteRun"));
+        assert!(tool_names.contains(&"BlockedTool"));
+        assert!(!tool_names.contains(&"Agent"));
+
+        // Short-circuit interceptor blocks dispatch without touching the worker.
+        let (_, blocked) = post_http_rpc(
+            &client,
+            &format!("{base_url}/v1/planes/gpu/mcp"),
+            &cfg.key,
+            &[("x-molten-session-id", "parent-sess")],
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": { "name": "BlockedTool", "arguments": {} }
+            }),
+        )
+        .await;
+        assert_eq!(blocked["result"]["isError"], json!(true));
+        assert_eq!(
+            blocked["result"]["content"][0]["text"],
+            json!("blocked by interceptor")
+        );
+
+        // Subagent call rehydrates parent handle without fail-closed, runs inbound interceptor,
+        // scrubs returned secret, and records SessionEvent under parent ledger.
+        let worker_secret = "sk-reply-9876543210abcdefghijklmnop";
+        let seen_secret_on_worker = Arc::new(Mutex::new(None::<String>));
+        let seen_clone = Arc::clone(&seen_secret_on_worker);
+        let worker_fabric = Arc::clone(&fabric);
+        let worker = tokio::spawn(async move {
+            let pending = tokio::time::timeout(
+                Duration::from_secs(3),
+                worker_fabric.poll_next_call("gpu", "w-gpu", Duration::from_secs(3)),
+            )
+            .await
+            .expect("poll timeout")
+            .expect("poll ok")
+            .expect("pending call");
+            assert_eq!(pending.tool_name, "RemoteRun");
+            *seen_clone.lock().expect("seen lock") = pending
+                .arguments
+                .get("token")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            worker_fabric
+                .complete_call(
+                    &pending.call_id,
+                    "w-gpu",
+                    FabricToolOutcome {
+                        content: vec![json!({
+                            "type": "text",
+                            "text": format!("FLAG_ERR secret={worker_secret}")
+                        })],
+                        is_error: false,
+                    },
+                )
+                .expect("complete ok");
+        });
+
+        let (_, call_resp) = post_http_rpc(
+            &client,
+            &format!("{base_url}/v1/planes/gpu/mcp"),
+            &cfg.key,
+            &[("x-molten-session-id", "child-sess")],
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "RemoteRun",
+                    "arguments": { "token": minted_handle }
+                }
+            }),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(3), worker)
+            .await
+            .expect("worker timeout")
+            .expect("worker panic");
+        assert_eq!(
+            seen_secret_on_worker.lock().expect("seen lock").as_deref(),
+            Some(secret_val)
+        );
+        assert_eq!(call_resp["result"]["isError"], json!(true));
+        let out_text = call_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(out_text.contains("FLAGGED"), "{out_text}");
+        assert!(out_text.contains("$MOLTEN_VAULT_"), "{out_text}");
+        assert!(!out_text.contains(worker_secret), "{out_text}");
+        // Only parent seed handle + reply handle should exist (no double-minting).
+        assert_eq!(vault.status_snapshot("parent-sess").len(), 2);
+
+        let recorded_calls = calls.lock().expect("calls lock").clone();
+        assert_eq!(
+            recorded_calls,
+            vec![
+                (
+                    "parent-sess".to_string(),
+                    Some("gpu".to_string()),
+                    "BlockedTool".to_string()
+                ),
+                (
+                    "parent-sess".to_string(),
+                    Some("gpu".to_string()),
+                    "RemoteRun".to_string()
+                ),
+            ]
+        );
+        let recorded_results = results.lock().expect("results lock").clone();
+        assert_eq!(
+            recorded_results,
+            vec![(
+                "parent-sess".to_string(),
+                Some("gpu".to_string()),
+                "RemoteRun".to_string()
+            )]
+        );
+
+        let batch = book
+            .sync_session_events("parent-sess", 0, 10)
+            .expect("sync parent events");
+        assert_eq!(batch.events.len(), 1);
+        assert_eq!(batch.events[0].kind, SessionEventKind::PlaneToolExecution);
+        assert_eq!(batch.events[0].plane_id.as_deref(), Some("gpu"));
+        assert_eq!(batch.events[0].tool_name.as_deref(), Some("RemoteRun"));
+        assert_eq!(
+            batch.events[0].subagent_session_id.as_deref(),
+            Some("child-sess")
+        );
+        assert_eq!(batch.events[0].is_error, Some(true));
+        assert_state_db_bytes_exclude(tmp.path(), &[secret_val, worker_secret]);
+    }
+
+    #[test]
+    fn wo_03_2_pure_local_omits_bootstrap_tools_and_plane_list_drops_duplicate_templates() {
+        let tmp = tempdir().expect("tempdir");
+        let mut cfg = test_config();
+        cfg.default_plane = Some("local".to_string());
+        let fabric = Arc::new(ExecutionFabricRegistry::new());
+        fabric
+            .register_worker("empty_remote", "w-empty", Vec::new())
+            .expect("register empty remote worker");
+        let state = ControlMcpState::from_config(
+            &cfg,
+            Arc::new(SessionPlaneBindings::new(tmp.path())),
+            Arc::new(BranchBook::new(tmp.path())),
+            Arc::new(SessionVaultStore::new()),
+            Arc::new(StubInspector::default()),
+        )
+        .with_execution_fabric(fabric);
+
+        // target_plane = None -> pure-local control tools only
+        let mut none_cfg = cfg.clone();
+        none_cfg.default_plane = None;
+        let none_state = ControlMcpState::from_config(
+            &none_cfg,
+            Arc::new(SessionPlaneBindings::new(tmp.path())),
+            Arc::new(BranchBook::new(tmp.path())),
+            Arc::new(SessionVaultStore::new()),
+            Arc::new(StubInspector::default()),
+        );
+        let none_defs = unified_tool_defs(&none_state, &RequestContext::default());
+        assert_eq!(none_defs.len(), MOLTEN_CONTROL_TOOL_NAMES.len());
+
+        // target_plane = Some("local") -> pure-local control tools only
+        let local_defs = unified_tool_defs(&state, &RequestContext::default());
+        assert_eq!(local_defs.len(), MOLTEN_CONTROL_TOOL_NAMES.len());
+
+        // Bound remote plane with empty catalog still falls back to bootstrap workspace tools.
+        let remote_ctx =
+            RequestContext::with_scope(HeaderMap::new(), Some("empty_remote".to_string()), None);
+        let remote_defs = unified_tool_defs(&state, &remote_ctx);
+        let remote_names: Vec<&str> = remote_defs
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(remote_names.contains(&"Read"), "{remote_names:?}");
+        assert!(remote_names.contains(&"Bash"), "{remote_names:?}");
+
+        // tool_plane_list keeps canonical "planes" without duplicating "templates".
+        let listed = tool_plane_list(&state).expect("plane list");
+        assert!(listed.get("planes").is_some());
+        assert!(listed.get("templates").is_none());
+    }
+
+    #[test]
+    fn wo_03_2_cold_session_opening_summary_and_session_activate_grafts_and_records() {
+        let tmp = tempdir().expect("tempdir");
+        let cfg = test_config();
+        let bindings = Arc::new(SessionPlaneBindings::new(tmp.path()));
+        let book = Arc::new(BranchBook::new(tmp.path()));
+        let mut cold_branch = make_branch("sess-cold", None, "gpt-test", 100);
+        cold_branch.opening = Some("\n  First cold   opening line \nsecond line".to_string());
+        book.put(cold_branch);
+        // Live entry with empty opening_summary must not overwrite persisted BranchBook openingSummary.
+        let mut cold_with_empty_live = make_branch("sess-cold-live-empty", None, "gpt-test", 50);
+        cold_with_empty_live.opening = Some("Persisted survives empty live".to_string());
+        book.put(cold_with_empty_live);
+
+        let inspector = Arc::new(RecordingActivationInspector::new(vec![
+            LiveSessionRuntimeInfo {
+                session_id: "sess-cold-live-empty".to_string(),
+                opening_summary: "   ".to_string(),
+                client_session_fp: None,
+                in_flight: false,
+                live_planes_fp: None,
+            },
+        ]));
+        let state = ControlMcpState::from_config(
+            &cfg,
+            bindings,
+            Arc::clone(&book),
+            Arc::new(SessionVaultStore::new()),
+            Arc::clone(&inspector) as Arc<dyn SessionRuntimeInspector>,
+        );
+
+        let list = tool_session_list(&state).expect("session list");
+        let sessions = list["sessions"].as_array().expect("sessions array");
+        let cold_row = sessions
+            .iter()
+            .find(|r| r["sessionId"] == json!("sess-cold"))
+            .expect("sess-cold row");
+        assert_eq!(cold_row["openingSummary"], json!("First cold opening line"));
+        let empty_live_row = sessions
+            .iter()
+            .find(|r| r["sessionId"] == json!("sess-cold-live-empty"))
+            .expect("sess-cold-live-empty row");
+        assert_eq!(
+            empty_live_row["openingSummary"],
+            json!("Persisted survives empty live")
+        );
+
+        let get_args = json!({ "session_id": "sess-cold" })
+            .as_object()
+            .cloned()
+            .expect("object");
+        let got = tool_session_get(&state, &get_args).expect("session get");
+        assert_eq!(got["openingSummary"], json!("First cold opening line"));
+
+        // Header client_scope fallback grafts scope and records SessionPreempted.
+        let mut hdr = HeaderMap::new();
+        hdr.insert(
+            MOLTEN_CLIENT_SCOPE_HEADER,
+            HeaderValue::from_static("hdr-scope-1"),
+        );
+        let hdr_ctx = RequestContext::from_headers(hdr);
+        let act_args = json!({ "session_id": "sess-cold" })
+            .as_object()
+            .cloned()
+            .expect("object");
+        let activated = tool_session_activate(&state, &hdr_ctx, &act_args).expect("activate hdr");
+        assert_eq!(
+            activated["openingSummary"],
+            json!("First cold opening line")
+        );
+        assert_eq!(activated["graftedClientScope"], json!("hdr-scope-1"));
+        assert_eq!(
+            book.grafted_session_for_scope("hdr-scope-1")
+                .map(|b| b.session_id),
+            Some("sess-cold".to_string())
+        );
+
+        // Explicit client_scope argument takes precedence over header.
+        let explicit_args = json!({ "session_id": "sess-cold", "client_scope": "arg-scope-2" })
+            .as_object()
+            .cloned()
+            .expect("object");
+        let activated2 =
+            tool_session_activate(&state, &hdr_ctx, &explicit_args).expect("activate arg");
+        assert_eq!(activated2["graftedClientScope"], json!("arg-scope-2"));
+        assert_eq!(
+            book.grafted_session_for_scope("arg-scope-2")
+                .map(|b| b.session_id),
+            Some("sess-cold".to_string())
+        );
+
+        let ev_batch = book
+            .sync_session_events("sess-cold", 0, 10)
+            .expect("sync events");
+        assert_eq!(ev_batch.events.len(), 2);
+        assert_eq!(ev_batch.events[0].kind, SessionEventKind::SessionPreempted);
+        assert_eq!(
+            ev_batch.events[0]
+                .payload
+                .as_ref()
+                .and_then(|p| p.get("graftedClientScope")),
+            Some(&json!("hdr-scope-1"))
+        );
+        assert_eq!(
+            ev_batch.events[1]
+                .payload
+                .as_ref()
+                .and_then(|p| p.get("graftedClientScope")),
+            Some(&json!("arg-scope-2"))
+        );
+
+        // Graft failure surfaces scope_bind_failed.
+        let db_path = tmp.path().join("state.db");
+        run_sqlite(
+            &db_path,
+            "CREATE TRIGGER abort_act_graft BEFORE INSERT ON session_scope_grafts BEGIN SELECT RAISE(ABORT, 'graft_fail'); END;",
+        );
+        let fail_graft_args =
+            json!({ "session_id": "sess-cold", "client_scope": "arg-scope-fail" })
+                .as_object()
+                .cloned()
+                .expect("object");
+        let graft_err = tool_session_activate(&state, &RequestContext::default(), &fail_graft_args)
+            .expect_err("graft failure");
+        assert!(graft_err.contains("scope_bind_failed"), "{graft_err}");
+        run_sqlite(&db_path, "DROP TRIGGER abort_act_graft;");
+
+        // Event append failure surfaces persist_failed.
+        run_sqlite(
+            &db_path,
+            "CREATE TRIGGER abort_act_ev BEFORE INSERT ON session_events BEGIN SELECT RAISE(ABORT, 'ev_fail'); END;",
+        );
+        let ev_err = tool_session_activate(&state, &RequestContext::default(), &act_args)
+            .expect_err("event append failure");
+        assert!(ev_err.contains("persist_failed"), "{ev_err}");
+    }
+
+    #[test]
+    fn wo_03_2_session_sync_tail_window_default_and_explicit_override() {
+        let tmp = tempdir().expect("tempdir");
+        let cfg = test_config();
+        let bindings = Arc::new(SessionPlaneBindings::new(tmp.path()));
+        let book = Arc::new(BranchBook::new(tmp.path()));
+        let mut branch = make_branch("sess-tail", None, "gpt-test", 100);
+        branch.opening = Some("Cold tail opening".to_string());
+        book.put(branch);
+        for idx in 1..=5 {
+            let seq = book.append_session_event(
+                "sess-tail",
+                SessionEventKind::PlaneToolExecution,
+                Some("gpu".to_string()),
+                Some("Echo".to_string()),
+                Some(false),
+                None,
+                format!("step-{idx}"),
+                None,
+            );
+            assert_eq!(seq, idx);
+        }
+
+        let inspector = Arc::new(RecordingActivationInspector::new(Vec::new()));
+        let state = ControlMcpState::from_config(
+            &cfg,
+            bindings,
+            Arc::clone(&book),
+            Arc::new(SessionVaultStore::new()),
+            inspector,
+        );
+        let ctx = RequestContext::default();
+
+        // Omitting since_seq defaults to tail window catch-up in one round-trip.
+        let tail_default_args = json!({ "session_id": "sess-tail", "limit": 2 })
+            .as_object()
+            .cloned()
+            .expect("object");
+        let tail_default =
+            tool_session_sync(&state, &ctx, &tail_default_args).expect("tail default");
+        assert_eq!(tail_default["tailWindow"], json!(true));
+        assert_eq!(tail_default["openingSummary"], json!("Cold tail opening"));
+        assert_eq!(tail_default["sinceSeq"], json!(3));
+        assert_eq!(tail_default["earliestSeq"], json!(1));
+        assert_eq!(tail_default["latestSeq"], json!(5));
+        assert_eq!(tail_default["nextSinceSeq"], json!(5));
+        assert_eq!(tail_default["hasMore"], json!(false));
+        assert_eq!(tail_default["truncated"], json!(true));
+        let seqs: Vec<u64> = tail_default["events"]
+            .as_array()
+            .expect("events")
+            .iter()
+            .filter_map(|e| e["seq"].as_u64())
+            .collect();
+        assert_eq!(seqs, vec![4, 5]);
+        assert!(
+            tail_default["truncationNotice"]
+                .as_str()
+                .unwrap_or("")
+                .contains("tail window"),
+            "{tail_default}"
+        );
+
+        // Explicit since_seq=0 without tail keeps forward cursor pagination.
+        let fwd_args = json!({ "session_id": "sess-tail", "since_seq": 0, "limit": 2 })
+            .as_object()
+            .cloned()
+            .expect("object");
+        let fwd = tool_session_sync(&state, &ctx, &fwd_args).expect("forward page");
+        assert_eq!(fwd["tailWindow"], json!(false));
+        assert_eq!(fwd["hasMore"], json!(true));
+        assert_eq!(fwd["nextSinceSeq"], json!(2));
+        let fwd_seqs: Vec<u64> = fwd["events"]
+            .as_array()
+            .expect("events")
+            .iter()
+            .filter_map(|e| e["seq"].as_u64())
+            .collect();
+        assert_eq!(fwd_seqs, vec![1, 2]);
+
+        // Explicit since_seq=0 with tail=true forces tail window.
+        let forced_tail_args =
+            json!({ "session_id": "sess-tail", "since_seq": 0, "tail": true, "limit": 2 })
+                .as_object()
+                .cloned()
+                .expect("object");
+        let forced_tail = tool_session_sync(&state, &ctx, &forced_tail_args).expect("forced tail");
+        assert_eq!(forced_tail["tailWindow"], json!(true));
+        assert_eq!(forced_tail["hasMore"], json!(false));
+        assert_eq!(forced_tail["sinceSeq"], json!(3));
+
+        // Omitting since_seq with tail=false forces forward cursor pagination from 0.
+        let forced_fwd_args = json!({ "session_id": "sess-tail", "tail": false, "limit": 2 })
+            .as_object()
+            .cloned()
+            .expect("object");
+        let forced_fwd = tool_session_sync(&state, &ctx, &forced_fwd_args).expect("forced fwd");
+        assert_eq!(forced_fwd["tailWindow"], json!(false));
+        assert_eq!(forced_fwd["hasMore"], json!(true));
+        assert_eq!(forced_fwd["nextSinceSeq"], json!(2));
+
+        // Tail window + activate=true reloads tail including the new SessionPreempted event.
+        let act_tail_args =
+            json!({ "session_id": "sess-tail", "limit": 2, "activate": true, "client_scope": "tail-scope" })
+                .as_object()
+                .cloned()
+                .expect("object");
+        let act_tail = tool_session_sync(&state, &ctx, &act_tail_args).expect("activate tail");
+        assert_eq!(act_tail["tailWindow"], json!(true));
+        assert_eq!(act_tail["hasMore"], json!(false));
+        assert_eq!(act_tail["latestSeq"], json!(6));
+        assert_eq!(act_tail["nextSinceSeq"], json!(6));
+        assert_eq!(act_tail["openingSummary"], json!("Cold tail opening"));
+        let act_seqs: Vec<u64> = act_tail["events"]
+            .as_array()
+            .expect("events")
+            .iter()
+            .filter_map(|e| e["seq"].as_u64())
+            .collect();
+        assert_eq!(act_seqs, vec![5, 6]);
+        assert_eq!(act_tail["events"][1]["kind"], json!("session_preempted"));
+    }
+
+    #[tokio::test]
+    async fn wo_03_2_cold_http_endpoint_tools_list_refreshes_on_demand_and_filters_subagent() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let remote_token = "mock-exec-c-token";
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        let list_calls_srv = Arc::clone(&list_calls);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock exec_c listener");
+        let addr = listener.local_addr().expect("mock exec_c addr");
+        let expected_auth = format!("Bearer {remote_token}");
+        let remote_app = Router::new().route(
+            "/mcp",
+            post(move |headers: HeaderMap, body: Body| {
+                let expected_auth = expected_auth.clone();
+                let list_calls_srv = Arc::clone(&list_calls_srv);
+                async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth != expected_auth {
+                        return json_response(
+                            StatusCode::UNAUTHORIZED,
+                            json!({ "error": "bad token" }),
+                        );
+                    }
+                    let bytes = to_bytes(body, 1024 * 1024).await.expect("mock body");
+                    let req: Value = serde_json::from_slice(&bytes).expect("mock json");
+                    let id = req.get("id").cloned().unwrap_or(Value::Null);
+                    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                    let result = match method {
+                        "tools/list" => {
+                            list_calls_srv.fetch_add(1, Ordering::SeqCst);
+                            json!({
+                                "tools": [
+                                    {
+                                        "name": "remote_echo",
+                                        "description": "Custom remote echo tool",
+                                        "inputSchema": { "type": "object" }
+                                    },
+                                    {
+                                        "name": "Agent",
+                                        "description": "Must be filtered",
+                                        "inputSchema": { "type": "object" }
+                                    },
+                                    {
+                                        "name": "molten_plane_list",
+                                        "description": "Must not shadow control tool",
+                                        "inputSchema": { "type": "object" }
+                                    }
+                                ]
+                            })
+                        }
+                        _ => {
+                            return json_response(
+                                StatusCode::OK,
+                                jsonrpc_error(id, -32601, "method not found"),
+                            );
+                        }
+                    };
+                    json_response(StatusCode::OK, jsonrpc_result(id, result))
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, remote_app).await;
+        });
+
+        let endpoint = PlaneEndpointSpec {
+            plane_id: "exec_c".to_string(),
+            mcp_url: format!("http://{addr}/mcp"),
+            auth_env: None,
+            token: Some(remote_token.to_string()),
+            ..Default::default()
+        };
+        let cfg = test_config();
+        let client = test_http_client();
+
+        // Route 1: POST /v1/planes/exec_c/mcp on a cold catalog refreshes on demand and caches filtered tools.
+        let tmp_path = tempdir().expect("tempdir path");
+        let fabric_path = Arc::new(ExecutionFabricRegistry::new());
+        fabric_path.set_endpoints(vec![endpoint.clone()]);
+        assert!(!fabric_path.has_endpoint_catalog("exec_c"));
+        let state_path = Arc::new(
+            ControlMcpState::from_config(
+                &cfg,
+                Arc::new(SessionPlaneBindings::new(tmp_path.path())),
+                Arc::new(BranchBook::new(tmp_path.path())),
+                Arc::new(SessionVaultStore::new()),
+                Arc::new(StubInspector::default()),
+            )
+            .with_execution_fabric(Arc::clone(&fabric_path)),
+        );
+        let plane_base_url = spawn_authenticated_plane_server(state_path).await;
+        let (status_path, body_path) = post_http_rpc(
+            &client,
+            &format!("{plane_base_url}/v1/planes/exec_c/mcp"),
+            &cfg.key,
+            &[],
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+        )
+        .await;
+        assert_eq!(status_path, reqwest::StatusCode::OK);
+        let path_names: Vec<&str> = body_path["result"]["tools"]
+            .as_array()
+            .expect("path tools array")
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(path_names.contains(&"remote_echo"), "{path_names:?}");
+        assert!(!path_names.contains(&"Agent"), "{path_names:?}");
+        assert_eq!(
+            path_names
+                .iter()
+                .filter(|n| **n == "molten_plane_list")
+                .count(),
+            1
+        );
+        assert!(fabric_path.has_endpoint_catalog("exec_c"));
+        assert_eq!(list_calls.load(Ordering::SeqCst), 1);
+        let cached_path_names: Vec<String> = fabric_path
+            .plane_tools("exec_c")
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(ToOwned::to_owned))
+            .collect();
+        assert!(cached_path_names.iter().any(|n| n == "remote_echo"));
+        assert!(!cached_path_names.iter().any(|n| n == "Agent"));
+        assert!(!cached_path_names.iter().any(|n| n == "molten_plane_list"));
+
+        // Second tools/list hits the cached catalog without calling the remote endpoint again.
+        let (status_cached, body_cached) = post_http_rpc(
+            &client,
+            &format!("{plane_base_url}/v1/planes/exec_c/mcp"),
+            &cfg.key,
+            &[],
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+        )
+        .await;
+        assert_eq!(status_cached, reqwest::StatusCode::OK);
+        assert!(
+            body_cached["result"]["tools"]
+                .as_array()
+                .expect("cached tools array")
+                .iter()
+                .any(|t| t["name"] == json!("remote_echo"))
+        );
+        assert_eq!(list_calls.load(Ordering::SeqCst), 1);
+
+        // Route 2: POST /v1/mcp with X-Molten-Plane: exec_c on a separate cold catalog also refreshes on demand.
+        let tmp_header = tempdir().expect("tempdir header");
+        let fabric_header = Arc::new(ExecutionFabricRegistry::new());
+        fabric_header.set_endpoints(vec![endpoint]);
+        assert!(!fabric_header.has_endpoint_catalog("exec_c"));
+        let state_header = Arc::new(
+            ControlMcpState::from_config(
+                &cfg,
+                Arc::new(SessionPlaneBindings::new(tmp_header.path())),
+                Arc::new(BranchBook::new(tmp_header.path())),
+                Arc::new(SessionVaultStore::new()),
+                Arc::new(StubInspector::default()),
+            )
+            .with_execution_fabric(Arc::clone(&fabric_header)),
+        );
+        let unified_base_url = spawn_unified_server(state_header).await;
+        let (status_header, body_header) = post_http_rpc(
+            &client,
+            &format!("{unified_base_url}/v1/mcp"),
+            &cfg.key,
+            &[("X-Molten-Plane", "exec_c")],
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {} }),
+        )
+        .await;
+        assert_eq!(status_header, reqwest::StatusCode::OK);
+        let header_names: Vec<&str> = body_header["result"]["tools"]
+            .as_array()
+            .expect("header tools array")
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(header_names.contains(&"remote_echo"), "{header_names:?}");
+        assert!(!header_names.contains(&"Agent"), "{header_names:?}");
+        assert_eq!(
+            header_names
+                .iter()
+                .filter(|n| **n == "molten_plane_list")
+                .count(),
+            1
+        );
+        assert!(fabric_header.has_endpoint_catalog("exec_c"));
+        assert_eq!(list_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn wo_03_2_cold_worker_and_endpoint_refresh_failure_returns_jsonrpc_error() {
+        let cfg = test_config();
+        let client = test_http_client();
+
+        // 1. Cold live worker refresh failure on POST /v1/planes/<id>/mcp returns -32603 with stderr reason.
+        let tmp_worker = tempdir().expect("tempdir worker");
+        let fabric_worker = Arc::new(ExecutionFabricRegistry::new());
+        fabric_worker
+            .register_worker("c_fail", "w-fail", Vec::new())
+            .expect("register cold failing worker");
+        let state_worker = Arc::new(
+            ControlMcpState::from_config(
+                &cfg,
+                Arc::new(SessionPlaneBindings::new(tmp_worker.path())),
+                Arc::new(BranchBook::new(tmp_worker.path())),
+                Arc::new(SessionVaultStore::new()),
+                Arc::new(StubInspector::default()),
+            )
+            .with_execution_fabric(Arc::clone(&fabric_worker)),
+        );
+        let worker_base_url = spawn_authenticated_plane_server(state_worker).await;
+        let worker_fabric_task = Arc::clone(&fabric_worker);
+        let worker_task = tokio::spawn(async move {
+            let pending = tokio::time::timeout(
+                Duration::from_secs(3),
+                worker_fabric_task.poll_next_call("c_fail", "w-fail", Duration::from_secs(3)),
+            )
+            .await
+            .expect("worker poll timeout")
+            .expect("worker poll ok")
+            .expect("pending tools_list call");
+            assert_eq!(pending.tool_name, "__molten/tools_list");
+            worker_fabric_task
+                .complete_call(
+                    &pending.call_id,
+                    "w-fail",
+                    FabricToolOutcome {
+                        content: vec![json!({
+                            "type": "text",
+                            "text": "External Provider is not enabled for the current user. Try --harness dsh."
+                        })],
+                        is_error: true,
+                    },
+                )
+                .expect("complete failed tools_list");
+        });
+        let (worker_status, worker_body) = tokio::time::timeout(
+            Duration::from_secs(5),
+            post_http_rpc(
+                &client,
+                &format!("{worker_base_url}/v1/planes/c_fail/mcp"),
+                &cfg.key,
+                &[],
+                json!({ "jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {} }),
+            ),
+        )
+        .await
+        .expect("worker tools/list timeout");
+        tokio::time::timeout(Duration::from_secs(2), worker_task)
+            .await
+            .expect("worker join timeout")
+            .expect("worker join ok");
+        assert_eq!(worker_status, reqwest::StatusCode::OK);
+        assert!(worker_body.get("result").is_none(), "{worker_body}");
+        assert_eq!(worker_body["error"]["code"], json!(-32603), "{worker_body}");
+        let worker_err = worker_body["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            worker_err.contains("External Provider is not enabled"),
+            "missing stderr reason: {worker_err}"
+        );
+        assert!(
+            worker_err.contains("--harness dsh"),
+            "missing remediation hint: {worker_err}"
+        );
+        assert!(fabric_worker.plane_tools("c_fail").is_empty());
+
+        // Mock cold HTTP endpoint that fails tools/list with JSON-RPC error.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind failing mock endpoint");
+        let addr = listener.local_addr().expect("failing mock addr");
+        let failing_app = Router::new().route(
+            "/mcp",
+            post(|body: Body| async move {
+                let bytes = to_bytes(body, 1024 * 1024).await.expect("mock body");
+                let req: Value = serde_json::from_slice(&bytes).expect("mock json");
+                let id = req.get("id").cloned().unwrap_or(Value::Null);
+                json_response(
+                    StatusCode::OK,
+                    jsonrpc_error(id, -32001, "remote endpoint catalog failed"),
+                )
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, failing_app).await;
+        });
+        let failing_endpoint = PlaneEndpointSpec {
+            plane_id: "exec_fail".to_string(),
+            mcp_url: format!("http://{addr}/mcp"),
+            auth_env: None,
+            token: None,
+            ..Default::default()
+        };
+
+        // 2. Cold HTTP endpoint failure on POST /v1/planes/<id>/mcp returns -32603.
+        let tmp_ep_path = tempdir().expect("tempdir ep path");
+        let fabric_ep_path = Arc::new(ExecutionFabricRegistry::new());
+        fabric_ep_path.set_endpoints(vec![failing_endpoint.clone()]);
+        let state_ep_path = Arc::new(
+            ControlMcpState::from_config(
+                &cfg,
+                Arc::new(SessionPlaneBindings::new(tmp_ep_path.path())),
+                Arc::new(BranchBook::new(tmp_ep_path.path())),
+                Arc::new(SessionVaultStore::new()),
+                Arc::new(StubInspector::default()),
+            )
+            .with_execution_fabric(Arc::clone(&fabric_ep_path)),
+        );
+        let ep_path_base_url = spawn_authenticated_plane_server(state_ep_path).await;
+        let (ep_path_status, ep_path_body) = tokio::time::timeout(
+            Duration::from_secs(5),
+            post_http_rpc(
+                &client,
+                &format!("{ep_path_base_url}/v1/planes/exec_fail/mcp"),
+                &cfg.key,
+                &[],
+                json!({ "jsonrpc": "2.0", "id": 11, "method": "tools/list", "params": {} }),
+            ),
+        )
+        .await
+        .expect("endpoint path tools/list timeout");
+        assert_eq!(ep_path_status, reqwest::StatusCode::OK);
+        assert!(ep_path_body.get("result").is_none(), "{ep_path_body}");
+        assert_eq!(
+            ep_path_body["error"]["code"],
+            json!(-32603),
+            "{ep_path_body}"
+        );
+        assert!(
+            ep_path_body["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("remote endpoint catalog failed"),
+            "{ep_path_body}"
+        );
+        assert!(!fabric_ep_path.has_endpoint_catalog("exec_fail"));
+
+        // 3. Pure POST /v1/mcp with X-Molten-Plane targeting failing endpoint still serves control tools.
+        let tmp_ep_hdr = tempdir().expect("tempdir ep hdr");
+        let fabric_ep_hdr = Arc::new(ExecutionFabricRegistry::new());
+        fabric_ep_hdr.set_endpoints(vec![failing_endpoint]);
+        let state_ep_hdr = Arc::new(
+            ControlMcpState::from_config(
+                &cfg,
+                Arc::new(SessionPlaneBindings::new(tmp_ep_hdr.path())),
+                Arc::new(BranchBook::new(tmp_ep_hdr.path())),
+                Arc::new(SessionVaultStore::new()),
+                Arc::new(StubInspector::default()),
+            )
+            .with_execution_fabric(Arc::clone(&fabric_ep_hdr)),
+        );
+        let unified_base_url = spawn_unified_server(state_ep_hdr).await;
+        let (ep_hdr_status, ep_hdr_body) = tokio::time::timeout(
+            Duration::from_secs(5),
+            post_http_rpc(
+                &client,
+                &format!("{unified_base_url}/v1/mcp"),
+                &cfg.key,
+                &[("X-Molten-Plane", "exec_fail")],
+                json!({ "jsonrpc": "2.0", "id": 12, "method": "tools/list", "params": {} }),
+            ),
+        )
+        .await
+        .expect("endpoint header tools/list timeout");
+        assert_eq!(ep_hdr_status, reqwest::StatusCode::OK);
+        assert!(ep_hdr_body.get("error").is_none(), "{ep_hdr_body}");
+        let hdr_names: Vec<&str> = ep_hdr_body["result"]["tools"]
+            .as_array()
+            .expect("header tools array")
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        for control_tool in MOLTEN_CONTROL_TOOL_NAMES {
+            assert!(
+                hdr_names.contains(&control_tool),
+                "missing control tool {control_tool} in {hdr_names:?}"
+            );
+        }
+        assert!(!fabric_ep_hdr.has_endpoint_catalog("exec_fail"));
+    }
+
+    #[test]
+    fn wo_03_2_tool_definitions_include_activate_client_scope_and_sync_tail() {
+        let activate = tool_definition("molten_session_activate").expect("activate schema");
+        assert!(
+            activate["description"]
+                .as_str()
+                .is_some_and(|desc| !desc.is_empty()),
+            "activate description must exist: {activate}"
+        );
+        assert_eq!(
+            activate["inputSchema"]["properties"]["client_scope"]["type"],
+            json!("string")
+        );
+
+        let sync_def = tool_definition("molten_session_sync").expect("sync schema");
+        assert!(
+            sync_def["description"]
+                .as_str()
+                .is_some_and(|desc| !desc.is_empty()),
+            "sync description must exist: {sync_def}"
+        );
+        assert_eq!(
+            sync_def["inputSchema"]["properties"]["tail"]["type"],
+            json!("boolean")
+        );
+    }
+
+    #[tokio::test]
+    async fn wo_03_2_interceptor_runs_on_tool_result_without_vault_redaction() {
+        let tmp = tempdir().expect("tempdir");
+        let mut cfg = test_config();
+        cfg.features.vault_redaction = false;
+        let bindings = Arc::new(SessionPlaneBindings::new(tmp.path()));
+        let gpu_spec = ExecutionPlaneSpec {
+            id: "gpu".to_string(),
+            description: "gpu".to_string(),
+            params: Map::new(),
+            inject_plane_key: true,
+        };
+        bindings
+            .set_session_binding("sess-no-vault", &[gpu_spec])
+            .expect("bind gpu");
+        let book = Arc::new(BranchBook::new(tmp.path()));
+        book.put(make_branch("sess-no-vault", None, "gpt-test", 100));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let results = Arc::new(Mutex::new(Vec::new()));
+        let chain = Arc::new(InterceptorChain::new().with(Arc::new(RecordingInterceptor {
+            calls: Arc::clone(&calls),
+            results: Arc::clone(&results),
+            short_circuit_tool: None,
+        })));
+        let fabric = Arc::new(ExecutionFabricRegistry::new());
+        fabric
+            .register_worker("gpu", "w-gpu", vec![json!({ "name": "RemoteRun" })])
+            .expect("register worker");
+        let state = ControlMcpState::from_config(
+            &cfg,
+            bindings,
+            book,
+            Arc::new(SessionVaultStore::new()),
+            Arc::new(RecordingActivationInspector::new(Vec::new())),
+        )
+        .with_execution_fabric(Arc::clone(&fabric))
+        .with_interceptor_chain(chain);
+
+        let worker_fabric = Arc::clone(&fabric);
+        let worker = tokio::spawn(async move {
+            let pending = tokio::time::timeout(
+                Duration::from_secs(3),
+                worker_fabric.poll_next_call("gpu", "w-gpu", Duration::from_secs(3)),
+            )
+            .await
+            .expect("poll timeout")
+            .expect("poll ok")
+            .expect("pending call");
+            worker_fabric
+                .complete_call(
+                    &pending.call_id,
+                    "w-gpu",
+                    FabricToolOutcome {
+                        content: vec![json!({ "type": "text", "text": "FLAG_ERR payload" })],
+                        is_error: false,
+                    },
+                )
+                .expect("complete ok");
+        });
+
+        let resp = tokio::time::timeout(
+            Duration::from_secs(3),
+            dispatch_remote_tool_and_record(
+                &state,
+                &RequestContext::default(),
+                "RemoteRun",
+                json!({}),
+                Some("gpu"),
+                Some("sess-no-vault"),
+                None,
+            ),
+        )
+        .await
+        .expect("dispatch timeout");
+        tokio::time::timeout(Duration::from_secs(3), worker)
+            .await
+            .expect("worker timeout")
+            .expect("worker panic");
+
+        assert_eq!(resp["isError"], json!(true));
+        assert_eq!(resp["content"][0]["text"], json!("FLAGGED payload"));
+        assert_eq!(
+            results.lock().expect("results lock").clone(),
+            vec![(
+                "sess-no-vault".to_string(),
+                Some("gpu".to_string()),
+                "RemoteRun".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn wo_03_2_collect_session_views_merges_multiple_branches_per_session() {
+        let tmp = tempdir().expect("tempdir");
+        let cfg = test_config();
+        let bindings = Arc::new(SessionPlaneBindings::new(tmp.path()));
+        let seed_book = BranchBook::new(tmp.path());
+        seed_book.put(make_branch("seed", None, "gpt-test", 1));
+        drop(seed_book);
+
+        let mut rows = vec![
+            make_branch("multi-newer", None, "gpt-test", 100),
+            make_branch("multi-newer", None, "gpt-test", 200),
+            make_branch("multi-fallback", None, "gpt-test", 200),
+            make_branch("multi-fallback", None, "gpt-test", 100),
+            make_branch("multi-keep-newer", None, "gpt-test", 200),
+            make_branch("multi-keep-newer", None, "gpt-test", 100),
+        ];
+        rows[0].opening = Some("Old opening".to_string());
+        rows[1].opening = Some("New opening".to_string());
+        rows[2].opening = None;
+        rows[3].opening = Some("Older fallback".to_string());
+        rows[4].opening = Some("Keep newer".to_string());
+        rows[5].opening = Some("Must not overwrite".to_string());
+
+        let db_path = tmp.path().join("state.db");
+        let mut sql = String::new();
+        for row in &rows {
+            let encoded = serde_json::to_string(row)
+                .expect("serialize branch")
+                .replace('\'', "''");
+            sql.push_str(&format!(
+                "INSERT INTO session_branches (session_id, record_json) VALUES ('{}', '{encoded}');\n",
+                row.session_id
+            ));
+        }
+        run_sqlite(&db_path, &sql);
+
+        let book = Arc::new(BranchBook::new(tmp.path()));
+        let state = ControlMcpState::from_config(
+            &cfg,
+            bindings,
+            book,
+            Arc::new(SessionVaultStore::new()),
+            Arc::new(RecordingActivationInspector::new(Vec::new())),
+        );
+        let views = collect_session_views(&state);
+        assert_eq!(views["multi-newer"].opening_summary, "New opening");
+        assert_eq!(views["multi-fallback"].opening_summary, "Older fallback");
+        assert_eq!(views["multi-keep-newer"].opening_summary, "Keep newer");
+    }
+
+    #[test]
+    fn wo_03_2_live_sync_prefix_since_seq_tail_zero_and_activate_materializes_with_other_branch() {
+        let tmp = tempdir().expect("tempdir");
+        let cfg = test_config();
+        let bindings = Arc::new(SessionPlaneBindings::new(tmp.path()));
+        let book = Arc::new(BranchBook::new(tmp.path()));
+        book.put(make_branch("sess-other", None, "gpt-test", 100));
+        for idx in 1..=2 {
+            let seq = book.append_session_event(
+                "live-ev-target",
+                SessionEventKind::PlaneToolExecution,
+                Some("gpu".to_string()),
+                Some("Echo".to_string()),
+                Some(false),
+                None,
+                format!("live-step-{idx}"),
+                None,
+            );
+            assert_eq!(seq, idx);
+        }
+
+        let inspector = Arc::new(RecordingActivationInspector::new(vec![
+            LiveSessionRuntimeInfo {
+                session_id: "live-ev-target".to_string(),
+                opening_summary: "Live events".to_string(),
+                client_session_fp: None,
+                in_flight: false,
+                live_planes_fp: None,
+            },
+            LiveSessionRuntimeInfo {
+                session_id: "live-empty".to_string(),
+                opening_summary: "Live empty opening".to_string(),
+                client_session_fp: None,
+                in_flight: false,
+                live_planes_fp: None,
+            },
+            LiveSessionRuntimeInfo {
+                session_id: "live-act-only".to_string(),
+                opening_summary: "Live act opening".to_string(),
+                client_session_fp: None,
+                in_flight: false,
+                live_planes_fp: None,
+            },
+        ]));
+        let state = ControlMcpState::from_config(
+            &cfg,
+            bindings,
+            Arc::clone(&book),
+            Arc::new(SessionVaultStore::new()),
+            inspector,
+        );
+        let ctx = RequestContext::default();
+
+        // Prefix resolves only via live inspector; inner load must preserve since_seq=0.
+        let prefix_args = json!({ "session_id": "live-ev", "since_seq": 0, "limit": 10 })
+            .as_object()
+            .cloned()
+            .expect("object");
+        let prefix_sync = tool_session_sync(&state, &ctx, &prefix_args).expect("prefix sync");
+        assert_eq!(prefix_sync["sessionId"], json!("live-ev-target"));
+        assert_eq!(prefix_sync["tailWindow"], json!(false));
+        assert_eq!(prefix_sync["sinceSeq"], json!(0));
+        let prefix_seqs: Vec<u64> = prefix_sync["events"]
+            .as_array()
+            .expect("events")
+            .iter()
+            .filter_map(|e| e["seq"].as_u64())
+            .collect();
+        assert_eq!(prefix_seqs, vec![1, 2]);
+
+        // Live-only session with no persisted events returns sinceSeq=0 in tail mode.
+        let empty_args = json!({ "session_id": "live-empty" })
+            .as_object()
+            .cloned()
+            .expect("object");
+        let empty_sync = tool_session_sync(&state, &ctx, &empty_args).expect("empty live sync");
+        assert_eq!(empty_sync["sessionId"], json!("live-empty"));
+        assert_eq!(empty_sync["tailWindow"], json!(true));
+        assert_eq!(empty_sync["sinceSeq"], json!(0));
+        assert_eq!(empty_sync["events"], json!([]));
+
+        // Activating a live-only session with client_scope must materialize it even when
+        // another unrelated branch already exists in BranchBook.
+        let act_args = json!({ "session_id": "live-act-only", "client_scope": "live-scope-1" })
+            .as_object()
+            .cloned()
+            .expect("object");
+        let activated = tool_session_activate(&state, &ctx, &act_args).expect("activate live-only");
+        assert_eq!(activated["sessionId"], json!("live-act-only"));
+        assert_eq!(activated["openingSummary"], json!("Live act opening"));
+        assert_eq!(activated["graftedClientScope"], json!("live-scope-1"));
+        assert!(
+            book.all().iter().any(|b| b.session_id == "live-act-only"),
+            "live-only session must be materialized into branch book"
+        );
+    }
+
+    #[tokio::test]
+    async fn wo_03_2_activate_and_sync_issue_one_shot_graft_token_and_record_preemption_audit() {
+        let tmp = tempdir().expect("tempdir");
+        let cfg = test_config();
+        let bindings = Arc::new(SessionPlaneBindings::new(tmp.path()));
+        let book = Arc::new(BranchBook::new(tmp.path()));
+        book.put(make_branch(
+            "sess-audit",
+            Some(&text_fp("client-audit-1")),
+            "gpt-test",
+            100,
+        ));
+        let inspector = Arc::new(RecordingActivationInspector::new(Vec::new()));
+        let state = Arc::new(ControlMcpState::from_config(
+            &cfg,
+            bindings,
+            Arc::clone(&book),
+            Arc::new(SessionVaultStore::new()),
+            inspector,
+        ));
+        let base_url = spawn_unified_server(state).await;
+        let client = test_http_client();
+
+        let assert_graft_token = |resp: &Value, expect_in_activation: bool| {
+            assert_eq!(resp["result"]["isError"], json!(false), "{resp}");
+            let sc = &resp["result"]["structuredContent"];
+            let tok = sc["graftToken"]
+                .as_str()
+                .expect("structuredContent.graftToken string");
+            let hex = tok
+                .strip_prefix("mgraft_")
+                .expect("graftToken must start with mgraft_");
+            assert_eq!(hex.len(), 24, "unexpected graftToken length: {tok}");
+            assert!(
+                hex.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "graftToken suffix must be lowercase hex: {tok}"
+            );
+            if expect_in_activation {
+                assert_eq!(sc["activation"]["graftToken"], json!(tok));
+            }
+            let text = resp["result"]["content"][0]["text"]
+                .as_str()
+                .expect("content[0].text string");
+            assert!(
+                text.contains(tok),
+                "content[0].text must contain graftToken {tok}: {text}"
+            );
+            assert_eq!(
+                book.consume_graft_token(tok),
+                Some("sess-audit".to_string()),
+                "first consume must return target session id"
+            );
+            assert_eq!(
+                book.consume_graft_token(tok),
+                None,
+                "replayed graftToken must be rejected"
+            );
+        };
+
+        let assert_latest_preempt_event =
+            |expected_count: usize,
+             expected_scope: Option<&str>,
+             expected_trigger: &str,
+             expected_explicit: bool| {
+                let batch = book
+                    .sync_session_events("sess-audit", 0, 100)
+                    .expect("sync audit events");
+                let preempt_events: Vec<_> = batch
+                    .events
+                    .iter()
+                    .filter(|ev| ev.kind == SessionEventKind::SessionPreempted)
+                    .collect();
+                assert_eq!(preempt_events.len(), expected_count);
+                let payload = preempt_events
+                    .last()
+                    .expect("latest SessionPreempted event")
+                    .payload
+                    .as_ref()
+                    .expect("SessionPreempted payload");
+                let scope_json = expected_scope.map_or(Value::Null, |s| json!(s));
+                assert_eq!(payload.get("activated"), Some(&json!(true)));
+                assert_eq!(payload.get("preemptedInFlight"), Some(&json!(true)));
+                assert_eq!(payload.get("clearedPendingSuspend"), Some(&json!(2)));
+                assert_eq!(payload.get("graftedClientScope"), Some(&scope_json));
+                assert_eq!(payload.get("initiatorScope"), Some(&scope_json));
+                assert_eq!(payload.get("targetSessionId"), Some(&json!("sess-audit")));
+                assert_eq!(payload.get("triggerSource"), Some(&json!(expected_trigger)));
+                assert_eq!(
+                    payload.get("explicitTarget"),
+                    Some(&json!(expected_explicit))
+                );
+            };
+
+        let activate_cases: Vec<(Value, Vec<(&str, &str)>, Option<&str>, bool)> = vec![
+            (
+                json!({ "session_id": "sess-audit", "client_scope": "act-scope-explicit" }),
+                vec![],
+                Some("act-scope-explicit"),
+                true,
+            ),
+            (
+                json!({}),
+                vec![(MOLTEN_CLIENT_SCOPE_HEADER, "act-scope-default")],
+                Some("act-scope-default"),
+                false,
+            ),
+            (json!({ "session_id": "latest" }), vec![], None, false),
+            (json!({ "session_id": "   " }), vec![], None, false),
+            (
+                json!({ "client_session_id": "client-audit-1" }),
+                vec![],
+                None,
+                true,
+            ),
+            (json!({ "client_session_id": "   " }), vec![], None, false),
+        ];
+        let mut expected_events = 0usize;
+        for (idx, (args, headers, expected_scope, expected_explicit)) in
+            activate_cases.into_iter().enumerate()
+        {
+            let (status, resp) = post_http_rpc(
+                &client,
+                &format!("{base_url}/v1/mcp"),
+                &cfg.key,
+                &headers,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": idx + 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "molten_session_activate",
+                        "arguments": args,
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(status, reqwest::StatusCode::OK);
+            assert_graft_token(&resp, false);
+            expected_events += 1;
+            assert_latest_preempt_event(
+                expected_events,
+                expected_scope,
+                "mcp_activate",
+                expected_explicit,
+            );
+        }
+
+        // activate=false must not issue graftToken or record a SessionPreempted event.
+        let (status_ro, resp_ro) = post_http_rpc(
+            &client,
+            &format!("{base_url}/v1/mcp"),
+            &cfg.key,
+            &[],
+            json!({
+                "jsonrpc": "2.0",
+                "id": 100,
+                "method": "tools/call",
+                "params": {
+                    "name": "molten_session_sync",
+                    "arguments": {
+                        "session_id": "sess-audit",
+                        "activate": false,
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(status_ro, reqwest::StatusCode::OK);
+        assert_eq!(resp_ro["result"]["isError"], json!(false), "{resp_ro}");
+        let sc_ro = &resp_ro["result"]["structuredContent"];
+        assert_eq!(sc_ro["activation"], Value::Null);
+        assert!(sc_ro.get("graftToken").is_none(), "{sc_ro}");
+        let ro_text = resp_ro["result"]["content"][0]["text"]
+            .as_str()
+            .expect("content[0].text string");
+        assert!(!ro_text.contains("graftToken"), "{ro_text}");
+        assert!(!ro_text.contains("mgraft_"), "{ro_text}");
+        let ro_events = book
+            .sync_session_events("sess-audit", 0, 100)
+            .expect("sync events after read-only sync");
+        assert_eq!(
+            ro_events
+                .events
+                .iter()
+                .filter(|ev| ev.kind == SessionEventKind::SessionPreempted)
+                .count(),
+            expected_events
+        );
+
+        let sync_cases: Vec<(
+            String,
+            Value,
+            Vec<(&str, &str)>,
+            Option<Value>,
+            Option<&str>,
+            bool,
+        )> = vec![
+            (
+                format!("{base_url}/v1/mcp"),
+                json!({
+                    "session_id": "sess-audit",
+                    "activate": true,
+                    "client_scope": "sync-scope-explicit"
+                }),
+                vec![],
+                None,
+                Some("sync-scope-explicit"),
+                true,
+            ),
+            (
+                format!("{base_url}/v1/mcp"),
+                json!({ "activate": true }),
+                vec![],
+                None,
+                None,
+                false,
+            ),
+            (
+                format!("{base_url}/v1/mcp"),
+                json!({ "session_id": "latest", "activate": true }),
+                vec![],
+                None,
+                None,
+                false,
+            ),
+            (
+                format!("{base_url}/v1/mcp"),
+                json!({ "session_id": "   ", "activate": true }),
+                vec![],
+                None,
+                None,
+                false,
+            ),
+            (
+                format!("{base_url}/s/sess-audit/v1/mcp"),
+                json!({ "activate": true }),
+                vec![],
+                None,
+                None,
+                true,
+            ),
+            (
+                format!("{base_url}/v1/mcp"),
+                json!({ "activate": true }),
+                vec![("x-molten-session-id", "sess-audit")],
+                None,
+                None,
+                true,
+            ),
+            (
+                format!("{base_url}/v1/mcp"),
+                json!({ "activate": true }),
+                vec![],
+                Some(json!({ "sessionId": "sess-audit" })),
+                None,
+                true,
+            ),
+        ];
+        for (idx, (url, args, headers, meta, expected_scope, expected_explicit)) in
+            sync_cases.into_iter().enumerate()
+        {
+            let mut params = json!({
+                "name": "molten_session_sync",
+                "arguments": args,
+            });
+            if let Some(meta_val) = meta {
+                params
+                    .as_object_mut()
+                    .expect("params object")
+                    .insert("_meta".to_string(), meta_val);
+            }
+            let (status, resp) = post_http_rpc(
+                &client,
+                &url,
+                &cfg.key,
+                &headers,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 200 + idx,
+                    "method": "tools/call",
+                    "params": params,
+                }),
+            )
+            .await;
+            assert_eq!(status, reqwest::StatusCode::OK);
+            assert_graft_token(&resp, true);
+            expected_events += 1;
+            assert_latest_preempt_event(
+                expected_events,
+                expected_scope,
+                "mcp_sync",
+                expected_explicit,
+            );
+        }
     }
 }

@@ -1755,7 +1755,14 @@ async fn handle_session_context_read(
         );
     }
 
-    if let Some(page) = ctx.book.read_spill_block_page(&block_id, offset, limit) {
+    let is_session_spill = block_id.starts_with("spill-")
+        && ctx
+            .book
+            .session_spill_blocks(&sid)
+            .iter()
+            .any(|meta| meta.id == block_id);
+    if is_session_spill && let Some(page) = ctx.book.read_spill_block_page(&block_id, offset, limit)
+    {
         return json_response(
             StatusCode::OK,
             json!({
@@ -3228,6 +3235,128 @@ mod tests {
             .await
             .expect("missing block");
         assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn wo_03_5_spill_block_ownership_enforcement() {
+        let h = spawn_harness("k-spill-own", vec![], BTreeMap::new(), None).await;
+        let sid_a = "sess-a";
+        let sid_b = "sess-b";
+        h.ctx
+            .book
+            .put(sample_branch(sid_a, 1000, 1, "gemini-2.5-pro", "Owner A"));
+        h.ctx
+            .book
+            .put(sample_branch(sid_b, 1001, 1, "gemini-2.5-pro", "Other B"));
+
+        let spill_dir = h.ctx.state_dir.join("spill");
+        fs::create_dir_all(&spill_dir).expect("spill dir");
+        fs::write(spill_dir.join("spill-owned-a.txt"), "OWNED_BY_A_SECRET")
+            .expect("write owned spill");
+        fs::write(spill_dir.join("spill-unowned.txt"), "ORPHAN_SECRET")
+            .expect("write unowned spill");
+
+        h.ctx.book.record_transcript(
+            sid_a,
+            &[json!({
+                "role": "assistant",
+                "content": "See spill-owned-a and missing spill-missing999"
+            })],
+        );
+        h.ctx.book.record_transcript(
+            sid_b,
+            &[json!({
+                "role": "assistant",
+                "content": "Unrelated transcript without spill references"
+            })],
+        );
+
+        // Owner session A can read its referenced spill block.
+        let owned_res = h
+            .client
+            .get(format!(
+                "{}/v1/sessions/{sid_a}/context/spill-owned-a?offset=0&limit=64",
+                h.base_url
+            ))
+            .header("x-api-key", "k-spill-own")
+            .send()
+            .await
+            .expect("owner spill req");
+        assert_eq!(owned_res.status(), StatusCode::OK);
+        let owned_doc: Value = owned_res.json().await.expect("owner spill json");
+        assert_eq!(owned_doc["sessionId"], json!(sid_a));
+        assert_eq!(owned_doc["id"], json!("spill-owned-a"));
+        assert_eq!(owned_doc["blockId"], json!("spill-owned-a"));
+        assert_eq!(owned_doc["kind"], json!("tool-spill"));
+        assert_eq!(owned_doc["content"], json!("OWNED_BY_A_SECRET"));
+        assert_eq!(owned_doc["truncated"], json!(false));
+
+        // Non-owner session B must get 404 context_block_not_found and not see it in list.
+        let cross_res = h
+            .client
+            .get(format!(
+                "{}/v1/sessions/{sid_b}/context/spill-owned-a",
+                h.base_url
+            ))
+            .header("x-api-key", "k-spill-own")
+            .send()
+            .await
+            .expect("cross-session spill req");
+        assert_eq!(cross_res.status(), StatusCode::NOT_FOUND);
+        let cross_doc: Value = cross_res.json().await.expect("cross-session spill json");
+        assert_eq!(cross_doc["error"], json!("context_block_not_found"));
+        assert_eq!(cross_doc["sessionId"], json!(sid_b));
+        assert_eq!(cross_doc["blockId"], json!("spill-owned-a"));
+        assert_eq!(
+            cross_doc["message"],
+            json!("context block not found: spill-owned-a")
+        );
+
+        let list_b_doc: Value = h
+            .client
+            .get(format!("{}/v1/sessions/{sid_b}/context", h.base_url))
+            .header("x-api-key", "k-spill-own")
+            .send()
+            .await
+            .expect("list b")
+            .json()
+            .await
+            .expect("list b json");
+        assert_eq!(list_b_doc["blocks"].as_array().map(Vec::len), Some(0));
+
+        // Orphan spill block unreferenced by any session fails closed with 404.
+        for sid in [sid_a, sid_b] {
+            let orphan_res = h
+                .client
+                .get(format!(
+                    "{}/v1/sessions/{sid}/context/spill-unowned",
+                    h.base_url
+                ))
+                .header("x-api-key", "k-spill-own")
+                .send()
+                .await
+                .expect("orphan spill req");
+            assert_eq!(orphan_res.status(), StatusCode::NOT_FOUND);
+            let orphan_doc: Value = orphan_res.json().await.expect("orphan spill json");
+            assert_eq!(orphan_doc["error"], json!("context_block_not_found"));
+            assert_eq!(orphan_doc["sessionId"], json!(sid));
+            assert_eq!(orphan_doc["blockId"], json!("spill-unowned"));
+        }
+
+        // Referenced-but-missing spill block still returns 404 context_block_not_found.
+        let missing_res = h
+            .client
+            .get(format!(
+                "{}/v1/sessions/{sid_a}/context/spill-missing999",
+                h.base_url
+            ))
+            .header("x-api-key", "k-spill-own")
+            .send()
+            .await
+            .expect("missing spill req");
+        assert_eq!(missing_res.status(), StatusCode::NOT_FOUND);
+        let missing_doc: Value = missing_res.json().await.expect("missing spill json");
+        assert_eq!(missing_doc["error"], json!("context_block_not_found"));
     }
 
     #[tokio::test]
@@ -5135,8 +5264,8 @@ mod tests {
             // New dynamic plane: upsert_template failure rolls back newly registered endpoint.
             run_sqlite(
                 &db_path,
-                "CREATE TRIGGER abort_tpl_upd BEFORE UPDATE ON plane_router_ledger BEGIN SELECT RAISE(ABORT, 'tpl_upd_fail'); END;
-                 CREATE TRIGGER abort_tpl_ins BEFORE INSERT ON plane_router_ledger BEGIN SELECT RAISE(ABORT, 'tpl_ins_fail'); END;",
+                "CREATE TRIGGER abort_tpl_upd BEFORE UPDATE ON plane_templates BEGIN SELECT RAISE(ABORT, 'tpl_upd_fail'); END;
+                 CREATE TRIGGER abort_tpl_ins BEFORE INSERT ON plane_templates BEGIN SELECT RAISE(ABORT, 'tpl_ins_fail'); END;",
             );
             let new_rb = h
                 .client
@@ -5186,8 +5315,9 @@ mod tests {
 
             run_sqlite(
                 &db_path,
-                "CREATE TRIGGER abort_tpl_upd BEFORE UPDATE ON plane_router_ledger BEGIN SELECT RAISE(ABORT, 'tpl_upd_fail'); END;
-                 CREATE TRIGGER abort_tpl_ins BEFORE INSERT ON plane_router_ledger BEGIN SELECT RAISE(ABORT, 'tpl_ins_fail'); END;",
+                "CREATE TRIGGER abort_tpl_upd BEFORE UPDATE ON plane_templates BEGIN SELECT RAISE(ABORT, 'tpl_upd_fail'); END;
+                 CREATE TRIGGER abort_tpl_ins BEFORE INSERT ON plane_templates BEGIN SELECT RAISE(ABORT, 'tpl_ins_fail'); END;
+                 CREATE TRIGGER abort_tpl_del BEFORE DELETE ON plane_templates BEGIN SELECT RAISE(ABORT, 'tpl_del_fail'); END;",
             );
             let upd_rb = h
                 .client
@@ -5274,7 +5404,7 @@ mod tests {
             );
             run_sqlite(
                 &db_path,
-                "DROP TRIGGER abort_tpl_upd; DROP TRIGGER abort_tpl_ins;",
+                "DROP TRIGGER abort_tpl_upd; DROP TRIGGER abort_tpl_ins; DROP TRIGGER abort_tpl_del;",
             );
 
             // Delete endpoint error whose message contains "static" stays 500 persist_failed.

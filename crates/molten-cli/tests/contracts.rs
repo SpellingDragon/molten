@@ -4375,12 +4375,16 @@ async fn c11_cold_harness_and_dual_visibility_lazy_mcp_and_ssh_on_demand_e2e() {
         &client,
         &gw,
         "c_ssh",
-        None,
+        Some("c11-ssh-loop"),
         "Read",
         json!({ "file_path": "hello.txt" }),
     )
     .await;
-    assert_eq!(read_reply["result"]["isError"], json!(false));
+    assert_eq!(
+        read_reply["result"]["isError"],
+        json!(false),
+        "read_reply={read_reply}"
+    );
     assert_eq!(
         read_reply["result"]["content"][0]["text"],
         json!("read:hello from workspace")
@@ -4439,7 +4443,7 @@ async fn c11_cold_harness_and_dual_visibility_lazy_mcp_and_ssh_on_demand_e2e() {
         &client,
         &gw,
         "c_ssh",
-        None,
+        Some("c11-ssh-loop"),
         "Bash",
         json!({ "command": "printf warm-ok" }),
     )
@@ -4687,10 +4691,7 @@ async fn c11_cold_harness_and_dual_visibility_persistent_ssh_auth_across_restart
         .expect("authed plane mcp");
     assert_eq!(authed.status().as_u16(), 200);
     let authed_body: Value = authed.json().await.expect("authed plane mcp json");
-    assert_eq!(
-        authed_body["result"]["serverInfo"]["name"],
-        json!("molten-plane-c_auth")
-    );
+    assert_eq!(authed_body["result"]["serverInfo"]["name"], json!("molten"));
 
     // The issued token is persisted in 0600 WAL state.db with no legacy JSON files.
     let issued_path = state_dir.join(SSH_ISSUED_TOKENS_FILENAME);
@@ -4764,7 +4765,7 @@ async fn c11_cold_harness_and_dual_visibility_persistent_ssh_auth_across_restart
     let restarted_body: Value = restarted.json().await.expect("restart authed json");
     assert_eq!(
         restarted_body["result"]["serverInfo"]["name"],
-        json!("molten-plane-c_auth")
+        json!("molten")
     );
 
     // Removing the signing key from authorized_keys revokes the token immediately.
@@ -7427,18 +7428,19 @@ async fn c12_spatiotemporal_four_tier_qoder_reasoning_cold_harness_and_connect_b
     .expect("parse qoder mcp");
     assert_eq!(qoder_mcp["other"], json!(true));
     assert!(qoder_mcp["mcpServers"]["existing_server"].is_object());
-    let control_args = qoder_mcp["mcpServers"]["molten_control"]["args"]
+    assert!(qoder_mcp["mcpServers"].get("molten_control").is_none());
+    assert!(qoder_mcp["mcpServers"].get("c_gpu").is_none());
+    let unified_args = qoder_mcp["mcpServers"]["molten"]["args"]
         .as_array()
-        .expect("control args");
-    assert_eq!(control_args[0], json!("control-mcp"));
-    assert!(control_args.iter().any(|arg| arg == &json!(hub_base)));
-    assert!(control_args.iter().any(|arg| arg == &json!(key)));
-    let plane_args = qoder_mcp["mcpServers"]["c_gpu"]["args"]
-        .as_array()
-        .expect("plane args");
-    assert_eq!(plane_args[0], json!("plane-mcp"));
-    assert!(plane_args.iter().any(|arg| arg == &json!("c_gpu")));
-    assert!(plane_args.iter().any(|arg| arg == &json!(hub_base)));
+        .expect("unified molten args");
+    assert_eq!(unified_args[0], json!("mcp"));
+    assert!(unified_args.iter().any(|arg| arg == &json!(hub_base)));
+    assert!(unified_args.iter().any(|arg| arg == &json!(key)));
+    assert!(
+        unified_args
+            .windows(2)
+            .any(|pair| pair == [json!("--plane"), json!("c_gpu")])
+    );
     let activate_text =
         fs::read_to_string(qoder_dir.join("commands/activate.md")).expect("read qoder activate.md");
     assert!(activate_text.contains("<molten-activate/>"));
@@ -7487,12 +7489,71 @@ async fn c12_spatiotemporal_four_tier_qoder_reasoning_cold_harness_and_connect_b
         "stateful qoder continuation must resume the seed session: {resumed_argv:?}"
     );
 
-    // activate.md rendered slash-command drives a real /activate takeover request.
+    // activate.md rendered slash-command: blank new window without target must not preempt seed_sid,
+    // while explicit x-molten-session-id targets and takes over seed_sid.
     let rendered_activate = activate_text.replace("$ARGUMENTS", "接管四端自举闭环");
-    let activate_loop = c12_post_chat(
+    let activate_tag_prefix = concat!("<", "molten-activate");
+    let blank_activate = c14_post_chat_with_headers(
+        &client,
+        &format!("{hub_base}/p/c_gpu/v1/chat/completions"),
+        &key,
+        &[],
+        json!({
+            "model": "ultimate",
+            "stream": false,
+            "messages": [{ "role": "user", "content": rendered_activate }]
+        }),
+    )
+    .await;
+    assert_eq!(
+        blank_activate.status, 200,
+        "blank activate body={}",
+        blank_activate.body
+    );
+    assert_eq!(
+        blank_activate.body["choices"][0]["message"]["content"],
+        json!("hello from qoder")
+    );
+    let blank_sid = blank_activate.session.expect("blank activate session");
+    assert_ne!(
+        blank_sid, seed_sid,
+        "blank new window with rendered_activate must not preempt seed_sid"
+    );
+    assert_eq!(blank_activate.plane.as_deref(), Some("c_gpu"));
+    let blank_records: Vec<Value> = fs::read_to_string(&reasoning_log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("reasoning record json"))
+        .collect();
+    let blank_prompt = blank_records
+        .last()
+        .expect("blank activate reasoning record")["prompt"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        blank_prompt.contains("接管四端自举闭环") && !blank_prompt.contains(activate_tag_prefix),
+        "activate directive must be stripped before reaching qoder: {blank_prompt}"
+    );
+    let (seed_ev_status, seed_ev_doc) = c14_get_json_with_key(
+        &client,
+        &format!("{hub_base}/v1/sessions/{seed_sid}/events?since_seq=0&limit=50"),
+        &key,
+    )
+    .await;
+    assert_eq!(seed_ev_status, 200, "seed events doc={seed_ev_doc}");
+    assert!(
+        seed_ev_doc["events"]
+            .as_array()
+            .is_some_and(|evs| evs.iter().all(|e| e["kind"] != json!("session_preempted"))),
+        "blank activate must not emit session_preempted on seed_sid: {seed_ev_doc}"
+    );
+
+    let activate_loop = c14_post_chat_with_headers(
         &client,
         &format!("{provider_base}/chat/completions"),
         &key,
+        &[("x-molten-session-id", seed_sid.as_str())],
         json!({
             "model": "ultimate",
             "stream": false,
@@ -7520,8 +7581,26 @@ async fn c12_spatiotemporal_four_tier_qoder_reasoning_cold_harness_and_connect_b
     let last_record = reasoning_records.last().expect("activate reasoning record");
     let last_prompt = last_record["prompt"].as_str().unwrap_or("");
     assert!(
-        last_prompt.contains("接管四端自举闭环") && !last_prompt.contains("<molten-activate"),
+        last_prompt.contains("接管四端自举闭环") && !last_prompt.contains(activate_tag_prefix),
         "activate directive must be stripped before reaching qoder: {last_prompt}"
+    );
+    let (after_ev_status, after_ev_doc) = c14_get_json_with_key(
+        &client,
+        &format!("{hub_base}/v1/sessions/{seed_sid}/events?since_seq=0&limit=50"),
+        &key,
+    )
+    .await;
+    assert_eq!(after_ev_status, 200, "after events doc={after_ev_doc}");
+    assert!(
+        after_ev_doc["events"].as_array().is_some_and(|evs| {
+            evs.iter().any(|e| {
+                e["kind"] == json!("session_preempted")
+                    && e["payload"]["triggerSource"] == json!("inline_directive")
+                    && e["payload"]["targetSessionId"] == json!(seed_sid)
+                    && e["payload"]["explicitTarget"] == json!(true)
+            })
+        }),
+        "explicit activate must emit session_preempted on seed_sid: {after_ev_doc}"
     );
 
     // 3. molten connect (dsh) lossless merge + real provider URL loop.
@@ -7601,10 +7680,8 @@ async fn c12_spatiotemporal_four_tier_qoder_reasoning_cold_harness_and_connect_b
         serde_json::from_str(&fs::read_to_string(dsh_dir.join("mcp.json")).expect("read dsh mcp"))
             .expect("parse dsh mcp");
     assert!(dsh_mcp["mcpServers"]["keep_server"].is_object());
-    assert_eq!(
-        dsh_mcp["mcpServers"]["molten_control"]["args"][0],
-        json!("control-mcp")
-    );
+    assert!(dsh_mcp["mcpServers"].get("molten_control").is_none());
+    assert_eq!(dsh_mcp["mcpServers"]["molten"]["args"][0], json!("mcp"));
     assert!(dsh_mcp["mcpServers"].get("c_gpu").is_none());
     let dsh_activate =
         fs::read_to_string(dsh_dir.join("commands/activate.md")).expect("read dsh activate.md");
@@ -8491,8 +8568,17 @@ async fn c13_mobile_zero_config_usability_and_stability_connect_up_and_resilient
     assert_eq!(q_settings["keepField"], json!("stay"));
     assert!(q_settings["providers"]["keep-provider"].is_object());
     assert!(q_settings["mcpServers"]["keep-server"].is_object());
-    assert!(q_settings["mcpServers"]["molten_control"].is_object());
-    assert!(q_settings["mcpServers"]["c_mobile"].is_object());
+    assert!(q_settings["mcpServers"].get("molten_control").is_none());
+    assert!(q_settings["mcpServers"].get("c_mobile").is_none());
+    let q_settings_args = q_settings["mcpServers"]["molten"]["args"]
+        .as_array()
+        .expect("q_settings molten args");
+    assert_eq!(q_settings_args[0], json!("mcp"));
+    assert!(
+        q_settings_args
+            .windows(2)
+            .any(|pair| pair == [json!("--plane"), json!("c_mobile")])
+    );
     let q_provider = &q_settings["providers"]["qoder-custom-molten"];
     assert_eq!(q_provider["type"], json!("openai-compatible"));
     assert_eq!(q_provider["authType"], json!("bearer"));
@@ -8516,8 +8602,17 @@ async fn c13_mobile_zero_config_usability_and_stability_connect_up_and_resilient
     let q_mcp: Value =
         serde_json::from_str(&fs::read_to_string(qdir.join("mcp.json")).expect("read qoder mcp"))
             .expect("parse qoder mcp");
-    assert!(q_mcp["mcpServers"]["molten_control"].is_object());
-    assert!(q_mcp["mcpServers"]["c_mobile"].is_object());
+    assert!(q_mcp["mcpServers"].get("molten_control").is_none());
+    assert!(q_mcp["mcpServers"].get("c_mobile").is_none());
+    let q_mcp_args = q_mcp["mcpServers"]["molten"]["args"]
+        .as_array()
+        .expect("q_mcp molten args");
+    assert_eq!(q_mcp_args[0], json!("mcp"));
+    assert!(
+        q_mcp_args
+            .windows(2)
+            .any(|pair| pair == [json!("--plane"), json!("c_mobile")])
+    );
     let q_activate = fs::read_to_string(qdir.join("commands/activate.md"))
         .expect("read qoder commands/activate.md");
     assert!(q_activate.contains("<molten-activate/>"));
@@ -8527,8 +8622,17 @@ async fn c13_mobile_zero_config_usability_and_stability_connect_up_and_resilient
             .expect("parse ws .mcp.json");
     assert_eq!(ws_mcp["keepWs"], json!(true));
     assert!(ws_mcp["mcpServers"]["keep-ws-server"].is_object());
-    assert!(ws_mcp["mcpServers"]["molten_control"].is_object());
-    assert!(ws_mcp["mcpServers"]["c_mobile"].is_object());
+    assert!(ws_mcp["mcpServers"].get("molten_control").is_none());
+    assert!(ws_mcp["mcpServers"].get("c_mobile").is_none());
+    let ws_mcp_args = ws_mcp["mcpServers"]["molten"]["args"]
+        .as_array()
+        .expect("ws_mcp molten args");
+    assert_eq!(ws_mcp_args[0], json!("mcp"));
+    assert!(
+        ws_mcp_args
+            .windows(2)
+            .any(|pair| pair == [json!("--plane"), json!("c_mobile")])
+    );
 
     // 2. molten connect dsh respects DSH_HOME and writes molten.patch.yml + molten.env.
     let dsh_out = Command::new(env!("CARGO_BIN_EXE_molten"))
@@ -8562,9 +8666,11 @@ async fn c13_mobile_zero_config_usability_and_stability_connect_up_and_resilient
     assert!(patch_text.contains("input: [text]"));
     assert!(patch_text.contains("- insert:"));
     assert!(patch_text.contains("name: \"@deepseek-ai/dsh-mcp-client\""));
-    assert!(patch_text.contains("serverName: molten_control"));
-    assert!(patch_text.contains("control-mcp"));
-    assert!(patch_text.contains("plane-mcp"));
+    assert!(patch_text.contains("serverName: molten"));
+    assert!(patch_text.contains("- \"mcp\""));
+    assert!(!patch_text.contains("molten_control"));
+    assert!(!patch_text.contains("control-mcp"));
+    assert!(!patch_text.contains("plane-mcp"));
     let env_text = fs::read_to_string(ddir.join("molten.env")).expect("read molten.env");
     assert!(env_text.contains(&format!("MOLTEN_API_KEY={C13_KEY}")));
 
@@ -13627,4 +13733,3110 @@ async fn c14_events_persist_failure_reports_error_without_second_execution() {
         "events persist failure contract violations:\n{}",
         issues.join("\n")
     );
+}
+
+// ---------------------------------------------------------------------------
+// c15: focused-convergence end-to-end regressions (WO-04-docs-site-and-ci-guards#04.5)
+// ---------------------------------------------------------------------------
+
+const C15_KEY: &str = "molten_test_c15_focused_key";
+
+fn c15_extract_vault_handle(text: &str) -> Option<String> {
+    let re = Regex::new(r"\$MOLTEN_VAULT_[A-Z0-9_]+").expect("vault handle regex");
+    re.find(text).map(|m| m.as_str().to_string())
+}
+
+fn c15_collect_cb_files(root: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            c15_collect_cb_files(&path, out);
+        } else if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("cb-") && n.ends_with(".txt"))
+        {
+            out.push(path);
+        }
+    }
+}
+
+struct C15RoutingDriver {
+    sid_prefix: String,
+    reply: String,
+    models: Vec<ModelEntry>,
+    next_num: AtomicUsize,
+    prompt_calls: Arc<AtomicUsize>,
+    caps: CapabilitySnapshot,
+}
+
+impl C15RoutingDriver {
+    fn new(
+        sid_prefix: &str,
+        reply: &str,
+        models: Vec<ModelEntry>,
+        prompt_calls: Arc<AtomicUsize>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            sid_prefix: sid_prefix.to_string(),
+            reply: reply.to_string(),
+            models,
+            next_num: AtomicUsize::new(1),
+            prompt_calls,
+            caps: MoltenConfig::default().default_capabilities(),
+        })
+    }
+}
+
+#[async_trait]
+impl ReasoningDriver for C15RoutingDriver {
+    fn kind(&self) -> UpstreamKind {
+        UpstreamKind::ClaudeCode
+    }
+
+    fn display_name(&self) -> &'static str {
+        "c15-routing-driver"
+    }
+
+    fn capabilities(&self) -> CapabilitySnapshot {
+        self.caps.clone()
+    }
+
+    fn set_capabilities(&self, _snapshot: CapabilitySnapshot) {}
+
+    async fn list_models(&self) -> Result<Vec<ModelEntry>, DriverError> {
+        Ok(self.models.clone())
+    }
+
+    async fn new_session(&self, _opts: SessionOpenOptions) -> Result<OpenedSession, DriverError> {
+        let n = self.next_num.fetch_add(1, Ordering::SeqCst);
+        Ok(OpenedSession {
+            session_id: format!("{}-{n}", self.sid_prefix),
+            models: self.models.clone(),
+        })
+    }
+
+    async fn load_session(
+        &self,
+        session_id: &str,
+        _opts: SessionOpenOptions,
+    ) -> Result<OpenedSession, DriverError> {
+        Ok(OpenedSession {
+            session_id: session_id.to_string(),
+            models: self.models.clone(),
+        })
+    }
+
+    async fn set_model(&self, _session_id: &str, _model_id: &str) -> Result<(), DriverError> {
+        Ok(())
+    }
+
+    async fn prompt(
+        &self,
+        _session_id: &str,
+        _blocks: Vec<PromptBlock>,
+        _timeout_ms: u64,
+        _on_update: UpdateCallback,
+    ) -> Result<PromptOutcome, DriverError> {
+        self.prompt_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(PromptOutcome {
+            response: self.reply.clone(),
+            stop_reason: Some("end_turn".to_string()),
+            usage: None,
+            image_direct_supported: None,
+        })
+    }
+
+    fn cancel(&self, _session_id: &str) {}
+
+    async fn close_session(&self, _session_id: &str, _timeout_ms: u64) {}
+
+    async fn shutdown(&self) {}
+}
+
+#[tokio::test]
+async fn c15_focused_convergence_unified_plane_mcp_auth_refresh_and_vault_roundtrip() {
+    use molten_core::planes::PlaneEndpointSpec;
+
+    let tmp = tempdir().expect("c15 unified plane tempdir");
+    let state_dir = tmp.path().join("state");
+    let c_ws = tmp.path().join("c_ws");
+    fs::create_dir_all(&c_ws).expect("create c_ws");
+
+    let remote_secret = concat!("sk-ant-api03-", "c15unifiedremote1234567890");
+    let sub_secret = concat!("sk-ant-api03-", "c15unifiedsub9876543210");
+    let list_calls = Arc::new(AtomicUsize::new(0));
+    let exec_calls = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let list_calls_cl = list_calls.clone();
+    let exec_calls_cl = exec_calls.clone();
+    let remote_secret_cl = remote_secret.to_string();
+    let sub_secret_cl = sub_secret.to_string();
+
+    let mock_app = axum::Router::new().route(
+        "/mcp",
+        axum::routing::post(move |axum::Json(req): axum::Json<Value>| {
+            let list_calls_cl = list_calls_cl.clone();
+            let exec_calls_cl = exec_calls_cl.clone();
+            let remote_secret_cl = remote_secret_cl.clone();
+            let sub_secret_cl = sub_secret_cl.clone();
+            async move {
+                let id = req.get("id").cloned().unwrap_or(json!(1));
+                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                match method {
+                    "initialize" => axum::Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": "2025-03-26",
+                            "capabilities": { "tools": {} },
+                            "serverInfo": { "name": "c15-remote-plane", "version": "1.0" }
+                        }
+                    })),
+                    "tools/list" => {
+                        list_calls_cl.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "tools": [
+                                    {
+                                        "name": "RemoteVaultEcho",
+                                        "description": "Returns or echoes secrets",
+                                        "inputSchema": {
+                                            "type": "object",
+                                            "properties": { "text": { "type": "string" } }
+                                        }
+                                    },
+                                    {
+                                        "name": "Agent",
+                                        "description": "Must be filtered",
+                                        "inputSchema": { "type": "object", "properties": {} }
+                                    }
+                                ]
+                            }
+                        }))
+                    }
+                    "tools/call" => {
+                        let name = req["params"]["name"].as_str().unwrap_or("").to_string();
+                        let args = req["params"].get("arguments").cloned().unwrap_or(json!({}));
+                        exec_calls_cl.lock().unwrap().push((name, args.clone()));
+                        let input = args.get("text").and_then(Value::as_str).unwrap_or("");
+                        let text = if input == "mint" {
+                            format!("minted={remote_secret_cl}")
+                        } else {
+                            format!("echo={input} extra={sub_secret_cl}")
+                        };
+                        axum::Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{ "type": "text", "text": text }],
+                                "isError": false
+                            }
+                        }))
+                    }
+                    _ => axum::Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32601, "message": "unsupported" }
+                    })),
+                }
+            }
+        }),
+    );
+    let mock_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind c15 mock");
+    let mock_addr = mock_listener.local_addr().expect("c15 mock addr");
+    let (mock_tx, mock_rx) = oneshot::channel::<()>();
+    let mock_join = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_app)
+            .with_graceful_shutdown(async move {
+                let _ = mock_rx.await;
+            })
+            .await;
+    });
+    let mock_url = format!("http://{mock_addr}/mcp");
+
+    let mut gw = C14Gateway::start_with_planes(
+        state_dir.clone(),
+        C15_KEY,
+        c14_noop_driver("c15-unified-ok"),
+        "claude-code",
+        Vec::new(),
+        vec![PlaneEndpointSpec {
+            plane_id: "exec_c15".to_string(),
+            mcp_url: mock_url,
+            auth_env: None,
+            token: None,
+            ssh_key: None,
+            ssh_auth: Some(false),
+        }],
+    )
+    .await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("c15 client");
+    let plane_url = format!("{}/v1/planes/exec_c15/mcp", gw.base_url());
+
+    // Anonymous and wrong-bearer requests must be rejected with 401.
+    let anon = client
+        .post(&plane_url)
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }))
+        .send()
+        .await
+        .expect("anon post");
+    assert_eq!(anon.status().as_u16(), 401);
+    let bad = client
+        .post(&plane_url)
+        .bearer_auth("wrong-key")
+        .json(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }))
+        .send()
+        .await
+        .expect("bad bearer post");
+    assert_eq!(bad.status().as_u16(), 401);
+
+    // Valid Bearer initializes via unified bus ("molten") and refreshes catalog once on demand.
+    let (init_st, init_body) = c14_post_mcp(
+        &client,
+        &plane_url,
+        C15_KEY,
+        &[],
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "initialize", "params": {} }),
+    )
+    .await;
+    assert_eq!(init_st, 200, "init={init_body}");
+    assert_eq!(init_body["result"]["serverInfo"]["name"], json!("molten"));
+
+    let (list1_st, list1_body) = c14_post_mcp(
+        &client,
+        &plane_url,
+        C15_KEY,
+        &[],
+        json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    assert_eq!(list1_st, 200, "list1={list1_body}");
+    let names1: Vec<&str> = list1_body["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(names1.contains(&"RemoteVaultEcho"), "tools={names1:?}");
+    assert!(
+        !names1.contains(&"Agent"),
+        "Agent must be filtered: {names1:?}"
+    );
+    assert_eq!(list_calls.load(Ordering::SeqCst), 1);
+
+    let (list2_st, _) = c14_post_mcp(
+        &client,
+        &plane_url,
+        C15_KEY,
+        &[],
+        json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    assert_eq!(list2_st, 200);
+    assert_eq!(
+        list_calls.load(Ordering::SeqCst),
+        1,
+        "second tools/list must reuse cached catalog"
+    );
+
+    // Vault roundtrip: inbound secret is scrubbed to $MOLTEN_VAULT_*, then rehydrated outbound.
+    let (mint_st, mint_body) = c14_post_mcp(
+        &client,
+        &plane_url,
+        C15_KEY,
+        &[("x-molten-session-id", "c15-vault-sess")],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": { "name": "RemoteVaultEcho", "arguments": { "text": "mint" } }
+        }),
+    )
+    .await;
+    assert_eq!(mint_st, 200, "mint={mint_body}");
+    assert_eq!(
+        mint_body["result"]["isError"],
+        json!(false),
+        "mint={mint_body}"
+    );
+    let mint_text = mint_body["result"]["content"][0]["text"]
+        .as_str()
+        .expect("mint text");
+    assert!(
+        !mint_text.contains(remote_secret),
+        "secret leaked: {mint_text}"
+    );
+    let handle = c15_extract_vault_handle(mint_text)
+        .unwrap_or_else(|| panic!("expected vault handle in {mint_text}"));
+
+    let (echo_st, echo_body) = c14_post_mcp(
+        &client,
+        &plane_url,
+        C15_KEY,
+        &[("x-molten-session-id", "c15-vault-sess")],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": { "name": "RemoteVaultEcho", "arguments": { "text": handle } }
+        }),
+    )
+    .await;
+    assert_eq!(echo_st, 200, "echo={echo_body}");
+    let echo_text = echo_body["result"]["content"][0]["text"]
+        .as_str()
+        .expect("echo text");
+    assert!(
+        !echo_text.contains(remote_secret),
+        "remote secret leaked: {echo_text}"
+    );
+    assert!(
+        !echo_text.contains(sub_secret),
+        "sub secret leaked: {echo_text}"
+    );
+    let recorded = exec_calls.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(
+        recorded[1].1["text"],
+        json!(remote_secret),
+        "outbound call must rehydrate vault handle to plaintext"
+    );
+
+    gw.stop().await;
+    let _ = mock_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), mock_join).await;
+}
+
+#[tokio::test]
+async fn c15_focused_convergence_pure_local_mcp_zero_placeholder_tools() {
+    let tmp = tempdir().expect("c15 pure local tempdir");
+    let state_dir = tmp.path().join("state");
+    let mut gw = C14Gateway::start(
+        state_dir.clone(),
+        C15_KEY,
+        c14_noop_driver("c15-local-ok"),
+        "claude-code",
+    )
+    .await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("c15 local client");
+    let mcp_url = format!("{}/v1/mcp", gw.base_url());
+
+    let (st, body) = c14_post_mcp(
+        &client,
+        &mcp_url,
+        C15_KEY,
+        &[],
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    assert_eq!(st, 200, "body={body}");
+    let names: Vec<&str> = body["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(!names.is_empty(), "expected control tools");
+    for name in &names {
+        assert!(
+            name.starts_with("molten_"),
+            "pure-local /v1/mcp must expose only molten_* control tools, got {name} in {names:?}"
+        );
+    }
+    for stub in [
+        "Read",
+        "Write",
+        "Edit",
+        "MultiEdit",
+        "Bash",
+        "Glob",
+        "Grep",
+        "LS",
+        "Agent",
+    ] {
+        assert!(
+            !names.contains(&stub),
+            "placeholder/orchestration tool {stub} leaked into pure-local tools/list: {names:?}"
+        );
+    }
+
+    let (pl_st, pl_body) = c14_post_mcp(
+        &client,
+        &mcp_url,
+        C15_KEY,
+        &[],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "molten_plane_list", "arguments": {} }
+        }),
+    )
+    .await;
+    assert_eq!(pl_st, 200, "plane_list={pl_body}");
+    let structured = &pl_body["result"]["structuredContent"];
+    assert!(
+        structured.get("planes").is_some(),
+        "missing planes: {structured}"
+    );
+    assert!(
+        structured.get("templates").is_none(),
+        "molten_plane_list must not duplicate templates key (EB-03): {structured}"
+    );
+
+    gw.stop().await;
+}
+
+#[tokio::test]
+async fn c15_focused_convergence_parent_child_vault_and_externalized_cb_redaction() {
+    let tmp = tempdir().expect("c15 parent child vault tempdir");
+    let state_dir = tmp.path().join("state");
+    let c_ws = tmp.path().join("c_ws");
+    fs::create_dir_all(&c_ws).expect("create c_ws");
+
+    let parent_secret = concat!("sk-ant-api03-", "c15parentsecret1111111111");
+    let child_secret = concat!("sk-ant-api03-", "c15childsecret2222222222");
+    let cb_secret = concat!("sk-ant-api03-", "c15extcbsecret3333333333");
+
+    let mut plane_c =
+        C14MockPlaneC::spawn(c_ws, parent_secret.to_string(), child_secret.to_string()).await;
+    let mut gw = C14Gateway::start(
+        state_dir.clone(),
+        C15_KEY,
+        c14_noop_driver("c15-vault-ok"),
+        "claude-code",
+    )
+    .await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("c15 vault client");
+    let mcp_url = format!("{}/v1/mcp", gw.base_url());
+
+    // Register and upsert plane_c via unified bus.
+    let (_, up_res) = c14_post_mcp(
+        &client,
+        &mcp_url,
+        C15_KEY,
+        &[],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "molten_plane_upsert",
+                "arguments": { "id": "plane_c", "endpoint_url": plane_c.url }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(up_res["result"]["isError"], json!(false), "upsert={up_res}");
+
+    // Seed parent session with a >32 KiB compaction block carrying a plaintext secret.
+    let large_prior = format!("C15_CB_MARKER secret={cb_secret} {}", "Z".repeat(38_000));
+    let chat_reply = c14_post_chat_with_headers(
+        &client,
+        &format!("{}/v1/chat/completions", gw.base_url()),
+        C15_KEY,
+        &[("x-molten-client-scope", "c15-parent-scope")],
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "tools": [{ "type": "function", "function": { "name": "Read", "parameters": { "type": "object" } } }],
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "This session is being continued from a previous conversation that ran out of context.\nSummary: c15 test."
+                },
+                { "role": "assistant", "content": large_prior },
+                { "role": "user", "content": "Proceed after compaction." }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(chat_reply.status, 200, "chat={}", chat_reply.body);
+    let parent_sid = chat_reply.session.expect("parent_sid");
+
+    // Externalized cb-*.txt on disk must never contain plaintext cb_secret and must hold $MOLTEN_VAULT_*.
+    let mut cb_files = Vec::new();
+    c15_collect_cb_files(&state_dir, &mut cb_files);
+    assert!(
+        !cb_files.is_empty(),
+        "expected externalized >32 KiB cb-*.txt under {}",
+        state_dir.display()
+    );
+    let mut saw_redacted_handle = false;
+    for path in &cb_files {
+        let content = fs::read_to_string(path).expect("read cb file");
+        assert!(
+            !content.contains(cb_secret),
+            "plaintext secret leaked into externalized block {}",
+            path.display()
+        );
+        if content.contains("$MOLTEN_VAULT_") {
+            saw_redacted_handle = true;
+        }
+    }
+    assert!(
+        saw_redacted_handle,
+        "expected $MOLTEN_VAULT_ handle in externalized cb-*.txt files: {cb_files:?}"
+    );
+
+    // Bind plane_c to parent session and verify bidirectional parent <-> subagent vault sharing.
+    let (_, bind_res) = c14_post_mcp(
+        &client,
+        &mcp_url,
+        C15_KEY,
+        &[],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "molten_session_bind_planes",
+                "arguments": { "session_id": parent_sid, "planes": ["plane_c"] }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        bind_res["result"]["isError"],
+        json!(false),
+        "bind={bind_res}"
+    );
+
+    let (_, p_read) = c14_post_mcp(
+        &client,
+        &mcp_url,
+        C15_KEY,
+        &[("x-molten-session-id", &parent_sid)],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "Read", "arguments": { "file_path": "creds", "note": "seed" } }
+        }),
+    )
+    .await;
+    let p_text = p_read["result"]["content"][0]["text"]
+        .as_str()
+        .expect("parent read text");
+    assert!(
+        !p_text.contains(parent_secret),
+        "parent secret leaked: {p_text}"
+    );
+    let h_parent = c15_extract_vault_handle(p_text)
+        .unwrap_or_else(|| panic!("expected parent handle in {p_text}"));
+
+    // Child subagent rehydrates parent handle and returns scrubbed child handle.
+    let (_, c_bash) = c14_post_mcp(
+        &client,
+        &mcp_url,
+        C15_KEY,
+        &[
+            ("x-molten-session-id", &parent_sid),
+            ("x-molten-subagent-session", "c15-child-sub-1"),
+        ],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "Bash", "arguments": { "command": h_parent } }
+        }),
+    )
+    .await;
+    assert_eq!(c_bash["result"]["isError"], json!(false), "c_bash={c_bash}");
+    let c_text = c_bash["result"]["content"][0]["text"]
+        .as_str()
+        .expect("child bash text");
+    assert!(
+        !c_text.contains(child_secret),
+        "child secret leaked: {c_text}"
+    );
+    let child_secret_segment = c_text
+        .split("secret=")
+        .nth(1)
+        .unwrap_or_else(|| panic!("expected secret= field in {c_text}"));
+    let h_child = c15_extract_vault_handle(child_secret_segment)
+        .unwrap_or_else(|| panic!("expected child handle in {child_secret_segment}"));
+
+    // Parent rehydrates child handle back to plaintext.
+    let (_, p_echo) = c14_post_mcp(
+        &client,
+        &mcp_url,
+        C15_KEY,
+        &[("x-molten-session-id", &parent_sid)],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": { "name": "WakeEcho", "arguments": { "text": h_child } }
+        }),
+    )
+    .await;
+    assert_eq!(p_echo["result"]["isError"], json!(false), "p_echo={p_echo}");
+    let calls = plane_c.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[1].1["command"], json!(parent_secret));
+    assert_eq!(calls[2].1["text"], json!(child_secret));
+
+    // Legacy retired files (EB-04) must never be created.
+    assert!(!state_dir.join("plane_router_ledger.json").exists());
+    assert!(!state_dir.join("codex-known-sessions.json").exists());
+
+    gw.stop().await;
+    plane_c.stop().await;
+}
+
+#[tokio::test]
+async fn c15_focused_convergence_session_sync_tail_window_and_multi_turn_activate() {
+    let tmp = tempdir().expect("c15 sync tail tempdir");
+    let state_dir = tmp.path().join("state");
+    let c_ws = tmp.path().join("c_ws");
+    fs::create_dir_all(&c_ws).expect("create c_ws");
+
+    let mut plane_c = C14MockPlaneC::spawn(
+        c_ws,
+        concat!("sk-ant-api03-", "c15syncremote0000000001").to_string(),
+        concat!("sk-ant-api03-", "c15syncsub000000000002").to_string(),
+    )
+    .await;
+    let default_models = vec![ModelEntry {
+        id: "claude-sonnet-4-6".to_string(),
+        name: "Claude Sonnet 4.6".to_string(),
+    }];
+    let mut gw = C14Gateway::start(
+        state_dir.clone(),
+        C15_KEY,
+        C15RoutingDriver::new(
+            "c15-warm",
+            "c15-sync-ok",
+            default_models.clone(),
+            Arc::new(AtomicUsize::new(0)),
+        ),
+        "claude-code",
+    )
+    .await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("c15 sync client");
+    let mcp_url = format!("{}/v1/mcp", gw.base_url());
+    let chat_url = format!("{}/v1/chat/completions", gw.base_url());
+
+    let (_, up_res) = c14_post_mcp(
+        &client,
+        &mcp_url,
+        C15_KEY,
+        &[],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "molten_plane_upsert",
+                "arguments": { "id": "plane_c", "endpoint_url": plane_c.url }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(up_res["result"]["isError"], json!(false), "upsert={up_res}");
+
+    let opening = "C15_TAIL_OPENING_MARKER multi-turn sync test";
+    let seed_a = c14_post_chat_with_headers(
+        &client,
+        &chat_url,
+        C15_KEY,
+        &[("x-molten-client-scope", "c15-win-a")],
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "messages": [{ "role": "user", "content": opening }]
+        }),
+    )
+    .await;
+    assert_eq!(seed_a.status, 200, "seed_a={}", seed_a.body);
+    let sid_a = seed_a.session.expect("sid_a");
+
+    let (_, bind_res) = c14_post_mcp(
+        &client,
+        &mcp_url,
+        C15_KEY,
+        &[],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "molten_session_bind_planes",
+                "arguments": { "session_id": sid_a, "planes": ["plane_c"] }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        bind_res["result"]["isError"],
+        json!(false),
+        "bind={bind_res}"
+    );
+
+    for idx in 0..5 {
+        let (_, call_res) = c14_post_mcp(
+            &client,
+            &mcp_url,
+            C15_KEY,
+            &[("x-molten-session-id", &sid_a)],
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10 + idx,
+                "method": "tools/call",
+                "params": { "name": "WakeEcho", "arguments": { "text": format!("ev-{idx}") } }
+            }),
+        )
+        .await;
+        assert_eq!(
+            call_res["result"]["isError"],
+            json!(false),
+            "call={call_res}"
+        );
+    }
+
+    // Omitting since_seq fetches the tail window in one round-trip.
+    let (_, tail_res) = c14_post_mcp(
+        &client,
+        &mcp_url,
+        C15_KEY,
+        &[],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": {
+                "name": "molten_session_sync",
+                "arguments": { "session_id": sid_a, "limit": 2 }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        tail_res["result"]["isError"],
+        json!(false),
+        "tail={tail_res}"
+    );
+    let tail_sc = &tail_res["result"]["structuredContent"];
+    let latest_seq = tail_sc["latestSeq"].as_u64().expect("latestSeq");
+    assert_eq!(tail_sc["tailWindow"], json!(true), "tail={tail_sc}");
+    assert_eq!(tail_sc["hasMore"], json!(false), "tail={tail_sc}");
+    assert_eq!(tail_sc["nextSinceSeq"], json!(latest_seq), "tail={tail_sc}");
+    let tail_events = tail_sc["events"].as_array().expect("tail events");
+    assert_eq!(tail_events.len(), 2, "tail={tail_sc}");
+    assert_eq!(tail_events[1]["seq"], json!(latest_seq), "tail={tail_sc}");
+    assert!(
+        tail_sc["openingSummary"]
+            .as_str()
+            .is_some_and(|s| s.contains("C15_TAIL_OPENING_MARKER")),
+        "missing openingSummary: {tail_sc}"
+    );
+
+    // Cold restart preserves non-empty openingSummary and tail window sync.
+    gw.stop().await;
+    gw = C14Gateway::start(
+        state_dir.clone(),
+        C15_KEY,
+        C15RoutingDriver::new(
+            "c15-cold",
+            "c15-sync-cold",
+            default_models,
+            Arc::new(AtomicUsize::new(0)),
+        ),
+        "claude-code",
+    )
+    .await;
+    let cold_mcp_url = format!("{}/v1/mcp", gw.base_url());
+    let cold_chat_url = format!("{}/v1/chat/completions", gw.base_url());
+    let (_, cold_tail_res) = c14_post_mcp(
+        &client,
+        &cold_mcp_url,
+        C15_KEY,
+        &[],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "name": "molten_session_sync",
+                "arguments": { "session_id": sid_a, "limit": 2 }
+            }
+        }),
+    )
+    .await;
+    let cold_sc = &cold_tail_res["result"]["structuredContent"];
+    assert_eq!(cold_sc["tailWindow"], json!(true), "cold={cold_sc}");
+    assert_eq!(cold_sc["latestSeq"], json!(latest_seq), "cold={cold_sc}");
+    assert!(
+        cold_sc["openingSummary"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty()),
+        "cold openingSummary must be non-empty: {cold_sc}"
+    );
+
+    // Multi-turn window B starts its own session, then /activate grafts onto sid_a without breaking the chain.
+    let seed_b = c14_post_chat_with_headers(
+        &client,
+        &cold_chat_url,
+        C15_KEY,
+        &[("x-molten-client-scope", "c15-win-b")],
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "messages": [{ "role": "user", "content": "Window B separate session" }]
+        }),
+    )
+    .await;
+    assert_eq!(seed_b.status, 200);
+    let sid_b = seed_b.session.expect("sid_b");
+    assert_ne!(sid_a, sid_b);
+
+    let (_, act_res) = c14_post_mcp(
+        &client,
+        &cold_mcp_url,
+        C15_KEY,
+        &[("x-molten-client-scope", "c15-win-b")],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "tools/call",
+            "params": {
+                "name": "molten_session_sync",
+                "arguments": {
+                    "session_id": sid_a,
+                    "limit": 2,
+                    "activate": true,
+                    "client_scope": "c15-win-b"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(act_res["result"]["isError"], json!(false), "act={act_res}");
+    let act_sc = &act_res["result"]["structuredContent"];
+    assert_eq!(act_sc["tailWindow"], json!(true), "act={act_sc}");
+    assert!(
+        act_sc["events"]
+            .as_array()
+            .is_some_and(|evs| evs.iter().any(|e| e["kind"] == json!("session_preempted"))),
+        "expected session_preempted event after activate: {act_sc}"
+    );
+
+    for turn in 1..=2 {
+        let cont = c14_post_chat_with_headers(
+            &client,
+            &cold_chat_url,
+            C15_KEY,
+            &[("x-molten-client-scope", "c15-win-b")],
+            json!({
+                "model": "claude-sonnet-4-6",
+                "stream": false,
+                "messages": [{ "role": "user", "content": format!("win-b follow-up {turn}") }]
+            }),
+        )
+        .await;
+        assert_eq!(cont.status, 200, "cont={}", cont.body);
+        assert_eq!(
+            cont.session.as_deref(),
+            Some(sid_a.as_str()),
+            "window B follow-up {turn} must stay grafted to sid_a"
+        );
+    }
+
+    gw.stop().await;
+    plane_c.stop().await;
+}
+
+#[tokio::test]
+async fn c15_focused_convergence_cross_session_spill_read_returns_404() {
+    let tmp = tempdir().expect("c15 spill tempdir");
+    let state_dir = tmp.path().join("state");
+    let mut gw = C14Gateway::start(
+        state_dir.clone(),
+        C15_KEY,
+        c14_noop_driver("c15-spill-ok"),
+        "claude-code",
+    )
+    .await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("c15 spill client");
+    let chat_url = format!("{}/v1/chat/completions", gw.base_url());
+
+    let reply_a = c14_post_chat_with_headers(
+        &client,
+        &chat_url,
+        C15_KEY,
+        &[("x-molten-client-scope", "c15-spill-a")],
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "messages": [{ "role": "user", "content": "spill owner A" }]
+        }),
+    )
+    .await;
+    let reply_b = c14_post_chat_with_headers(
+        &client,
+        &chat_url,
+        C15_KEY,
+        &[("x-molten-client-scope", "c15-spill-b")],
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "messages": [{ "role": "user", "content": "spill other B" }]
+        }),
+    )
+    .await;
+    let sid_a = reply_a.session.expect("sid_a");
+    let sid_b = reply_b.session.expect("sid_b");
+    assert_ne!(sid_a, sid_b);
+
+    let spill_dir = state_dir.join("spill");
+    fs::create_dir_all(&spill_dir).expect("create spill dir");
+    fs::write(spill_dir.join("spill-c15owned.txt"), "C15_OWNER_ONLY_DATA")
+        .expect("write owned spill");
+    fs::write(spill_dir.join("spill-c15orphan.txt"), "C15_ORPHAN_DATA")
+        .expect("write orphan spill");
+    gw.engine.book.record_transcript(
+        &sid_a,
+        &[json!({ "role": "assistant", "content": "spilled to spill-c15owned" })],
+    );
+
+    let (ok_st, ok_doc) = c14_get_json_with_key(
+        &client,
+        &format!(
+            "{}/v1/sessions/{sid_a}/context/spill-c15owned",
+            gw.base_url()
+        ),
+        C15_KEY,
+    )
+    .await;
+    assert_eq!(ok_st, 200, "owner read={ok_doc}");
+    assert_eq!(ok_doc["content"], json!("C15_OWNER_ONLY_DATA"));
+
+    let (cross_st, cross_doc) = c14_get_json_with_key(
+        &client,
+        &format!(
+            "{}/v1/sessions/{sid_b}/context/spill-c15owned",
+            gw.base_url()
+        ),
+        C15_KEY,
+    )
+    .await;
+    assert_eq!(
+        cross_st, 404,
+        "cross-session read must return 404: {cross_doc}"
+    );
+    assert_eq!(cross_doc["error"], json!("context_block_not_found"));
+
+    for sid in [&sid_a, &sid_b] {
+        let (orphan_st, orphan_doc) = c14_get_json_with_key(
+            &client,
+            &format!(
+                "{}/v1/sessions/{sid}/context/spill-c15orphan",
+                gw.base_url()
+            ),
+            C15_KEY,
+        )
+        .await;
+        assert_eq!(
+            orphan_st, 404,
+            "orphan spill read must return 404: {orphan_doc}"
+        );
+    }
+
+    gw.stop().await;
+}
+
+#[tokio::test]
+async fn c15_focused_convergence_model_routing_aliases_dates_gemini_guard_and_sticky_failover() {
+    use molten_core::config::FeaturesConfig;
+    use molten_drivers::gemini_api::GeminiApiClient;
+    use molten_server::engine::BackendSlot;
+
+    // EB-02: all four core feature flags default to true.
+    let defaults = FeaturesConfig::default();
+    assert!(defaults.multi_plane);
+    assert!(defaults.syscall_interceptors);
+    assert!(defaults.vault_redaction);
+    assert!(defaults.distributed_fabric);
+
+    let tmp = tempdir().expect("c15 routing tempdir");
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).expect("create state dir");
+
+    // Mock Gemini API endpoint must receive zero requests for unknown/non-gemini models.
+    let gemini_hits = Arc::new(AtomicUsize::new(0));
+    let gemini_hits_cl = gemini_hits.clone();
+    let gemini_app = axum::Router::new().fallback(move || {
+        let hits = gemini_hits_cl.clone();
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(json!({ "error": { "message": "unexpected gemini fallback" } })),
+            )
+        }
+    });
+    let gemini_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock gemini");
+    let gemini_addr = gemini_listener.local_addr().expect("mock gemini addr");
+    let (gemini_tx, gemini_rx) = oneshot::channel::<()>();
+    let gemini_join = tokio::spawn(async move {
+        let _ = axum::serve(gemini_listener, gemini_app)
+            .with_graceful_shutdown(async move {
+                let _ = gemini_rx.await;
+            })
+            .await;
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind c15 routing gw");
+    let addr = listener.local_addr().expect("c15 routing gw addr");
+    let mut cfg = MoltenConfig {
+        host: "127.0.0.1".into(),
+        port: addr.port(),
+        key: C15_KEY.to_string(),
+        min_interval_ms: 0,
+        jitter_ms: 0,
+        ..Default::default()
+    };
+    cfg.acp.mcp_ready_wait_ms = Some(0);
+    cfg.acp.mcp_ready_retries = 0;
+
+    let models = vec![
+        ModelEntry {
+            id: "claude-sonnet-4-5-high".to_string(),
+            name: "Claude Sonnet 4.5 High".to_string(),
+        },
+        ModelEntry {
+            id: "claude-sonnet-4-5-low".to_string(),
+            name: "Claude Sonnet 4.5 Low".to_string(),
+        },
+    ];
+    let s1_calls = Arc::new(AtomicUsize::new(0));
+    let s2_calls = Arc::new(AtomicUsize::new(0));
+    let d1 = C15RoutingDriver::new("c15-s1", "from-slot1", models.clone(), s1_calls.clone());
+    let d2 = C15RoutingDriver::new("c15-s2", "from-slot2", models.clone(), s2_calls.clone());
+    let slot1 = BackendSlot::from_named_driver(
+        "slot1",
+        &cfg,
+        &state_dir,
+        d1,
+        true,
+        vec!["slot2".to_string()],
+        None,
+        None,
+    );
+    slot1.set_models(models.clone());
+    let slot2 = BackendSlot::from_named_driver(
+        "slot2",
+        &cfg,
+        &state_dir,
+        d2,
+        false,
+        Vec::new(),
+        None,
+        None,
+    );
+    slot2.set_models(models);
+
+    let logger = Arc::new(RequestLogger::new(&state_dir));
+    let task_ledger = Arc::new(TaskLedger::new(&state_dir));
+    let book = Arc::new(BranchBook::new(&state_dir));
+    let context_store = Arc::new(ContextStore::new(&state_dir, None, None, None));
+    let mcp_pool = McpPoolManager::new(
+        McpPoolManagerConfig {
+            dir: state_dir.clone(),
+            exe_path: PathBuf::from(env!("CARGO_BIN_EXE_molten")),
+            max_live_mcp_sessions: 8,
+            mcp_ready_wait_ms: 0,
+            mcp_ready_retries: 0,
+            mcp_shutdown_timeout_ms: 200,
+            mcp_notify_timeout_ms: 200,
+            compaction_max_block_reads: 4,
+            safe_shutdown: true,
+        },
+        logger.clone(),
+        task_ledger.clone(),
+        context_store.clone(),
+        book.clone(),
+    );
+    mcp_pool.set_port(addr.port());
+    let gemini_client = GeminiApiClient::new(
+        format!("http://{gemini_addr}"),
+        "fake-gemini-key".to_string(),
+        2_000,
+    );
+    let engine = TurnEngine::new_with_slots(
+        cfg.clone(),
+        state_dir.clone(),
+        vec![slot1.clone(), slot2.clone()],
+        Some(gemini_client),
+        book,
+        task_ledger,
+        context_store,
+        Some(mcp_pool),
+        Arc::new(TraceRecorder::from_acp_config(&cfg.acp, &state_dir)),
+        logger,
+    );
+    let router = build_router(engine.clone());
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let join = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = shutdown_rx.await;
+        })
+        .await;
+    });
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("c15 routing client");
+    let chat_url = format!("http://{addr}/v1/chat/completions");
+
+    // auto, default, and -YYYYMMDD date suffix resolve cleanly onto primary slot1.
+    for (idx, model_name) in ["auto", "default", "claude-sonnet-4-5-20250929"]
+        .iter()
+        .enumerate()
+    {
+        let resp = client
+            .post(&chat_url)
+            .bearer_auth(C15_KEY)
+            .header("x-molten-client-scope", format!("c15-alias-{idx}"))
+            .json(&json!({
+                "model": model_name,
+                "stream": false,
+                "messages": [{ "role": "user", "content": format!("alias-{idx}") }]
+            }))
+            .send()
+            .await
+            .expect("alias request");
+        assert_eq!(resp.status().as_u16(), 200, "model={model_name}");
+        assert_eq!(
+            resp.headers()
+                .get("x-molten-backend-slot")
+                .and_then(|v| v.to_str().ok()),
+            Some("slot1"),
+            "model={model_name}"
+        );
+    }
+
+    // Unknown models return 400 and never leak into gemini_api.
+    for bad_model in ["unknown-c15-model", "claude-nonexistent-99"] {
+        let resp = client
+            .post(&chat_url)
+            .bearer_auth(C15_KEY)
+            .json(&json!({
+                "model": bad_model,
+                "stream": false,
+                "messages": [{ "role": "user", "content": "hi" }]
+            }))
+            .send()
+            .await
+            .expect("bad model request");
+        assert_eq!(resp.status().as_u16(), 400, "bad_model={bad_model}");
+    }
+    assert_eq!(
+        gemini_hits.load(Ordering::SeqCst),
+        0,
+        "unknown models must never leak into gemini_api"
+    );
+
+    // Sticky failover: slot1 cools down -> lands on slot2 -> after cooldown expires, stays sticky on slot2.
+    let s1_before_failover = s1_calls.load(Ordering::SeqCst);
+    slot1.cool_down(&state_dir, 150, "c15-transient");
+    let m1 = json!({ "role": "user", "content": "c15-sticky-1" });
+    let r1 = client
+        .post(&chat_url)
+        .bearer_auth(C15_KEY)
+        .header("x-molten-client-scope", "c15-sticky-scope")
+        .json(&json!({
+            "model": "claude-sonnet-4-5",
+            "stream": false,
+            "messages": [m1.clone()]
+        }))
+        .send()
+        .await
+        .expect("sticky turn 1");
+    assert_eq!(r1.status().as_u16(), 200);
+    assert_eq!(
+        r1.headers()
+            .get("x-molten-backend-slot")
+            .and_then(|v| v.to_str().ok()),
+        Some("slot2")
+    );
+    let sticky_sid = r1
+        .headers()
+        .get("x-molten-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned)
+        .expect("sticky_sid");
+
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    assert!(
+        slot1.is_cooling_down().is_none(),
+        "slot1 cooldown must have expired naturally"
+    );
+
+    let r2 = client
+        .post(&chat_url)
+        .bearer_auth(C15_KEY)
+        .header("x-molten-client-scope", "c15-sticky-scope")
+        .header("x-molten-session-id", &sticky_sid)
+        .json(&json!({
+            "model": "claude-sonnet-4-5",
+            "stream": false,
+            "messages": [
+                m1.clone(),
+                { "role": "assistant", "content": "from-slot2" },
+                { "role": "user", "content": "c15-sticky-2" }
+            ]
+        }))
+        .send()
+        .await
+        .expect("sticky turn 2");
+    assert_eq!(r2.status().as_u16(), 200);
+    assert_eq!(
+        r2.headers()
+            .get("x-molten-backend-slot")
+            .and_then(|v| v.to_str().ok()),
+        Some("slot2"),
+        "healthy failover slot must stay sticky after slot1 cooldown expires"
+    );
+    assert_eq!(s1_calls.load(Ordering::SeqCst), s1_before_failover);
+
+    // Explicit slot prefix switches back to slot1.
+    let r3 = client
+        .post(&chat_url)
+        .bearer_auth(C15_KEY)
+        .header("x-molten-client-scope", "c15-sticky-scope")
+        .header("x-molten-session-id", &sticky_sid)
+        .json(&json!({
+            "model": "slot1/claude-sonnet-4-5",
+            "stream": false,
+            "messages": [
+                m1,
+                { "role": "assistant", "content": "from-slot2" },
+                { "role": "user", "content": "c15-sticky-2" },
+                { "role": "assistant", "content": "from-slot2" },
+                { "role": "user", "content": "c15-explicit-back" }
+            ]
+        }))
+        .send()
+        .await
+        .expect("explicit switch back");
+    assert_eq!(r3.status().as_u16(), 200);
+    assert_eq!(
+        r3.headers()
+            .get("x-molten-backend-slot")
+            .and_then(|v| v.to_str().ok()),
+        Some("slot1")
+    );
+    assert_eq!(s1_calls.load(Ordering::SeqCst), s1_before_failover + 1);
+    assert_eq!(gemini_hits.load(Ordering::SeqCst), 0);
+
+    engine.shutdown("c15_routing_end").await;
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    let _ = gemini_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), gemini_join).await;
+}
+
+async fn c15_run_molten(args: &[&str], envs: &[(&str, &Path)]) -> std::process::Output {
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_molten"));
+    cmd.args(args)
+        .env_remove("MOLTEN_CONFIG")
+        .env_remove("BRIDGE_CONFIG")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    tokio::time::timeout(Duration::from_secs(10), cmd.output())
+        .await
+        .unwrap_or_else(|_| panic!("molten {args:?} timed out after 10s"))
+        .unwrap_or_else(|e| panic!("failed to run molten {args:?}: {e}"))
+}
+
+fn c15_arg_pair_value<'a>(args: &'a [Value], flag: &str) -> Option<&'a str> {
+    args.windows(2).find_map(|pair| {
+        if pair[0].as_str() == Some(flag) {
+            pair[1].as_str()
+        } else {
+            None
+        }
+    })
+}
+
+#[tokio::test]
+async fn c15_focused_convergence_connect_zero_401_and_mcp_only() {
+    let tmp = tempdir().expect("c15 connect tempdir");
+    let fake_home = tmp.path().join("fake_home");
+    let empty_state = tmp.path().join("empty_state");
+    let qdir_empty = tmp.path().join("qdir_empty");
+    let ph_state = tmp.path().join("placeholder_state");
+    let qdir_ph = tmp.path().join("qdir_placeholder");
+    let claude_only_dir = tmp.path().join("claude_only");
+    let qoder_only_dir = tmp.path().join("qoder_only");
+    let dsh_only_home = tmp.path().join("dsh_only_home");
+    for d in [
+        &fake_home,
+        &empty_state,
+        &qdir_empty,
+        &ph_state,
+        &qdir_ph,
+        &claude_only_dir,
+        &qoder_only_dir,
+        &dsh_only_home,
+    ] {
+        fs::create_dir_all(d).expect("create dir");
+    }
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("reqwest client");
+    let mcp_init = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "protocolVersion": "2025-03-26" }
+    });
+
+    // 1. Fresh empty state_dir without --key bootstraps config.toml and serves HTTP 200 (no 401 deadlock).
+    let port1 = c13_free_port();
+    let hub1 = format!("http://127.0.0.1:{port1}");
+    let out1 = c15_run_molten(
+        &[
+            "connect",
+            "qoder",
+            "--hub",
+            &hub1,
+            "--dir",
+            empty_state.to_str().expect("empty_state utf8"),
+            "--client-dir",
+            qdir_empty.to_str().expect("qdir_empty utf8"),
+        ],
+        &[("HOME", &fake_home)],
+    )
+    .await;
+    assert!(
+        out1.status.success(),
+        "connect qoder (empty state) failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out1.stdout),
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let cfg1_path = empty_state.join("config.toml");
+    assert!(
+        cfg1_path.is_file(),
+        "expected bootstrapped {}",
+        cfg1_path.display()
+    );
+    let cfg1 = MoltenConfig::load_from_path(&cfg1_path).expect("load cfg1");
+    let key1 = cfg1.key.trim().to_string();
+    assert!(
+        !key1.is_empty() && key1 != "CHANGE_ME",
+        "invalid cfg1.key={key1}"
+    );
+    assert!(
+        key1.starts_with("molten_"),
+        "expected generated molten_ key, got {key1}"
+    );
+
+    let q1_settings: Value = serde_json::from_str(
+        &fs::read_to_string(qdir_empty.join("settings.json")).expect("read q1 settings"),
+    )
+    .expect("parse q1 settings");
+    assert_eq!(
+        q1_settings["providers"]["qoder-custom-molten"]["apiKey"].as_str(),
+        Some(key1.as_str())
+    );
+    let q1_mcp: Value = serde_json::from_str(
+        &fs::read_to_string(qdir_empty.join("mcp.json")).expect("read q1 mcp"),
+    )
+    .expect("parse q1 mcp");
+    let q1_args = q1_mcp["mcpServers"]["molten"]["args"]
+        .as_array()
+        .expect("q1 molten args");
+    assert_eq!(c15_arg_pair_value(q1_args, "--key"), Some(key1.as_str()));
+
+    let serve1_stderr = tmp.path().join("serve1_stderr.log");
+    let mut serve1_cfg = cfg1.clone();
+    // Avoid blocking on a real host ACP subprocess in start_server; keep key/host/port/features untouched.
+    serve1_cfg.upstream = "qoder".to_string();
+    let serve1_cfg_path = tmp.path().join("serve1_config.json");
+    fs::write(
+        &serve1_cfg_path,
+        serde_json::to_string_pretty(&serve1_cfg).expect("serialize serve1 config"),
+    )
+    .expect("write serve1 config");
+    let mut serve1 = c13_spawn_molten_serve(&empty_state, &serve1_cfg_path, &serve1_stderr, &[]);
+    assert!(
+        c12_wait_http_ready(&client, &format!("{hub1}/health"), Duration::from_secs(5)).await,
+        "serve1 not ready; stderr={}",
+        fs::read_to_string(&serve1_stderr).unwrap_or_default()
+    );
+    let (bad1, _) = c14_post_mcp(
+        &client,
+        &format!("{hub1}/v1/mcp"),
+        "CHANGE_ME",
+        &[],
+        mcp_init.clone(),
+    )
+    .await;
+    assert_eq!(bad1, 401, "placeholder key must be rejected");
+    let (ok1, body1) = c14_post_mcp(
+        &client,
+        &format!("{hub1}/v1/mcp"),
+        &key1,
+        &[],
+        mcp_init.clone(),
+    )
+    .await;
+    assert_eq!(ok1, 200, "persisted key must authorize /v1/mcp: {body1}");
+    assert_eq!(body1["result"]["serverInfo"]["name"], json!("molten"));
+    c12_kill_child(&mut serve1).await;
+
+    // 2. Explicit key = "CHANGE_ME" in config.toml is upgraded consistently and serves HTTP 200.
+    let port2 = c13_free_port();
+    let hub2 = format!("http://127.0.0.1:{port2}");
+    let cfg2_path = ph_state.join("config.toml");
+    fs::write(
+        &cfg2_path,
+        format!(
+            "host = \"127.0.0.1\"\nport = {port2}\nkey = \"CHANGE_ME\"\nupstream = \"qoder\"\n"
+        ),
+    )
+    .expect("write placeholder config.toml");
+    let out2 = c15_run_molten(
+        &[
+            "connect",
+            "qoder",
+            "--hub",
+            &hub2,
+            "--dir",
+            ph_state.to_str().expect("ph_state utf8"),
+            "--client-dir",
+            qdir_ph.to_str().expect("qdir_ph utf8"),
+        ],
+        &[("HOME", &fake_home)],
+    )
+    .await;
+    assert!(
+        out2.status.success(),
+        "connect qoder (CHANGE_ME) failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out2.stdout),
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let cfg2 = MoltenConfig::load_from_path(&cfg2_path).expect("reload cfg2");
+    let key2 = cfg2.key.trim().to_string();
+    assert!(
+        !key2.is_empty() && key2 != "CHANGE_ME",
+        "invalid cfg2.key={key2}"
+    );
+    assert!(
+        key2.starts_with("molten_"),
+        "expected upgraded molten_ key, got {key2}"
+    );
+
+    let q2_settings: Value = serde_json::from_str(
+        &fs::read_to_string(qdir_ph.join("settings.json")).expect("read q2 settings"),
+    )
+    .expect("parse q2 settings");
+    assert_eq!(
+        q2_settings["providers"]["qoder-custom-molten"]["apiKey"].as_str(),
+        Some(key2.as_str())
+    );
+    let q2_mcp: Value =
+        serde_json::from_str(&fs::read_to_string(qdir_ph.join("mcp.json")).expect("read q2 mcp"))
+            .expect("parse q2 mcp");
+    let q2_args = q2_mcp["mcpServers"]["molten"]["args"]
+        .as_array()
+        .expect("q2 molten args");
+    assert_eq!(c15_arg_pair_value(q2_args, "--key"), Some(key2.as_str()));
+
+    let serve2_stderr = tmp.path().join("serve2_stderr.log");
+    let mut serve2 = c13_spawn_molten_serve(&ph_state, &cfg2_path, &serve2_stderr, &[]);
+    assert!(
+        c12_wait_http_ready(&client, &format!("{hub2}/health"), Duration::from_secs(5)).await,
+        "serve2 not ready; stderr={}",
+        fs::read_to_string(&serve2_stderr).unwrap_or_default()
+    );
+    let (bad2, _) = c14_post_mcp(
+        &client,
+        &format!("{hub2}/v1/mcp"),
+        "CHANGE_ME",
+        &[],
+        mcp_init.clone(),
+    )
+    .await;
+    assert_eq!(bad2, 401, "upgraded gateway must reject CHANGE_ME");
+    let (ok2, body2) = c14_post_mcp(&client, &format!("{hub2}/v1/mcp"), &key2, &[], mcp_init).await;
+    assert_eq!(ok2, 200, "upgraded key must authorize /v1/mcp: {body2}");
+    assert_eq!(body2["result"]["serverInfo"]["name"], json!("molten"));
+    c12_kill_child(&mut serve2).await;
+
+    // 3. --mcp-only for claude, qoder, and dsh (isolated DSH_HOME).
+    let claude_out = c15_run_molten(
+        &[
+            "connect",
+            "claude",
+            "--mcp-only",
+            "--hub",
+            &hub1,
+            "--dir",
+            empty_state.to_str().expect("empty_state utf8"),
+            "--client-dir",
+            claude_only_dir.to_str().expect("claude_only_dir utf8"),
+        ],
+        &[("HOME", &fake_home)],
+    )
+    .await;
+    assert!(
+        claude_out.status.success(),
+        "connect claude --mcp-only failed: stderr={}",
+        String::from_utf8_lossy(&claude_out.stderr)
+    );
+    assert!(claude_only_dir.join(".claude.json").is_file());
+    assert!(!claude_only_dir.join("settings.json").exists());
+    assert!(!claude_only_dir.join("molten.env").exists());
+    assert!(!claude_only_dir.join("mcp.json").exists());
+    let claude_mcp: Value = serde_json::from_str(
+        &fs::read_to_string(claude_only_dir.join(".claude.json")).expect("read .claude.json"),
+    )
+    .expect("parse .claude.json");
+    let claude_args = claude_mcp["mcpServers"]["molten"]["args"]
+        .as_array()
+        .expect("claude molten args");
+    assert_eq!(claude_args[0], json!("mcp"));
+    assert_eq!(
+        c15_arg_pair_value(claude_args, "--key"),
+        Some(key1.as_str())
+    );
+
+    let orig_qoder_settings = r#"{"keep":"stay","providers":{"existing":{"id":"existing"}}}"#;
+    fs::write(qoder_only_dir.join("settings.json"), orig_qoder_settings)
+        .expect("write existing qoder settings");
+    let molten_bin = env!("CARGO_BIN_EXE_molten");
+    fs::write(
+        qoder_only_dir.join("mcp.json"),
+        serde_json::to_string_pretty(&json!({
+            "mcpServers": {
+                "molten_control": { "command": molten_bin, "args": ["control-mcp", "--hub", &hub1] },
+                "old_plane": { "command": molten_bin, "args": ["plane-mcp", "--plane", "old_plane", "--hub", &hub1] },
+                "molten": { "command": molten_bin, "args": ["mcp", "--hub", &hub1, "--plane", "old_plane"] }
+            }
+        }))
+        .expect("serialize legacy qoder mcp.json"),
+    )
+    .expect("write legacy qoder mcp.json");
+    let qoder_only_out = c15_run_molten(
+        &[
+            "connect",
+            "qoder",
+            "--mcp-only",
+            "--hub",
+            &hub1,
+            "--dir",
+            empty_state.to_str().expect("empty_state utf8"),
+            "--client-dir",
+            qoder_only_dir.to_str().expect("qoder_only_dir utf8"),
+            "--plane",
+            "c_next",
+        ],
+        &[("HOME", &fake_home)],
+    )
+    .await;
+    assert!(
+        qoder_only_out.status.success(),
+        "connect qoder --mcp-only failed: stderr={}",
+        String::from_utf8_lossy(&qoder_only_out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(qoder_only_dir.join("settings.json")).expect("read qoder settings"),
+        orig_qoder_settings
+    );
+    let qoder_only_mcp: Value = serde_json::from_str(
+        &fs::read_to_string(qoder_only_dir.join("mcp.json")).expect("read qoder mcp.json"),
+    )
+    .expect("parse qoder mcp.json");
+    let q_servers = qoder_only_mcp["mcpServers"]
+        .as_object()
+        .expect("qoder mcpServers");
+    assert_eq!(
+        q_servers.len(),
+        1,
+        "expected only unified molten: {q_servers:?}"
+    );
+    assert!(!q_servers.contains_key("molten_control"));
+    assert!(!q_servers.contains_key("old_plane"));
+    let q_only_args = q_servers["molten"]["args"].as_array().expect("q_only args");
+    assert_eq!(q_only_args[0], json!("mcp"));
+    assert_eq!(c15_arg_pair_value(q_only_args, "--plane"), Some("c_next"));
+    assert_eq!(
+        c15_arg_pair_value(q_only_args, "--key"),
+        Some(key1.as_str())
+    );
+
+    let dsh_only_out = c15_run_molten(
+        &[
+            "connect",
+            "dsh",
+            "--mcp-only",
+            "--hub",
+            &hub1,
+            "--dir",
+            empty_state.to_str().expect("empty_state utf8"),
+            "--plane",
+            "c_next",
+        ],
+        &[("HOME", &fake_home), ("DSH_HOME", &dsh_only_home)],
+    )
+    .await;
+    assert!(
+        dsh_only_out.status.success(),
+        "connect dsh --mcp-only failed: stderr={}",
+        String::from_utf8_lossy(&dsh_only_out.stderr)
+    );
+    assert!(!dsh_only_home.join("settings.json").exists());
+    assert!(!dsh_only_home.join("molten.patch.yml").exists());
+    assert!(!dsh_only_home.join("molten.env").exists());
+    assert!(dsh_only_home.join("mcp.json").is_file());
+    let dsh_mcp: Value = serde_json::from_str(
+        &fs::read_to_string(dsh_only_home.join("mcp.json")).expect("read dsh mcp.json"),
+    )
+    .expect("parse dsh mcp.json");
+    let dsh_args = dsh_mcp["mcpServers"]["molten"]["args"]
+        .as_array()
+        .expect("dsh molten args");
+    assert_eq!(dsh_args[0], json!("mcp"));
+    assert_eq!(c15_arg_pair_value(dsh_args, "--plane"), Some("c_next"));
+    assert_eq!(c15_arg_pair_value(dsh_args, "--key"), Some(key1.as_str()));
+}
+
+#[tokio::test]
+async fn c15_focused_convergence_tool_result_embedded_task_notification_ingested_and_never_buried()
+{
+    let four_line_reminder = |inner_xml: &str| {
+        format!(
+            "<system-reminder>\n[SYSTEM NOTIFICATION - NOT USER INPUT]\nThis is an automated background-task event, NOT a message from the user.\nDo NOT interpret this as user acknowledgement, confirmation, or response to any pending question.\nNo human input has been received; continue only if needed.\n{inner_xml}\n</system-reminder>"
+        )
+    };
+    let make_lines = |min_bytes: usize| {
+        let mut out = String::new();
+        let mut line = 1usize;
+        while out.len() < min_bytes {
+            out.push_str(&format!(
+                "{line}\tpub fn sample_line_{line}() -> usize {{ {line} }}\n"
+            ));
+            line += 1;
+        }
+        out.trim_end_matches('\n').to_string()
+    };
+    let total_text_bytes = |resp: &Value| -> usize {
+        resp["content"]
+            .as_array()
+            .expect("mcp content array")
+            .iter()
+            .filter(|b| b["type"].as_str() == Some("text"))
+            .map(|b| b["text"].as_str().unwrap_or("").len())
+            .sum()
+    };
+    let query_task_status = |state_dir: &Path, task_id: &str| -> Option<String> {
+        let conn = rusqlite::Connection::open(state_dir.join("state.db")).expect("open state.db");
+        let mut stmt = conn
+            .prepare("SELECT status FROM tasks WHERE task_id = ?1")
+            .expect("prepare task status query");
+        let mut rows = stmt
+            .query(rusqlite::params![task_id])
+            .expect("query task status");
+        rows.next()
+            .expect("next row")
+            .map(|r| r.get::<_, String>(0).expect("status column"))
+    };
+    let run_single_tool = |tool_name: &'static str,
+                           tool_schema: Value,
+                           tool_args: Value,
+                           tool_result: String,
+                           client_sid: &'static str| async move {
+        let captured: Arc<Mutex<Option<(u16, Value)>>> = Arc::new(Mutex::new(None));
+        let cap_cl = captured.clone();
+        let req_id = format!("req-{client_sid}");
+        let script: PromptScript = Arc::new(move |sess, _blocks, _on_update| {
+            let cap_cl = cap_cl.clone();
+            let tool_args = tool_args.clone();
+            let req_id = req_id.clone();
+            Box::pin(async move {
+                let url = sess.mcp_url.expect("mcp_url");
+                let tok = sess.mcp_token.expect("mcp_token");
+                let (code, val) = tokio::time::timeout(
+                    Duration::from_secs(8),
+                    call_internal_mcp(
+                        &url,
+                        &tok,
+                        json!({
+                            "method": "tools/call",
+                            "requestId": req_id,
+                            "conversationId": sess.session_id,
+                            "name": tool_name,
+                            "arguments": tool_args,
+                        }),
+                    ),
+                )
+                .await
+                .expect("internal mcp tools/call timeout");
+                *cap_cl.lock().unwrap() = Some((code, val));
+                Ok(PromptOutcome {
+                    response: "tool analyzed".into(),
+                    stop_reason: Some("end_turn".into()),
+                    usage: None,
+                    image_direct_supported: None,
+                })
+            })
+        });
+
+        let gw = TestGateway::start(false, script).await;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(8))
+            .build()
+            .expect("reqwest client");
+        let tools = json!([tool_schema]);
+        let r1 = client
+            .post(gw.url("/v1/chat/completions"))
+            .bearer_auth(&gw.key)
+            .header("x-session-id", client_sid)
+            .json(&json!({
+                "model": "claude-sonnet-4-6",
+                "stream": false,
+                "tools": tools,
+                "messages": [{ "role": "user", "content": format!("invoke {tool_name} ({client_sid})") }]
+            }))
+            .send()
+            .await
+            .expect("suspend chat request");
+        assert_eq!(r1.status().as_u16(), 200);
+        let molten_sid = r1
+            .headers()
+            .get("x-molten-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned)
+            .expect("x-molten-session-id");
+        let r1_json: Value = r1.json().await.expect("parse suspend response");
+        assert_eq!(r1_json["choices"][0]["finish_reason"], json!("tool_calls"));
+        let tool_calls = r1_json["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .expect("tool_calls")
+            .clone();
+        assert_eq!(tool_calls.len(), 1);
+        let call_id = tool_calls[0]["id"]
+            .as_str()
+            .expect("tool call id")
+            .to_string();
+
+        let r2 = client
+            .post(gw.url("/v1/chat/completions"))
+            .bearer_auth(&gw.key)
+            .header("x-session-id", client_sid)
+            .header("x-molten-session-id", &molten_sid)
+            .json(&json!({
+                "model": "claude-sonnet-4-6",
+                "stream": false,
+                "tools": tools,
+                "messages": [
+                    { "role": "user", "content": format!("invoke {tool_name} ({client_sid})") },
+                    { "role": "assistant", "content": Value::Null, "tool_calls": tool_calls },
+                    { "role": "tool", "tool_call_id": call_id, "content": tool_result }
+                ]
+            }))
+            .send()
+            .await
+            .expect("resume chat request");
+        assert_eq!(r2.status().as_u16(), 200);
+        let _ = r2.json::<Value>().await.expect("parse resume response");
+
+        let (mcp_code, mcp_resp) = captured
+            .lock()
+            .unwrap()
+            .take()
+            .expect("driver must receive internal mcp response");
+        assert_eq!(mcp_code, 200, "mcp_resp={mcp_resp}");
+        assert_ne!(mcp_resp["isError"], json!(true), "mcp_resp={mcp_resp}");
+        (gw, molten_sid, mcp_resp)
+    };
+
+    let read_schema = json!({
+        "type": "function",
+        "function": {
+            "name": "Read",
+            "parameters": {
+                "type": "object",
+                "properties": { "file_path": { "type": "string" } }
+            }
+        }
+    });
+    let agent_schema = json!({
+        "type": "function",
+        "function": {
+            "name": "Agent",
+            "parameters": {
+                "type": "object",
+                "properties": { "prompt": { "type": "string" } }
+            }
+        }
+    });
+
+    // (a) 4 KiB Read + trailing 10 KiB Qoder 4-line preamble task-notification.
+    {
+        let read_4k = make_lines(4_096);
+        assert!(read_4k.len() >= 4_096 && read_4k.len() < 4_600);
+        let padding = "x".repeat(10_240);
+        let tn_xml = format!(
+            "<task-notification><task-id>task-read-10k</task-id><status>completed</status><summary>read done {padding}</summary></task-notification>"
+        );
+        let raw_tool = format!("{read_4k}\n\n{}\n", four_line_reminder(&tn_xml));
+        let (_, expected_blks) =
+            molten_core::history::extract_trailing_tool_task_notifications(&raw_tool);
+        assert_eq!(expected_blks.len(), 1);
+        let block_id = expected_blks[0].block_id.clone();
+
+        let (mut gw, molten_sid, resp) = run_single_tool(
+            "Read",
+            read_schema.clone(),
+            json!({ "file_path": "src/sample_4k.rs" }),
+            raw_tool,
+            "c15-tn-read-4k",
+        )
+        .await;
+
+        assert_eq!(
+            query_task_status(&gw.state_dir, "task-read-10k").as_deref(),
+            Some("completed")
+        );
+        let ledger_rec = gw
+            .engine
+            .task_ledger
+            .find("task-read-10k")
+            .expect("task-read-10k in TaskLedger");
+        assert_eq!(ledger_rec.status, "completed");
+        let ctx_file = molten_core::context_store::context_dir_for(&gw.state_dir, &molten_sid)
+            .expect("context dir")
+            .join(format!("{block_id}.txt"));
+        assert!(ctx_file.is_file(), "missing {}", ctx_file.display());
+
+        let content = resp["content"].as_array().expect("content array");
+        assert_eq!(content.len(), 2, "resp={resp}");
+        let main_text = content[0]["text"].as_str().unwrap_or("");
+        let notice_text = content[1]["text"].as_str().unwrap_or("");
+        assert_eq!(main_text, read_4k);
+        assert!(!main_text.contains("<task-notification>"));
+        assert!(!main_text.contains(&padding));
+        assert!(
+            notice_text.contains("[SYSTEM NOTIFICATION - BACKGROUND TASK EVENT]")
+                && notice_text.contains("task_id=task-read-10k")
+                && notice_text.contains("status=completed")
+                && notice_text.contains(&format!("[task-notification block={block_id}]")),
+            "notice_text={notice_text}"
+        );
+        assert!(
+            total_text_bytes(&resp) <= 8_192,
+            "total text bytes={} > 8192",
+            total_text_bytes(&resp)
+        );
+        let ctx_read = gw
+            .engine
+            .context_store
+            .read_context_block_response(&molten_sid, &json!({ "block_id": block_id }));
+        assert!(!ctx_read.is_error && ctx_read.text.contains("task-read-10k"));
+        gw.stop().await;
+    }
+
+    // (b) 16 KiB single Read + trailing task-notification spills main text while total bytes <= 8,192 B.
+    {
+        let read_16k = make_lines(16_384);
+        assert!(read_16k.len() >= 16_384);
+        let tn_xml = "<task-notification><task-id>task-read-16k</task-id><status>completed</status><summary>read16k done</summary></task-notification>";
+        let raw_tool = format!("{read_16k}\n\n{}\n", four_line_reminder(tn_xml));
+        let (_, expected_blks) =
+            molten_core::history::extract_trailing_tool_task_notifications(&raw_tool);
+        assert_eq!(expected_blks.len(), 1);
+        let block_id = expected_blks[0].block_id.clone();
+
+        let (mut gw, molten_sid, resp) = run_single_tool(
+            "Read",
+            read_schema.clone(),
+            json!({ "file_path": "src/sample_16k.rs" }),
+            raw_tool,
+            "c15-tn-read-16k",
+        )
+        .await;
+
+        assert_eq!(
+            query_task_status(&gw.state_dir, "task-read-16k").as_deref(),
+            Some("completed")
+        );
+        let ctx_file = molten_core::context_store::context_dir_for(&gw.state_dir, &molten_sid)
+            .expect("context dir")
+            .join(format!("{block_id}.txt"));
+        assert!(ctx_file.is_file(), "missing {}", ctx_file.display());
+
+        let content = resp["content"].as_array().expect("content array");
+        assert_eq!(content.len(), 2, "resp={resp}");
+        let receipt: Value = serde_json::from_str(content[0]["text"].as_str().unwrap_or(""))
+            .expect("spilled Read receipt json");
+        assert_eq!(receipt["status"], json!("spilled"), "receipt={receipt}");
+        let spill_path = PathBuf::from(receipt["output_file"].as_str().expect("spill output_file"));
+        assert!(
+            spill_path.is_file(),
+            "missing spill file {}",
+            spill_path.display()
+        );
+        let spill_name = spill_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        assert!(
+            spill_name.starts_with("spill-") && spill_name.ends_with(".txt"),
+            "unexpected spill file name: {spill_name}"
+        );
+        let notice_text = content[1]["text"].as_str().unwrap_or("");
+        assert!(
+            notice_text.contains("[SYSTEM NOTIFICATION - BACKGROUND TASK EVENT]")
+                && notice_text.contains("task_id=task-read-16k")
+                && notice_text.contains("status=completed")
+                && notice_text.contains(&format!("[task-notification block={block_id}]")),
+            "notice_text={notice_text}"
+        );
+        assert!(
+            total_text_bytes(&resp) <= 8_192,
+            "total text bytes={} > 8192",
+            total_text_bytes(&resp)
+        );
+        gw.stop().await;
+    }
+
+    // (c) Agent background launch handle + trailing completed task-notification preserves both.
+    {
+        let agent_tmp = tempdir().expect("agent tmp");
+        let agent_out_path = agent_tmp.path().join("tasks/agent-task-789.output");
+        let agent_handle = format!(
+            "Async agent launched successfully.\nagentId: agent-sub-789 (internal ID)\noutput_file: {}",
+            agent_out_path.display()
+        );
+        let tn_done = "<task-notification><task-id>task-done-456</task-id><status>completed</status><summary>prior done</summary></task-notification>";
+        let raw_agent = format!("{agent_handle}\n\n{}\n", four_line_reminder(tn_done));
+
+        let (mut gw, _molten_sid, resp) = run_single_tool(
+            "Agent",
+            agent_schema,
+            json!({ "prompt": "run background check" }),
+            raw_agent,
+            "c15-tn-agent",
+        )
+        .await;
+
+        assert_eq!(
+            query_task_status(&gw.state_dir, "agent-task-789").as_deref(),
+            Some("running")
+        );
+        assert_eq!(
+            query_task_status(&gw.state_dir, "task-done-456").as_deref(),
+            Some("completed")
+        );
+        let agent_rec = gw
+            .engine
+            .task_ledger
+            .find("agent-task-789")
+            .expect("agent record");
+        assert_eq!(agent_rec.kind, "agent");
+        assert_eq!(agent_rec.agent_id.as_deref(), Some("agent-sub-789"));
+
+        let content = resp["content"].as_array().expect("content array");
+        assert_eq!(content.len(), 2, "resp={resp}");
+        let handle_json: Value = serde_json::from_str(content[0]["text"].as_str().unwrap_or(""))
+            .expect("agent handle json");
+        assert_eq!(handle_json["status"], json!("running"));
+        assert_eq!(handle_json["kind"], json!("agent"));
+        assert_eq!(handle_json["task_id"], json!("agent-task-789"));
+        assert_eq!(handle_json["agent_id"], json!("agent-sub-789"));
+        let notice_text = content[1]["text"].as_str().unwrap_or("");
+        assert!(
+            notice_text.contains("[SYSTEM NOTIFICATION - BACKGROUND TASK EVENT]")
+                && notice_text.contains("task_id=task-done-456")
+                && notice_text.contains("status=completed"),
+            "notice_text={notice_text}"
+        );
+        gw.stop().await;
+    }
+
+    // (d) Read containing source-code literal [task-notification block=tn-72e81ba7730b] has zero false positives.
+    {
+        let source_body = concat!(
+            "1\tlet doc = \"Use <system-reminder> for hooks\";\n",
+            "2\tlet ptr = \"[task-notification block=tn-72e81ba7730b]\";\n",
+            "3\tlet xml = \"<task-notification><task-id>fake-src-task</task-id><status>completed</status></task-notification>\";"
+        )
+        .to_string();
+
+        let (mut gw, molten_sid, resp) = run_single_tool(
+            "Read",
+            read_schema,
+            json!({ "file_path": "src/literal_source.rs" }),
+            source_body.clone(),
+            "c15-tn-source-literal",
+        )
+        .await;
+
+        let content = resp["content"].as_array().expect("content array");
+        assert_eq!(content.len(), 1, "resp={resp}");
+        let text = content[0]["text"].as_str().unwrap_or("");
+        assert_eq!(text, source_body);
+        assert!(!text.contains("[SYSTEM NOTIFICATION - BACKGROUND TASK EVENT]"));
+
+        let conn =
+            rusqlite::Connection::open(gw.state_dir.join("state.db")).expect("open state.db");
+        let task_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0))
+            .expect("count tasks");
+        assert_eq!(
+            task_rows, 0,
+            "source literal must never insert into tasks table"
+        );
+        assert!(gw.engine.task_ledger.find("fake-src-task").is_none());
+        assert!(gw.engine.task_ledger.find("tn-72e81ba7730b").is_none());
+        if let Some(ctx_dir) =
+            molten_core::context_store::context_dir_for(&gw.state_dir, &molten_sid)
+            && ctx_dir.is_dir()
+        {
+            let tn_files: Vec<PathBuf> = fs::read_dir(&ctx_dir)
+                .expect("read ctx_dir")
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("tn-") && n.ends_with(".txt"))
+                })
+                .collect();
+            assert!(tn_files.is_empty(), "unexpected tn-* files: {tn_files:?}");
+        }
+        gw.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn c15_focused_convergence_default_mcp_graft_token_takeover_and_new_session_isolation() {
+    use molten_core::history::{conversation_scope, opening_of, text_fp};
+    use molten_core::session::SessionEventKind;
+
+    let assert_valid_graft_token = |tok: &str| {
+        let hex = tok
+            .strip_prefix("mgraft_")
+            .unwrap_or_else(|| panic!("graftToken must start with mgraft_: {tok}"));
+        assert_eq!(
+            hex.len(),
+            24,
+            "graftToken hex suffix must be 24 chars: {tok}"
+        );
+        assert!(
+            hex.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "graftToken hex suffix must be lowercase hex: {tok}"
+        );
+    };
+    let preempt_events = |gw: &C14Gateway, sid: &str| {
+        gw.engine
+            .book
+            .sync_session_events(sid, 0, 200)
+            .expect("sync session events")
+            .events
+            .into_iter()
+            .filter(|ev| ev.kind == SessionEventKind::SessionPreempted)
+            .collect::<Vec<_>>()
+    };
+    let query_graft_target = |state_dir: &Path, client_scope: &str| -> Option<String> {
+        let conn = rusqlite::Connection::open(state_dir.join("state.db")).expect("open state.db");
+        let mut stmt = conn
+            .prepare("SELECT session_id FROM session_scope_grafts WHERE client_scope = ?1")
+            .expect("prepare session_scope_grafts query");
+        let mut rows = stmt
+            .query(rusqlite::params![client_scope])
+            .expect("query session_scope_grafts");
+        rows.next()
+            .expect("next graft row")
+            .map(|row| row.get::<_, String>(0).expect("session_id column"))
+    };
+    let branch_items = |gw: &C14Gateway, sid: &str| -> usize {
+        gw.engine
+            .book
+            .all()
+            .into_iter()
+            .filter(|b| b.session_id == sid)
+            .map(|b| b.items)
+            .max()
+            .unwrap_or_else(|| panic!("missing branch record for {sid}"))
+    };
+
+    let tmp = tempdir().expect("c15 graft tempdir");
+    let state_dir = tmp.path().join("state");
+    let default_models = vec![ModelEntry {
+        id: "claude-sonnet-4-6".to_string(),
+        name: "Claude Sonnet 4.6".to_string(),
+    }];
+    let mut gw = C14Gateway::start(
+        state_dir.clone(),
+        C15_KEY,
+        C15RoutingDriver::new(
+            "c15-graft",
+            "c15-graft-ok",
+            default_models,
+            Arc::new(AtomicUsize::new(0)),
+        ),
+        "claude-code",
+    )
+    .await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("c15 graft client");
+    let chat_url = format!("{}/v1/chat/completions", gw.base_url());
+    let messages_url = format!("{}/v1/messages", gw.base_url());
+    let mcp_url = format!("{}/v1/mcp", gw.base_url());
+
+    // 1. Window A creates short session sid_a (1 turn).
+    let win_a1 = c14_post_chat_with_headers(
+        &client,
+        &chat_url,
+        C15_KEY,
+        &[("x-session-id", "qoder-real-win-a")],
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "messages": [{ "role": "user", "content": "Window A short opening" }]
+        }),
+    )
+    .await;
+    assert_eq!(win_a1.status, 200, "win_a1={}", win_a1.body);
+    let sid_a = win_a1.session.expect("sid_a");
+
+    // 2. Window B (no x-molten-client-scope, only x-session-id) builds a longer branch sid_b.
+    let b_u1 = json!({ "role": "user", "content": "Window B turn 1 opening" });
+    let win_b1 = c14_post_chat_with_headers(
+        &client,
+        &chat_url,
+        C15_KEY,
+        &[("x-session-id", "qoder-real-win-b")],
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "messages": [b_u1]
+        }),
+    )
+    .await;
+    assert_eq!(win_b1.status, 200, "win_b1={}", win_b1.body);
+    let sid_b = win_b1.session.expect("sid_b");
+    assert_ne!(sid_a, sid_b);
+    let b_a1_text = win_b1.body["choices"][0]["message"]["content"]
+        .as_str()
+        .expect("win_b1 content")
+        .to_string();
+    let b_a1 = json!({ "role": "assistant", "content": b_a1_text });
+    let b_u2 = json!({ "role": "user", "content": "Window B turn 2 follow-up" });
+    let win_b2 = c14_post_chat_with_headers(
+        &client,
+        &chat_url,
+        C15_KEY,
+        &[("x-session-id", "qoder-real-win-b")],
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "messages": [b_u1, b_a1, b_u2]
+        }),
+    )
+    .await;
+    assert_eq!(win_b2.status, 200, "win_b2={}", win_b2.body);
+    assert_eq!(win_b2.session.as_deref(), Some(sid_b.as_str()));
+    let b_a2_text = win_b2.body["choices"][0]["message"]["content"]
+        .as_str()
+        .expect("win_b2 content")
+        .to_string();
+    let b_a2 = json!({ "role": "assistant", "content": b_a2_text });
+    assert!(
+        branch_items(&gw, &sid_b) > branch_items(&gw, &sid_a),
+        "sid_b ({}) must be longer than sid_a ({})",
+        branch_items(&gw, &sid_b),
+        branch_items(&gw, &sid_a)
+    );
+
+    // 3. Independent MCP process with mismatched x-molten-client-scope calls molten_session_activate.
+    let (mcp_status, act_res) = c14_post_mcp(
+        &client,
+        &mcp_url,
+        C15_KEY,
+        &[("x-molten-client-scope", "mcp-stdio-99999")],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "molten_session_activate",
+                "arguments": { "session_id": sid_a }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(mcp_status, 200, "act_res={act_res}");
+    assert_eq!(
+        act_res["result"]["isError"],
+        json!(false),
+        "act_res={act_res}"
+    );
+    let act_sc = &act_res["result"]["structuredContent"];
+    let act_token = act_sc["graftToken"]
+        .as_str()
+        .expect("structuredContent.graftToken")
+        .to_string();
+    assert_valid_graft_token(&act_token);
+    let act_text = act_res["result"]["content"][0]["text"]
+        .as_str()
+        .expect("content[0].text")
+        .to_string();
+    assert!(
+        act_text.contains(&act_token),
+        "content[0].text must contain graftToken {act_token}: {act_text}"
+    );
+    let act_preempts = preempt_events(&gw, &sid_a);
+    assert_eq!(act_preempts.len(), 1, "act_preempts={act_preempts:?}");
+    let act_payload = act_preempts[0]
+        .payload
+        .as_ref()
+        .expect("SessionPreempted payload");
+    assert_eq!(act_payload["triggerSource"], json!("mcp_activate"));
+    assert_eq!(act_payload["targetSessionId"], json!(sid_a));
+    assert_eq!(act_payload["explicitTarget"], json!(true));
+
+    // 4. Window B sends standard MCP tool loop (no x-molten-client-scope, no x-molten-session-id).
+    let b_u3 = json!({ "role": "user", "content": "Activate session A via MCP" });
+    let b_call_act = json!({
+        "role": "assistant",
+        "content": Value::Null,
+        "tool_calls": [{
+            "id": "call_mcp_act_1",
+            "type": "function",
+            "function": {
+                "name": "mcp__molten__molten_session_activate",
+                "arguments": serde_json::to_string(&json!({ "session_id": sid_a })).unwrap()
+            }
+        }]
+    });
+    let b_tool_act = json!({
+        "role": "tool",
+        "tool_call_id": "call_mcp_act_1",
+        "content": act_text
+    });
+    let mut b_history = vec![b_u1.clone(), b_a1, b_u2, b_a2, b_u3, b_call_act, b_tool_act];
+    let win_b_graft = c14_post_chat_with_headers(
+        &client,
+        &chat_url,
+        C15_KEY,
+        &[("x-session-id", "qoder-real-win-b")],
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "messages": b_history
+        }),
+    )
+    .await;
+    assert_eq!(win_b_graft.status, 200, "win_b_graft={}", win_b_graft.body);
+    assert_eq!(
+        win_b_graft.session.as_deref(),
+        Some(sid_a.as_str()),
+        "graftToken must route window B onto shorter sid_a over longer sid_b"
+    );
+    let win_b_fp = text_fp("qoder-real-win-b");
+    let raw_scope_b = conversation_scope(&opening_of(std::slice::from_ref(&b_u1)), &win_b_fp);
+    assert_eq!(
+        query_graft_target(&state_dir, &raw_scope_b).as_deref(),
+        Some(sid_a.as_str()),
+        "session_scope_grafts must bind composite raw_scope_b -> sid_a"
+    );
+    assert_eq!(
+        gw.engine
+            .book
+            .grafted_session_for_scope(&raw_scope_b)
+            .map(|r| r.session_id),
+        Some(sid_a.clone())
+    );
+    assert!(
+        gw.engine
+            .book
+            .grafted_session_for_scope("qoder-real-win-b")
+            .is_none()
+            && gw
+                .engine
+                .book
+                .grafted_session_for_scope(&win_b_fp)
+                .is_none(),
+        "must not graft bare x-session-id or its fingerprint"
+    );
+    let b_graft_reply = win_b_graft.body["choices"][0]["message"]["content"]
+        .as_str()
+        .expect("win_b_graft content")
+        .to_string();
+    b_history.push(json!({ "role": "assistant", "content": b_graft_reply }));
+
+    // 5. Next two normal turns with full cumulative history stay monotonically on sid_a.
+    for turn in 1..=2 {
+        b_history
+            .push(json!({ "role": "user", "content": format!("Window B post-graft turn {turn}") }));
+        let cont = c14_post_chat_with_headers(
+            &client,
+            &chat_url,
+            C15_KEY,
+            &[("x-session-id", "qoder-real-win-b")],
+            json!({
+                "model": "claude-sonnet-4-6",
+                "stream": false,
+                "messages": b_history
+            }),
+        )
+        .await;
+        assert_eq!(cont.status, 200, "cont {turn}={}", cont.body);
+        assert_eq!(
+            cont.session.as_deref(),
+            Some(sid_a.as_str()),
+            "window B follow-up {turn} must stay on sid_a instead of reverting to longer sid_b"
+        );
+        let reply = cont.body["choices"][0]["message"]["content"]
+            .as_str()
+            .expect("cont content")
+            .to_string();
+        b_history.push(json!({ "role": "assistant", "content": reply }));
+    }
+
+    // 6. Independent window validates molten_session_sync(activate=true) one-time graftToken bridge.
+    let sync_a = c14_post_chat_with_headers(
+        &client,
+        &chat_url,
+        C15_KEY,
+        &[("x-session-id", "qoder-real-sync-a")],
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "messages": [{ "role": "user", "content": "Sync target short opening" }]
+        }),
+    )
+    .await;
+    assert_eq!(sync_a.status, 200, "sync_a={}", sync_a.body);
+    let sid_s1 = sync_a.session.expect("sid_s1");
+
+    let s_u1 = json!({ "role": "user", "content": "Sync window turn 1 opening" });
+    let sync_b1 = c14_post_chat_with_headers(
+        &client,
+        &chat_url,
+        C15_KEY,
+        &[("x-session-id", "qoder-real-sync-b")],
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "messages": [s_u1]
+        }),
+    )
+    .await;
+    assert_eq!(sync_b1.status, 200, "sync_b1={}", sync_b1.body);
+    let sid_s2 = sync_b1.session.expect("sid_s2");
+    assert_ne!(sid_s1, sid_s2);
+    let s_a1 = json!({
+        "role": "assistant",
+        "content": sync_b1.body["choices"][0]["message"]["content"].as_str().expect("sync_b1 text")
+    });
+    let s_u2 = json!({ "role": "user", "content": "Sync window turn 2 follow-up" });
+    let sync_b2 = c14_post_chat_with_headers(
+        &client,
+        &chat_url,
+        C15_KEY,
+        &[("x-session-id", "qoder-real-sync-b")],
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "messages": [s_u1, s_a1, s_u2]
+        }),
+    )
+    .await;
+    assert_eq!(sync_b2.status, 200, "sync_b2={}", sync_b2.body);
+    assert_eq!(sync_b2.session.as_deref(), Some(sid_s2.as_str()));
+    assert!(branch_items(&gw, &sid_s2) > branch_items(&gw, &sid_s1));
+    let s_a2 = json!({
+        "role": "assistant",
+        "content": sync_b2.body["choices"][0]["message"]["content"].as_str().expect("sync_b2 text")
+    });
+
+    let (sync_mcp_status, sync_res) = c14_post_mcp(
+        &client,
+        &mcp_url,
+        C15_KEY,
+        &[("x-molten-client-scope", "mcp-stdio-88888")],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "molten_session_sync",
+                "arguments": {
+                    "session_id": sid_s1,
+                    "limit": 2,
+                    "activate": true
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(sync_mcp_status, 200, "sync_res={sync_res}");
+    assert_eq!(
+        sync_res["result"]["isError"],
+        json!(false),
+        "sync_res={sync_res}"
+    );
+    let sync_sc = &sync_res["result"]["structuredContent"];
+    let sync_token = sync_sc["graftToken"]
+        .as_str()
+        .expect("sync structuredContent.graftToken")
+        .to_string();
+    assert_valid_graft_token(&sync_token);
+    assert_eq!(sync_sc["activation"]["graftToken"], json!(sync_token));
+    let sync_text = sync_res["result"]["content"][0]["text"]
+        .as_str()
+        .expect("sync content[0].text")
+        .to_string();
+    assert!(
+        sync_text.contains(&sync_token),
+        "sync content[0].text must contain graftToken {sync_token}: {sync_text}"
+    );
+    let sync_preempts = preempt_events(&gw, &sid_s1);
+    assert_eq!(sync_preempts.len(), 1, "sync_preempts={sync_preempts:?}");
+    let sync_payload = sync_preempts[0]
+        .payload
+        .as_ref()
+        .expect("sync SessionPreempted payload");
+    assert_eq!(sync_payload["triggerSource"], json!("mcp_sync"));
+    assert_eq!(sync_payload["targetSessionId"], json!(sid_s1));
+    assert_eq!(sync_payload["explicitTarget"], json!(true));
+
+    let mut s_history = vec![
+        s_u1.clone(),
+        s_a1,
+        s_u2,
+        s_a2,
+        json!({ "role": "user", "content": "Sync and activate target session" }),
+        json!({
+            "role": "assistant",
+            "content": Value::Null,
+            "tool_calls": [{
+                "id": "call_mcp_sync_1",
+                "type": "function",
+                "function": {
+                    "name": "mcp__molten__molten_session_sync",
+                    "arguments": serde_json::to_string(&json!({
+                        "session_id": sid_s1,
+                        "limit": 2,
+                        "activate": true
+                    })).unwrap()
+                }
+            }]
+        }),
+        json!({
+            "role": "tool",
+            "tool_call_id": "call_mcp_sync_1",
+            "content": sync_text
+        }),
+    ];
+    let sync_graft = c14_post_chat_with_headers(
+        &client,
+        &chat_url,
+        C15_KEY,
+        &[("x-session-id", "qoder-real-sync-b")],
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "messages": s_history
+        }),
+    )
+    .await;
+    assert_eq!(sync_graft.status, 200, "sync_graft={}", sync_graft.body);
+    assert_eq!(sync_graft.session.as_deref(), Some(sid_s1.as_str()));
+    let raw_scope_s = conversation_scope(&opening_of(&[s_u1]), &text_fp("qoder-real-sync-b"));
+    assert_eq!(
+        query_graft_target(&state_dir, &raw_scope_s).as_deref(),
+        Some(sid_s1.as_str()),
+        "session_scope_grafts must bind composite raw_scope_s -> sid_s1"
+    );
+    s_history.push(json!({
+        "role": "assistant",
+        "content": sync_graft.body["choices"][0]["message"]["content"].as_str().expect("sync_graft text")
+    }));
+    s_history.push(json!({ "role": "user", "content": "Sync window post-graft follow-up" }));
+    let sync_cont = c14_post_chat_with_headers(
+        &client,
+        &chat_url,
+        C15_KEY,
+        &[("x-session-id", "qoder-real-sync-b")],
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "messages": s_history
+        }),
+    )
+    .await;
+    assert_eq!(sync_cont.status, 200, "sync_cont={}", sync_cont.body);
+    assert_eq!(sync_cont.session.as_deref(), Some(sid_s1.as_str()));
+
+    // 7. Replay rejection (window C) and composite-scope isolation on shared X-Session-Id (window D).
+    let win_c = c14_post_chat_with_headers(
+        &client,
+        &chat_url,
+        C15_KEY,
+        &[("x-session-id", "qoder-real-win-c")],
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "messages": [
+                { "role": "user", "content": "Window C replay attempt" },
+                {
+                    "role": "assistant",
+                    "content": Value::Null,
+                    "tool_calls": [{
+                        "id": "call_replay_1",
+                        "type": "function",
+                        "function": {
+                            "name": "mcp__molten__molten_session_activate",
+                            "arguments": "{}"
+                        }
+                    }]
+                },
+                { "role": "tool", "tool_call_id": "call_replay_1", "content": act_text }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(win_c.status, 200, "win_c={}", win_c.body);
+    let sid_c = win_c.session.expect("sid_c");
+    assert_ne!(sid_c, sid_a, "replayed graftToken must not attach to sid_a");
+    assert_ne!(
+        sid_c, sid_b,
+        "replayed graftToken must create a fresh session"
+    );
+    assert_ne!(sid_c, sid_s1);
+    assert_ne!(sid_c, sid_s2);
+
+    let win_d = c14_post_chat_with_headers(
+        &client,
+        &chat_url,
+        C15_KEY,
+        &[("x-session-id", "qoder-real-win-b")],
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "messages": [{ "role": "user", "content": "Window D distinct opening sharing session header" }]
+        }),
+    )
+    .await;
+    assert_eq!(win_d.status, 200, "win_d={}", win_d.body);
+    let sid_d = win_d.session.expect("sid_d");
+    assert_ne!(
+        sid_d, sid_a,
+        "different opening under shared x-session-id must isolate"
+    );
+    assert_ne!(sid_d, sid_b);
+    assert_ne!(sid_d, sid_c);
+
+    // 8. Anthropic metadata.user_id extraction + inline /activate persistent multi-turn takeover.
+    let pre_e_preempts = preempt_events(&gw, &sid_a).len();
+    let anthropic_meta = json!({ "user_id": "{\"session_id\":\"claude-real-win-e\"}" });
+    let e_u1 = json!({ "role": "user", "content": "/activate resume via anthropic metadata" });
+    let win_e1 = c14_post_chat_with_headers(
+        &client,
+        &messages_url,
+        C15_KEY,
+        &[("x-molten-session-id", sid_a.as_str())],
+        json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 128,
+            "stream": false,
+            "metadata": anthropic_meta,
+            "messages": [e_u1]
+        }),
+    )
+    .await;
+    assert_eq!(win_e1.status, 200, "win_e1={}", win_e1.body);
+    assert_eq!(win_e1.session.as_deref(), Some(sid_a.as_str()));
+    let e_preempts = preempt_events(&gw, &sid_a);
+    assert_eq!(e_preempts.len(), pre_e_preempts + 1);
+    let e_payload = e_preempts
+        .last()
+        .and_then(|ev| ev.payload.as_ref())
+        .expect("anthropic inline preempt payload");
+    assert_eq!(e_payload["triggerSource"], json!("inline_directive"));
+    assert_eq!(e_payload["targetSessionId"], json!(sid_a));
+    assert_eq!(e_payload["explicitTarget"], json!(true));
+    let e_a1_text = win_e1.body["content"]
+        .as_array()
+        .and_then(|parts| parts.iter().find_map(|p| p["text"].as_str()))
+        .expect("anthropic win_e1 text")
+        .to_string();
+
+    let win_e2 = c14_post_chat_with_headers(
+        &client,
+        &messages_url,
+        C15_KEY,
+        &[],
+        json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 128,
+            "stream": false,
+            "metadata": anthropic_meta,
+            "messages": [
+                e_u1,
+                { "role": "assistant", "content": e_a1_text },
+                { "role": "user", "content": "anthropic follow-up without directive" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(win_e2.status, 200, "win_e2={}", win_e2.body);
+    assert_eq!(
+        win_e2.session.as_deref(),
+        Some(sid_a.as_str()),
+        "anthropic metadata.user_id follow-up must stay grafted to sid_a"
+    );
+    assert_eq!(
+        preempt_events(&gw, &sid_a).len(),
+        pre_e_preempts + 1,
+        "follow-up turn without leading /activate must not emit another preemption"
+    );
+
+    gw.stop().await;
+}
+
+#[tokio::test]
+async fn c15_focused_convergence_cross_client_concurrent_anti_preemption_isolation() {
+    use molten_core::history::{conversation_scope, digest16, opening_of, text_fp};
+    use molten_core::session::SessionEventKind;
+
+    struct C15HoldDriver {
+        models: Vec<ModelEntry>,
+        next_num: AtomicUsize,
+        entered_tx: Mutex<Option<oneshot::Sender<()>>>,
+        release_rx: Mutex<Option<oneshot::Receiver<()>>>,
+        recorded: Arc<Mutex<Vec<(String, String)>>>,
+        caps: CapabilitySnapshot,
+    }
+
+    #[async_trait]
+    impl ReasoningDriver for C15HoldDriver {
+        fn kind(&self) -> UpstreamKind {
+            UpstreamKind::ClaudeCode
+        }
+
+        fn display_name(&self) -> &'static str {
+            "c15-hold-driver"
+        }
+
+        fn capabilities(&self) -> CapabilitySnapshot {
+            self.caps.clone()
+        }
+
+        fn set_capabilities(&self, _snapshot: CapabilitySnapshot) {}
+
+        async fn list_models(&self) -> Result<Vec<ModelEntry>, DriverError> {
+            Ok(self.models.clone())
+        }
+
+        async fn new_session(
+            &self,
+            _opts: SessionOpenOptions,
+        ) -> Result<OpenedSession, DriverError> {
+            let n = self.next_num.fetch_add(1, Ordering::SeqCst);
+            Ok(OpenedSession {
+                session_id: format!("c15-iso-{n}"),
+                models: self.models.clone(),
+            })
+        }
+
+        async fn load_session(
+            &self,
+            session_id: &str,
+            _opts: SessionOpenOptions,
+        ) -> Result<OpenedSession, DriverError> {
+            Ok(OpenedSession {
+                session_id: session_id.to_string(),
+                models: self.models.clone(),
+            })
+        }
+
+        async fn set_model(&self, _session_id: &str, _model_id: &str) -> Result<(), DriverError> {
+            Ok(())
+        }
+
+        async fn prompt(
+            &self,
+            session_id: &str,
+            blocks: Vec<PromptBlock>,
+            _timeout_ms: u64,
+            _on_update: UpdateCallback,
+        ) -> Result<PromptOutcome, DriverError> {
+            let text = c12_prompt_text(&blocks);
+            self.recorded
+                .lock()
+                .expect("recorded lock")
+                .push((session_id.to_string(), text.clone()));
+            let response = if text.contains("HOLD_DSH") {
+                if let Some(tx) = self.entered_tx.lock().expect("entered_tx lock").take() {
+                    let _ = tx.send(());
+                }
+                let rx = self.release_rx.lock().expect("release_rx lock").take();
+                if let Some(rx) = rx {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), rx).await;
+                }
+                "dsh-hold-ok".to_string()
+            } else {
+                "c15-iso-ok".to_string()
+            };
+            Ok(PromptOutcome {
+                response,
+                stop_reason: Some("end_turn".to_string()),
+                usage: None,
+                image_direct_supported: None,
+            })
+        }
+
+        fn cancel(&self, _session_id: &str) {}
+
+        async fn close_session(&self, _session_id: &str, _timeout_ms: u64) {}
+
+        async fn shutdown(&self) {}
+    }
+
+    let preempt_events = |gw: &C14Gateway, sid: &str| {
+        gw.engine
+            .book
+            .sync_session_events(sid, 0, 200)
+            .expect("sync session events")
+            .events
+            .into_iter()
+            .filter(|ev| ev.kind == SessionEventKind::SessionPreempted)
+            .collect::<Vec<_>>()
+    };
+    let latest_seq_of = |gw: &C14Gateway, sid: &str| -> u64 {
+        gw.engine
+            .book
+            .sync_session_events(sid, 0, 200)
+            .expect("sync session events")
+            .latest_seq
+    };
+
+    let tmp = tempdir().expect("c15 iso tempdir");
+    let state_dir = tmp.path().join("state");
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let recorded: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let driver = Arc::new(C15HoldDriver {
+        models: vec![ModelEntry {
+            id: "claude-sonnet-4-6".to_string(),
+            name: "Claude Sonnet 4.6".to_string(),
+        }],
+        next_num: AtomicUsize::new(1),
+        entered_tx: Mutex::new(Some(entered_tx)),
+        release_rx: Mutex::new(Some(release_rx)),
+        recorded: recorded.clone(),
+        caps: MoltenConfig::default().default_capabilities(),
+    });
+    let mut gw = C14Gateway::start(state_dir, C15_KEY, driver, "claude-code").await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("c15 iso client");
+    let chat_url = format!("{}/v1/chat/completions", gw.base_url());
+
+    // 1. Clients A (DSH) and B (Qoder) concurrently establish separate sessions.
+    let dsh_u1 = json!({ "role": "user", "content": "DSH live session opening" });
+    let qoder_u1 = json!({ "role": "user", "content": "Qoder live session opening" });
+    let (dsh_seed, qoder_seed) = tokio::join!(
+        c14_post_chat_with_headers(
+            &client,
+            &chat_url,
+            C15_KEY,
+            &[("x-session-id", "dsh-live-a")],
+            json!({
+                "model": "claude-sonnet-4-6",
+                "stream": false,
+                "messages": [dsh_u1]
+            }),
+        ),
+        c14_post_chat_with_headers(
+            &client,
+            &chat_url,
+            C15_KEY,
+            &[("x-session-id", "qoder-live-b")],
+            json!({
+                "model": "claude-sonnet-4-6",
+                "stream": false,
+                "messages": [qoder_u1]
+            }),
+        )
+    );
+    assert_eq!(dsh_seed.status, 200, "dsh_seed={}", dsh_seed.body);
+    assert_eq!(qoder_seed.status, 200, "qoder_seed={}", qoder_seed.body);
+    let sid_dsh = dsh_seed.session.expect("sid_dsh");
+    let sid_qoder = qoder_seed.session.expect("sid_qoder");
+    assert_ne!(sid_dsh, sid_qoder);
+    let dsh_a1 = json!({
+        "role": "assistant",
+        "content": dsh_seed.body["choices"][0]["message"]["content"].as_str().expect("dsh_seed text")
+    });
+    let qoder_a1 = json!({
+        "role": "assistant",
+        "content": qoder_seed.body["choices"][0]["message"]["content"].as_str().expect("qoder_seed text")
+    });
+    let dsh_init_seq = latest_seq_of(&gw, &sid_dsh);
+    let qoder_init_seq = latest_seq_of(&gw, &sid_qoder);
+    assert_eq!(preempt_events(&gw, &sid_dsh).len(), 0);
+    assert_eq!(preempt_events(&gw, &sid_qoder).len(), 0);
+
+    // Keep sid_dsh actively in flight while window C fires dangerous prompts.
+    let hold_client = client.clone();
+    let hold_url = chat_url.clone();
+    let hold_u2 = json!({ "role": "user", "content": "HOLD_DSH keep this turn in flight" });
+    let hold_messages = vec![dsh_u1.clone(), dsh_a1.clone(), hold_u2.clone()];
+    let hold_task = tokio::spawn(async move {
+        c14_post_chat_with_headers(
+            &hold_client,
+            &hold_url,
+            C15_KEY,
+            &[("x-session-id", "dsh-live-a")],
+            json!({
+                "model": "claude-sonnet-4-6",
+                "stream": false,
+                "messages": hold_messages
+            }),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("DSH HOLD_DSH turn must enter driver")
+        .expect("entered_rx sender dropped");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    let mut saw_in_flight = false;
+    while tokio::time::Instant::now() < deadline {
+        let (st, doc) = c14_get_json_with_key(
+            &client,
+            &format!("{}/v1/sessions/{sid_dsh}", gw.base_url()),
+            C15_KEY,
+        )
+        .await;
+        if st == 200 && doc["inFlight"] == json!(true) {
+            saw_in_flight = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        saw_in_flight,
+        "sid_dsh must be inFlight while window C runs"
+    );
+
+    // 2. Third window / subagent C sends three high-risk inputs without x-molten-session-id.
+    let activate_tag = concat!("<", "molten-activate/>");
+    let mid_doc = format!("请分析文档中的 {activate_tag} 标记为何不应误触发抢占");
+    let code_block = format!(
+        "请解释以下配置片段：\n```xml\n{activate_tag}\n```\n以及行内 `{activate_tag}` 的语义"
+    );
+    let bare_cmd = "/activate inspect status".to_string();
+    let mut c_sessions = Vec::new();
+    for (label, content, expect_tag_preserved) in [
+        ("mid-doc", mid_doc, true),
+        ("code-block", code_block, true),
+        ("bare-cmd", bare_cmd, false),
+    ] {
+        let reply = c14_post_chat_with_headers(
+            &client,
+            &chat_url,
+            C15_KEY,
+            &[("x-session-id", "subagent-c")],
+            json!({
+                "model": "claude-sonnet-4-6",
+                "stream": false,
+                "messages": [{ "role": "user", "content": content }]
+            }),
+        )
+        .await;
+        assert_eq!(reply.status, 200, "window C ({label})={}", reply.body);
+        let sid_c = reply.session.expect("sid_c");
+        assert_ne!(
+            sid_c, sid_dsh,
+            "window C ({label}) must not preempt sid_dsh"
+        );
+        assert_ne!(
+            sid_c, sid_qoder,
+            "window C ({label}) must not preempt sid_qoder"
+        );
+        if expect_tag_preserved {
+            let prompts = recorded.lock().expect("recorded lock");
+            let saw_literal = prompts
+                .iter()
+                .any(|(sid, txt)| sid == &sid_c && txt.contains(activate_tag));
+            assert!(
+                saw_literal,
+                "non-leading marker in {label} must stay intact in driver prompt"
+            );
+        }
+        c_sessions.push(sid_c);
+    }
+
+    // 3. Zero preemptions on sid_dsh and sid_qoder; both continue cleanly on their own sessions.
+    assert_eq!(preempt_events(&gw, &sid_dsh).len(), 0);
+    assert_eq!(preempt_events(&gw, &sid_qoder).len(), 0);
+    assert!(
+        latest_seq_of(&gw, &sid_dsh) >= dsh_init_seq,
+        "sid_dsh latest_seq must not regress"
+    );
+    assert_eq!(
+        latest_seq_of(&gw, &sid_qoder),
+        qoder_init_seq,
+        "sid_qoder latest_seq must remain untouched"
+    );
+
+    let _ = release_tx.send(());
+    let hold_reply = tokio::time::timeout(Duration::from_secs(5), hold_task)
+        .await
+        .expect("HOLD_DSH task join timeout")
+        .expect("HOLD_DSH join");
+    assert_eq!(hold_reply.status, 200, "hold_reply={}", hold_reply.body);
+    assert_eq!(hold_reply.session.as_deref(), Some(sid_dsh.as_str()));
+    assert_eq!(
+        hold_reply.body["choices"][0]["message"]["content"],
+        json!("dsh-hold-ok")
+    );
+    let dsh_a2 = json!({ "role": "assistant", "content": "dsh-hold-ok" });
+
+    let dsh_cont = c14_post_chat_with_headers(
+        &client,
+        &chat_url,
+        C15_KEY,
+        &[("x-session-id", "dsh-live-a")],
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "messages": [
+                dsh_u1,
+                dsh_a1,
+                hold_u2,
+                dsh_a2,
+                { "role": "user", "content": "DSH normal follow-up" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(dsh_cont.status, 200, "dsh_cont={}", dsh_cont.body);
+    assert_eq!(dsh_cont.session.as_deref(), Some(sid_dsh.as_str()));
+
+    let qoder_cont = c14_post_chat_with_headers(
+        &client,
+        &chat_url,
+        C15_KEY,
+        &[("x-session-id", "qoder-live-b")],
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "messages": [
+                qoder_u1,
+                qoder_a1,
+                { "role": "user", "content": "Qoder normal follow-up" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(qoder_cont.status, 200, "qoder_cont={}", qoder_cont.body);
+    assert_eq!(qoder_cont.session.as_deref(), Some(sid_qoder.as_str()));
+    assert_eq!(preempt_events(&gw, &sid_dsh).len(), 0);
+    assert_eq!(preempt_events(&gw, &sid_qoder).len(), 0);
+
+    // 4. Explicit target takeover by client D hits only sid_dsh and records full audit payload.
+    let d_u1 = json!({ "role": "user", "content": "/activate takeover dsh explicitly" });
+    let d_takeover = c14_post_chat_with_headers(
+        &client,
+        &chat_url,
+        C15_KEY,
+        &[
+            ("x-session-id", "client-d-explicit"),
+            ("x-molten-session-id", sid_dsh.as_str()),
+        ],
+        json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "messages": [d_u1.clone()]
+        }),
+    )
+    .await;
+    assert_eq!(d_takeover.status, 200, "d_takeover={}", d_takeover.body);
+    assert_eq!(d_takeover.session.as_deref(), Some(sid_dsh.as_str()));
+
+    let dsh_preempts = preempt_events(&gw, &sid_dsh);
+    assert_eq!(dsh_preempts.len(), 1, "dsh_preempts={dsh_preempts:?}");
+    let payload = dsh_preempts[0]
+        .payload
+        .as_ref()
+        .expect("explicit takeover payload");
+    let expected_initiator = digest16(&conversation_scope(
+        &opening_of(&[d_u1]),
+        &text_fp("client-d-explicit"),
+    ));
+    assert_eq!(payload["initiatorScope"], json!(expected_initiator));
+    assert_eq!(payload["targetSessionId"], json!(sid_dsh));
+    assert_eq!(payload["triggerSource"], json!("inline_directive"));
+    assert_eq!(payload["explicitTarget"], json!(true));
+    assert_eq!(preempt_events(&gw, &sid_qoder).len(), 0);
+    assert!(
+        c_sessions
+            .iter()
+            .all(|sid| sid != &sid_dsh && sid != &sid_qoder)
+    );
+
+    gw.stop().await;
 }

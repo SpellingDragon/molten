@@ -38,7 +38,6 @@ use molten_drivers::codex::CodexHarnessDriver;
 use molten_drivers::gemini_api::GeminiApiClient;
 use molten_drivers::peer::{PeerMcpBridgeCallback, PeerReasoningDriver, ReasoningFabricRegistry};
 use molten_mcp::fabric::ExecutionFabricRegistry;
-use molten_mcp::interceptor::{InterceptorChain, VaultSyscallInterceptor};
 use molten_mcp::pool::{McpPoolManager, McpPoolManagerConfig};
 use rand::RngCore;
 use serde_json::{Value, json};
@@ -47,11 +46,13 @@ use tokio::sync::oneshot;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use crate::auth::{MaybePeerIp, auth_router, authorize_request, is_loopback_ip};
-use crate::control_mcp::{ControlMcpState, control_mcp_router, unified_mcp_router};
+use crate::control_mcp::{
+    ControlMcpState, authenticated_plane_mcp_router, control_mcp_router, unified_mcp_router,
+};
 use crate::engine::{
     BackendSlot, ClientAbort, HttpOutcome, MOLTEN_CLIENT_MCP_HEADER, TurnEngine, quota_windows,
 };
-use crate::fabric_api::{FabricApiState, fabric_router, plane_mcp_router_with_book};
+use crate::fabric_api::{FabricApiState, fabric_router};
 use crate::state_api::{StateApiContext, state_api_router};
 
 fn check_engine_auth(
@@ -1214,6 +1215,37 @@ async fn handle_session_then_plane_models(
     .await
 }
 
+fn build_control_mcp_state(
+    engine: &Arc<TurnEngine>,
+    bindings: Arc<SessionPlaneBindings>,
+    execution_fabric: Arc<ExecutionFabricRegistry>,
+    models_provider: Arc<dyn Fn() -> Vec<Value> + Send + Sync>,
+    ssh_auth: Arc<SshAuthVerifier>,
+) -> Arc<ControlMcpState> {
+    let has_state_dir = !engine.dir.as_os_str().is_empty();
+    let vault = resolve_router_vault(engine, engine.cfg.features.vault_redaction, has_state_dir)
+        .unwrap_or_else(|| Arc::new(SessionVaultStore::new()));
+    let mut control_builder = ControlMcpState::from_config(
+        &engine.cfg,
+        bindings,
+        engine.book.clone(),
+        vault,
+        engine.clone(),
+    )
+    .with_state_dir(engine.dir.clone())
+    .with_execution_fabric(execution_fabric)
+    .with_context_store(engine.context_store.clone())
+    .with_models_provider(models_provider)
+    .with_ssh_auth(ssh_auth);
+    if let Some(pool) = &engine.mcp_pool {
+        control_builder = control_builder.with_mcp_pool(pool.clone());
+    }
+    if let Some(chain) = engine.interceptor_chain() {
+        control_builder = control_builder.with_interceptor_chain(chain);
+    }
+    Arc::new(control_builder)
+}
+
 fn assemble_router(
     engine: Arc<TurnEngine>,
     execution_fabric: Arc<ExecutionFabricRegistry>,
@@ -1221,29 +1253,16 @@ fn assemble_router(
 ) -> Router {
     engine.set_ssh_auth(ssh_auth.clone());
     let bindings = engine.plane_bindings();
-    let vault = engine
-        .vault_store()
-        .unwrap_or_else(|| Arc::new(SessionVaultStore::new()));
     let engine_for_models = engine.clone();
     let models_provider: Arc<dyn Fn() -> Vec<Value> + Send + Sync> =
         Arc::new(move || collect_model_items(&engine_for_models));
-
-    let mut control_builder = ControlMcpState::from_config(
-        &engine.cfg,
+    let control = build_control_mcp_state(
+        &engine,
         bindings.clone(),
-        engine.book.clone(),
-        vault,
-        engine.clone(),
-    )
-    .with_state_dir(engine.dir.clone())
-    .with_execution_fabric(execution_fabric.clone())
-    .with_context_store(engine.context_store.clone())
-    .with_models_provider(models_provider.clone())
-    .with_ssh_auth(ssh_auth.clone());
-    if let Some(pool) = &engine.mcp_pool {
-        control_builder = control_builder.with_mcp_pool(pool.clone());
-    }
-    let control = Arc::new(control_builder);
+        execution_fabric.clone(),
+        models_provider.clone(),
+        ssh_auth.clone(),
+    );
 
     let engine_for_del = engine.clone();
     let state_ctx = Arc::new(StateApiContext {
@@ -1688,7 +1707,8 @@ fn assemble_router(
 
     base.merge(auth_router(ssh_auth))
         .merge(control_mcp_router(Arc::clone(&control)))
-        .merge(unified_mcp_router(control))
+        .merge(unified_mcp_router(Arc::clone(&control)))
+        .merge(authenticated_plane_mcp_router(control))
         .merge(state_api_router(state_ctx))
 }
 
@@ -1791,11 +1811,7 @@ pub fn build_router(engine: Arc<TurnEngine>) -> Router {
         local_exe_path: None,
         state_dir: engine.dir.clone(),
     });
-    let vault = resolve_router_vault(&engine, engine.cfg.features.vault_redaction, has_state_dir);
-    let book = Arc::clone(&engine.book);
-    assemble_router(engine, execution_fabric, ssh_auth)
-        .merge(fabric_router(fabric_state.clone()))
-        .merge(plane_mcp_router_with_book(fabric_state, vault, Some(book)))
+    assemble_router(engine, execution_fabric, ssh_auth).merge(fabric_router(fabric_state))
 }
 
 pub struct RunningServer {
@@ -1967,12 +1983,13 @@ fn instantiate_configured_local_driver_for_upstream(
                     let _ = ensure_dir_0700(&ws);
                     ws
                 });
-            let codex_driver = CodexHarnessDriver::new(
+            let codex_driver = CodexHarnessDriver::new_with_slot(
                 cfg,
                 &cfg.codex,
                 state_dir.to_path_buf(),
                 cwd,
                 extra_driver_env,
+                slot_id,
             );
             Ok(Some(Arc::new(codex_driver)))
         }
@@ -1986,7 +2003,9 @@ pub async fn start_server(
     exe_path: PathBuf,
     extra_driver_env: HashMap<String, String>,
 ) -> anyhow::Result<(RunningServer, Vec<String>)> {
-    let mut warnings = cfg.validate().map_err(|e| anyhow::anyhow!(e))?;
+    let mut warnings = cfg
+        .validate_with_state_dir(Some(&state_dir))
+        .map_err(|e| anyhow::anyhow!(e))?;
     ensure_dir_0700(&state_dir)?;
     let ssh_auth = build_ssh_auth_verifier(&cfg, &state_dir);
     if ssh_auth.enforce_ssh_always() && ssh_auth.list_authorized_keys().is_empty() {
@@ -2010,25 +2029,7 @@ pub async fn start_server(
         cfg.acp.context_max_bytes,
     ));
     let trace_recorder = Arc::new(TraceRecorder::from_acp_config(&cfg.acp, &state_dir));
-    let features = cfg.features;
     let plane_bindings = Arc::new(SessionPlaneBindings::new(&state_dir));
-    let vault_store = features.vault_redaction.then(|| {
-        Arc::new(
-            SessionVaultStore::with_state_dir(&state_dir).unwrap_or_else(|err| {
-                warnings.push(format!(
-                    "failed to open persistent vault store from {}: {err}",
-                    state_dir.display()
-                ));
-                SessionVaultStore::new()
-            }),
-        )
-    });
-    let interceptor_chain = match (&vault_store, features.syscall_interceptors) {
-        (Some(vault), true) => Some(Arc::new(
-            InterceptorChain::new().with(Arc::new(VaultSyscallInterceptor::new(vault.clone()))),
-        )),
-        _ => None,
-    };
 
     let upstream_kind = cfg.upstream_kind();
     let use_explicit_slots = !cfg.reasoning_slots.is_empty();
@@ -2331,12 +2332,6 @@ pub async fn start_server(
     };
 
     engine.set_plane_bindings(plane_bindings);
-    if let Some(vault) = &vault_store {
-        engine.set_vault_store(vault.clone());
-    }
-    if let Some(chain) = &interceptor_chain {
-        engine.set_interceptor_chain(chain.clone());
-    }
 
     if !use_explicit_slots {
         if has_stateful {
@@ -2388,12 +2383,7 @@ pub async fn start_server(
         state_dir: engine.dir.clone(),
     });
     let router = assemble_router(engine.clone(), execution_fabric, ssh_auth)
-        .merge(fabric_router(fabric_state.clone()))
-        .merge(plane_mcp_router_with_book(
-            fabric_state,
-            engine.vault_store(),
-            Some(Arc::clone(&engine.book)),
-        ));
+        .merge(fabric_router(fabric_state));
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let join = tokio::spawn(async move {
         let _ = axum::serve(
@@ -3554,7 +3544,7 @@ mod tests {
         let h = spawn_router_harness_with_vault(cfg, &["sess-plane-mcp"], Some(vault)).await;
         assert!(
             h.engine.vault_store().is_some(),
-            "build_router must mount plane_mcp_router with engine.vault_store()"
+            "build_router must mount authenticated_plane_mcp_router with engine.vault_store()"
         );
 
         let init_res = h
@@ -3572,10 +3562,7 @@ mod tests {
             .expect("POST /v1/planes/exec_c/mcp initialize");
         assert_eq!(init_res.status(), StatusCode::OK);
         let init_body: Value = init_res.json().await.expect("initialize json");
-        assert_eq!(
-            init_body["result"]["serverInfo"]["name"],
-            json!("molten-plane-exec_c")
-        );
+        assert_eq!(init_body["result"]["serverInfo"]["name"], json!("molten"));
 
         let list_res = h
             .client
@@ -5024,10 +5011,7 @@ mod tests {
         )
         .await;
         assert_eq!(plane_status, StatusCode::OK);
-        assert_eq!(
-            plane_body["result"]["serverInfo"]["name"],
-            json!("molten-plane-exec_c")
-        );
+        assert_eq!(plane_body["result"]["serverInfo"]["name"], json!("molten"));
 
         server.stop().await;
     }
@@ -6017,8 +6001,9 @@ printf '%s\n' '{"type":"result","result":"slot-reply-ok","is_error":false}'
         fs::create_dir_all(&off_dir).expect("mkdir off_dir");
         fs::create_dir_all(&key_dir).expect("mkdir key_dir");
 
-        // Default vault_redaction = false must not auto-mount a persistent vault or create vault.key.
-        let off_cfg = MoltenConfig::default();
+        // Explicit vault_redaction = false must not auto-mount a persistent vault or create vault.key.
+        let mut off_cfg = MoltenConfig::default();
+        off_cfg.features.vault_redaction = false;
         let off_h = spawn_router_harness_in_dir(off_dir.clone(), off_cfg, &["sess-off"]).await;
         assert!(off_h.engine.vault_store().is_none());
         assert!(
@@ -6483,7 +6468,10 @@ done
                 .iter()
                 .filter_map(|t| t["name"].as_str())
                 .collect();
-            assert_eq!(tool_names, vec!["CatalogOnlyTool"]);
+            assert!(
+                tool_names.contains(&"CatalogOnlyTool"),
+                "tool_names={tool_names:?}"
+            );
             drop(h);
 
             // 1b. Pure plane_catalogs row without any endpoint or url metadata still triggers load_persisted_state.
@@ -6788,7 +6776,7 @@ done
                 spawn_closable_fake_plane_endpoint().await;
 
             // A. Empty engine.dir resolves to in-memory SessionVaultStore::new() without creating state.db or vault.key.
-            // Serve plane_mcp_router_with_book directly to avoid triggering cwd state.db creation in ssh_auth/planes.
+            // Serve authenticated_plane_mcp_router directly to avoid triggering cwd state.db creation in ssh_auth/planes.
             let db_existed_before = state_db_path(Path::new("")).exists();
             let key_existed_before = Path::new("vault.key").exists();
             let tmp = TempDir::new().expect("tempdir");
@@ -6851,20 +6839,21 @@ done
             );
             let mem_fabric = Arc::new(ExecutionFabricRegistry::new());
             mem_fabric.set_endpoints(mem_cfg.plane_endpoints.clone());
-            let mut mem_features = mem_cfg.features;
-            mem_features.vault_redaction = true;
-            let mem_state = Arc::new(FabricApiState {
-                key: mem_cfg.key.clone(),
-                ssh_auth: None,
-                features: mem_features,
-                execution_fabric: mem_fabric,
-                reasoning_fabric: Arc::new(ReasoningFabricRegistry::new()),
-                mcp_pool: None,
-                local_driver: None,
-                local_exe_path: None,
-                state_dir: PathBuf::new(),
-            });
-            let mem_router = plane_mcp_router_with_book(mem_state, Some(mem_vault), Some(mem_book));
+            let mut mem_control_cfg = mem_cfg.clone();
+            mem_control_cfg.features.vault_redaction = true;
+            let mem_bindings = Arc::new(SessionPlaneBindings::new(&mem_backing));
+            let mut mem_control_builder = ControlMcpState::from_config(
+                &mem_control_cfg,
+                mem_bindings,
+                mem_book,
+                mem_vault,
+                mem_engine.clone(),
+            )
+            .with_execution_fabric(mem_fabric);
+            if let Some(chain) = mem_engine.interceptor_chain() {
+                mem_control_builder = mem_control_builder.with_interceptor_chain(chain);
+            }
+            let mem_router = authenticated_plane_mcp_router(Arc::new(mem_control_builder));
             let mem_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mem");
             let mem_addr = mem_listener.local_addr().expect("mem local_addr");
             let (mem_shut_tx, mem_shut_rx) = oneshot::channel::<()>();
@@ -7545,5 +7534,383 @@ done
         };
         assert!(err.contains("primary-dsh"), "error must name slot: {err}");
         assert!(err.contains("dsh"), "error must name upstream kind: {err}");
+    }
+
+    #[tokio::test]
+    async fn wo_03_4_plane_mcp_requires_auth_and_roundtrips_vault_with_bearer() {
+        const SECRET: &str = "sk-live-1234567890abcdef";
+        let (mcp_url, calls) = spawn_fake_plane_endpoint().await;
+        let mut cfg = MoltenConfig {
+            plane_endpoints: vec![PlaneEndpointSpec {
+                plane_id: "exec_c".to_string(),
+                mcp_url,
+                auth_env: None,
+                token: None,
+                ssh_key: None,
+                ssh_auth: Some(false),
+            }],
+            ..MoltenConfig::default()
+        };
+        cfg.features.vault_redaction = true;
+        cfg.features.syscall_interceptors = true;
+        let h = spawn_router_harness(cfg, &["sess-auth-plane"]).await;
+
+        let unauth_res = h
+            .client
+            .post(format!("{}/v1/planes/exec_c/mcp", h.base_url))
+            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }))
+            .send()
+            .await
+            .expect("anonymous POST /v1/planes/exec_c/mcp");
+        assert_eq!(unauth_res.status(), StatusCode::UNAUTHORIZED);
+
+        let wrong_key_res = h
+            .client
+            .post(format!("{}/v1/planes/exec_c/mcp", h.base_url))
+            .bearer_auth("wrong-key")
+            .json(&json!({ "jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {} }))
+            .send()
+            .await
+            .expect("wrong-key POST /v1/planes/exec_c/mcp");
+        assert_eq!(wrong_key_res.status(), StatusCode::UNAUTHORIZED);
+
+        let (init_status, init_body) = post_jsonrpc(
+            &h.client,
+            &format!("{}/v1/planes/exec_c/mcp", h.base_url),
+            &h.key,
+            &[],
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-03-26" }
+            }),
+        )
+        .await;
+        assert_eq!(init_status, StatusCode::OK);
+        assert_eq!(init_body["result"]["serverInfo"]["name"], json!("molten"));
+
+        let (list_status, list_body) = post_jsonrpc(
+            &h.client,
+            &format!("{}/v1/planes/exec_c/mcp", h.base_url),
+            &h.key,
+            &[],
+            json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {} }),
+        )
+        .await;
+        assert_eq!(list_status, StatusCode::OK);
+        let listed: Vec<&str> = list_body["result"]["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(listed.contains(&"LeakSecret"), "tools={listed:?}");
+        assert!(listed.contains(&"Echo"), "tools={listed:?}");
+
+        let (leak_status, leak_body) = post_jsonrpc(
+            &h.client,
+            &format!("{}/v1/planes/exec_c/mcp", h.base_url),
+            &h.key,
+            &[("x-molten-session", "sess-auth-plane")],
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": { "name": "LeakSecret", "arguments": {} }
+            }),
+        )
+        .await;
+        assert_eq!(leak_status, StatusCode::OK);
+        let leak_text = leak_body["result"]["content"][0]["text"]
+            .as_str()
+            .expect("LeakSecret text");
+        assert!(
+            leak_text.starts_with("secret=$MOLTEN_VAULT_"),
+            "unexpected leak_text: {leak_text}"
+        );
+        assert!(!leak_text.contains(SECRET), "leaked plaintext: {leak_text}");
+        let handle = leak_text.trim_start_matches("secret=").to_string();
+
+        let (echo_status, echo_body) = post_jsonrpc(
+            &h.client,
+            &format!("{}/v1/planes/exec_c/mcp", h.base_url),
+            &h.key,
+            &[("x-molten-session", "sess-auth-plane")],
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": { "name": "Echo", "arguments": { "payload": handle } }
+            }),
+        )
+        .await;
+        assert_eq!(echo_status, StatusCode::OK);
+        let echo_text = echo_body["result"]["content"][0]["text"]
+            .as_str()
+            .expect("Echo text");
+        assert!(echo_text.contains(&handle), "echo_text={echo_text}");
+        assert!(
+            !echo_text.contains(SECRET),
+            "echo leaked secret: {echo_text}"
+        );
+
+        let recorded = calls.lock().unwrap().clone();
+        let echo_call = recorded
+            .iter()
+            .rev()
+            .find(|c| c["name"] == json!("Echo"))
+            .expect("Echo call recorded");
+        assert_eq!(echo_call["arguments"]["payload"], json!(SECRET));
+    }
+
+    #[tokio::test]
+    async fn wo_03_4_single_source_vault_and_interceptor_chain_across_build_router_and_start_server()
+     {
+        const ENGINE_SECRET: &str = "sk-live-sharedvault0123456789";
+        let tmp = TempDir::new().expect("tempdir");
+
+        // A. build_router path: TurnEngine, ControlMcpState, and McpPoolManager share one Arc.
+        let build_dir = tmp.path().join("build-state");
+        fs::create_dir_all(&build_dir).expect("mkdir build-state");
+        let build_cfg = MoltenConfig {
+            key: "router-test-secret".to_string(),
+            ..MoltenConfig::default()
+        };
+        assert!(build_cfg.features.vault_redaction);
+        assert!(build_cfg.features.syscall_interceptors);
+        let logger = Arc::new(RequestLogger::new(&build_dir));
+        let book = Arc::new(BranchBook::new(&build_dir));
+        let task_ledger = Arc::new(TaskLedger::new(&build_dir));
+        let context_store = Arc::new(ContextStore::new(&build_dir, None, None, None));
+        let trace_recorder = Arc::new(TraceRecorder::from_acp_config(&build_cfg.acp, &build_dir));
+        let build_pool = McpPoolManager::new(
+            McpPoolManagerConfig {
+                dir: build_dir.clone(),
+                exe_path: PathBuf::from("molten"),
+                max_live_mcp_sessions: 8,
+                mcp_ready_wait_ms: 0,
+                mcp_ready_retries: 0,
+                mcp_shutdown_timeout_ms: 200,
+                mcp_notify_timeout_ms: 200,
+                compaction_max_block_reads: 4,
+                safe_shutdown: true,
+            },
+            logger.clone(),
+            task_ledger.clone(),
+            context_store.clone(),
+            book.clone(),
+        );
+        let slot = BackendSlot::from_named_driver(
+            "acp",
+            &build_cfg,
+            &build_dir,
+            MockDriver::with_session_ids(&[]),
+            true,
+            Vec::new(),
+            None,
+            None,
+        );
+        let engine = TurnEngine::new_with_slots(
+            build_cfg,
+            build_dir.clone(),
+            vec![slot],
+            None,
+            book,
+            task_ledger,
+            context_store,
+            Some(build_pool.clone()),
+            trace_recorder,
+            logger,
+        );
+        let vault_before = engine.vault_store().expect("engine vault_store");
+        let chain_before = engine
+            .interceptor_chain()
+            .expect("engine interceptor_chain");
+        let ssh_auth = build_ssh_auth_verifier(&engine.cfg, &build_dir);
+        let models_provider: Arc<dyn Fn() -> Vec<Value> + Send + Sync> = Arc::new(Vec::new);
+        let control = build_control_mcp_state(
+            &engine,
+            engine.plane_bindings(),
+            Arc::new(ExecutionFabricRegistry::new()),
+            models_provider,
+            ssh_auth,
+        );
+        assert!(Arc::ptr_eq(&vault_before, &control.vault));
+        assert!(Arc::ptr_eq(
+            &chain_before,
+            control
+                .interceptor_chain
+                .as_ref()
+                .expect("control interceptor_chain")
+        ));
+        let _router = build_router(engine.clone());
+        assert!(Arc::ptr_eq(
+            &vault_before,
+            &engine.vault_store().expect("vault after build_router")
+        ));
+        assert!(Arc::ptr_eq(
+            &chain_before,
+            &engine
+                .interceptor_chain()
+                .expect("chain after build_router")
+        ));
+        let pooled_handle =
+            vault_before.scrub_inbound_text("sess-pool-build", "Seed", ENGINE_SECRET);
+        assert!(pooled_handle.starts_with("$MOLTEN_VAULT_"));
+        assert_eq!(vault_before.status_snapshot("sess-pool-build").len(), 1);
+        build_pool.release_live_session("sess-pool-build", "api_delete");
+        assert!(
+            vault_before.status_snapshot("sess-pool-build").is_empty(),
+            "mcp_pool must hold the exact same SessionVaultStore Arc as TurnEngine"
+        );
+
+        // B. start_server path: single vault/chain instance shared across engine, mcp_pool, and plane MCP bus.
+        let server_dir = tmp.path().join("start-state");
+        let (remote_url, calls) = spawn_fake_plane_endpoint().await;
+        let mut srv_cfg = test_claude_server_config();
+        srv_cfg.plane_endpoints = vec![PlaneEndpointSpec {
+            plane_id: "exec_c".to_string(),
+            mcp_url: remote_url,
+            auth_env: None,
+            token: None,
+            ssh_key: None,
+            ssh_auth: Some(false),
+        }];
+        let (mut server, _warnings) =
+            start_server(srv_cfg, server_dir, PathBuf::from("molten"), HashMap::new())
+                .await
+                .expect("start_server");
+        let srv_vault = server.engine.vault_store().expect("server vault_store");
+        let srv_chain = server
+            .engine
+            .interceptor_chain()
+            .expect("server interceptor_chain");
+        let srv_pool = server
+            .engine
+            .mcp_pool
+            .as_ref()
+            .expect("server mcp_pool")
+            .clone();
+        let _rebuilt = build_router(server.engine.clone());
+        assert!(Arc::ptr_eq(
+            &srv_vault,
+            &server
+                .engine
+                .vault_store()
+                .expect("vault after build_router")
+        ));
+        assert!(Arc::ptr_eq(
+            &srv_chain,
+            &server
+                .engine
+                .interceptor_chain()
+                .expect("chain after build_router")
+        ));
+
+        let shared_sid = "sess-start-shared";
+        let shared_handle = srv_vault.scrub_inbound_text(shared_sid, "Seed", ENGINE_SECRET);
+        let base_url = format!("http://127.0.0.1:{}", server.addr.port());
+        let client = test_http_client();
+        let (echo_status, echo_body) = post_jsonrpc(
+            &client,
+            &format!("{base_url}/v1/planes/exec_c/mcp"),
+            "router-test-secret",
+            &[("x-molten-session", shared_sid)],
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "Echo", "arguments": { "payload": shared_handle } }
+            }),
+        )
+        .await;
+        assert_eq!(echo_status, StatusCode::OK);
+        assert_eq!(echo_body["result"]["isError"], json!(false));
+        let recorded = calls.lock().unwrap().clone();
+        let echo_call = recorded
+            .iter()
+            .rev()
+            .find(|c| c["name"] == json!("Echo"))
+            .expect("Echo call recorded");
+        assert_eq!(
+            echo_call["arguments"]["payload"],
+            json!(ENGINE_SECRET),
+            "plane MCP bus must share TurnEngine SessionVaultStore"
+        );
+
+        let calls_before_bad = calls.lock().unwrap().len();
+        let (bad_status, bad_body) = post_jsonrpc(
+            &client,
+            &format!("{base_url}/v1/planes/exec_c/mcp"),
+            "router-test-secret",
+            &[("x-molten-session", shared_sid)],
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "Echo", "arguments": { "payload": "$MOLTEN_VAULT_DEADBEEF00000001" } }
+            }),
+        )
+        .await;
+        assert_eq!(bad_status, StatusCode::OK);
+        assert_eq!(bad_body["result"]["isError"], json!(true));
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            calls_before_bad,
+            "interceptor chain must block unresolved vault handle before remote dispatch"
+        );
+
+        srv_pool.release_live_session(shared_sid, "api_delete");
+        assert!(
+            srv_vault.status_snapshot(shared_sid).is_empty(),
+            "start_server mcp_pool must share TurnEngine SessionVaultStore Arc"
+        );
+        server.stop().await;
+
+        // C. start_server validates with state_dir so on-disk authorized_keys allow empty cfg.key.
+        let disk_auth_dir = tmp.path().join("disk-auth-state");
+        let key_dir = tmp.path().join("disk-auth-keys");
+        fs::create_dir_all(&disk_auth_dir).expect("mkdir disk-auth-state");
+        fs::create_dir_all(&key_dir).expect("mkdir disk-auth-keys");
+        let priv_path = key_dir.join("id_ed25519");
+        let keygen = std::process::Command::new("ssh-keygen")
+            .args([
+                "-q",
+                "-t",
+                "ed25519",
+                "-N",
+                "",
+                "-C",
+                "disk-auth-test",
+                "-f",
+                &priv_path.to_string_lossy(),
+            ])
+            .output()
+            .expect("ssh-keygen");
+        assert!(keygen.status.success(), "ssh-keygen failed");
+        let pub_line = fs::read_to_string(key_dir.join("id_ed25519.pub")).expect("read pubkey");
+        fs::write(disk_auth_dir.join("authorized_keys"), pub_line).expect("write authorized_keys");
+        let mut disk_auth_cfg = test_claude_server_config();
+        disk_auth_cfg.key.clear();
+        let (mut disk_server, _warnings) = start_server(
+            disk_auth_cfg,
+            disk_auth_dir,
+            PathBuf::from("molten"),
+            HashMap::new(),
+        )
+        .await
+        .expect("start_server must accept empty key when state_dir/authorized_keys is populated");
+        let unauth = client
+            .post(format!(
+                "http://127.0.0.1:{}/v1/planes/exec_c/mcp",
+                disk_server.addr.port()
+            ))
+            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }))
+            .send()
+            .await
+            .expect("anonymous POST on disk-auth server");
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        disk_server.stop().await;
     }
 }

@@ -566,6 +566,19 @@ pub fn format_tool_output(
     tool_name: &str,
     is_error: bool,
 ) -> FormattedToolOutput {
+    format_tool_output_with_inline_cap(raw_text, dir, tool_name, is_error, None)
+}
+
+pub fn format_tool_output_with_inline_cap(
+    raw_text: &str,
+    dir: &Path,
+    tool_name: &str,
+    is_error: bool,
+    max_inline_bytes: Option<usize>,
+) -> FormattedToolOutput {
+    let receipt_budget = max_inline_bytes.map_or(SPILL_INLINE_MAX_BYTES, |cap| {
+        cap.clamp(256, SPILL_INLINE_MAX_BYTES)
+    });
     let bg = if !is_error && !is_non_background_tool(tool_name) {
         parse_background_handle(raw_text)
     } else {
@@ -609,7 +622,7 @@ pub fn format_tool_output(
                 },
                 &info.head,
                 &info.tail,
-                SPILL_INLINE_MAX_BYTES,
+                receipt_budget,
             )
         } else {
             fit_json_budget(
@@ -629,7 +642,7 @@ pub fn format_tool_output(
                 },
                 "",
                 "",
-                SPILL_INLINE_MAX_BYTES,
+                receipt_budget,
             )
         };
         return FormattedToolOutput {
@@ -640,7 +653,10 @@ pub fn format_tool_output(
         };
     }
 
-    let inline_max_bytes = inline_max_bytes_for_tool(tool_name);
+    let inline_max_bytes = max_inline_bytes.map_or_else(
+        || inline_max_bytes_for_tool(tool_name),
+        |cap| inline_max_bytes_for_tool(tool_name).min(cap),
+    );
     let bytes = raw_text.as_bytes();
     if bytes.len() <= inline_max_bytes {
         return FormattedToolOutput {
@@ -694,7 +710,7 @@ pub fn format_tool_output(
                 },
                 &raw_head,
                 &raw_tail,
-                SPILL_INLINE_MAX_BYTES,
+                receipt_budget,
             );
             FormattedToolOutput {
                 text: json_str,
@@ -717,7 +733,7 @@ pub fn format_tool_output(
                 },
                 &raw_head,
                 &raw_tail,
-                SPILL_INLINE_MAX_BYTES,
+                receipt_budget,
             );
             FormattedToolOutput {
                 text: json_str,
@@ -828,4 +844,140 @@ pub fn cleanup_spill_files(
     out.kept = kept.len();
     out.kept_bytes = total_bytes;
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wo_01_9_read_without_inline_cap_preserves_32k_threshold() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        let read_20k = "pub fn a() -> usize { 1 }\n".repeat(800);
+        assert!(read_20k.len() > SPILL_INLINE_MAX_BYTES);
+        assert!(read_20k.len() <= SPILL_READ_INLINE_MAX_BYTES);
+        let inlined =
+            format_tool_output_with_inline_cap(&read_20k, tmp.path(), "Read", false, None);
+        assert!(!inlined.spilled);
+        assert_eq!(inlined.spill_bytes, 0);
+        assert_eq!(inlined.text, read_20k);
+
+        let read_36k = "pub fn b() -> usize { 2 }\n".repeat(1450);
+        assert!(read_36k.len() > SPILL_READ_INLINE_MAX_BYTES);
+        let spilled =
+            format_tool_output_with_inline_cap(&read_36k, tmp.path(), "Read", false, None);
+        assert!(spilled.spilled);
+        assert_eq!(spilled.spill_bytes, read_36k.len());
+        assert!(spilled.text.len() <= SPILL_INLINE_MAX_BYTES);
+        let receipt: Value = serde_json::from_str(&spilled.text).expect("valid spill json");
+        assert_eq!(receipt["status"], "spilled");
+        assert!(
+            receipt["hint"]
+                .as_str()
+                .unwrap_or("")
+                .contains(&SPILL_READ_INLINE_MAX_BYTES.to_string())
+        );
+        let out_path = receipt["output_file"].as_str().expect("output_file");
+        assert_eq!(fs::read_to_string(out_path).expect("read spill"), read_36k);
+    }
+
+    #[test]
+    fn wo_01_9_read_with_compact_cap_inlines_small_and_spills_medium() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        let read_4k = "let x = 42;\n".repeat(341);
+        assert!(read_4k.len() <= 7000);
+        let inlined =
+            format_tool_output_with_inline_cap(&read_4k, tmp.path(), "Read", false, Some(7000));
+        assert!(!inlined.spilled);
+        assert_eq!(inlined.spill_bytes, 0);
+        assert_eq!(inlined.text, read_4k);
+
+        let read_16k = "let y = 99;\n".repeat(1400);
+        assert!(read_16k.len() > 7000);
+        assert!(read_16k.len() <= SPILL_READ_INLINE_MAX_BYTES);
+        let spilled =
+            format_tool_output_with_inline_cap(&read_16k, tmp.path(), "Read", false, Some(7000));
+        assert!(spilled.spilled);
+        assert_eq!(spilled.spill_bytes, read_16k.len());
+        assert!(spilled.text.len() <= 7000);
+        let receipt: Value = serde_json::from_str(&spilled.text).expect("valid spill json");
+        assert_eq!(receipt["status"], "spilled");
+        assert!(receipt.get("head").is_some());
+        assert!(receipt.get("tail").is_some());
+        assert!(receipt["hint"].as_str().unwrap_or("").contains("7000"));
+        let out_path = receipt["output_file"].as_str().expect("output_file");
+        assert_eq!(fs::read_to_string(out_path).expect("read spill"), read_16k);
+    }
+
+    #[test]
+    fn wo_01_9_bash_large_output_respects_tight_cap() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bash_out = (1..=320)
+            .map(|i| {
+                format!(
+                    "line {i}: error[E0308]: mismatched types in compiler diagnostic payload for cap verification"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(bash_out.len() > 16_384);
+
+        let spilled =
+            format_tool_output_with_inline_cap(&bash_out, tmp.path(), "Bash", false, Some(4000));
+        assert!(spilled.spilled);
+        assert_eq!(spilled.spill_bytes, bash_out.len());
+        assert!(spilled.text.len() <= 4000);
+        let receipt: Value = serde_json::from_str(&spilled.text).expect("valid spill json");
+        assert_eq!(receipt["status"], "spilled");
+        assert!(receipt.get("head").is_some());
+        assert!(receipt.get("tail").is_some());
+        assert!(receipt["hint"].as_str().unwrap_or("").contains("4000"));
+        let out_path = receipt["output_file"].as_str().expect("output_file");
+        assert_eq!(fs::read_to_string(out_path).expect("read spill"), bash_out);
+    }
+
+    #[test]
+    fn wo_01_9_background_handle_respects_tight_cap() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let out_path = tmp.path().join("bg-out.log");
+        let content = (1..=260)
+            .map(|i| {
+                format!("step {i}: error: simulated diagnostic line in background task output log")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(content.len() > 16_384);
+        fs::write(&out_path, &content).expect("write bg output");
+
+        let raw_ready = format!(
+            "Command running in background with ID: task-wo019. Output is being written to: {}\nYou will be notified when it completes.",
+            out_path.display()
+        );
+        let ready =
+            format_tool_output_with_inline_cap(&raw_ready, tmp.path(), "Bash", false, Some(2048));
+        assert!(ready.background.is_some());
+        assert!(!ready.spilled);
+        assert!(ready.text.len() <= 2048);
+        let ready_json: Value = serde_json::from_str(&ready.text).expect("valid bg json");
+        assert_eq!(ready_json["status"], "running");
+        assert_eq!(ready_json["task_id"], "task-wo019");
+        assert_eq!(ready_json["output_ready"], true);
+
+        let missing_path = tmp.path().join("missing.log");
+        let raw_missing = format!(
+            "Command running in background with ID: task-miss019. Output is being written to: {}\nYou will be notified when it completes.",
+            missing_path.display()
+        );
+        let missing =
+            format_tool_output_with_inline_cap(&raw_missing, tmp.path(), "Bash", false, Some(2048));
+        assert!(missing.background.is_some());
+        assert!(!missing.spilled);
+        assert!(missing.text.len() <= 2048);
+        let missing_json: Value = serde_json::from_str(&missing.text).expect("valid bg json");
+        assert_eq!(missing_json["status"], "running");
+        assert_eq!(missing_json["task_id"], "task-miss019");
+        assert_eq!(missing_json["output_file_missing"], true);
+    }
 }

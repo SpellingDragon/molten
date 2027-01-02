@@ -61,6 +61,56 @@ pub fn strip_effort_suffix(id: &str) -> (&str, Option<&str>) {
     }
 }
 
+/// Strip a trailing `-YYYYMMDD` date snapshot suffix (years `2000..=2099`, valid month/day bounds)
+/// when the preceding model name is non-empty.
+pub fn strip_date_suffix(id: &str) -> &str {
+    let bytes = id.as_bytes();
+    if bytes.len() <= 9 || bytes[bytes.len() - 9] != b'-' {
+        return id;
+    }
+    let suffix = &bytes[bytes.len() - 8..];
+    if !suffix.iter().all(u8::is_ascii_digit) {
+        return id;
+    }
+    let month = (suffix[4] - b'0') * 10 + (suffix[5] - b'0');
+    let day = (suffix[6] - b'0') * 10 + (suffix[7] - b'0');
+    if &suffix[..2] == b"20" && (1..=12).contains(&month) && (1..=31).contains(&day) {
+        &id[..bytes.len() - 9]
+    } else {
+        id
+    }
+}
+
+fn normalize_model_key(base: &str) -> String {
+    strip_date_suffix(base).replace('.', "-")
+}
+
+fn resolve_for_exact_base(ids: &[&str], base: &str, want: &str) -> Option<ResolvedModel> {
+    let for_base: Vec<&str> = ids
+        .iter()
+        .copied()
+        .filter(|&x| strip_effort_suffix(x).0 == base)
+        .collect();
+    if for_base.is_empty() {
+        return None;
+    }
+    for e in [want, "xhigh", "high", "medium", "low", "none"] {
+        let target = format!("{base}-{e}");
+        if let Some(&hit) = for_base.iter().find(|&&x| x == target) {
+            return Some(ResolvedModel {
+                id: hit.to_string(),
+                base: base.to_string(),
+                effort: e.to_string(),
+            });
+        }
+    }
+    Some(ResolvedModel {
+        id: base.to_string(),
+        base: base.to_string(),
+        effort: want.to_string(),
+    })
+}
+
 pub fn base_models(models: &[ModelEntry]) -> Vec<ModelEntry> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -83,36 +133,50 @@ pub fn resolve_model(
     requested: &str,
     effort_override: Option<&str>,
 ) -> Option<ResolvedModel> {
+    let tail = requested.rsplit('/').next().unwrap_or(requested).trim();
+    if tail.is_empty() {
+        return None;
+    }
     let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
-    let tail = requested.rsplit('/').next().unwrap_or(requested);
     let (base, suffix) = strip_effort_suffix(tail);
     let want = effort_override
         .filter(|e| EFFORTS.contains(e))
         .or(suffix)
         .unwrap_or("high");
-    let prefix = format!("{base}-");
-    let for_base: Vec<&str> = ids
-        .into_iter()
-        .filter(|&x| x == base || x.starts_with(&prefix))
-        .collect();
-    if for_base.is_empty() {
-        return None;
+
+    if let Some(hit) = resolve_for_exact_base(&ids, base, want) {
+        return Some(hit);
     }
-    for e in [want, "xhigh", "high", "medium", "low", "none"] {
-        let target = format!("{base}-{e}");
-        if let Some(&hit) = for_base.iter().find(|&&x| x == target) {
-            return Some(ResolvedModel {
-                id: hit.to_string(),
-                base: base.to_string(),
-                effort: e.to_string(),
-            });
-        }
+
+    let req_no_date = strip_date_suffix(base);
+    if req_no_date != base
+        && let Some(hit) = resolve_for_exact_base(&ids, req_no_date, want)
+    {
+        return Some(hit);
     }
-    Some(ResolvedModel {
-        id: base.to_string(),
-        base: base.to_string(),
-        effort: want.to_string(),
-    })
+
+    let req_norm = normalize_model_key(base);
+    if let Some(matched_base) = ids
+        .iter()
+        .map(|id| strip_effort_suffix(id).0)
+        .find(|entry_base| normalize_model_key(entry_base) == req_norm)
+    {
+        return resolve_for_exact_base(&ids, matched_base, want);
+    }
+
+    let lower_tail = tail.to_ascii_lowercase();
+    let (lower_base, lower_suffix) = strip_effort_suffix(&lower_tail);
+    if matches!(lower_base, "auto" | "default") {
+        let first = models.first()?;
+        let (default_base, _) = strip_effort_suffix(&first.id);
+        let auto_want = effort_override
+            .filter(|e| EFFORTS.contains(e))
+            .or(lower_suffix)
+            .unwrap_or("high");
+        return resolve_for_exact_base(&ids, default_base, auto_want);
+    }
+
+    None
 }
 
 pub fn resolve_ephemeral_model(
@@ -706,5 +770,352 @@ pub fn delta_of(update: &Value) -> Option<StreamDelta> {
             })
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: &str, name: &str) -> ModelEntry {
+        ModelEntry {
+            id: id.to_string(),
+            name: name.to_string(),
+        }
+    }
+
+    #[test]
+    fn strip_date_suffix_handles_valid_and_invalid_inputs() {
+        assert_eq!(
+            strip_date_suffix("claude-sonnet-4-5-20250929"),
+            "claude-sonnet-4-5"
+        );
+        assert_eq!(strip_date_suffix("gpt-5-20250807"), "gpt-5");
+        assert_eq!(
+            strip_date_suffix("gemini-2.5-pro-20250506"),
+            "gemini-2.5-pro"
+        );
+        assert_eq!(
+            strip_date_suffix("claude-3-5-sonnet-20241022"),
+            "claude-3-5-sonnet"
+        );
+        assert_eq!(strip_date_suffix("a-20260101"), "a");
+        assert_eq!(strip_date_suffix("中文-20250929"), "中文");
+
+        assert_eq!(strip_date_suffix(""), "");
+        assert_eq!(strip_date_suffix("-20250929"), "-20250929");
+        assert_eq!(strip_date_suffix("model-2025092"), "model-2025092");
+        assert_eq!(strip_date_suffix("model-202509291"), "model-202509291");
+        assert_eq!(strip_date_suffix("model-19991231"), "model-19991231");
+        assert_eq!(strip_date_suffix("model-20250001"), "model-20250001");
+        assert_eq!(strip_date_suffix("model-20251301"), "model-20251301");
+        assert_eq!(strip_date_suffix("model-20250100"), "model-20250100");
+        assert_eq!(strip_date_suffix("model-20250132"), "model-20250132");
+        assert_eq!(strip_date_suffix("model-2025ab01"), "model-2025ab01");
+        assert_eq!(
+            strip_date_suffix("model-20250929-high"),
+            "model-20250929-high"
+        );
+    }
+
+    #[test]
+    fn resolve_model_handles_date_suffix_bidirectionally() {
+        let undated = vec![
+            entry("claude-sonnet-4-5-high", "Claude Sonnet 4.5 (High)"),
+            entry("claude-sonnet-4-5-low", "Claude Sonnet 4.5 (Low)"),
+        ];
+        assert_eq!(
+            resolve_model(&undated, "claude-sonnet-4-5-20250929", None),
+            Some(ResolvedModel {
+                id: "claude-sonnet-4-5-high".into(),
+                base: "claude-sonnet-4-5".into(),
+                effort: "high".into(),
+            })
+        );
+        assert_eq!(
+            resolve_model(&undated, "claude-sonnet-4-5-20250929-low", None),
+            Some(ResolvedModel {
+                id: "claude-sonnet-4-5-low".into(),
+                base: "claude-sonnet-4-5".into(),
+                effort: "low".into(),
+            })
+        );
+        assert_eq!(
+            resolve_model(
+                &undated,
+                "anthropic/claude-sonnet-4-5-20250929-high",
+                Some("low")
+            ),
+            Some(ResolvedModel {
+                id: "claude-sonnet-4-5-low".into(),
+                base: "claude-sonnet-4-5".into(),
+                effort: "low".into(),
+            })
+        );
+
+        let dated = vec![
+            entry(
+                "claude-sonnet-4-5-20250929-high",
+                "Claude Sonnet 4.5 (High)",
+            ),
+            entry("claude-sonnet-4-5-20250929-low", "Claude Sonnet 4.5 (Low)"),
+            entry("gpt-5-20250807", "GPT-5"),
+        ];
+        assert_eq!(
+            resolve_model(&dated, "claude-sonnet-4-5", None),
+            Some(ResolvedModel {
+                id: "claude-sonnet-4-5-20250929-high".into(),
+                base: "claude-sonnet-4-5-20250929".into(),
+                effort: "high".into(),
+            })
+        );
+        assert_eq!(
+            resolve_model(&dated, "claude-sonnet-4-5-low", None),
+            Some(ResolvedModel {
+                id: "claude-sonnet-4-5-20250929-low".into(),
+                base: "claude-sonnet-4-5-20250929".into(),
+                effort: "low".into(),
+            })
+        );
+        assert_eq!(
+            resolve_model(&dated, "claude-sonnet-4-5-20250101-low", None),
+            Some(ResolvedModel {
+                id: "claude-sonnet-4-5-20250929-low".into(),
+                base: "claude-sonnet-4-5-20250929".into(),
+                effort: "low".into(),
+            })
+        );
+        assert_eq!(
+            resolve_model(&dated, "gpt-5", None),
+            Some(ResolvedModel {
+                id: "gpt-5-20250807".into(),
+                base: "gpt-5-20250807".into(),
+                effort: "high".into(),
+            })
+        );
+
+        let mixed = vec![
+            entry("claude-sonnet-4-5-high", "Undated"),
+            entry("claude-sonnet-4-5-20250929-low", "Dated Low"),
+        ];
+        assert_eq!(
+            resolve_model(&mixed, "claude-sonnet-4-5-20250929-low", None),
+            Some(ResolvedModel {
+                id: "claude-sonnet-4-5-20250929-low".into(),
+                base: "claude-sonnet-4-5-20250929".into(),
+                effort: "low".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn resolve_model_handles_auto_and_default_aliases() {
+        let models = vec![
+            entry("gemini-2.5-pro-high", "Gemini 2.5 Pro (High)"),
+            entry("gemini-2.5-pro-low", "Gemini 2.5 Pro (Low)"),
+            entry("claude-sonnet-4-5-high", "Claude Sonnet 4.5 (High)"),
+        ];
+        assert_eq!(
+            resolve_model(&models, "auto", None),
+            Some(ResolvedModel {
+                id: "gemini-2.5-pro-high".into(),
+                base: "gemini-2.5-pro".into(),
+                effort: "high".into(),
+            })
+        );
+        assert_eq!(
+            resolve_model(&models, "default", None),
+            Some(ResolvedModel {
+                id: "gemini-2.5-pro-high".into(),
+                base: "gemini-2.5-pro".into(),
+                effort: "high".into(),
+            })
+        );
+        assert_eq!(
+            resolve_model(&models, "molten/auto", None),
+            Some(ResolvedModel {
+                id: "gemini-2.5-pro-high".into(),
+                base: "gemini-2.5-pro".into(),
+                effort: "high".into(),
+            })
+        );
+        assert_eq!(
+            resolve_model(&models, "provider/AUTO-LOW", None),
+            Some(ResolvedModel {
+                id: "gemini-2.5-pro-low".into(),
+                base: "gemini-2.5-pro".into(),
+                effort: "low".into(),
+            })
+        );
+        assert_eq!(
+            resolve_model(&models, "Default-XHigh", None),
+            Some(ResolvedModel {
+                id: "gemini-2.5-pro-high".into(),
+                base: "gemini-2.5-pro".into(),
+                effort: "high".into(),
+            })
+        );
+        assert_eq!(
+            resolve_model(&models, "molten/default-low", None),
+            Some(ResolvedModel {
+                id: "gemini-2.5-pro-low".into(),
+                base: "gemini-2.5-pro".into(),
+                effort: "low".into(),
+            })
+        );
+        assert_eq!(
+            resolve_model(&models, "provider/auto-low", Some("high")),
+            Some(ResolvedModel {
+                id: "gemini-2.5-pro-high".into(),
+                base: "gemini-2.5-pro".into(),
+                effort: "high".into(),
+            })
+        );
+        assert_eq!(resolve_model(&models, "auto-foo", None), None);
+        assert_eq!(resolve_model(&models, "auto-20250929", None), None);
+        assert_eq!(resolve_model(&models, "my-default", None), None);
+
+        assert_eq!(resolve_model(&[], "auto", None), None);
+        assert_eq!(resolve_model(&[], "default", None), None);
+        assert_eq!(resolve_model(&[], "molten/auto-low", None), None);
+
+        let bare = vec![entry("custom-model", "Custom")];
+        assert_eq!(
+            resolve_model(&bare, "default-low", None),
+            Some(ResolvedModel {
+                id: "custom-model".into(),
+                base: "custom-model".into(),
+                effort: "low".into(),
+            })
+        );
+
+        let explicit_auto = vec![
+            entry("gemini-2.5-pro-high", "Gemini 2.5 Pro (High)"),
+            entry("auto-low", "Auto (Low)"),
+        ];
+        assert_eq!(
+            resolve_model(&explicit_auto, "auto", None),
+            Some(ResolvedModel {
+                id: "auto-low".into(),
+                base: "auto".into(),
+                effort: "low".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn resolve_model_supports_same_family_dot_dash_passthrough() {
+        let hyphen_models = vec![
+            entry("claude-sonnet-4-5-high", "Claude Sonnet 4.5 (High)"),
+            entry("claude-sonnet-4-5-low", "Claude Sonnet 4.5 (Low)"),
+        ];
+        assert_eq!(
+            resolve_model(&hyphen_models, "claude-sonnet-4.5", None),
+            Some(ResolvedModel {
+                id: "claude-sonnet-4-5-high".into(),
+                base: "claude-sonnet-4-5".into(),
+                effort: "high".into(),
+            })
+        );
+        assert_eq!(
+            resolve_model(&hyphen_models, "claude-sonnet-4.5-low", None),
+            Some(ResolvedModel {
+                id: "claude-sonnet-4-5-low".into(),
+                base: "claude-sonnet-4-5".into(),
+                effort: "low".into(),
+            })
+        );
+        assert_eq!(
+            resolve_model(&hyphen_models, "claude-sonnet-4.6", None),
+            None
+        );
+
+        let dot_models = vec![entry("claude-sonnet-4.5-high", "Claude Sonnet 4.5 (High)")];
+        assert_eq!(
+            resolve_model(&dot_models, "claude-sonnet-4-5", None),
+            Some(ResolvedModel {
+                id: "claude-sonnet-4.5-high".into(),
+                base: "claude-sonnet-4.5".into(),
+                effort: "high".into(),
+            })
+        );
+        assert_eq!(
+            resolve_model(&dot_models, "claude-sonnet-4-5-20250929", None),
+            Some(ResolvedModel {
+                id: "claude-sonnet-4.5-high".into(),
+                base: "claude-sonnet-4.5".into(),
+                effort: "high".into(),
+            })
+        );
+
+        let dated_hyphen = vec![
+            entry(
+                "claude-sonnet-4-5-20250929-high",
+                "Claude Sonnet 4.5 (High)",
+            ),
+            entry("claude-sonnet-4-5-20250929-low", "Claude Sonnet 4.5 (Low)"),
+        ];
+        assert_eq!(
+            resolve_model(&dated_hyphen, "claude-sonnet-4.5-low", None),
+            Some(ResolvedModel {
+                id: "claude-sonnet-4-5-20250929-low".into(),
+                base: "claude-sonnet-4-5-20250929".into(),
+                effort: "low".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn resolve_model_rejects_cross_vendor_and_prefix_collisions() {
+        let non_claude = vec![
+            entry("gemini-2.5-pro-high", "Gemini 2.5 Pro (High)"),
+            entry("deepseek-r1-high", "DeepSeek R1 (High)"),
+            entry("foo-bar", "Foo Bar"),
+        ];
+        assert_eq!(resolve_model(&non_claude, "claude-opus-4-1", None), None);
+        assert_eq!(resolve_model(&non_claude, "gpt-5", None), None);
+        assert_eq!(
+            resolve_model(&non_claude, "nonexistent-model-xyz", None),
+            None
+        );
+        assert_eq!(resolve_model(&non_claude, "", None), None);
+        assert_eq!(resolve_model(&non_claude, "   ", None), None);
+        assert_eq!(resolve_model(&non_claude, "molten/", None), None);
+        assert_eq!(resolve_model(&non_claude, "foo", None), None);
+    }
+
+    #[test]
+    fn base_models_and_effort_suffix_preserve_existing_behavior() {
+        let models = vec![
+            entry("gemini-2.5-pro-high", "Gemini 2.5 Pro (High)"),
+            entry("gemini-2.5-pro-low", "Gemini 2.5 Pro (Low)"),
+            entry(
+                "claude-sonnet-4-5-20250929-high",
+                "Claude Sonnet 4.5 (High)",
+            ),
+        ];
+        assert_eq!(
+            base_models(&models),
+            vec![
+                entry("gemini-2.5-pro", "Gemini 2.5 Pro"),
+                entry("claude-sonnet-4-5-20250929", "Claude Sonnet 4.5"),
+            ]
+        );
+        assert_eq!(
+            strip_effort_suffix("gemini-2.5-pro-low"),
+            ("gemini-2.5-pro", Some("low"))
+        );
+        assert_eq!(
+            strip_effort_suffix("gemini-2.5-pro"),
+            ("gemini-2.5-pro", None)
+        );
+        assert_eq!(
+            resolve_model(&models, "gemini-2.5-pro", Some("low")),
+            Some(ResolvedModel {
+                id: "gemini-2.5-pro-low".into(),
+                base: "gemini-2.5-pro".into(),
+                effort: "low".into(),
+            })
+        );
     }
 }

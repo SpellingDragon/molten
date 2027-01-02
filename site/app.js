@@ -139,10 +139,9 @@
       mediaBtns[m].addEventListener("click", function (e) {
         var target = e.currentTarget.getAttribute("data-showcase-tab");
         for (var n = 0; n < mediaBtns.length; n++) {
-          mediaBtns[n].classList.toggle(
-            "active",
-            mediaBtns[n].getAttribute("data-showcase-tab") === target
-          );
+          var isMediaAct = mediaBtns[n].getAttribute("data-showcase-tab") === target;
+          mediaBtns[n].classList.toggle("active", isMediaAct);
+          mediaBtns[n].setAttribute("aria-selected", isMediaAct ? "true" : "false");
         }
         for (var p = 0; p < mediaPanes.length; p++) {
           var match = mediaPanes[p].getAttribute("data-showcase-pane") === target;
