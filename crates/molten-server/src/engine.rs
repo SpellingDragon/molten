@@ -8098,7 +8098,7 @@ impl TurnEngine {
                 return;
             }
 
-            if !answered {
+            if !answered && result.stop_reason.as_deref() != Some("end_turn") {
                 let (cur_sink, mut b) = {
                     let mut i = active_for_task.inner.lock().unwrap();
                     (i.sink.take(), i.base_log.clone())
@@ -8361,6 +8361,9 @@ impl TurnEngine {
                 b_log.insert("acp_usage".into(), au);
             }
             b_log.insert("rounds".into(), json!(rounds));
+            if !answered {
+                b_log.insert("silent".into(), json!(true));
+            }
             this.logger.record(Value::Object(b_log));
 
             if let Some(s_arc) = cur_sink
@@ -14141,6 +14144,45 @@ mod tests {
         fn uses_per_session_mcp_pool(&self) -> bool {
             true
         }
+    }
+
+    #[tokio::test]
+    async fn completed_turn_with_empty_reply_returns_200_not_502() {
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let driver = Arc::new(SecretReplyDriver {
+            session_id: "sess-silent-1".to_string(),
+            started_tx,
+            calls: AtomicUsize::new(0),
+            gate: tokio::sync::Notify::new(),
+            reply: String::new(),
+        });
+        let (_tmp, engine, _pool) = make_wo_03_2_engine(MoltenConfig::default(), driver.clone());
+        let run = {
+            let engine = engine.clone();
+            tokio::spawn(async move {
+                wo_03_2_send_chat_with_body(
+                    &engine,
+                    BTreeMap::new(),
+                    json!({
+                        "model": "mock-model",
+                        "stream": false,
+                        "messages": [{ "role": "user", "content": "stay silent" }]
+                    }),
+                    ClientAbort::new(),
+                    "rid-silent-1",
+                )
+                .await
+            })
+        };
+        assert_eq!(recv_timed(&mut started_rx, "started_rx").await, Some(1));
+        driver.gate.notify_one();
+        let (status, body, _) = tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("silent turn response timeout")
+            .expect("join");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["choices"][0]["message"]["content"], json!(""));
+        assert_eq!(body["choices"][0]["finish_reason"], json!("stop"));
     }
 
     #[tokio::test]
