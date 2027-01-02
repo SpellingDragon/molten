@@ -3212,7 +3212,6 @@ exit 0
         use std::sync::atomic::{AtomicBool, Ordering};
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let state_dir = dir.path().join("during-spawn-state");
         let script = dir.path().join("fake-cli-spawn-cancel.sh");
         let tmp = dir
             .path()
@@ -3235,6 +3234,7 @@ exit 0
 
         let mut hit_during_spawn = false;
         for attempt in 0..20 {
+            let state_dir = dir.path().join(format!("during-spawn-state-{attempt}"));
             let stdin_path = dir.path().join(format!("stdin-{attempt}.txt"));
             let extra_env = HashMap::from([(
                 "FAKE_CLI_STDIN".to_string(),
@@ -3300,6 +3300,11 @@ exit 0
             stop.store(true, Ordering::Release);
             watcher.join().expect("join watcher");
 
+            if !inserted.load(Ordering::Acquire) {
+                // Scheduling may miss the short pre-pid window on a busy host; retry.
+                continue;
+            }
+
             assert_eq!(
                 outcome.stop_reason.as_deref(),
                 Some("cancelled"),
@@ -3315,17 +3320,19 @@ exit 0
             );
 
             let stdin_body = fs::read_to_string(&stdin_path).unwrap_or_default();
-            if inserted.load(Ordering::Acquire) && !stdin_body.contains("during-spawn") {
-                let started = driver
-                    .sessions
-                    .lock()
-                    .expect("lock sessions")
-                    .get(&opened.session_id)
-                    .is_some_and(|st| st.session_started);
-                assert!(started, "spawned turn must mark session_started");
-                hit_during_spawn = true;
-                break;
-            }
+            assert!(
+                !stdin_body.contains("during-spawn"),
+                "attempt {attempt}: cancel during spawn must abort before stdin write"
+            );
+            let started = driver
+                .sessions
+                .lock()
+                .expect("lock sessions")
+                .get(&opened.session_id)
+                .is_some_and(|st| st.session_started);
+            assert!(started, "spawned turn must mark session_started");
+            hit_during_spawn = true;
+            break;
         }
         assert!(
             hit_during_spawn,
