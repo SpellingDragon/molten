@@ -18850,7 +18850,8 @@ mod tests {
             request_chain: "c".to_string(),
             round: 1,
         });
-        let turn = make_synthetic_active_turn(session_id, "sc-drain", false, false, suspended_state);
+        let turn =
+            make_synthetic_active_turn(session_id, "sc-drain", false, false, suspended_state);
         {
             let mut inner = turn.inner.lock().unwrap();
             inner.sent = true;
@@ -18869,15 +18870,17 @@ mod tests {
         let (driver, _rx) = ScriptedDriver::new(&[], 0, false);
         let (engine, _pool) =
             spatiotemporal_03_4_make_engine(tmp.path(), MoltenConfig::default(), driver);
-        engine
-            .active_turns
-            .lock()
-            .unwrap()
-            .insert("sess-drain-susp".into(), drain_test_turn("sess-drain-susp", true));
+        engine.active_turns.lock().unwrap().insert(
+            "sess-drain-susp".into(),
+            drain_test_turn("sess-drain-susp", true),
+        );
 
         let t0 = std::time::Instant::now();
         engine.shutdown("SIGTERM").await;
-        assert!(t0.elapsed() < Duration::from_secs(2), "suspended turn must not be waited on");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "suspended turn must not be waited on"
+        );
         assert!(engine.is_shutting_down());
         assert!(
             engine
@@ -18910,8 +18913,14 @@ mod tests {
         engine.shutdown("SIGTERM").await;
         finisher.await.unwrap();
         let waited = t0.elapsed();
-        assert!(waited >= Duration::from_millis(250), "must poll until the turn finished: {waited:?}");
-        assert!(waited < Duration::from_secs(3), "must not run to the drain deadline: {waited:?}");
+        assert!(
+            waited >= Duration::from_millis(250),
+            "must poll until the turn finished: {waited:?}"
+        );
+        assert!(
+            waited < Duration::from_secs(3),
+            "must not run to the drain deadline: {waited:?}"
+        );
     }
 
     #[tokio::test]
