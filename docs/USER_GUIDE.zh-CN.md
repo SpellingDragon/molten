@@ -152,7 +152,7 @@ molten serve
 - **方式 A — 远端位于 NAT / 内网 / 容器内（主动出站连接中枢）**：
   ```sh
   molten plane-worker \
-    --hub https://hub.example.com:8318 \
+    --hub https://hub.example.com \
     --plane gpu_box \
     --harness claude \
     --workspace /workspace/project \
@@ -170,10 +170,10 @@ molten serve
 
 ```sh
 # 使用本机 SSH 私钥经 HTTP(S) 换取 Bearer 令牌（默认持久有效直至吊销公钥）
-export MOLTEN_TOKEN="$(molten auth login --hub https://hub.example.com:8318 --json | jq -r .token)"
+export MOLTEN_TOKEN="$(molten auth login --hub https://hub.example.com --json | jq -r .token)"
 
 # 注意 Base URL 中的 /p/gpu_box：
-export ANTHROPIC_BASE_URL="https://hub.example.com:8318/p/gpu_box"
+export ANTHROPIC_BASE_URL="https://hub.example.com/p/gpu_box"
 export ANTHROPIC_API_KEY="$MOLTEN_TOKEN"
 claude --model gemini-3.1-pro-high
 ```
@@ -311,12 +311,12 @@ kind = "dsh"
 `molten` 在内核里自动为你兜底两件事（`[features]` 默认全开）：
 1. **单会话静默自愈与健康备槽粘性容灾**：
    - 若某个本地推理子进程在中断后续跑偶发退出或会话状态损坏，`molten` **不会**误把整条推理槽位打进全局冷却，而是在首个输出片段发出前，从 `state.db` 历史与最新请求体**在同槽位静默重建一次新会话重试**，对上游控制端完全透明；
-   - 存在健康可切备槽（已配置 `fallback_slots`）且首包未发出（非工具挂起态）时：单次命中 `is_failover_eligible()`（Timeout/Spawn/401/403/408/429/5xx 等）即切换至 `backup_slot` 并将原槽冷却 `30s`（`FAILOVER_COOLDOWN_MS`），重放转录在 `features.vault_redaction` 开启时经 `$MOLTEN_VAULT` 脱敏；无备槽可切时：`429` 限流单次即冷却 `60s` 并返回 `429`（不做 failover），`401` 单次冷却 `60s` 返回 `424`，`403` 单次冷却 `600s` 返回 `424`，而 `Timeout` 走 `record_failure` 累计连续达到 `>=3` 次才冷却 `60s`（Timeout 当次返回 `504`）；
-   - 会话切换至健康的 `backup_slot` 后，在请求未显式指定槽位前缀、当前绑定备槽仍位于本轮解析槽位的 failover 链上且未冷却、且该备槽能经 `resolve_model_for_slot` 解析当前请求模型（无 `fallback_model_for_slot` 兜底）的前提下**保持槽位粘性**（继续留在备槽），即便 `primary_slot` 冷却到期也不会自动倒回；不满足上述条件时则切到本轮解析出的槽位，避免反复重建上下文。
+   - 存在健康可切备槽（已配置 `fallback_slots`）且首包未发出（非工具挂起态）时：单次遇到可转移故障（超时、进程拉起失败、`401`/`403`/`408`/`429`/`5xx` 等）即切换至 `backup_slot` 并将原槽冷却 `30s`，重放转录在 `features.vault_redaction` 开启时经 `$MOLTEN_VAULT` 脱敏；无备槽可切时：`429` 限流单次冷却 `60s` 并返回 `429`，`401` 单次冷却 `60s` 返回 `424`，`403` 单次冷却 `600s` 返回 `424`，超时或槽位级故障连续累计达 `>= 3` 次才冷却 `60s`（超时当次返回 `504`）；
+   - 会话切换至健康的 `backup_slot` 后，只要后续请求未显式指定其他槽位前缀、该备槽仍位于当前容灾链上且未冷却、并可直接承接所请求的模型，就会**保持槽位粘性**（继续留在备槽），即便 `primary_slot` 冷却到期也不会自动倒回；不满足上述条件时再切回本轮解析出的目标槽位，避免反复重建上下文。
 2. **重启安全、父子代理共享的可逆 AEAD `$MOLTEN_VAULT`**：
    - 传统单向脱敏把密钥替换成 `<REDACTED>` 后，模型下一步编辑文件极易把 `<REDACTED>` 字面量写回代码里导致配置损坏；
    - `molten` 在工具输出写 `spill/`、超 32 KiB 外置块写 `cb-*.txt` 以及容灾重放前，将 9 类常见凭据（AWS、GitHub、OpenAI/Anthropic Key、JWT、私钥块、Bearer Token 及自定义正则）置换为定长 `$MOLTEN_VAULT_<16位十六进制>` 句柄；
-   - 句柄经 `0600` `vault.key` 与 `ChaCha20-Poly1305` AEAD 加密持久化在 `state.db` 中（服务重启后无损可用，且父子子代理共享 Vault 作用域），当模型在后续工具参数里传回该句柄时再精准还原真实值。
+   - 句柄经 `0600` `vault.key` 与 `ChaCha20-Poly1305` AEAD 加密持久化在 `state.db` 中（服务重启后无损可用，且父子代理共享 Vault 作用域），当模型在后续工具参数里传回该句柄时再精准还原真实值。
 
 ---
 
@@ -336,7 +336,7 @@ kind = "dsh"
 
 ### 快速选型建议
 - **选 LiteLLM 或 OpenRouter**：当你需要用一个 API Key 统一管理上百家无状态云端大模型、做团队预算控制和费用统计时。*（你也可以让上游 CLI 走 LiteLLM，同时用 `molten` 管会话记忆与远端零密钥执行。）*
-- **选 Docker MCP Toolkit**：当你需要一键拉起容器化的第三方 MCP 服务（数据库、浏览器、GitHub 等）时。*（可直接执行 `molten plane-worker --hub http://127.0.0.1:8318 --plane gpu_box --mcp-stdio docker mcp gateway run` 把 Docker MCP 工具箱无缝接入 `molten` 执行平面！其中 `--hub` 与 `--plane` 均为必填参数；本机 loopback 示例如上，非本机 Hub 地址走 SSH 公钥/Bearer 鉴权。）*
+- **选 Docker MCP Toolkit**：当你需要一键拉起容器化的第三方 MCP 服务（数据库、浏览器、GitHub 等）时。*（可直接执行 `molten plane-worker --hub http://127.0.0.1:8318 --plane gpu_box --mcp-stdio docker mcp gateway run` 将 Docker MCP 工具箱接入 `molten` 执行平面，其中 `--hub` 与 `--plane` 为必填参数；非本机 Hub 地址自动走 SSH 公钥鉴权。）*
 - **选 Orca**：当你需要图形化界面同时盯着十几个 Git Worktree 并行改代码时。*（把 Orca 里的 Agent 指向 `molten`，即可去掉 `--yolo` 裸奔风险并获得跨分支 `$MOLTEN_VAULT` 密钥保护。）*
 - **直接用原生 CLI**：如果你只在一台个人电脑上用单一 API Key 和单一客户端写代码，不需要跨客户端接力、有状态 CLI 混搭、远端零密钥执行或密钥脱敏，直接用原生 CLI 最简单直接。
 
@@ -360,8 +360,8 @@ molten auth whoami --hub https://...   # 验证当前机器对远端中枢的 SS
 ### 常见问题排查（FAQ）
 
 **Q1：收到 `429 Too Many Requests`（`backend <id> cooling down (rate_limited)`）和 `502 Bad Gateway` 有什么区别？**
-- **`429 cooling down (rate_limited)`**：上游模型账号确实触发了速率限制或订阅额度（Credit / Usage Limit）耗尽。`molten` 会在 `state.db`（`backend_cooldowns` 表）中将该槽位按路径保护性冷却（限流 `60s`、failover 切换 `30s`、`403` 或 `gemini-api` `401`/`403` 为 `600s`，有状态无备槽 `401` 为 `60s`）（若配置了 `fallback_slots` 会自动切到健康备用槽位并保持粘性）。此时可切换模型或等待额度恢复。
-- **`502 upstream harness failed`**：单次请求在同槽位自动静默重建会话重试 1 次后仍失败。非槽位级会话异常**不计入**冷却计数；但 `Timeout` 或 `is_slot_fault()` 类槽位失败会经 `record_failure` 累计，连续达到阈值（`>=3` 次）后仍会冷却该槽位。
+- **`429 cooling down (rate_limited)`**：上游模型账号确实触发了速率限制或订阅额度（Credit / Usage Limit）耗尽。`molten` 会在 `state.db`（`backend_cooldowns` 表）中将该槽位按路径保护性冷却（限流 `60s`、failover 切换 `30s`、`403` 或 `gemini-api` `401`/`403` 为 `600s`，有状态无备槽 `401` 为 `60s`；若配置了 `fallback_slots` 会自动切到健康备用槽位并保持粘性）。此时可切换模型或等待额度恢复。
+- **`502 upstream harness failed`**：单次请求在同槽位自动静默重建会话重试 1 次后仍失败。非槽位级会话异常**不计入**冷却计数；超时或槽位级故障则会累计，连续达到 `>= 3` 次后触发 `60s` 冷却。
 
 **Q2：收到 `424 Failed Dependency` 怎么处理？**
 - 说明承载推理槽位的机器上对应 CLI 尚未登录，或缺少上游 API Key（如 `GEMINI_API_KEY` 或未执行 `claude login`）。在推理机补齐登录态后，等待 `state.db` 中对应槽位的保护冷却到期（或在停服后清理 `backend_cooldowns` 记录）即可立即恢复。

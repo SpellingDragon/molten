@@ -55,7 +55,7 @@ Unix 平台通过 `setsid` 将上游 CLI 放入独立进程组，超时或服务
 <dsh.bin> [<dsh.entry_script>] --profile <dsh.dsh_profile> --patch <state-dir>/dsh-molten.patch.yml [dsh.args...]
 ```
 
-- 支持直接调用全局 `dsh` 二进制，或令 `bin = "node"` 并通过 `entry_script` 指定 `@deepseek-ai/dsh/lib/bin.js` 入口脚本。此外，服务启动装配阶段恒调用 `write_dsh_patch_file` 生成 `<state-dir>/dsh-molten.patch.yml`（写盘失败阻断驱动装配）并恒以 `--patch` 传入，生产不存在不带 `--patch` 的分支。
+- 支持直接调用全局 `dsh` 二进制，或令 `bin = "node"` 并通过 `entry_script` 指定 `@deepseek-ai/dsh/lib/bin.js` 入口脚本。服务启动装配阶段始终调用 `write_dsh_patch_file` 生成 `<state-dir>/dsh-molten.patch.yml` 并经 `--patch` 传入（写盘失败将阻断启动）。
 - 默认注入环境变量 `DSH_PERMISSION_MODE=danger-full-access`（避免无头 stdio 子进程卡在交互式终端确认），可选通过 `dsh.home` 覆写 `DSH_HOME`，并合并 `dsh.env` 自定义环境变量。`provider` 支持 `deepseek-official`（官方 API Key 路由）与 `deepseek-account`（复用本机 `dsh` 桌面端已登录的 DeepSeek Account 凭据，无需 `DEEPSEEK_API_KEY`；配合 `home` 指向桌面端 `DSH_HOME`）。
 - **双层原生工具封锁（`mcp_only = true`）**：
   1. 启动前在 `<state-dir>/dsh-molten.patch.yml` 原子生成 Cordis 补丁文件，显式禁用 `dsh` 内置的全部 15 个原生插件——14 个 `tool-*` 插件（文件读写、编辑、Shell、Glob/Grep、Web、子代理与工作流执行插件）与第 15 个 `mcp-resources` 插件，并写入 `provider` 与 `default_model` 默认路由。
@@ -90,8 +90,7 @@ claude -p \
 
 - **原生工具封锁**：默认 `disable_native_tools = true`（传入 `--tools ""`）且 `strict_mcp = true`（传入 `--strict-mcp-config` 仅加载每会话生成的 `<loopback.json>`），确保全部工具调用均经 `molten mcp-stdio` 回环至下游客户端。
 - **有状态续接、无竞态取消与中断恢复**：分离维护内存标记与数据库已知记录——新会话首次 `spawn` 传入 `--session-id <uuid>`，子进程拉起后立即在内存置 `session_started = true`（供取消/中断后转 `--resume` 重入，此处不写数据库）；首轮 prompt 成功完成后才调用 `record_known_session` 把会话 UUID 持久化到 `state.db` 的 `driver_known_sessions` 表，本轮失败则调用 `forget_known_session` 清除已知记录；后续无论是常规续轮还是 `tool_interrupt` 取消后重入，一律切换为 `--resume <uuid>`，消除 `--session-id` 重复占用冲突。驱动内部以统一 `CancelState` 互斥锁协同 `prompt` 与 `cancel`，彻底消除子进程拉起前或拉起窗口内收到 `cancel` 时的竞态逃逸。若上游本地会话文件损坏导致单会话 RPC 失败，`TurnEngine` 在首包发出前自动于同槽位基于 `BranchBook` 历史与最新请求体静默重建一次新会话重试（不计入槽位级熔断冷却）。
-- **默认参数**：`bin = "claude"`、`effort = "high"`、`ephemeral_model = "claude-haiku-4-5"`、`permission_mode = "bypassPermissions"`、`models = ["claude-sonnet-4-6", "claude-opus-4-7", "claude-haiku-4-5"]`。
-- 注：`claude` 下的 `effort` 字段当前不被 Claude Code CLI 驱动消费（不传推理档位参数）；`ephemeral_model` 写在 `[claude]` 下也不被旁路读取——旁路模型与档位统一由 `[acp].ephemeral_model` / `[acp].ephemeral_effort` 控制（`[dsh]` 下的 `ephemeral_*` 同理不生效）。
+- **默认参数**：`bin = "claude"`、`permission_mode = "bypassPermissions"`、`models = ["claude-sonnet-4-6", "claude-opus-4-7", "claude-haiku-4-5"]`（配置结构中保留的 `effort` 与 `ephemeral_model` 当前不被该驱动消费；旁路模型与档位统一由 `[acp].ephemeral_model` / `[acp].ephemeral_effort` 控制，`[dsh]` 下的 `ephemeral_*` 同理）。
 
 ## 5. `gemini-api` 驱动（别名 `apikey` / `gemini`）
 
@@ -175,7 +174,7 @@ sequenceDiagram
 ### 模型、思考档位与 `usage` 对账
 
 - **模型目录**：`codex.models`（默认 `gpt-6.3-astra`、`gpt-6.2-astra`、`gpt-6.2-sol`、`gpt-6.1-terra`、`gpt-6.1-sol`、`gpt-6-astra`、`gpt-6-sol`、`gpt-6-luna`）作为静态目录经 `list_models` 与 `molten status` 暴露；`/v1/models` 中归属 `codex` 后端的模型带展示字段 `owned_by = "openai"`（仅供展示、不参与路由判定）；裸模型名（如 `gpt-*`）靠第二阶段规范化模型名在各槽位目录中匹配归属，`codex/<model>`（或 `codex:<model>`）显式前缀则按槽位 `id` 直接定位该槽位。
-- **模型与档位解析**：`resolve_model_and_effort` 对传入模型串依次处理：剥离 `<backend>/` 前缀取尾段；优先解析 `@<effort>`；若尾段不在 `codex.models` 精确列表内则用 `strip_effort_suffix` 拆出 `-(off|none|minimal|low|medium|high|xhigh|max)` 后缀作为档位，否则保留完整尾段作为 `-m` 模型 slug 并使用 `codex.effort`（默认 `"medium"`）。档位白名单归一化：`off` 或空字符串表示不传 `model_reasoning_effort`，`max` 归一为 `xhigh`，其他未知档位字符串一律忽略并回退默认（非法档位字符串若在驱动侧不清洗会导致 Codex 配置校验报错，故需在驱动侧归一化）。主链路注意：`TurnEngine::resolve_model_for_slot` 只在 `UpstreamKind::Dsh` 分支把 effort 后缀拼回 `m.id`（`engine.rs:246-251`），传给 Codex 驱动的 `sess.model_id` 已在路由阶段剥掉后缀（`codex.rs:725` 以 `&self.cfg.models, &self.cfg.effort` 调 `resolve_model_and_effort`），故 HTTP 主链路 Codex 推理档位最终由槽位配置 `[codex].effort`（默认 `"medium"`）决定，请求级 `-effort`/`@effort` 后缀不会透传到 Codex 驱动。
+- **模型与档位解析**：`resolve_model_and_effort` 对传入模型串依次处理：剥离 `<backend>/` 前缀取尾段；优先解析 `@<effort>`；若尾段不在 `codex.models` 精确列表内则用 `strip_effort_suffix` 拆出 `-(off|none|minimal|low|medium|high|xhigh|max)` 后缀作为档位，否则保留完整尾段作为 `-m` 模型 slug 并使用 `codex.effort`（默认 `"medium"`）。档位白名单归一化：`off` 或空字符串表示不传 `model_reasoning_effort`，`max` 归一为 `xhigh`，其他未知档位字符串一律忽略并回退默认（非法档位字符串若在驱动侧不清洗会导致 Codex 配置校验报错，故需在驱动侧归一化）。主链路注意：`TurnEngine::resolve_model_for_slot` 仅在 `UpstreamKind::Dsh` 分支把 effort 后缀拼回模型 ID，传给 Codex 驱动的 `sess.model_id` 在路由阶段已剥掉后缀，故 HTTP 主链路下的 Codex 推理档位最终由槽位配置 `[codex].effort`（默认 `"medium"`）决定，请求级 `-effort` / `@effort` 后缀不会透传到 Codex 驱动。
 - **JSONL 事件口径**：
   - 仅消费 `item.completed`：`item.type = "agent_message"` 的正文追加到最终 `response`（同轮多条消息以 `\n\n` 连接）并以 `agent_message_chunk` 回调；`item.type = "reasoning"` 的文本以 `agent_thought_chunk` 回调。Codex 一手实现对 `AgentMessage` 与 `Reasoning` 仅在 `item.completed` 发出一次，不会与流式增量重复。
   - `item.completed` 内 `item.type = "error"` 是非致命条目警告（如模型元数据回退提示），直接忽略。

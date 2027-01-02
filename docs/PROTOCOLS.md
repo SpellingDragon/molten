@@ -15,12 +15,12 @@
 ### 模型名、后端前缀与思考档位解析
 
 入站 `model` 支持以下确定性解析规则（绝不做跨厂商档位猜测）：
-- **主槽位占位名**：`auto` 或 `default` 直接命中当前主推理槽位（`primary = true`）的默认模型。
-- **显式后端前缀**：`acp/<model>`、`dsh/<model>`、`claude/<model>`、`codex/<model>` 等（单进程多后端模式下直接指定目标 `BackendSlot`，随后剥离后端前缀继续解析模型与档位）。
+- **主槽位占位名**：`auto` 或 `default` 按槽位配置顺序命中首个可承接的推理槽位默认模型。
+- **显式槽位前缀**：形如 `<slot_id>/<model>` 或 `<slot_id>:<model>`（例如 `acp/<model>`、`dsh/<model>`、`claude-code/<model>`、`codex/<model>`；多后端模式下直接定位目标 `BackendSlot`，随后剥离前缀继续解析模型与档位）。
 - **网关/提供方前缀**：形如 `molten/<model>` 或 `<provider>/<model>`，解析基础模型名时提取末段，同时在 `dsh` 选择器映射表中保留 `<provider>/<model>` 精确匹配能力。
 - **日期后缀剥离与同家族透传**：自动剥离 `-YYYYMMDD` 日期后缀（如 `claude-sonnet-4-6-20260115` -> `claude-sonnet-4-6`），并支持点号与连字符同家族透传（如 `claude-sonnet-4.6` <-> `claude-sonnet-4-6`）。
 - **思考档位后缀**：识别并剥离后缀 `-(none|off|low|medium|high|xhigh|max)` 得到基础模型名。
-- **防误漏至 `gemini-api`**：当某未知模型名未命中任何后端目录时，绝不将其泄漏给无状态 `gemini-api` 槽位。
+- **防误漏至 `gemini-api`**：非 Gemini 命名的未知模型未命中任何后端目录时返回 `400`、绝不泄漏给无状态 `gemini-api` 槽位（已挂载 `gemini-api` 时，`gemini-*`/`auto` 等可路由模型由其正常兜底）。
 
 目标思考档位优先级为：
 1. 请求体显式 `reasoning_effort`（或 Responses `reasoning.effort`、Anthropic `thinking` 映射档位）。
@@ -135,7 +135,7 @@ stateDiagram-v2
 - **`>8 KiB` 溢写小票（C5）与归属隔离**：`SPILL_INLINE_MAX_BYTES = 8,192`，头尾预览各 `PREVIEW_BYTES = 1,200`。超过内联阈值的工具结果（普通工具 `8 KiB`；`Read`/`Read_File`/`ReadFile`/`View_File`/`ViewFile` 为 `SPILL_READ_INLINE_MAX_BYTES = 32 KiB`，实际取工具阈值与 `max_inline_bytes` 的较小者）经 Vault 脱敏后原子写入 `spill/spill-<hash>.txt`，向 `local_mcp` 返回严格 `<= 8,192 B` 的 JSON 小票，包含 `status`、`output_file`、`bytes`、`total_lines`、`omitted_lines`、`head`、`tail` 以及扫描中段（上限 `4 MiB`）提取的错误/失败行 `diagnostics`。通过 `state_api` 读取 `spill-*` 时强制核验该文件归属当前 `session_id`（越权跨会话读取一律 fail-closed 返回 `404`）。
 - **任务通知搭车送达**：入站请求中的 `<task-notification>` 先更新 `state.db` 的 `tasks` 表；若 `tool_resume` 请求仅额外携带纯 `<task-notification>` 而无真实新用户发言，绝不误判打断当前工具链，而是随首个存活工具结果附带独立有界通知块当轮单次送达（日志记 `resumed_notices`）。
 - **工具读图分类（C6）**：识别 `read_image` / `read_file` 及客户端合成追问（如 `Attached image(s) from tool result:`）。当驱动 `image_direct = true` 时直接经 `tool_resume` 带图回传；当 `image_direct = false` 时分类为 `tool_interrupt`（`why = "tool-image"`），避免误归类为普通 `queued-user` 打断。
-- **长耗时工具 120s 护栏（C7）**：`molten-core::anchors::async_tool_args` `Agent`/`workflow` 在 schema 含 `run_in_background` 属性时置 `run_in_background: true`；大写 `Bash`（schema 含 `timeout`）在 `timeout` 缺失/非有限数/`<=0` 时补写 `120,000 ms`，`timeout > 120,000` 且含 `run_in_background` 属性时仅置 `run_in_background: true` 而保留原 `timeout` 数值，无该属性时原样透传不钳超时；`bash`/`pwsh` 仅在 schema 含 `timeoutMs` 且入参 `run_in_background != true` 时将缺省/非有限正数/`>120,000` 的 `timeoutMs` 写为 `120,000`（已设后台运行不改动）；`wait_agent` 仅在 schema 含 `timeout_ms` 且入参已传 `timeout_ms > 120,000` 时钳至 `120,000`，`job_output` 仅在 schema 含 `timeout_ms` 且入参 `wait == true` 且已传 `timeout_ms > 120,000` 时钳至 `120,000`（后两者缺省均不补）。只读与编辑工具位于 `NON_BG_TOOLS` 白名单（`Read`、`Read_Image`、`Grep`、`Glob`、`Edit`、`Write`、`Str_Replace_Editor`、`Apply_Patch`、`NotebookEdit`、`WebFetch`、`Web_Fetch`、`WebSearch`、`Web_Search`），绝不被篡改为后台任务。
+- **长耗时工具 120s 护栏（C7）**：`molten-core::anchors::async_tool_args` 按工具类型分别处理：`Agent`/`workflow` 在 schema 含 `run_in_background` 属性时置 `run_in_background: true`；大写 `Bash`（schema 含 `timeout`）在 `timeout` 缺失/非有限数/`<=0` 时补写 `120,000 ms`，`timeout > 120,000` 且含 `run_in_background` 属性时仅置 `run_in_background: true` 而保留原 `timeout` 数值，无该属性时原样透传不钳超时；`bash`/`pwsh` 仅在 schema 含 `timeoutMs` 且入参 `run_in_background != true` 时将缺省/非有限正数/`>120,000` 的 `timeoutMs` 写为 `120,000`（已设后台运行不改动）；`wait_agent` 仅在 schema 含 `timeout_ms` 且入参已传 `timeout_ms > 120,000` 时钳至 `120,000`，`job_output` 仅在 schema 含 `timeout_ms` 且入参 `wait == true` 且已传 `timeout_ms > 120,000` 时钳至 `120,000`（后两者缺省均不补）。只读与编辑工具位于 `NON_BG_TOOLS` 白名单（`Read`、`Read_Image`、`Grep`、`Glob`、`Edit`、`Write`、`Str_Replace_Editor`、`Apply_Patch`、`NotebookEdit`、`WebFetch`、`Web_Fetch`、`WebSearch`、`Web_Search`），绝不被篡改为后台任务。
 
 ## 5. 统一鉴权单总线 MCP 多执行面、`SyscallInterceptor` 与 AEAD `$MOLTEN_VAULT`（默认全开）
 
@@ -145,12 +145,12 @@ stateDiagram-v2
 
 北向 MCP 服务名恒为 `local_mcp`（只读压缩 `local_mcp_ro`），多平面隔离在池内通过平面参数路由，不向客户端暴露多个 `local_mcp_{plane}` 服务名；`features.multi_plane` 在生产中仅控制 `/v1/models` 是否展开 `@plane` 模型变体，不是本节总线或请求头的开关。
 
-- **执行面声明优先级**：单次请求头 `x-molten-planes-json`（内联 `ExecutionPlaneSpec` 数组）或 `x-molten-planes`（逗号分隔模板 ID，如 `local,gpu_linux`） -> 会话持久化绑定（`state.db` `plane_session_bindings` 表） -> 工作区最长路径前缀绑定（`workspace_planes` 表） -> 全局 `default_plane` / 目标驱动 `default_planes`；所有平面 ID 必须匹配 `^[a-z0-9][a-z0-9_-]{0,31}$` 且位于驱动 `allowed_planes` 白名单上限内（越界或未知模板返回 `400 Bad Request`）。
+- **执行面声明优先级**：单次请求头 `x-molten-planes-json`（内联 `ExecutionPlaneSpec` 数组）或 `x-molten-planes`（逗号分隔模板 ID，如 `local,gpu_linux`；`/p/:plane_id` 等效） -> 会话持久化绑定（`state.db` `plane_session_bindings` 表及子代理父会话继承） -> 工作区最长路径前缀绑定（`workspace_planes` 表） -> 全局 `default_plane`；所有平面 ID 必须匹配 `^[a-z0-9][a-z0-9_-]{0,31}$` 且命中已声明模板或已注册的活跃 Fabric 执行面（非法或未知平面返回 `400 Bad Request`；驱动段与 `reasoning_slots` 保留的 `default_planes` / `allowed_planes` 字段当前仅做 ID 格式校验，不作为运行时白名单上限）。
 - **Schema 净化、参数锁定与子代理 `isolation` 剥离**：对每个绑定的 `ExecutionPlaneSpec { id, description, params, inject_plane_key }`（`inject_plane_key` 默认 `true`），`McpPoolManager` 从常规客户端工具 `inputSchema` 中剥离 `_molten_plane` 与锁定的 `params` 键；在工具分发或 `tool_suspend` 回传控制客户端时强制覆盖写入 `params`，并在 `inject_plane_key = true` 且原始 `inputSchema` 未以 `additionalProperties: false` 禁止未声明字段时注入 `"_molten_plane": "{id}"`。当会话处于分离执行面时，`McpPoolManager` 在运行时剥离子代理调用参数中的 `isolation` 字段，防止子代理脱离目标执行面。
 
 ### 南向统一鉴权单总线 MCP（`POST /v1/mcp` 与 `molten mcp`）
 
-- **单总线鉴权与兼容路由**：`POST /v1/mcp`（以及共用同一鉴权与拦截器的兼容别名 `POST /v1/mcp/control` 与 `POST /v1/planes/:plane_id/mcp`）接受标准 JSON-RPC 2.0 请求（`initialize`、`ping`、`tools/list`、`tools/call`），严格遵循统一鉴权边界（本机回环接受网关 `key` 或 SSH `Bearer` 令牌，非本地强制 SSH 公钥认证；请求体上限 `1 MiB`）。客户端通过 `molten mcp [--plane <id>] [--session <sid>]` 单一入口接入；纯本地模式下 `/v1/mcp` 仅暴露控制面工具，不再暴露 8 个恒报错的占位工作区工具；挂载冷远端 HTTP/worker 平面时，`tools/list` 自动按需异步刷新平面工具目录。
+- **单总线鉴权与兼容路由**：`POST /v1/mcp`（以及共用同一鉴权与拦截器的兼容别名 `POST /v1/mcp/control` 与 `POST /v1/planes/:plane_id/mcp`）接受标准 JSON-RPC 2.0 请求（`initialize`、`ping`、`tools/list`、`tools/call`），严格遵循统一鉴权边界（本机回环接受网关 `key` 或 SSH `Bearer` 令牌，非本地强制 SSH 公钥认证；请求体上限 `1 MiB`）。客户端通过 `molten mcp [--plane <id>] [--session <sid>]` 单一入口接入；纯本地模式下 `/v1/mcp` 仅暴露控制面工具，不暴露冗余占位工作区工具；挂载冷远端 HTTP/worker 平面时，`tools/list` 自动按需异步刷新平面工具目录。
 - **17 项 `molten_*` 状态与总线工具与零信任审批回弹**：
   - 控制面 `/v1/mcp` 与 `/v1/mcp/control` 的 `tools/list` 恒暴露全部 17 项工具（不按 `multi_plane` 或 `vault_redaction` 过滤）；其中 14 项执行面、会话、工作区路由与代理工具：`molten_plane_list`（仅返回去重后的 `planes` 数组且绝不回显 `params` 值）、`molten_plane_upsert`、`molten_plane_delete`、`molten_session_list`、`molten_session_bind_planes`（立即更新会话绑定表，返回 `"stagedForReload": false, "immediate": true`；上游 MCP 挂载在后续会话准备/装载对齐时刷新）、`molten_session_activate`（支持多轮窗口夺回、`client_scope` 嫁接与 `SessionPreempted` 事件记录）、`molten_session_sync`（省略 `since_seq` 或设 `tail: true` 默认返回 1 轮尾窗，冷会话回填 `openingSummary`）、`molten_state_get`、`molten_session_get`、`molten_session_context_get`、`molten_workspace_list`、`molten_workspace_bind`、`molten_workspace_unbind`、`molten_call`。
   - 其中 3 项保险箱策略工具（同样恒注册；`vault_redaction` 仅控制自动盲化/还原管线与默认 vault store 创建，关闭时工具仍列出并按运行时 fallback 行为工作）：`molten_vault_status`（仅返回句柄名、规则名与掩码 SHA-256 摘要，零秘密明文）、`molten_vault_add_pattern`（`1 MiB` 线性 DFA 上限）、`molten_vault_set_policy`（会话开关与 `exempt_tools`）。
@@ -159,7 +159,7 @@ stateDiagram-v2
 ### 单源 `SyscallInterceptor` 链与重启安全 AEAD `$MOLTEN_VAULT`（`features.syscall_interceptors` / `vault_redaction`）
 
 - **单源双向拦截钩子**：全进程统一装配单一 `InterceptorChain` 与 `SessionVaultStore`。出站 `on_tool_call(&SyscallContext, &mut Value)` 在工具挂起或远端分发前运行（可改写参数，或返回 `InterceptDecision::ShortCircuit` 当轮直接以结构化 MCP 结果打回 `mcp-stdio`）；入站 `on_tool_result(&SyscallContext, &mut ToolResultMutation)` 在 `format_tool_output` 写 `spill/` 文件之前运行。
-- **定长句柄盲化、父子代理共享与重启无损还原**：`VaultSyscallInterceptor` 与 `ContextStore` 对非豁免工具的入站 UTF-8 文本、`>32 KiB` 外置块 `cb-*.txt` 以及容灾重放正文扫描 9 类内置凭据格式（PEM 私钥、URL Basic Auth、`sk-*`、`AIza*`、AWS `AKIA*`、GitHub `ghp_*`/`github_pat_*`、Slack `xox*`、JWT、`Bearer`）及自定义线性正则，在落盘前置换为定长 16 位大写十六进制句柄 `$MOLTEN_VAULT_<16-hex>`（自定义正则长度上限 `4,096` 字节而非句柄数上限，句柄以 `ChaCha20-Poly1305` AEAD 加密持久化至 `state.db` `vault_handles` 表并由 `0600` `vault.key` 保护，重启后仍可无损还原），并在出站 `on_tool_call` 递归还原嵌套 JSON 字符串中的句柄。子代理通过 `ledger_parent_session` 自动解析并共享父会话 Vault 作用域，子会话销毁不清除父会话句柄。
+- **定长句柄盲化、父子代理共享与重启无损还原**：`VaultSyscallInterceptor` 与 `ContextStore` 对非豁免工具的入站 UTF-8 文本、`>32 KiB` 外置块 `cb-*.txt` 以及容灾重放正文扫描 9 类内置凭据格式（PEM 私钥、URL Basic Auth、`sk-*`、`AIza*`、AWS `AKIA*`、GitHub `ghp_*`/`github_pat_*`、Slack `xox*`、JWT、`Bearer`）及自定义线性正则，在落盘前置换为定长 16 位大写十六进制句柄 `$MOLTEN_VAULT_<16-hex>`（自定义正则单条长度上限 `4,096` 字节，句柄以 `ChaCha20-Poly1305` AEAD 加密持久化至 `state.db` `vault_handles` 表并由 `0600` `vault.key` 保护，重启后仍可无损还原），并在出站 `on_tool_call` 递归还原嵌套 JSON 字符串中的句柄。子代理通过 `ledger_parent_session` 自动解析并共享父会话 Vault 作用域，子会话销毁不清除父会话句柄。
 
 ## 6. 双账本用量对账（C9）
 

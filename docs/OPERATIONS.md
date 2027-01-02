@@ -66,7 +66,7 @@ molten reasoning-worker --hub <url> --slot <id> [--kind <acp|dsh|claude-code|cod
 |---|---|---|---|
 | `MOLTEN_DIR` | `BRIDGE_DIR` | `~/.config/molten` | 状态目录（存放配置、`state.db`、`vault.key`、`authorized_keys`、外置块、溢写文件、补丁与日志） |
 | `MOLTEN_CONFIG` | `BRIDGE_CONFIG` | 自动发现 | 显式配置文件路径；缺省按 `<state-dir>/config.toml` -> `<state-dir>/config.json` 顺序查找 |
-| `MOLTEN_LOG` | `BRIDGE_LOG` | 无效（生产未消费；主请求日志实际固定为 `<state-dir>/requests.jsonl`） | 读取这两个变量的 `default_log_file` 生产零调用；主进程请求日志固定写入 `<state-dir>/requests.jsonl` |
+| `MOLTEN_LOG` | `BRIDGE_LOG` | 未生效 | 历史预留变量，当前不生效；主进程结构化请求日志固定写入 `<state-dir>/requests.jsonl` |
 | `MOLTEN_TRACE_DIR` | `BRIDGE_TRACE_DIR` | `<state-dir>/traces` | 设置为非空路径时启用三阶段 trace 快照落盘 |
 | `GEMINI_API_KEY` | - | 无 | `gemini-api` 驱动默认读取的 API Key 环境变量（可经 `gemini_api.api_key_env` 自定义） |
 | `CODEX_HOME` | - | `~/.codex` | `codex` 驱动查找 `auth.json` 登录态与 `models_cache.json` 的目录（优先级低于 `codex.codex_home`） |
@@ -84,7 +84,7 @@ molten reasoning-worker --hub <url> --slot <id> [--kind <acp|dsh|claude-code|cod
 
 ### 启动 Fail-Closed 校验
 
-服务启动（`router.rs:2007`）与 `molten doctor`（`main.rs:2000`）均调用 `validate_with_state_dir(Some(&state_dir))` 执行 fail-closed 校验；完整启动链路中的拒启/阻断点分布在三个阶段（满足任一条件即失败，注意并非全部在 `validate_with_state_dir` 内部）：
+服务启动与 `molten doctor` 均调用 `validate_with_state_dir(Some(&state_dir))` 执行 fail-closed 校验；完整启动链路中的拒启/阻断点分布在三个阶段（满足任一条件即失败，并非全部位于 `validate_with_state_dir` 内部）：
 - `key` 去除首尾空白后为空字符串，且 `[auth]` 中未配置 `authorized_keys` / `authorized_keys_file` 且磁盘 `<state-dir>/authorized_keys` 不存在有效公钥（若已通过 `molten auth add-key` 写入 `<state-dir>/authorized_keys`，允许仅靠 SSH 公钥启动）（在 `validate_with_state_dir` 中检查）。
 - `host` 绑定在非回环地址（非 `localhost`、`127.x.x.x`、`::1`）且 `key` 仍为示例占位值 `"CHANGE_ME"` 且未配置任何有效 SSH 公钥（仅绑定回环地址时允许 `"CHANGE_ME"` 并输出启动告警；非回环暴露时运行时还会强制要求 SSH 公钥认证，静态 `key` 一律拒绝）（在 `validate_with_state_dir` 中检查）。
 - `acp` 驱动启用 `mcp_only = true` 时，`<state-dir>/workspace/.agents/hooks.json` 写入或权限设置失败（发生在驱动实例化阶段，非 `validate_with_state_dir` 内部）。
@@ -117,7 +117,7 @@ molten reasoning-worker --hub <url> --slot <id> [--kind <acp|dsh|claude-code|cod
 | `features` | 全 `true` | 特性开关段：`multi_plane`、`syscall_interceptors`、`vault_redaction`、`distributed_fabric` 默认全开（`true`），可按需显式关闭单项 |
 | `default_plane` | `null` | 全局默认执行面 ID（如 `"local"`；路由优先级：请求头覆盖 -> 会话显式绑定 -> `workspace_planes` 最长目录前缀 -> `default_plane` -> 控制端回退） |
 | `workspace_planes` | `{}` | 静态工作区目录前缀到执行面 ID 的映射表（持久化于 `state.db` `workspace_planes` 表，可通过 `molten workspace bind/unbind` 动态增删） |
-| `execution_planes` | `[]` | 静态执行面模板列表（支持 `[[execution_planes]]` 数组或 `{ <id> = { ... } }` 映射表；含 `id`、`description`、`params`、`inject_plane_key`；声明了 `additionalProperties: false` 且未列 `_molten_plane` 的严格工具 Schema 会自动省略 `_molten_plane` 注入）；`[acp]`、`[dsh]`、`[claude]`、`[codex]` 及各 `reasoning_slots` 均支持可选 `default_planes` 与 `allowed_planes` 白名单 |
+| `execution_planes` | `[]` | 静态执行面模板列表（支持 `[[execution_planes]]` 数组或 `{ <id> = { ... } }` 映射表；含 `id`、`description`、`params`、`inject_plane_key`；声明了 `additionalProperties: false` 且未列 `_molten_plane` 的严格工具 Schema 会自动省略 `_molten_plane` 注入）；各驱动段与 `reasoning_slots` 中保留的 `default_planes` / `allowed_planes` 字段当前仅做平面 ID 语法校验，实际路由以上述优先级为准 |
 | `plane_endpoints` | `[]` | 执行面直连远程标准 HTTP(S) MCP 绑定列表（`[[plane_endpoints]]`：`plane_id`、`mcp_url`、可选 `ssh_key`、`ssh_auth`、`auth_env` 或 `token`；非本地 `mcp_url` 未显式配静态 `token`/`auth_env` 时自动启用 SSH 公钥认证，且兼容标准 JSON 与 SSE 响应），与 `ExecutionPlaneSpec.params` 物理隔离以防传输层 URL 注入工具参数 |
 | `reasoning_slots` | `[]` | 四端分布式推理槽位列表（`[[reasoning_slots]]`：`id`、`mode` 为 `local` / `remote-peer` / `registered-peer`、`kind`、`peer_url`、`ssh_key`、`peer_key` / `peer_key_env`、`models`、`fallback_slots`、`default_planes`、`allowed_planes`；非本地 `peer_url` 自动走 SSH 公钥认证）；当全部槽位均为远端/注册节点时，`molten` 可作为零本地 CLI 依赖的纯第四端中枢运行 |
 
@@ -173,16 +173,16 @@ molten reasoning-worker --hub <url> --slot <id> [--kind <acp|dsh|claude-code|cod
 | `cwd` | `null` | 子进程工作目录（`mcp_only = true` 时由 `<state-dir>/workspace` 接管） |
 | `home` | `null` | 可选：覆盖子进程 `DSH_HOME` 目录 |
 | `effort` | `"high"` | 默认思考档位（`off`、`low`、`high`、`max`） |
-| `ephemeral_effort` | `null` | 非压缩旁路可选降档档位 |
-| `ephemeral_model` | `null` | 非压缩旁路可选指定模型 |
+| `ephemeral_effort` | `null` | 预留字段（非压缩旁路降档统一读取 `[acp].ephemeral_effort`，当前运行时不消费本项） |
+| `ephemeral_model` | `null` | 预留字段（非压缩旁路指定模型统一读取 `[acp].ephemeral_model`，当前运行时不消费本项） |
 | `provider` | `"deepseek-official"` | 写入 `dsh-molten.patch.yml` 的默认上游提供方 |
 | `default_model` | `"deepseek-flash"` | 写入 `dsh-molten.patch.yml` 的默认模型 |
 | `models` | `["deepseek-flash", "deepseek-v4-pro"]` | 静态种子模型清单（在首次会话返回动态 `configOptions` 前提供基础目录，并做去重合并） |
 | `exclude_providers` | `["magpie"]` | 从 `configOptions` 暴露模型中剔除的提供方前缀族（同时匹配 `<p>`、`<p>-*`、`<p>_*`，并内置剔除 `molten/*` 自环模型） |
-| `mcp_only` | `true` | 是否自动生成 `dsh-molten.patch.yml` 禁用 15 个原生 `tool-*` 插件并写入 `workspace/hooks.json` |
+| `mcp_only` | `true` | 是否自动生成 `dsh-molten.patch.yml` 禁用 15 个内置插件（14 个 `tool-*` 插件加 `mcp-resources`）并写入 `workspace/hooks.json` |
 | `mcp_ready_wait_ms` | `null` | `mcp_only = true` 时默认 `3000` ms，否则 `0` |
 | `mcp_ready_retries` | `1` | MCP 就绪握手超时重试次数 |
-| `probe_on_start` | `false` | 启动时是否主动建临时会话探测 `dsh` 动态模型目录 |
+| `probe_on_start` | `false` | 预留字段（启动能力探测统一由 `[acp].probe_on_start` 控制，当前运行时不读取本项） |
 | `capabilities` | `null` | 针对 `dsh` 后端的独立能力覆写 |
 
 凭据解析口径：
@@ -197,8 +197,8 @@ molten reasoning-worker --hub <url> --slot <id> [--kind <acp|dsh|claude-code|cod
 | `bin` | `"claude"` | Claude Code CLI 可执行文件路径 |
 | `args` | `[]` | 附加 CLI 参数 |
 | `cwd` | `null` | 子进程工作目录 |
-| `effort` | `"high"` | 默认思考档位 |
-| `ephemeral_model` | `"claude-haiku-4-5"` | 非压缩旁路默认模型 |
+| `effort` | `"high"` | 预留字段（当前 Claude Code CLI 驱动不传递推理档位参数） |
+| `ephemeral_model` | `"claude-haiku-4-5"` | 预留字段（非压缩旁路模型统一由 `[acp].ephemeral_model` 控制，当前运行时不读取本项） |
 | `strict_mcp` | `true` | 是否强制传入 `--strict-mcp-config` |
 | `disable_native_tools` | `true` | 是否强制传入 `--tools ""` 封锁原生工具 |
 | `permission_mode` | `"bypassPermissions"` | 无头运行权限模式 |
@@ -229,7 +229,7 @@ molten reasoning-worker --hub <url> --slot <id> [--kind <acp|dsh|claude-code|cod
 | `mcp_tool_timeout_sec` | `3600` | 注入 `mcp_servers.<name>.tool_timeout_sec` 的秒数（须覆盖下游客户端执行工具的最大耗时，避免 Codex 侧提前中断挂起调用） |
 | `models` | `["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"]` | 暴露给 `/v1/models` 与路由匹配的模型清单 |
 | `capabilities` | `null` | 针对 `codex` 后端的能力覆写（`image_direct` 默认 `false`、`safe_shutdown` 默认 `true`） |
-| `default_planes` / `allowed_planes` | `null` | 多执行面默认平面与允许平面白名单 |
+| `default_planes` / `allowed_planes` | `null` | 预留字段（仅做平面 ID 语法校验，当前不参与运行时路由拦截） |
 
 与 `acp` 或 `dsh` 并存或挂入分布式槽位的示例（`reasoning_slots` 中 `mode = "local"`、`kind = "codex"` 同样受支持；远端推理节点可用 `molten reasoning-worker --kind codex` 出站注册）：
 
@@ -282,7 +282,7 @@ models = ["gpt-6.3-astra", "gpt-6.2-sol"]
 | `POST /v1/fabric/planes/{register,unregister,poll,result}` | 统一鉴权边界（`Bearer` 或 `x-api-key`） | 执行面 `molten plane-worker` 出站注册、注销、长轮询领单与 MCP 结果回传（需 `features.distributed_fabric = true`，默认开启） |
 | `POST /v1/fabric/reasoning/{register,unregister,poll,respond,rpc,mcp-bridge,mcp-reply}` & `GET /v1/fabric/reasoning/mcp-poll` | 统一鉴权边界（`Bearer` 或 `x-api-key`） | 推理面 `remote-peer` 直连 RPC、`molten reasoning-worker` 出站领单与跨节点 `local_mcp` 回调桥接（需 `features.distributed_fabric = true`，默认开启） |
 | `GET /health` | 免鉴权诊断 | 存活、排空、`backends[]` 槽位、`features`、`executionPlanes`、`interceptors`、MCP 会话池与清理统计 |
-| `POST /internal/mcp` | 仅限回环 IP + `x-molten-mcp-token` | 回环 MCP 工具调用挂起、恢复与控制通道 |
+| `POST /internal/mcp` | 仅限回环 IP + `x-bridge-mcp-token`（兼容 `x-molten-mcp-token`） | 回环 MCP 工具调用挂起、恢复与控制通道 |
 | `POST /internal/hook` | 仅限回环 IP | `molten hook-gate` `PreToolUse` 封锁裁决通道 |
 
 独立标准 MCP 服务端 `molten mcp-serve` 暴露的端点：
@@ -427,7 +427,7 @@ models = ["gpt-6.3-astra", "gpt-6.2-sol"]
    molten auth add-key <hub-host.pub> --label hub
    molten mcp-serve --host 0.0.0.0 --port 8320 --mcp-stdio npx -y @modelcontextprotocol/server-filesystem /workspace
    ```
-   随后在 Hub 的 `config.toml` 配置 `[[plane_endpoints]]` 指向 `https://<exec>:8320/mcp`，Hub 会自动经 SSH 公钥换票调用标准 MCP（无需配置静态 `token`）。NAT/内网主机则运行 `molten plane-worker --hub https://<hub> --plane <id> --mcp-stdio ...` 自动完成出站 SSH 认证。
+   随后在 Hub 的 `config.toml` 配置 `[[plane_endpoints]]` 指向 `http://<exec>:8320/mcp`（`mcp-serve` 自身监听明文 HTTP 并做 SSH 公钥换票鉴权，无需静态 `token`；如需 `https://`，请在前方部署 TLS 反向代理并填写反代地址）。NAT/内网主机则运行 `molten plane-worker --hub https://<hub> --plane <id> --mcp-stdio ...` 自动完成出站 SSH 认证。
 3. **控制端跨机接入与即时吊销**：
    - `molten state/session/workspace/plane`、`molten mcp`、`molten connect` 与 `molten reasoning-worker` 指向非本地 `--hub` 时自动执行 SSH 认证与续期；
    - 外部 OpenAI/Anthropic 客户端（如 Claude Code、Codex）先执行 `molten auth login --hub https://<hub>` 获取持久 `Bearer` 令牌（默认 `token_ttl_secs = 0`，缓存于 `state.db`），并通过 `molten auth whoami --hub https://<hub>` 验证身份；

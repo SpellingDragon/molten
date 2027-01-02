@@ -14,7 +14,7 @@ flowchart LR
 | 接入项 | 位置 / 配置说明 |
 |---|---|
 | 客户端入口 | 本机 `dsh` CLI（支持交互模式、无头批处理、`--json` 与 `--session-id <id>` 显式会话续接） |
-| Profile 路由配置 | 在 `~/.dsh/profiles/<profile>/cordis.patch.yml` 中配置 `openai-completions` 提供方指向 `http://127.0.0.1:8318/v1`（双后端并存端口如 `:8319/v1`）或前置 `magpie` 网关 |
+| Profile 路由配置 | 可通过 `molten connect dsh` 一键写入 `~/.dsh/settings.json`（`providers.molten`）、`~/.dsh/molten.patch.yml` 与 `~/.dsh/mcp.json`，或在 `~/.dsh/profiles/<profile>/cordis.patch.yml` 中手工配置 `openai-completions` 提供方指向 `http://127.0.0.1:8318/v1`（并存端口如 `:8319/v1`）或前置 `magpie` 网关 |
 | 会话头透传 | `dsh` 原生发送 `x-deepseek-harness-session-id`（已内置于 `CLIENT_SESSION_HEADERS`），无需额外代理配置即可实现多窗口精确分支隔离 |
 | 同机双角色防环 | 当本机同时以 `dsh` 作为下游客户端、并在 `molten` 内开启 `[dsh] enabled = true` 作为第二推理后端时，`molten` 默认通过 `exclude_providers = ["magpie"]`（含 `magpie-*` / `magpie_*` 前缀族）与 `molten/*` 自环过滤阻断递归回指 |
 

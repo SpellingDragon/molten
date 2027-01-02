@@ -135,8 +135,8 @@
               </button>
             </div>
             <div class="showcase-caption">
-              <span data-i18n="en">4 Ends &middot; Unified /v1/mcp Bus &middot; Standard HTTP/S MCP &middot; Forced Non-Local OpenSSH SSHSIG Auth</span>
-              <span data-i18n="zh">四端自由解耦 &middot; 标准 HTTP/S MCP（mcp-serve 直连 / plane-worker 出站）&middot; 非本地强制 SSH 公钥认证</span>
+              <span data-i18n="en">4 Ends &middot; Unified /v1/mcp Bus &middot; Standard MCP (mcp-serve / plane-worker) &middot; Forced Non-Local OpenSSH SSHSIG Auth</span>
+              <span data-i18n="zh">四端自由解耦 &middot; 统一 /v1/mcp 单总线 &middot; 标准 MCP（mcp-serve / plane-worker）&middot; 非本地强制 SSH 公钥认证</span>
             </div>
           </div>
 
@@ -270,7 +270,7 @@
 
                 <rect x="848" y="130" width="236" height="38" rx="8" fill="#220c12" stroke="#ef4444" stroke-opacity="0.65"/>
                 <g font-family="-apple-system, BlinkMacSystemFont, Inter, PingFang SC, sans-serif">
-                  <text data-i18n="en" x="966" y="153" text-anchor="middle" fill="#fecaca" font-size="11" font-weight="700">Host Tools Locked &middot; fallbackSlots</text>
+                  <text data-i18n="en" x="966" y="153" text-anchor="middle" fill="#fecaca" font-size="11" font-weight="700">Host Tools Locked &middot; fallback_slots</text>
                   <text data-i18n="zh" x="966" y="153" text-anchor="middle" fill="#fecaca" font-size="11.4" font-weight="700">宿主工具锁死 &middot; 首包前跨节点容灾</text>
                 </g>
 
@@ -281,7 +281,7 @@
                   <text data-i18n="zh" x="848" y="225" fill="#fcd34d" font-size="13" font-weight="800">[4] 执行端（零大模型密钥节点）</text>
                 </g>
                 <rect x="848" y="238" width="236" height="50" rx="8" fill="#071622" stroke="#38bdf8" stroke-opacity="0.55"/>
-                <text x="860" y="258" fill="#7dd3fc" font-family="SF Mono, Menlo, monospace" font-size="11" font-weight="700">HTTPS MCP: molten mcp-serve</text>
+                <text x="860" y="258" fill="#7dd3fc" font-family="SF Mono, Menlo, monospace" font-size="11" font-weight="700">HTTP(S) MCP: molten mcp-serve</text>
                 <g font-family="-apple-system, BlinkMacSystemFont, Inter, PingFang SC, sans-serif" font-size="10.5">
                   <text data-i18n="en" x="860" y="276" fill="#cbd5e1">Direct standard MCP + auto SSH auth</text>
                   <text data-i18n="zh" x="860" y="276" fill="#cbd5e1">容器/GPU 机发布标准 MCP + 自动 SSH 鉴权</text>
@@ -346,8 +346,8 @@
 
                 <!-- Bottom Unified Distributed Perimeter Banner -->
                 <rect x="18" y="378" width="1084" height="40" rx="10" fill="#101827" stroke="#10b981" stroke-opacity="0.6" stroke-width="1.4"/>
-                <g font-family="-apple-system, BlinkMacSystemFont, Inter, PingFang SC, sans-serif" font-size="11.2" font-weight="700">
-                  <text data-i18n="en" x="560" y="403" text-anchor="middle" fill="#a7f3d0">Free Spatial Placement: Co-locate all 4 ends on 1 laptop OR split across 4 hosts &middot; Non-local traffic enforces GitHub-style SSH public-key auth (pure-Rust OpenSSH SSHSIG over HTTP/S, 0 SSH tunnels)</text>
+                <g font-family="-apple-system, BlinkMacSystemFont, Inter, PingFang SC, sans-serif" font-size="11" font-weight="700">
+                  <text data-i18n="en" x="560" y="403" text-anchor="middle" fill="#a7f3d0">Free Spatial Placement: Co-locate on 1 laptop or split across 4 hosts &middot; Non-local links enforce GitHub-style SSH auth (pure-Rust OpenSSH SSHSIG over HTTP/S, 0 tunnels)</text>
                   <text data-i18n="zh" x="560" y="403" text-anchor="middle" fill="#a7f3d0">空间拓扑完全自由：四端既可同机共驻，也可拆至四台异构主机 &middot; 所有跨机非本地流量强制 GitHub 风格 SSH 公钥认证（纯 Rust OpenSSH SSHSIG 走标准 HTTP/HTTPS，无需 SSH 隧道）</text>
                 </g>
               </svg>
@@ -552,15 +552,15 @@ curl -N https://hub.example.com/v1/messages \
                   <text data-i18n="zh" x="119" y="158" text-anchor="middle" fill="#cbd5e1">自动锁定环境参数并还原盲态句柄</text>
                 </g>
 
-                <!-- Top Branch: Direct HTTPS Standard MCP (molten mcp-serve) -->
+                <!-- Top Branch: Direct HTTP(S) Standard MCP (molten mcp-serve) -->
                 <path d="M226 80 L338 52" fill="none" stroke="#38bdf8" stroke-width="2.3" class="flow-anim"/>
                 <rect x="240" y="38" width="90" height="18" rx="4" fill="#071622" stroke="#38bdf8" stroke-opacity="0.6"/>
-                <text x="285" y="51" text-anchor="middle" fill="#7dd3fc" font-family="SF Mono, Menlo, monospace" font-size="9.2" font-weight="700">HTTPS + SSH</text>
+                <text x="285" y="51" text-anchor="middle" fill="#7dd3fc" font-family="SF Mono, Menlo, monospace" font-size="9.2" font-weight="700">HTTP(S) + SSH</text>
 
                 <rect x="340" y="14" width="326" height="62" rx="10" fill="#071622" stroke="#38bdf8" stroke-width="1.4"/>
                 <text x="356" y="36" fill="#7dd3fc" font-family="SF Mono, Menlo, monospace" font-size="11" font-weight="800">GPU Host: molten mcp-serve (:8320/mcp)</text>
                 <g font-family="-apple-system, BlinkMacSystemFont, Inter, PingFang SC, sans-serif" font-size="10.3">
-                  <text data-i18n="en" x="356" y="57" fill="#cbd5e1">0 LLM API keys &middot; Wraps any stdio/HTTP MCP over HTTPS</text>
+                  <text data-i18n="en" x="356" y="57" fill="#cbd5e1">0 LLM API keys &middot; Exposes stdio/HTTP MCP with SSH auth</text>
                   <text data-i18n="zh" x="356" y="57" fill="#cbd5e1">零大模型密钥 &middot; 本地 MCP 发布为带 SSH 鉴权 HTTP/S 服务</text>
                 </g>
 
@@ -602,12 +602,12 @@ molten mcp-serve --host 0.0.0.0 --port 8320 \
   --mcp-stdio npx -y @modelcontextprotocol/server-filesystem \
   /srv/cuda
 
-# On Hub config.toml: bind workspace -&gt; remote HTTPS MCP
+# On Hub config.toml: bind workspace -&gt; remote MCP endpoint
 [workspace_planes]
 "/srv/cuda" = "gpu_linux"
 [[plane_endpoints]]
 plane_id = "gpu_linux"
-mcp_url = "https://gpu.example.com:8320/mcp" # Auto SSH
+mcp_url = "http://gpu.example.com:8320/mcp" # Auto SSH (or https:// behind TLS proxy)
 
 # Option B (NAT container): dial outbound to Hub via SSH
 molten plane-worker --hub https://hub.example.com \
@@ -707,7 +707,7 @@ molten reasoning-worker --hub https://hub.example.com \
           <div class="end-card end-cyan">
             <div class="end-num"><span data-i18n="en">End 03 &middot; Execution End (0 Key)</span><span data-i18n="zh">第三端 &middot; 零密钥执行端</span></div>
             <h3><span data-i18n="en">Standard MCP Containers &amp; GPUs</span><span data-i18n="zh">标准 MCP 容器与远端 GPU 机</span></h3>
-            <p><span data-i18n="en">Expose any MCP server over HTTPS with <code>molten mcp-serve</code> or dial outbound from NAT via <code>plane-worker</code>. Zero LLM keys, zero built-in shell daemon.</span><span data-i18n="zh">可达主机用 <code>molten mcp-serve</code> 发布标准 HTTP/S MCP，内网主机用 <code>plane-worker</code> 出站；远端零大模型密钥、零内置执行器。</span></p>
+            <p><span data-i18n="en">Expose any MCP server over HTTP(S) with <code>molten mcp-serve</code> or dial outbound from NAT via <code>plane-worker</code>. Zero LLM keys, zero built-in shell daemon.</span><span data-i18n="zh">可达主机用 <code>molten mcp-serve</code> 发布标准 HTTP/S MCP，内网主机用 <code>plane-worker</code> 出站；远端零大模型密钥、零内置执行器。</span></p>
             <div class="end-cli">molten mcp-serve / plane-worker</div>
           </div>
           <div class="end-card end-green">
@@ -882,13 +882,13 @@ molten reasoning-worker --hub https://hub.example.com \
               <span data-i18n="zh">四端自由拓扑：标准 <code>mcp-serve</code>、零密钥执行与跨机 SSH 强鉴权</span>
             </h3>
             <p>
-              <span data-i18n="en">Co-locate on one machine or deploy a standalone 4th-end hub connecting HTTPS <code>molten mcp-serve</code>, outbound NAT <code>plane-worker</code> bridges, and remote reasoning peers over SSH public-key auth.</span>
+              <span data-i18n="en">Co-locate on one machine or deploy a standalone 4th-end hub connecting <code>molten mcp-serve</code>, outbound NAT <code>plane-worker</code> bridges, and remote reasoning peers over SSH public-key auth.</span>
               <span data-i18n="zh">既可单机共驻，也可独立部署第四端中枢，经 GitHub 风格 SSH 公钥认证互联远端 <code>molten mcp-serve</code>、内网 <code>plane-worker</code> 与跨机推理池。</span>
             </p>
             <details class="horizon-detail">
               <summary><span data-i18n="en">Shipped foundation -&gt; next horizon</span><span data-i18n="zh">查看现已交付底座与下一程演进</span></summary>
               <div class="horizon-detail-body">
-                <div><span data-i18n="en"><strong>Shipped:</strong> Standalone 4th-end hub, <code>molten mcp-serve</code> + <code>planeEndpoints</code> + outbound <code>plane-worker</code> pure MCP bridge, client fallback, and unified authenticated <code>POST /v1/mcp</code> bus, and forced non-local OpenSSH SSHSIG auth. <strong>Next:</strong> Multi-approver team RBAC &amp; hardware-attested mTLS fleet rotation.</span><span data-i18n="zh"><strong>现已交付：</strong>独立第四端中枢、<code>molten mcp-serve</code> 标准 HTTP/S MCP + <code>planeEndpoints</code> + <code>plane-worker</code> 出站桥接、未挂载回退控制端、统一鉴权 <code>POST /v1/mcp</code> 单总线及非本地强制 OpenSSH SSHSIG 公钥认证。<strong>下一程：</strong>多审批人团队 RBAC 与硬件证明级 mTLS 节点轮换。</span></div>
+                <div><span data-i18n="en"><strong>Shipped:</strong> Standalone 4th-end hub, <code>molten mcp-serve</code> + <code>plane_endpoints</code> + outbound <code>plane-worker</code> pure MCP bridge, client fallback, unified authenticated <code>POST /v1/mcp</code> bus, and forced non-local OpenSSH SSHSIG auth. <strong>Next:</strong> Multi-approver team RBAC &amp; hardware-attested mTLS fleet rotation.</span><span data-i18n="zh"><strong>现已交付：</strong>独立第四端中枢、<code>molten mcp-serve</code> 标准 HTTP/S MCP + <code>plane_endpoints</code> + <code>plane-worker</code> 出站桥接、未挂载回退控制端、统一鉴权 <code>POST /v1/mcp</code> 单总线及非本地强制 OpenSSH SSHSIG 公钥认证。<strong>下一程：</strong>多审批人团队 RBAC 与硬件证明级 mTLS 节点轮换。</span></div>
               </div>
             </details>
           </article>
@@ -941,7 +941,7 @@ molten reasoning-worker --hub https://hub.example.com \
             <details class="horizon-detail">
               <summary><span data-i18n="en">Shipped foundation -&gt; next horizon</span><span data-i18n="zh">查看现已交付底座与下一程演进</span></summary>
               <div class="horizon-detail-body">
-                <div><span data-i18n="en"><strong>Shipped:</strong> Co-hosted &amp; distributed <code>reasoningSlots</code> (<code>local</code>, <code>remote-peer</code>, outbound <code>molten reasoning-worker</code>), isolated cooldowns, live <code>backend-switch</code> &amp; pre-first-token <code>fallbackSlots</code>. <strong>Next:</strong> Same-turn concurrent multi-slot fan-out over shared <code>cb-*</code> memory.</span><span data-i18n="zh"><strong>现已交付：</strong>单机共驻与跨机 <code>reasoningSlots</code>（<code>local</code> / <code>remote-peer</code> / 出站 <code>molten reasoning-worker</code>）、独立冷却、<code>backend-switch</code> 热切与首包前 <code>fallbackSlots</code> 容灾。<strong>下一程：</strong>单回合内多槽并发扇出与合流。</span></div>
+                <div><span data-i18n="en"><strong>Shipped:</strong> Co-hosted &amp; distributed <code>reasoning_slots</code> (<code>local</code>, <code>remote-peer</code>, outbound <code>molten reasoning-worker</code>), isolated cooldowns, live <code>backend-switch</code> &amp; pre-first-token <code>fallback_slots</code>. <strong>Next:</strong> Same-turn concurrent multi-slot fan-out over shared <code>cb-*</code> memory.</span><span data-i18n="zh"><strong>现已交付：</strong>单机共驻与跨机 <code>reasoning_slots</code>（<code>local</code> / <code>remote-peer</code> / 出站 <code>molten reasoning-worker</code>）、独立冷却、<code>backend-switch</code> 热切与首包前 <code>fallback_slots</code> 容灾。<strong>下一程：</strong>单回合内多槽并发扇出与合流。</span></div>
               </div>
             </details>
           </article>
@@ -990,7 +990,7 @@ molten reasoning-worker --hub https://hub.example.com \
             <details class="horizon-detail">
               <summary><span data-i18n="en">Shipped foundation -&gt; next horizon</span><span data-i18n="zh">查看现已交付底座与下一程演进</span></summary>
               <div class="horizon-detail-body">
-                <div><span data-i18n="en"><strong>Shipped:</strong> Bidirectional <code>SyscallInterceptor</code> chain across local &amp; fabric planes (<code>ShortCircuit</code> bounce) plus pre-first-token <code>fallbackSlots</code> failover. <strong>Next:</strong> Policy-driven cross-model verifier &amp; failure-fingerprint loop breaker.</span><span data-i18n="zh"><strong>现已交付：</strong>覆盖本机与分布式执行面的双向 <code>SyscallInterceptor</code> 拦截链（<code>ShortCircuit</code> 当轮打回）与首包前 <code>fallbackSlots</code> 容灾。<strong>下一程：</strong>可插拔写前异构审查器与报错指纹死循环换脑策略。</span></div>
+                <div><span data-i18n="en"><strong>Shipped:</strong> Bidirectional <code>SyscallInterceptor</code> chain across local &amp; fabric planes (<code>ShortCircuit</code> bounce) plus pre-first-token <code>fallback_slots</code> failover. <strong>Next:</strong> Policy-driven cross-model verifier &amp; failure-fingerprint loop breaker.</span><span data-i18n="zh"><strong>现已交付：</strong>覆盖本机与分布式执行面的双向 <code>SyscallInterceptor</code> 拦截链（<code>ShortCircuit</code> 当轮打回）与首包前 <code>fallback_slots</code> 容灾。<strong>下一程：</strong>可插拔写前异构审查器与报错指纹死循环换脑策略。</span></div>
               </div>
             </details>
           </article>
@@ -1189,8 +1189,8 @@ codex -m gemini-3.1-pro-high</code></pre>
               <span class="route-badge">POST /v1/chat/completions</span>
               <h3>Qoder Desktop</h3>
               <p>
-                <span data-i18n="en">Keep Qoder visual diffs &amp; skills while hot-switching native CLI backends mid-chat.</span>
-                <span data-i18n="zh">保留可视化 Diff 与 <code>.qoder</code> 技能，对话中途随时下拉切换后端原生模型。</span>
+                <span data-i18n="en">Run <code>molten connect qoder</code> (or add the <code>providers</code> block below) to keep Qoder visual diffs &amp; skills while hot-switching native CLI backends mid-chat.</span>
+                <span data-i18n="zh">执行 <code>molten connect qoder</code>（或手动写入下方 <code>providers</code> 片段），保留可视化 Diff 与 <code>.qoder</code> 技能，对话中途随时切换后端原生模型。</span>
               </p>
               <div class="wiring-pills">
                 <span class="flow-pill flow-pill-amber">reminder strip</span>
@@ -1204,16 +1204,28 @@ codex -m gemini-3.1-pro-high</code></pre>
                 <button type="button" class="copy-btn" data-copy-target="code-qoder"><span class="copy-label"><span data-i18n="en">Copy</span><span data-i18n="zh">复制</span></span></button>
               </div>
               <pre><code id="code-qoder">{
-  "models": {
-    "customModels": [
-      {
-        "name": "molten / Gemini 3.1 Pro",
-        "model": "gemini-3.1-pro-high",
-        "protocol": "openai",
-        "baseUrl": "http://127.0.0.1:8318/v1",
-        "apiKey": "molten_CHANGE_ME"
-      }
-    ]
+  "providers": {
+    "qoder-custom-molten": {
+      "id": "qoder-custom-molten",
+      "displayName": "Molten",
+      "protocol": "openai",
+      "type": "openai-compatible",
+      "authType": "bearer",
+      "model": "gemini-3.1-pro-high",
+      "baseUrl": "http://127.0.0.1:8318/v1",
+      "apiKey": "molten_CHANGE_ME",
+      "models": [
+        {
+          "id": "gemini-3.1-pro-high",
+          "model": "gemini-3.1-pro-high",
+          "name": "gemini-3.1-pro-high",
+          "displayName": "gemini-3.1-pro-high",
+          "contextWindow": 128000,
+          "maxInputTokens": 128000,
+          "maxOutputTokens": 16384
+        }
+      ]
+    }
   }
 }</code></pre>
             </div>
@@ -1225,8 +1237,8 @@ codex -m gemini-3.1-pro-high</code></pre>
               <span class="route-badge">POST /v1/chat/completions</span>
               <h3>DeepSeek Harness (<code>dsh</code>)</h3>
               <p>
-                <span data-i18n="en">Use <code>dsh</code> as frontend client (96.0% SWE-bench) or as backend <code>dsh --profile acp</code>.</span>
-                <span data-i18n="zh">双向正交：既可作前端客户端（96.0% 解决率），也可作后端推理驱动。</span>
+                <span data-i18n="en">Run <code>molten connect dsh</code> (writes <code>settings.json</code>, <code>molten.patch.yml</code> &amp; <code>mcp.json</code>) to use <code>dsh</code> as frontend client (96.0% SWE-bench) or as backend <code>dsh --profile acp</code>.</span>
+                <span data-i18n="zh">执行 <code>molten connect dsh</code>（自动写入 <code>settings.json</code>、<code>molten.patch.yml</code> 与 <code>mcp.json</code>），既可作前端客户端（96.0% 解决率），也可作后端推理驱动。</span>
               </p>
               <div class="wiring-pills">
                 <span class="flow-pill flow-pill-green">96.0% Pass@1</span>
@@ -1236,17 +1248,34 @@ codex -m gemini-3.1-pro-high</code></pre>
             </div>
             <div class="wiring-code-wrap">
               <div class="wiring-code-top">
-                <span class="wiring-file-label">~/.dsh/profiles/default/cordis.patch.yml</span>
+                <span class="wiring-file-label">~/.dsh/settings.json</span>
                 <button type="button" class="copy-btn" data-copy-target="code-dsh"><span class="copy-label"><span data-i18n="en">Copy</span><span data-i18n="zh">复制</span></span></button>
               </div>
-              <pre><code id="code-dsh">providers:
-  molten:
-    api: openai-completions
-    baseUrl: http://127.0.0.1:8318/v1
-    apiKey: molten_CHANGE_ME
-    models:
-      - id: gemini-3.1-pro-high
-      - id: claude-opus-4-6-thinking</code></pre>
+              <pre><code id="code-dsh">{
+  "providers": {
+    "molten": {
+      "id": "molten",
+      "displayName": "Molten",
+      "protocol": "openai",
+      "type": "openai-compatible",
+      "authType": "bearer",
+      "model": "gemini-3.1-pro-high",
+      "baseUrl": "http://127.0.0.1:8318/v1",
+      "apiKey": "molten_CHANGE_ME",
+      "models": [
+        {
+          "id": "gemini-3.1-pro-high",
+          "model": "gemini-3.1-pro-high",
+          "name": "gemini-3.1-pro-high",
+          "displayName": "gemini-3.1-pro-high",
+          "contextWindow": 128000,
+          "maxInputTokens": 128000,
+          "maxOutputTokens": 16384
+        }
+      ]
+    }
+  }
+}</code></pre>
             </div>
           </div>
 
@@ -1289,12 +1318,12 @@ mcp_only = true</code></pre>
               <span class="route-badge">Default-On Kernel Features</span>
               <h3>Vault &amp; Multi-Env</h3>
               <p>
-                <span data-i18n="en">Pre-spill reversible <code>$MOLTEN_VAULT</code> handles &amp; per-environment <code>local_mcp_&lt;env&gt;</code> routing.</span>
-                <span data-i18n="zh">写盘前可逆 <code>$MOLTEN_VAULT</code> 密钥置换与多环境 <code>local_mcp_&lt;env&gt;</code> 路由。</span>
+                <span data-i18n="en">Pre-spill reversible <code>$MOLTEN_VAULT</code> handles &amp; unified <code>local_mcp</code> multi-plane routing.</span>
+                <span data-i18n="zh">写盘前可逆 <code>$MOLTEN_VAULT</code> 密钥置换与统一 <code>local_mcp</code> 多执行面池内路由。</span>
               </p>
               <div class="wiring-pills">
                 <span class="flow-pill flow-pill-amber">$MOLTEN_VAULT</span>
-                <span class="flow-pill flow-pill-green">local_mcp_gpu</span>
+                <span class="flow-pill flow-pill-green">local_mcp</span>
                 <span class="flow-pill flow-pill-blue">molten mcp</span>
               </div>
             </div>
@@ -1675,12 +1704,12 @@ OPENAI_BASE_URL="http://127.0.0.1:8318/v1" codex -m deepseek-v4-pro</code></pre>
 
               <div class="bar-item" style="margin-top: 6px;">
                 <div class="bar-meta">
-                  <span class="bar-name highlight"><span data-i18n="en">Median Task Cost (Direct vs. molten)</span><span data-i18n="zh">SWE 单题中位花费（直连 vs. molten）</span></span>
+                  <span class="bar-name highlight"><span data-i18n="en">SWE Median Cost (Qoder Native vs. +dsh)</span><span data-i18n="zh">SWE 单题中位花费（Qoder 直连 vs. +dsh）</span></span>
                   <span class="bar-val blue">1.17&cent; vs 1.26&cent; (+0.09&cent;)</span>
                 </div>
                 <div class="bar-note">
-                  <span data-i18n="en">99.2%&ndash;99.4% Turn-2 cache hit rate &middot; 2&ndash;3 ms median local MCP latency</span>
-                  <span data-i18n="zh">二轮前缀缓存中位命中率 99.2%&ndash;99.4% &middot; 本地 MCP 转发中位仅 2&ndash;3 ms</span>
+                  <span data-i18n="en">+0.09&cent;&ndash;0.52&cent; across all 4 molten setups &middot; 99.2%&ndash;99.4% Turn-2 cache hit &middot; 2&ndash;3 ms local MCP</span>
+                  <span data-i18n="zh">全部 4 组桥接中位增幅 +0.09&ndash;0.52 美分 &middot; 二轮缓存命中 99.2%&ndash;99.4% &middot; 本地 MCP 2&ndash;3 ms</span>
                 </div>
               </div>
             </div>
@@ -1934,9 +1963,14 @@ OPENAI_BASE_URL="http://127.0.0.1:8318/v1" codex -m deepseek-v4-pro</code></pre>
             <div class="telemetry-grid">
               <div class="code-card">
                 <div class="code-card-head"><span>Kernel &amp; Fabric Boundaries</span><span>1&ndash;3</span></div>
-                <pre><code>1. Never a remote shell daemon: mcp-serve &amp; plane-worker bridge standard MCP only; unmounted planes fall back to client.
-2. fallback_slots triggers only before the first output chunk; sticky on a backup applies when no slot is explicitly pinned, the current backup stays in the failover chain and uncooled, and resolves the requested model; mid-turn plane rebinds update bindings immediately (immediate=true, stagedForReload=false), with upstream MCP mounts aligned on subsequent session preparation/load.
-3. AEAD $MOLTEN_VAULT (state.db + 0600 vault.key) scans UTF-8 regex matches across spill/, cb-*.txt &amp; failover replays (custom pattern length limit 4,096 bytes; no images/binaries).</code></pre>
+                <pre><code>1. Never a remote shell daemon: mcp-serve &amp; plane-worker bridge standard MCP only;
+   unmounted planes fall back to the active control client.
+2. Pre-first-token failover only: fallback_slots triggers before the first output chunk
+   and stays sticky while healthy (unless another slot is explicitly pinned or cannot
+   serve the requested model); mid-turn plane rebinds update bindings immediately, with
+   upstream MCP mounts aligned on subsequent session preparation/load.
+3. AEAD $MOLTEN_VAULT (state.db + 0600 vault.key) scans UTF-8 regex matches across
+   spill/, cb-*.txt &amp; failover replays (up to 4,096 B/pattern; no images/binaries).</code></pre>
               </div>
               <div class="code-card">
                 <div class="code-card-head"><span>$ molten doctor &amp;&amp; molten auth whoami</span><span>4&ndash;5</span></div>
@@ -1968,8 +2002,8 @@ OPENAI_BASE_URL="http://127.0.0.1:8318/v1" codex -m deepseek-v4-pro</code></pre>
               <span data-i18n="zh">运行时内核与普通本地 HTTP 转发代理的核心区别</span>
             </summary>
             <p>
-              <span data-i18n="en">HTTP proxies forward stateless packets and forget them. <code>molten</code> owns persistent session memory trees (<code>BranchBook</code>), locks off backend host tools, projects client tools into per-environment <code>local_mcp_&lt;env&gt;</code> servers, intercepts tool I/O for reversible <code>$MOLTEN_VAULT</code> protection, and migrates live sessions across vendor loops.</span>
-              <span data-i18n="zh">普通代理只做无状态报文透传；<code>molten</code> 持久化管理会话记忆树、物理锁死后端宿主工具、派生多环境 <code>local_mcp_&lt;env&gt;</code> 总线、在工具总线上执行写前可逆脱敏，并在异构原生循环间热迁移会话状态。</span>
+              <span data-i18n="en">HTTP proxies forward stateless packets and forget them. <code>molten</code> owns persistent session memory trees (<code>BranchBook</code>), locks off backend host tools, projects client tools over a unified <code>local_mcp</code> bus with in-pool multi-plane routing, intercepts tool I/O for reversible <code>$MOLTEN_VAULT</code> protection, and migrates live sessions across vendor loops.</span>
+              <span data-i18n="zh">普通代理只做无状态报文透传；<code>molten</code> 持久化管理会话记忆树、物理锁死后端宿主工具、通过统一 <code>local_mcp</code> 总线在池内按执行面路由工具调用、在总线上执行写前可逆脱敏，并在异构原生循环间热迁移会话状态。</span>
             </p>
           </details>
 
@@ -1979,8 +2013,8 @@ OPENAI_BASE_URL="http://127.0.0.1:8318/v1" codex -m deepseek-v4-pro</code></pre>
               <span data-i18n="zh">多环境路由如何避免 <code>N &times; M</code> 工具名复制膨胀</span>
             </summary>
             <p>
-              <span data-i18n="en">Client tools share the same schema across environments. <code>molten</code> mounts one clean <code>local_mcp_&lt;env&gt;</code> server per bound environment and locks target routing parameters onto calls before returning them to your client (<code>inject_plane_key = false</code> supported for strict-schema clients).</span>
-              <span data-i18n="zh">不同环境的工具参数结构完全一致。<code>molten</code> 为每个环境挂载独立的 <code>local_mcp_&lt;环境名&gt;</code>，发回客户端执行时强制锁定写入目标环境参数（严格校验 Schema 的客户端可设 <code>inject_plane_key = false</code>）。</span>
+              <span data-i18n="en">Client tools share the same schema across environments. <code>molten</code> exposes one clean <code>local_mcp</code> server to the reasoning runtime, routes calls inside the pool per bound plane, and locks target routing parameters before dispatching or returning them to your client (<code>inject_plane_key = false</code> supported for strict-schema clients).</span>
+              <span data-i18n="zh">不同环境的工具参数结构完全一致。<code>molten</code> 对上游始终暴露统一的 <code>local_mcp</code> 服务，在池内按绑定执行面分发，并在派发远端或回传客户端前强制锁定目标环境参数（严格校验 Schema 的客户端可设 <code>inject_plane_key = false</code>）。</span>
             </p>
           </details>
 
@@ -2001,8 +2035,8 @@ OPENAI_BASE_URL="http://127.0.0.1:8318/v1" codex -m deepseek-v4-pro</code></pre>
               <span data-i18n="zh">防止模型私自调用 <code>molten_*</code> 管理工具越权切环境或关脱敏</span>
             </summary>
             <p>
-              <span data-i18n="en"><code>molten</code> never auto-executes model-initiated <code>molten_*</code> calls internally; every call suspends back to your client's approval prompt and remains bounded by server-side <code>allowed_planes</code> whitelists.</span>
-              <span data-i18n="zh">内核严禁在内部静默自执行模型发起的 <code>molten_*</code> 调用，一律挂起退回客户端交由权限弹窗审批，并受服务端 <code>allowed_planes</code> 白名单硬约束。</span>
+              <span data-i18n="en"><code>molten</code> never auto-executes model-initiated <code>molten_*</code> calls internally; every call suspends back to your client's approval prompt, and plane targets are strictly validated against ID syntax and declared templates or active fabric planes.</span>
+              <span data-i18n="zh">内核严禁在内部静默自执行模型发起的 <code>molten_*</code> 调用，一律挂起退回客户端交由人类权限弹窗审批，且执行面目标严格校验 ID 语法及已声明模板或活跃 Fabric 平面。</span>
             </p>
           </details>
 
@@ -2012,8 +2046,8 @@ OPENAI_BASE_URL="http://127.0.0.1:8318/v1" codex -m deepseek-v4-pro</code></pre>
               <span data-i18n="zh">默认全开的 <code>[features]</code> 与纯净本地 <code>/v1/mcp</code> 单总线</span>
             </summary>
             <p>
-              <span data-i18n="en">All 4 <code>[features]</code> flags default to <code>true</code> so multi-plane routing, single-source interceptors, AEAD <code>$MOLTEN_VAULT</code>, and distributed fabric work out of the box (any flag can still be toggled off). In pure-local mode, unified <code>POST /v1/mcp</code> exposes only the 17 <code>molten_*</code> tools and zero always-error placeholder workspace tools.</span>
-              <span data-i18n="zh">四项 <code>[features]</code> 开关默认全为 <code>true</code>，开箱即支持多执行面、单源拦截链、AEAD <code>$MOLTEN_VAULT</code> 与分布式互联（亦可按需逐项关闭）；纯本地模式下统一 <code>POST /v1/mcp</code> 仅暴露 17 项 <code>molten_*</code> 控制与会话工具，绝不暴露恒报错的占位工作区工具。</span>
+              <span data-i18n="en">All 4 <code>[features]</code> flags default to <code>true</code> so multi-plane model expansion, single-source interceptors, AEAD <code>$MOLTEN_VAULT</code>, and distributed fabric work out of the box (any flag can still be toggled off). In pure-local mode, unified <code>POST /v1/mcp</code> exposes only the 17 <code>molten_*</code> tools and zero placeholder workspace tools.</span>
+              <span data-i18n="zh">四项 <code>[features]</code> 开关默认全为 <code>true</code>，开箱即支持多执行面模型展开、单源拦截链、AEAD <code>$MOLTEN_VAULT</code> 与分布式互联（亦可按需逐项关闭）；纯本地模式下统一 <code>POST /v1/mcp</code> 仅暴露 17 项 <code>molten_*</code> 控制与会话工具，不暴露冗余占位工作区工具。</span>
             </p>
           </details>
 
@@ -2023,8 +2057,8 @@ OPENAI_BASE_URL="http://127.0.0.1:8318/v1" codex -m deepseek-v4-pro</code></pre>
               <span data-i18n="zh">现已交付能力与下一程演进划分</span>
             </summary>
             <p>
-              <span data-i18n="en"><strong>Shipped today:</strong> Multi-protocol ingress, single SQLite WAL <code>state.db</code>, <code>30 KB -&gt; ~200 B</code> delta continuation, <code>x-molten-session-id</code> / <code>molten_session_sync</code> tail catch-up / multi-turn <code>/activate</code> takeover, 5 drivers (<code>acp</code>, <code>dsh</code>, <code>claude-code</code>, <code>codex</code>, <code>gemini-api</code>), 4-end free fabric (<code>molten mcp-serve</code> + <code>planeEndpoints</code> + outbound <code>plane-worker</code>, <code>reasoningSlots</code> + outbound <code>reasoning-worker</code> + sticky <code>fallbackSlots</code>), unified authenticated <code>POST /v1/mcp</code> + <code>molten connect</code>, pure-Rust OpenSSH SSHSIG auth, &amp; restart-safe AEAD <code>$MOLTEN_VAULT</code>. <strong>Next horizons:</strong> Single-turn concurrent multi-slot fan-out, pre-disk cross-model verifier, <code>git</code>/Jujutsu tree-hash lockstep &amp; egress command blocking.</span>
-              <span data-i18n="zh"><strong>现已交付：</strong>多协议接入、单一 SQLite WAL <code>state.db</code>、<code>30 KB -&gt; ~200 B</code> 增量续接、<code>x-molten-session-id</code> / <code>molten_session_sync</code> 尾窗同步 / 多轮 <code>/activate</code> 跨协议热接管、五大驱动（<code>acp</code> / <code>dsh</code> / <code>claude-code</code> / <code>codex</code> / <code>gemini-api</code>）、四端双向自由互联（<code>molten mcp-serve</code> + <code>planeEndpoints</code> + <code>plane-worker</code>、<code>reasoningSlots</code> + <code>reasoning-worker</code> + 粘性 <code>fallbackSlots</code>）、统一鉴权 <code>POST /v1/mcp</code> 与一键 <code>molten connect</code>、纯 Rust OpenSSH SSHSIG 认证与重启安全 AEAD <code>$MOLTEN_VAULT</code>。<strong>下一程演进：</strong>单回合多槽并发协同、写前异构快审、代码快照哈希原子回滚及公网外联命令阻断。</span>
+              <span data-i18n="en"><strong>Shipped today:</strong> Multi-protocol ingress, single SQLite WAL <code>state.db</code>, <code>30 KB -&gt; ~200 B</code> delta continuation, <code>x-molten-session-id</code> / <code>molten_session_sync</code> tail catch-up / multi-turn <code>/activate</code> takeover, 5 drivers (<code>acp</code>, <code>dsh</code>, <code>claude-code</code>, <code>codex</code>, <code>gemini-api</code>), 4-end free fabric (<code>molten mcp-serve</code> + <code>plane_endpoints</code> + outbound <code>plane-worker</code>, <code>reasoning_slots</code> + outbound <code>reasoning-worker</code> + sticky <code>fallback_slots</code>), unified authenticated <code>POST /v1/mcp</code> + <code>molten connect</code>, pure-Rust OpenSSH SSHSIG auth, &amp; restart-safe AEAD <code>$MOLTEN_VAULT</code>. <strong>Next horizons:</strong> Single-turn concurrent multi-slot fan-out, pre-disk cross-model verifier, <code>git</code>/Jujutsu tree-hash lockstep &amp; egress command blocking.</span>
+              <span data-i18n="zh"><strong>现已交付：</strong>多协议接入、单一 SQLite WAL <code>state.db</code>、<code>30 KB -&gt; ~200 B</code> 增量续接、<code>x-molten-session-id</code> / <code>molten_session_sync</code> 尾窗同步 / 多轮 <code>/activate</code> 跨协议热接管、五大驱动（<code>acp</code> / <code>dsh</code> / <code>claude-code</code> / <code>codex</code> / <code>gemini-api</code>）、四端双向自由互联（<code>molten mcp-serve</code> + <code>plane_endpoints</code> + <code>plane-worker</code>、<code>reasoning_slots</code> + <code>reasoning-worker</code> + 粘性 <code>fallback_slots</code>）、统一鉴权 <code>POST /v1/mcp</code> 与一键 <code>molten connect</code>、纯 Rust OpenSSH SSHSIG 认证与重启安全 AEAD <code>$MOLTEN_VAULT</code>。<strong>下一程演进：</strong>单回合多槽并发协同、写前异构快审、代码快照哈希原子回滚及公网外联命令阻断。</span>
             </p>
           </details>
         </div>

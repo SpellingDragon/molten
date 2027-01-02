@@ -11,7 +11,7 @@
 ## 分支与改动边界
 
 - 保持每个 PR 聚焦单一明确目标，避免顺带格式化或重构无关模块。
-- 严守 5-crate 单向依赖拓扑：`molten-core` -> `molten-mcp` / `molten-drivers` -> `molten-server` -> `molten-cli`，不得将 HTTP 路由或子进程细节回流至 `molten-core`；全部运行态持久化统一落盘至 `StateDb`（`<state-dir>/state.db`），禁止新增模块外隐藏表或独立 JSON 会话账本。
+- 严守 5-crate 单向依赖 DAG：`molten-core` 为零内部依赖底座，`molten-mcp` 与 `molten-drivers` 并列且仅依赖 `molten-core`，`molten-server` 依赖前三者，`molten-cli` 依赖全部 4 个内部 crate，不得将 HTTP 路由或子进程细节回流至 `molten-core`；全部运行态持久化统一落盘至 `StateDb`（`<state-dir>/state.db`），禁止新增模块外隐藏表或独立 JSON 会话账本。
 - 禁止引入按客户端品牌名或 `User-Agent` 硬编码分发的路由层；下游客户端协议特征统一沉淀为 `molten-core::anchors` 与 `molten-core::history` 中的可泛化结构锚点。
 - 遵守工作区静态检查红线：`unsafe_code = "deny"`（除 `molten-drivers::proc_group` 等受控 Unix 进程组信号封装外），提交代码中不得残留 `dbg!` 或 `todo!`。
 

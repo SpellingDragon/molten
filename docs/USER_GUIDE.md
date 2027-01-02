@@ -152,7 +152,7 @@ molten serve
 - **Option A — Remote box is behind NAT / firewall (dials outbound to Hub)**:
   ```sh
   molten plane-worker \
-    --hub https://hub.example.com:8318 \
+    --hub https://hub.example.com \
     --plane gpu_box \
     --harness claude \
     --workspace /workspace/project \
@@ -170,10 +170,10 @@ molten serve
 
 ```sh
 # Authenticate once over HTTP(S) with your local SSH key (persistent while key remains authorized)
-export MOLTEN_TOKEN="$(molten auth login --hub https://hub.example.com:8318 --json | jq -r .token)"
+export MOLTEN_TOKEN="$(molten auth login --hub https://hub.example.com --json | jq -r .token)"
 
 # Notice /p/gpu_box in the Base URL:
-export ANTHROPIC_BASE_URL="https://hub.example.com:8318/p/gpu_box"
+export ANTHROPIC_BASE_URL="https://hub.example.com/p/gpu_box"
 export ANTHROPIC_API_KEY="$MOLTEN_TOKEN"
 claude --model gemini-3.1-pro-high
 ```
@@ -311,8 +311,8 @@ kind = "dsh"
 What `molten` does automatically under the hood (all `[features]` enabled by default):
 1. **Single-Session Self-Healing & Sticky Slot Failover**:
    - If a local CLI subprocess exits unexpectedly or loses a single session after an interrupt, `molten` **does not** trip a global slot cooldown — before the first output chunk is sent, it silently rebuilds a fresh session on the **same slot** from its `state.db` transcript and retries once.
-   - With healthy `fallback_slots` configured and available, a single `is_failover_eligible` failure (Timeout/Spawn/401/403/408/429/5xx, etc.) before the first output chunk fails over to `backup_slot` and cools the primary slot for `30s` (`FAILOVER_COOLDOWN_MS`), replaying a redacted transcript when `features.vault_redaction` is enabled. With no backup slot available to switch to: `429` rate limits cool for `60s` (returns `429`), `401` cools for `60s` (returns `424`), and `403` cools for `600s` (returns `424`); Timeout/`is_slot_fault()` failures accumulate via `record_failure` and cool for `60s` only after `>=3` consecutive failures (Timeout returns `504` on that failure), with no failover on this path. Non-slot session-level faults do not count toward slot cooldown.
-   - Once a session has failed over to a healthy `backup_slot`, it **stays sticky** on that bound backup slot (keeps `backup_slot` instead of reverting) even after `primary_slot`'s cooldown expires **provided** the request did not explicitly specify a slot prefix, the bound backup slot remains in the failover chain of the resolved slot and is not cooling down, and `resolve_model_for_slot` resolves the requested model on it (no `fallback_model_for_slot` fallback); otherwise the session switches to this turn's resolved slot, avoiding blind thrashing.
+   - With healthy `fallback_slots` configured and available, a single failover-eligible error before the first output chunk (timeout, spawn error, `401`/`403`/`408`/`429`/`5xx`, etc.) switches immediately to `backup_slot`, cools the primary slot for `30s`, and replays the session transcript (redacted when `features.vault_redaction` is enabled). When no backup slot is available: `429` rate limits cool for `60s` (returning `429`), `401` cools for `60s` (`424`), `403` cools for `600s` (`424`), and timeout or slot-level faults trigger a `60s` cooldown only after `>= 3` consecutive failures (returning `504` on timeout). Non-slot session glitches do not count toward slot cooldown.
+   - Once a session has failed over to a healthy `backup_slot`, it **stays sticky** there even after `primary_slot`'s cooldown expires — as long as the request does not explicitly pin another slot prefix, `backup_slot` remains healthy in the failover chain, and it can serve the requested model directly; otherwise the session switches cleanly to the newly resolved slot without blind thrashing.
 2. **Restart-Safe AEAD `$MOLTEN_VAULT` Redaction**:
    - Traditional `<REDACTED>` filters break coding agents when the model writes literal `<REDACTED>` back into config files.
    - `molten` replaces 9 built-in secret formats (AWS, GitHub, OpenAI/Anthropic keys, JWTs, PEM blocks, Bearer tokens, plus custom regexes) with fixed-width `$MOLTEN_VAULT_<16-hex>` handles before writing `spill/` files, `> 32 KiB` `cb-*.txt` context blocks, or failover replay prompts.
@@ -361,7 +361,7 @@ molten auth whoami --hub https://...   # Verify your SSH public-key identity aga
 
 **Q1: Why did I get `429 Too Many Requests` (`backend <id> cooling down (rate_limited)`) vs. `502 Bad Gateway`?**
 - **`429 cooling down (rate_limited)`**: Your upstream model account genuinely hit a rate limit or subscription credit/usage limit. `molten` puts that specific slot into a cooldown (`60s` for rate limits or stateful no-backup `401`, `30s` on failover switch, `600s` for `403` or `gemini-api` `401`/`403` rejects) in `state.db` (`backend_cooldowns`) and automatically routes new turns to healthy `fallback_slots` (staying sticky on the backup slot while healthy). Switch models/slots or wait for quota reset.
-- **`502 upstream harness failed`**: A single request failed on the upstream CLI even after `molten`'s automatic 1x same-slot session rebuild. Non-slot session-level faults do not count toward slot cooldown; Timeout or `is_slot_fault()` failures do accumulate via `record_failure` and still cool the slot for `60s` once consecutive failures reach the threshold (`>=3`).
+- **`502 upstream harness failed`**: A single request failed on the upstream CLI even after `molten`'s automatic 1x same-slot session rebuild. Non-slot session glitches do not count toward slot cooldown; timeout or slot-level faults accumulate and cool the slot for `60s` once consecutive failures reach `>= 3`.
 
 **Q2: Why did I get `424 Failed Dependency`?**
 - The backend CLI on your reasoning host is not logged in or is missing its upstream API key (for example `GEMINI_API_KEY` or `claude login`). Log in on the reasoning host and either wait for the slot cooldown in `state.db` (`backend_cooldowns`) to expire or clear that slot's cooldown entry after stopping the hub.

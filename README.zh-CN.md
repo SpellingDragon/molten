@@ -6,7 +6,7 @@
 
 > **单机即装即用（60 秒接入）**：把 Claude Code、Codex、Qoder、`dsh` 等任意客户端接入本机官方有状态推理运行时（`agy`、`dsh`、`claude`），让每个模型跑在它出厂原生的推理循环里，同时把文件读写、环境路由与权限审批 **100% 留在你自己的客户端**。
 >
-> **四端自由拓扑 · 双向自由互联（同一 `< 15 MB` 二进制）**：既可与任一端同机共驻，也可作为独立的 **第四端会话中枢（Session Hub）** 部署——自由互联任意控制端（凭 `x-molten-session-id` 零历史前缀跨协议热接管）、执行端双向标准 MCP 节点（远端零密钥主机以 `molten mcp-serve` 发布标准 HTTP(S) MCP 供 `plane_endpoints` 直连，或 NAT 主机以 `molten plane-worker` 出站注册，**绝不内置远程命令执行器**）以及推理端分布式槽位（`local` / `remote-peer` / `molten reasoning-worker` 出站注册，支持首包前 `fallback_slots` 自动容灾重放），所有跨机非本地流量统一采用 **GitHub 风格 SSH 公钥认证**（封装系统 `ssh-keygen -Y`，走普通 HTTP/HTTPS 换取短期 `Bearer` 令牌，无需 SSH 隧道）。
+> **四端自由拓扑 · 双向自由互联（同一 `< 15 MB` 二进制）**：既可与任一端同机共驻，也可作为独立的 **第四端会话中枢（Session Hub）** 部署——自由互联任意控制端（凭 `x-molten-session-id` 零历史前缀跨协议热接管）、执行端双向标准 MCP 节点（远端零密钥主机以 `molten mcp-serve` 发布标准 HTTP(S) MCP 供 `plane_endpoints` 直连，或 NAT 主机以 `molten plane-worker` 出站注册，**绝不内置远程命令执行器**）以及推理端分布式槽位（`local` / `remote-peer` / `molten reasoning-worker` 出站注册，支持首包前 `fallback_slots` 自动容灾重放），所有跨机非本地流量统一采用 **GitHub 风格 SSH 公钥认证**（纯 Rust OpenSSH SSHSIG 进程内验签，走普通 HTTP/HTTPS 换取持久 `Bearer` 令牌，删公钥即吊销，无需 SSH 隧道）。
 
 ![molten 实时会话与工具调用总线演示](assets/readme/live-demo.gif)
 
@@ -121,7 +121,7 @@ codex -m gemini-3.1-pro-high
 }
 ```
 
-**DeepSeek Harness (`dsh`)**（`~/.dsh/settings.json` 中的 `providers.molten` JSON 片段，与 `molten connect dsh` 产物一致；`~/.dsh/molten.patch.yml` 是 Cordis 补丁而非顶层 `providers:` 字典）：
+**DeepSeek Harness (`dsh`)**（`~/.dsh/settings.json` 中的 `providers.molten` JSON 片段；`molten connect dsh` 会同步写入 `~/.dsh/molten.patch.yml` 与 `~/.dsh/mcp.json`）：
 
 ```json
 {
@@ -198,7 +198,7 @@ sequenceDiagram
     participant Backend as 原生推理运行时<br/>agy acp / dsh / claude-code / codex (内置工具已锁死)
 
     Client->>Molten: 发送标准 OpenAI 或 Anthropic 请求（带完整历史消息）
-    Molten->>Backend: 仅投递本轮新增增量（~200 B）+ 按环境挂载纯净 local_mcp 服务
+    Molten->>Backend: 仅投递本轮新增增量（~200 B）+ 挂载纯净 local_mcp 工具总线
     Backend->>Molten: 在原生推理循环内通过 stdio MCP 发起工具调用
     Molten-->>Client: 还原 $MOLTEN_VAULT 占位符 + 锁定目标环境参数，返回标准 tool_calls
     Note over Client: 在你的受控工作区或目标环境中执行<br/>（完整保留你的 Diff 审查与权限确认弹窗）
@@ -218,13 +218,12 @@ upstream = "acp"
 [features]
 multi_plane = true              # 控制 /v1/models 是否展开 @plane 模型变体（北向 MCP 服务名恒为 local_mcp，池内多平面路由）
 syscall_interceptors = true     # 开启覆盖全环境的工具调用/返回双向拦截管线
-vault_redaction = true          # 开启写盘前 $MOLTEN_VAULT_xxxx 可逆密钥脱敏与参数自动还原
+vault_redaction = true          # 开启写盘前 $MOLTEN_VAULT_<16-hex> 可逆密钥脱敏与参数自动还原
 distributed_fabric = true       # 开启 /v1/fabric/* 四端双向执行面与推理面自由互联
 
 [acp]
 bin = "agy"
 mcp_only = true
-allowed_planes = ["local", "gpu_linux"]
 
 [dsh]
 enabled = true
@@ -232,7 +231,6 @@ bin = "dsh"
 dsh_profile = "acp"
 models = ["deepseek-flash", "deepseek-v4-pro"]
 mcp_only = true
-allowed_planes = ["local", "gpu_linux"]
 
 [[execution_planes]]
 id = "gpu_linux"
@@ -244,7 +242,7 @@ params = { target = "gpu-dev-01", workdir = "/workspace/repo" }
 # 非本地 URL 自动走 SSH 公钥认证（`molten auth add-key`）；NAT/内网主机可改用 `molten plane-worker` 出站连接中枢。
 # [[plane_endpoints]]
 # plane_id = "gpu_linux"
-# mcp_url = "https://gpu.example.com:8320/mcp"
+# mcp_url = "http://gpu.example.com:8320/mcp"   # 如需 https:// 可前置 TLS 反向代理
 
 # 可选：混合编排本机、远程直连与出站注册的推理节点，并配置首包前自动容灾槽位
 # [[reasoning_slots]]
@@ -262,7 +260,7 @@ params = { target = "gpu-dev-01", workdir = "/workspace/repo" }
 
 - **四端自由拓扑、标准 `mcp-serve` 与纯 Rust SSH 强鉴权（`distributed_fabric = true`，默认开启）**：`molten` 既可与任一端同机共驻，也可独立部署为第四端会话中枢。网络可达的零密钥执行主机通过 `molten mcp-serve --host 0.0.0.0 --port 8320 --mcp-stdio <cmd...>` 发布标准 HTTP(S) MCP 并在中枢以 `[[plane_endpoints]]`（或零常驻 `ssh://`）直连，NAT/容器主机通过 `molten plane-worker --hub https://<hub> --plane gpu_linux --mcp-stdio <cmd...>` 主动出站注册；Hub、`mcp-serve`、各类 Worker 与控制面 CLI 的所有非本地请求均自动走 **GitHub 风格 SSH 公钥认证**（纯 Rust `ssh-key` 内存 SSHSIG 验签，默认 `token_ttl_secs = 0` 持久化于 `state.db`，删公钥即吊销）。推理节点支持 `local`、`remote-peer` 与 `molten reasoning-worker`，具备**健康 failover 槽位粘性**（主槽位冷却到期后仍沿用健康备用暖会话不毁上下文）、`auto`/`default` 与 `-YYYYMMDD` 日期后缀解析以及无竞态取消收敛。
 - **零历史前缀跨协议热接管与一轮尾部追平（`x-molten-session-id`、`molten_session_sync`）**：每次流式或非流式响应均返回 `x-molten-session-id` 与 `x-molten-backend-slot` 响应头。任意第二客户端（即使在 OpenAI Chat/Responses 与 Anthropic Messages 间切换）可通过 `molten_session_sync` 省略 `since_seq` 一轮拉回最新尾部窗口与冷会话 `openingSummary`，或发 `/activate` 夺回多轮桌面窗口，实现零历史重传无缝续接。
-- **纯本地零占位工具的多环境路由（`multi_plane = true`，默认开启）**：纯本地 `/v1/mcp` 仅暴露干净控制工具（不再吐出 8 个必报错占位工作区工具）。当会话绑定分离远端平面时，`molten` 按需自动刷新冷端点远端目录，并在运行期剥离模型误传的子代理 `isolation` 参数，同时把客户端专属交互工具原路回退给活跃控制端。
+- **纯本地零占位工具的多环境路由（`multi_plane = true`，默认开启）**：纯本地 `/v1/mcp` 仅暴露干净控制工具，不暴露冗余占位工作区工具。当会话绑定分离远端平面时，`molten` 按需自动刷新冷端点远端目录，并在运行期剥离模型误传的子代理 `isolation` 参数，同时把客户端专属交互工具原路回退给活跃控制端。
 - **重启安全的 AEAD 可逆密钥脱敏（`vault_redaction = true`，默认开启）**：单向脱敏把密钥替换成 `<REDACTED>` 后，模型下一步改文件极易把 `<REDACTED>` 字面量写进源码造成损坏。`molten` 在引擎、工具池与统一总线间共享唯一 `SessionVaultStore`（`state.db` + `0600` `vault.key` 的 `ChaCha20-Poly1305` AEAD 加密存储）与 `InterceptorChain`，父子代理自动共享 Vault 作用域；`spill/`、外置 `>32 KiB` `cb-*.txt` 与 failover 重放消息写盘或转发前全部脱敏为 `$MOLTEN_VAULT_<16-hex>`，出站执行前再于内存精准还原。
 - **统一自描述 MCP 总线（`molten mcp` / `POST /v1/mcp`）**：在客户端配置中挂载单一入口（`"command": "molten", "args": ["mcp"]`，由 `molten connect` 自动写入）即可使用全部 17 项控制工具、一轮 `molten_session_sync`、运行时上下文与远端平面工具调用（兼容路由 `/v1/planes/:plane_id/mcp` 同样强制走统一认证总线），并支持基于 `fs4` 内核文件锁按需自唤醒本机中枢。若**模型自己**尝试调用任何 `molten_*` 控制工具，`molten` 绝不静默自执行，一律原样退回客户端走你的权限审批弹窗。
 
@@ -297,9 +295,9 @@ params = { target = "gpu-dev-01", workdir = "/workspace/repo" }
 
 - **单机 + 已有裸 API Key + 单一工具**：如果你在一台可信机器上已持有直接可用的 API Key，且不需要挂载其他有状态 CLI 登录态、零密钥容器隔离、密钥脱敏或多后端切换，直接运行原生 CLI 是最简单省钱的（省去每题 `0.1–0.5` 美分及 `2–4` 轮工具发现交互）。
 - **只管会话状态与标准 MCP 路由，绝不内置远程命令执行器**：`molten`（包括 `molten mcp-serve` 与 `molten plane-worker`）不内置任何远程 Shell 或文件执行器；实际工具始终由接入会话的控制客户端，或你在目标主机上自行选定并经 `plane_endpoints` / `molten plane-worker` 桥接的现成标准 MCP 服务承载（未在 Fabric 挂载的执行面自动回退控制客户端执行）。
-- **首包前容灾边界与即时环境绑定**：`fallback_slots` 仅在主推理槽位处于冷却期或在**首个输出片段发出前**发生可转移故障时自动重放切换（绝不在半途截断撕裂流式输出）；回合中途调用 `molten_session_bind_planes` 会立即更新会话绑定（`immediate: true`、`stagedForReload: false`），上游子进程的 MCP 挂载在后续会话准备/装载对齐时刷新。
-- **基于正则模式与 AEAD 加密落盘的 `$MOLTEN_VAULT`**：仅扫描 UTF-8 文本中的匹配规则（9 类内置凭据 + 自定义正则，单条自定义正则长度上限 `4,096` 字节而非句柄数量上限），句柄为 `$MOLTEN_VAULT_` 加 16 位大写十六进制，以 `ChaCha20-Poly1305` AEAD 加密持久化于 `state.db` 的 `vault_handles` 表（密钥为 `0600` 权限 `vault.key`），重启后持久保留（新会话还原取决于会话/作用域键），不覆盖图片/二进制流或无固定格式特征的口语秘密。
-- **默认回环监听与非本地强制 SSH 公钥鉴权**：默认绑定 `127.0.0.1`（接受本地 `key` 或 SSH 令牌）。所有非本地访问（非回环监听、开启 `auth.require_ssh_auth = true`、非回环对端 IP 或携带非回环 `X-Forwarded-For` / `Forwarded` / `X-Real-IP` 代理头）一律拒绝静态 `key`（`401`），强制通过 GitHub 风格 SSH 公钥认证（`molten auth add-key` + 系统 `ssh-keygen -Y`，走标准 HTTP/HTTPS，无需 SSH 隧道；跨公网建议前置 HTTPS 反向代理加密传输，并确保承载推理槽位的主机已登录对应官方 CLI）。
+- **首包前容灾边界与即时环境绑定**：`fallback_slots` 仅在主推理槽位处于冷却期或在**首个输出片段发出前**发生可转移故障时自动重放切换（绝不在半途截断撕裂流式输出）；回合中途调用 `molten_session_bind_planes` 会立即更新会话绑定，上游子进程的 MCP 挂载在后续会话准备/装载时对齐刷新。
+- **基于正则模式与 AEAD 加密落盘的 `$MOLTEN_VAULT`**：仅扫描 UTF-8 文本中的匹配规则（9 类内置凭据 + 自定义正则，单条自定义正则长度上限 `4,096` 字节），句柄为 `$MOLTEN_VAULT_` 加 16 位大写十六进制，以 `ChaCha20-Poly1305` AEAD 加密持久化于 `state.db` 的 `vault_handles` 表（密钥为 `0600` 权限 `vault.key`），重启后持久保留（新会话还原取决于会话/作用域键），不覆盖图片/二进制流或无固定格式特征的口语秘密。
+- **默认回环监听与非本地强制 SSH 公钥鉴权**：默认绑定 `127.0.0.1`（接受本地 `key` 或 SSH 令牌）。所有非本地访问（非回环监听、开启 `auth.require_ssh_auth = true`、非回环对端 IP 或携带非回环 `X-Forwarded-For` / `Forwarded` / `X-Real-IP` 代理头）一律拒绝静态 `key`（`401`），强制通过 GitHub 风格 SSH 公钥认证（`molten auth add-key` + 纯 Rust OpenSSH SSHSIG，走标准 HTTP/HTTPS，无需 SSH 隧道；跨公网建议前置 HTTPS 反向代理加密传输，并确保承载推理槽位的主机已登录对应官方 CLI）。
 
 ---
 
@@ -307,7 +305,7 @@ params = { target = "gpu-dev-01", workdir = "/workspace/repo" }
 
 `molten` 与现有网关、MCP 工具箱及多工作树工作台并非零和替代关系，而是处在不同系统抽象层上，可直接上下叠合使用（完整逐项对比矩阵见 **[docs/USER_GUIDE.zh-CN.md](docs/USER_GUIDE.zh-CN.md#3-选型参考与主流同类项目对比)**）：
 
-| 项目 | 所处系统层级 | 核心边界与与 `molten` 的关系 |
+| 项目 | 所处系统层级 | 核心边界及与 `molten` 的关系 |
 | :--- | :--- | :--- |
 | **LiteLLM / OpenRouter / Claude Code Router / CLIProxyAPI** | **无状态 HTTP API 路由层** | 擅长统一转发上百家云端 HTTP 模型接口、Key 轮询与费用看板；但不掌握工具执行闭环，无法驱动只走本地 stdio ACP 的有状态运行时回调客户端工具，也无法消除每轮重传的 30 KB 历史载荷 |
 | **Docker MCP Toolkit & Gateway** | **容器化 MCP 服务目录与聚合网关** | 一键运行容器化第三方 MCP 服务（数据库、Playwright、GitHub 等）；**可直接与 `molten` 组合**（`molten plane-worker --mcp-stdio docker mcp gateway run`），由 `molten` 补齐有状态 CLI 推理、`30 KB -> 200 B` 增量续接与远端零密钥 `--harness` 冷唤醒执行 |

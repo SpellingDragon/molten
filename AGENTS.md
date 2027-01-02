@@ -8,10 +8,10 @@
 - **零客户端名路由层**：禁止新增按客户端品牌名称、`User-Agent` 或特定 SDK 名称硬编码分发的路由层或注册表模块（如 `harnesses.rs`）。各客户端的压缩指令、标题/建议/评审/报告旁路、工具读图合成追问与长耗时工具参数差异，一律提炼为 `molten-core::anchors` 与 `molten-core::history` 中的可泛化结构化协议锚点接入通用管线。
 - **分平面控制流反转（推理在上游，执行面留客户端）**：上游运行时仅承担推理与规划，严禁绕过客户端直接改动工作区：
   - `acp` 驱动默认开启 `mcp_only = true`，写入 `<state-dir>/workspace/.agents/hooks.json`，由 `molten hook-gate` 拦截 `PreToolUse` 并回连 `POST /internal/hook`（仅放行 `call_mcp_tool`、`mcp_*` 与路径反穿越校验通过的 `/antigravity-cli/mcp/<server>/<file>` schema 读取）。
-  - `dsh` 驱动（`dsh --profile acp`）默认开启 `mcp_only = true`，启动前自动生成 `<state-dir>/dsh-molten.patch.yml` 禁用全部 15 个内置 `tool-*` 原生插件并写入 `<state-dir>/workspace/hooks.json`，同时为不携带每次调用 `_meta` 的 MCP 客户端提供按会话 1:1 绑定的回环令牌池。
+  - `dsh` 驱动（`dsh --profile acp`）默认开启 `mcp_only = true`，启动前自动生成 `<state-dir>/dsh-molten.patch.yml` 禁用全部 15 个内置插件（14 个 `tool-*` 插件加 `mcp-resources`）并写入 `<state-dir>/workspace/hooks.json`，同时为不携带每次调用 `_meta` 的 MCP 客户端提供按会话 1:1 绑定的回环令牌池。
   - `claude-code` 驱动默认强制 `--tools ""` 与 `--strict-mcp-config --mcp-config <loopback.json>` 关闭全部原生工具。
   - `codex` 驱动保留加载本地 `config.toml`（不用 `--ignore-user-config` / `--strict-config`），默认注入 29 项 `-c` 原生能力封锁覆盖与经预置 `trusted_hash` 信任的 `PreToolUse` 门禁（`molten hook-gate --dialect codex`），硬拒原生工具与非回环 MCP 调用；仅通过 `-c mcp_servers.*` 挂载 `molten mcp-stdio` 回环，并在 `strict_mcp = true` 下禁用 `CODEX_HOME/config.toml` 顶层其他 MCP server。
-  - 所有宿主工具调用一律经 `molten mcp-stdio`（`POST /internal/mcp` + `x-molten-mcp-token`）挂起并交还下游客户端执行。
+  - 所有宿主工具调用一律经 `molten mcp-stdio`（`POST /internal/mcp` + `x-bridge-mcp-token`，兼容 `x-molten-mcp-token`）挂起并交还下游客户端执行。
 - **单进程多后端隔离、粘性容灾与防环**：当主后端（如 `acp`）与副后端（`[dsh] enabled = true`）同进程并存或经 `reasoning_slots` 编排时，每个后端运行在独立的 `BackendSlot` 中，各自维护模型目录、SQLite `state.db` 冷却账本（`backend_cooldowns`）与 MCP 会话池；主路由支持 `auto`/`default`、`-YYYYMMDD` 日期后缀剥离与同族直通，非 Gemini 命名的未知模型经内联平面后缀重试与节流刷新目录后仍未命中时严格返回 `400`、不泄漏至 `gemini-api`（挂载 `gemini-api` 时 `gemini-*`/`auto` 等可路由模型由其正常兜底）；触发 `fallback_slots` 故障转移后在健康备用槽位保持会话粘性，主槽位冷却到期不主动回切摧毁暖上下文；同一会话显式跨后端切模触发 `why = "backend-switch"` 全量历史迁移（经 Vault 脱敏）；模型发现层必须剔除 `exclude_providers` 前缀族（`magpie`、`magpie-*`、`magpie_*`）与 `molten/*` 自引用模型以阻断网关路由环路；上游缺失凭据或账号拒绝统一快速失败为 HTTP `424 Failed Dependency`。
 - **模块化 5-crate 单向依赖与 SQLite WAL 单真相**：严格保持 crate DAG 依赖拓扑：`molten-core` 零内部 crate 依赖为底座；`molten-mcp`（回环 MCP 总线）与 `molten-drivers`（上游驱动适配器）并列且仅依赖 `molten-core`；`molten-server` 依赖 `molten-core`、`molten-drivers`、`molten-mcp`，承载 HTTP/SSE 传输、`TurnEngine` 调度与控制面 `control_mcp`；`molten-cli` 作为 CLI 与自举入口直接依赖全部 4 个内部 crate，禁止将 HTTP 监听或子进程管理回流进 `molten-core`。全部运行态持久化统一收口于单一 SQLite WAL 内核 `<state-dir>/state.db`（规范表涵盖 `session_branches` 单行增量 `UPSERT`、`session_events` 单调账本、`plane_templates`/`workspace_planes`/`plane_router_meta`/`plane_session_bindings`、`driver_known_sessions` 按 `slot_id` 隔离 `claude`/`qoder`/`codex`、`vault_handles` AEAD 句柄、`ssh_issued_tokens`/`ssh_client_tokens`、`backend_cooldowns` 与 `tasks`），严禁再引入模块外隐藏建表（如已退役的 `plane_router_ledger`）或独立驱动 JSON 文件（如已退役的 `codex-known-sessions.json`）。
 - **显式会话作用域隔离**：所有主分支匹配与并发门禁均由复合作用域 `conversation_scope(opening, client_session_fp)` 界定。优先按顺序读取 `CLIENT_SESSION_HEADERS`（`x-magpie-session`、`x-session-id`、`session-id`、`session_id`、`x-conversation-id`、`x-opencode-session`、`x-claude-code-session-id`、`x-deepseek-harness-session-id`、`x-session-affinity`）、`prompt_cache_key`（含 Responses `previous_response_id`）与 `body.user`。当未携带任何显式会话键且两窗口首条 `user` 字节完全一致时，按协议边界视为同一作用域，不得凭启发式猜测拆窗。
@@ -114,7 +114,7 @@ PR 描述应包含：
 新增上游推理运行时（非下游编码客户端）时，按以下契约在 `crates/molten-drivers` 扩展（当前内置驱动规范名：`acp`、`dsh`、`claude-code`、`gemini-api`、`codex`）：
 
 1. **配置定义**：在 `crates/molten-core/src/config.rs` 的 `UpstreamKind` 枚举与 `MoltenConfig` 中增加驱动标识、别名与配置结构（提供 `Default`、`snake_case` / `camelCase` serde alias 与 fail-closed `validate` 校验）。
-2. **驱动实现**：在 `crates/molten-drivers` 实现 `ReasoningDriver` 异步 trait（遵守工作区 `unsafe_code = "deny"`；仅允许Unix进程组 `proc_group` 受控封装）：
+2. **驱动实现**：在 `crates/molten-drivers` 实现 `ReasoningDriver` 异步 trait（遵守工作区 `unsafe_code = "deny"`；仅允许 Unix 进程组 `proc_group` 受控封装）：
    - 管理子进程组生命周期、优雅关闭与 `cancel` 取消信号。
    - 实现会话创建、热恢复（`load_session`）或无状态请求转换，并按需声明 `uses_per_session_mcp_pool()`。
    - 上报准确的能力快照（`image_direct`、`safe_shutdown`）与上游真实 token 用量以支撑 C6 与 C9。

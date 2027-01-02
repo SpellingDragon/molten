@@ -11,10 +11,10 @@
 - **Fail-Closed 启动阻断与非本地纯 Rust SSH 强鉴权**：
   - 配置校验（`MoltenConfig::validate_with_state_dir`）识别显式 `key`、inline `authorized_keys`、`authorized_keys_file` 以及状态目录盘上既有的 `authorized_keys` 文件；若全部缺失，或在非回环 `host`（非 `localhost` / `127.x.x.x` / `::1`）上仍保留占位值 `CHANGE_ME` 且无有效 SSH 公钥，进程直接拒绝启动。`acp` 或 `dsh` 启用 `mcp_only = true` 时，若钩子文件（`hooks.json`）或原生插件禁用补丁（`dsh-molten.patch.yml`）写盘失败，同样阻断启动。
   - **统一非本地 SSH 公钥边界（Hub 与 `molten mcp-serve` 共用）**：只要满足任一条件——监听非回环地址、显式开启 `auth.require_ssh_auth = true` / `--require-ssh-auth`、TCP 对端 IP 非回环、或请求携带非回环 `X-Forwarded-For` / `Forwarded` / `X-Real-IP` 代理头（代理头仅能提权触发强鉴权，永不降权）——服务端一律拒绝静态 `key`（`401`），强制执行 `POST /v1/auth/ssh/challenge` -> `POST /v1/auth/ssh/verify`（服务端使用纯 Rust `ssh-key` 库在内存中完成 SSHSIG `namespace = "molten"` 验签；客户端常规私钥同样纯 Rust 签名，仅硬件 `sk-*` 密钥、加密私钥与 `ssh-agent` 回退系统 `ssh-keygen -Y sign`）。签发的标准 `Bearer molten_ssh_<hex>` 令牌持久化于 `0600` 权限的 `<state-dir>/state.db`（`ssh_issued_tokens` / `ssh_client_tokens` 表），默认 `token_ttl_secs = 0`（随公钥保留在 `authorized_keys` 中持久有效，也可配置正数 TTL）；调用 `molten auth remove-key` 删除公钥后，对应指纹下已签发的全部会话令牌立即吊销失效。
-- **回环内部端点与会话令牌隔离**：`POST /internal/mcp` 与 `POST /internal/hook` 强制校验连接来源 IP 必须为回环地址；回环 MCP 通道使用高熵随机令牌（`x-molten-mcp-token`）鉴权，并在多后端与无 `_meta` 客户端场景下实行按后端、按会话 1:1 令牌隔离，杜绝跨会话串流。
+- **回环内部端点与会话令牌隔离**：`POST /internal/mcp` 与 `POST /internal/hook` 强制校验连接来源 IP 必须为回环地址；回环 MCP 通道使用高熵随机令牌（主发 `x-bridge-mcp-token`，兼容 `x-molten-mcp-token`）鉴权，并在多后端与无 `_meta` 客户端场景下实行按后端、按会话 1:1 令牌隔离，杜绝跨会话串流。
 - **全驱动上游原生工具封锁（执行权留客户端）**：
   - `acp` 驱动默认 `mcp_only = true`，通过静态自举的 `molten hook-gate` 校验 `PreToolUse` 事件：仅放行 `call_mcp_tool`、`mcp_*` 以及经路径规范化反穿越校验（拒绝 `..`、空字节、相对路径与目录尾斜杠）的 `/antigravity-cli/mcp/<server>/<file>` schema 读取，其余上游原生文件/Shell/子代理工具一律拒绝。
-  - `dsh` 驱动（`dsh --profile acp`）默认 `mcp_only = true`，自动生成 `<state-dir>/dsh-molten.patch.yml` 禁用全部 15 个内置 `tool-*` 原生插件，并同步在隔离工作区写入 `workspace/hooks.json` 双重兜底。
+  - `dsh` 驱动（`dsh --profile acp`）默认 `mcp_only = true`，自动生成 `<state-dir>/dsh-molten.patch.yml` 禁用全部 15 个内置插件（14 个 `tool-*` 插件加 `mcp-resources`），并同步在隔离工作区写入 `workspace/hooks.json` 双重兜底。
   - `claude-code` 驱动默认启用 `--tools ""`、`--strict-mcp-config` 与 `--mcp-config <loopback.json>`，从 CLI 参数层彻底关闭原生工具集。
   - `codex` 驱动默认保留本地 `config.toml`（不用 `--ignore-user-config`/`--strict-config`，保留 `memory`/`notify` 等配置），注入 `sandbox_mode="read-only"`、`approval_policy="never"`、`features.shell_tool=false`、`agents.enabled=false` 等 29 项 `-c` 覆盖，并注入带预置 `trusted_hash`（`hooks.state` 固定 session-flags key）的 `PreToolUse` hook 执行 `molten hook-gate --dialect codex`（`onFailure="block"`、超时 10s，hook 本地裁决失败关闭）。门禁精确匹配回环 MCP 前缀（`mcp__<server>__<非空工具名>`），拒绝原生工具与未授权 MCP（含 `read_mcp_resource`）；`strict_mcp = true` 时额外以 `enabled=false` 禁用 `CODEX_HOME/config.toml` 顶层非回环 MCP server。回环 MCP 经 `-c mcp_servers.*` 注入并按会话绑定 `--session-id`。
 - **控制标签防注入、模型路由隔离与防自环**：
@@ -27,7 +27,7 @@
 - **统一认证 MCP 总线与零信任执行面边界**：
   - `[features]` 四项核心能力（`multi_plane`、`syscall_interceptors`、`vault_redaction`、`distributed_fabric`）默认全开为 `true`（可显式配置 `false` 关闭）。
   - 统一自描述总线 `POST /v1/mcp` 与兼容路由 `POST /v1/planes/:plane_id/mcp` 均由 `control_mcp` 统一认证处理链承接（不存在平行无鉴权平面路由），遵循同一鉴权边界（本机回环接受常量时间静态 `key` 或 SSH `Bearer` 令牌，非本地强制 SSH 公钥认证）；纯本地无分离平面时不暴露占位工作区工具。
-  - 执行面 ID 强制校验 `^[a-z0-9][a-z0-9_-]{0,31}$` 且受各驱动 `allowed_planes` 交集白名单上限约束，`molten_plane_list` 绝不回显模板内锁定的 `params` 值；分离平面运行期自动剥离模型误传的子代理 `isolation` 参数，防止在控制端误创本地工作树。
+  - 执行面 ID 强制校验 `^[a-z0-9][a-z0-9_-]{0,31}$`，且仅允许路由至已声明的 `execution_planes` 模板或已注册的活跃 Fabric 执行面，`molten_plane_list` 绝不回显模板内锁定的 `params` 值；分离平面运行期自动剥离模型误传的子代理 `isolation` 参数，防止在控制端误创本地工作树。
   - 独立发布执行端标准 MCP 的 `molten mcp-serve` 共用同一非本地 SSH 公钥认证边界，绝不内置任意远程 Shell/文件执行器，仅桥接宿主显式声明的本地 stdio/HTTP 标准 MCP 服务。
   - 模型可见的 17 项 `molten_*` 控制工具绝不在网关内部静默自执行，一律豁免执行面参数注入并经 `tool_suspend` 退回下游控制客户端走权限审批。
 - **单源、重启安全的 AEAD `$MOLTEN_VAULT` 盲态脱敏与已知局限**：

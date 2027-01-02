@@ -11,7 +11,7 @@
 - **Controlled Base Model**: `DeepSeek-Flash` (`DeepSeek-V4.1-Flash`, fixed reasoning effort `high`)
 - **Independent Ablation Variable**:
   - **Arm A (`native_dsh_model`)**: Qoder CLI invoking native `DeepSeek-Flash` (`dfmodel`) directly over stateless HTTP.
-  - **Arm B (`molten_dsh_acp`)**: Qoder CLI routed through `molten serve` (`mcp_only = true`) into stateful `dsh --profile acp` (`deepseek-account/deepseek-flash`), with all 15 built-in `tool-*` plugins disabled via `dsh-molten.patch.yml`, loopback `molten mcp-stdio` tool inversion, and `BranchBook v=2` prefix delta continuation.
+  - **Arm B (`molten_dsh_acp`)**: Qoder CLI routed through `molten serve` (`mcp_only = true`) into stateful `dsh --profile acp` (`deepseek-account/deepseek-flash`), with all 15 built-in plugins (14 `tool-*` plugins plus `mcp-resources`) disabled via `dsh-molten.patch.yml`, loopback `molten mcp-stdio` tool inversion, and `BranchBook v=2` prefix delta continuation.
 - **Authoritative Benchmark Suites (16 Tasks, 32 Live Agent Runs)**:
   - **Aider Polyglot Coding Benchmark** (`Aider-AI/polyglot-benchmark@7e0611e77b54`, 10 tasks across Rust, Go, Python; graded by official un-ignored unit test suites).
   - **Terminal-Bench 2.1** (`harbor-framework/terminal-bench-2-1@12b7565679ce`, 6 software-engineering, Git forensics, security, and interpreter tasks from the Hugging Face Harness Leaderboard suite; graded by official `pytest` verifiers).

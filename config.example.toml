@@ -192,7 +192,7 @@ require_ssh_auth = false
 token_ttl_secs = 0
 
 # Core capabilities enabled by default out of the box:
-#   - multi_plane: execution plane templates, workspace routing, and unified `/v1/mcp` bus
+#   - multi_plane: expand `@plane` model variants in `/v1/models` (plane routing & unified `/v1/mcp` stay active)
 #   - syscall_interceptors: tool call/result interception pipeline (with parent-child scope sharing)
 #   - vault_redaction: restart-safe ChaCha20-Poly1305 AEAD `$MOLTEN_VAULT_*` redaction (`state.db` + `vault.key`)
 #   - distributed_fabric: `/v1/fabric/*`, `molten plane-worker`, and `molten reasoning-worker`
@@ -203,9 +203,9 @@ syscall_interceptors = true
 vault_redaction = true
 distributed_fabric = true
 
-# Optional static execution plane templates (features.multi_plane only controls whether /v1/models expands @plane model variants).
-# To bind default/allowed planes to a reasoning slot, set `default_planes` / `allowed_planes` on [[reasoning_slots]] entries below.
-# The same keys on driver sections ([acp], [dsh], [claude], [codex]) are format-checked (check_plane_id) only and not consumed at runtime.
+# Optional static execution plane templates.
+# Runtime plane routing follows: `x-molten-planes*` header (or `/p/<plane>`) -> session binding -> `workspace_planes` -> top-level `default_plane`.
+# Optional `default_planes` / `allowed_planes` fields on driver sections or `[[reasoning_slots]]` are ID-syntax-checked only and not enforced as a runtime allowlist.
 # [[execution_planes]]
 # id = "gpu_linux"
 # description = "Remote CUDA build & test sandbox"
@@ -220,7 +220,7 @@ distributed_fabric = true
 # Any execution plane without a mounted endpoint or active plane-worker falls back to the control client.
 # [[plane_endpoints]]
 # plane_id = "gpu_linux"
-# mcp_url = "https://gpu.example.com:8320/mcp"
+# mcp_url = "http://gpu.example.com:8320/mcp"   # Use https:// behind a TLS reverse proxy
 # ssh_key = "~/.ssh/id_ed25519"
 
 # Optional distributed reasoning slot topology & sticky failover.
