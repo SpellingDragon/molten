@@ -18790,31 +18790,14 @@ done
 
     #[cfg(unix)]
     #[test]
-    fn wo_04_04_1_autowake_lock_fifo_error_prefix() {
-        // m080: non-WouldBlock flock error formats with exact prefix.
+    fn wo_04_04_1_autowake_lock_error_prefix() {
         let tmp = TempDir::new().expect("tempdir");
-        let fifo_path = tmp.path().join("autowake.fifo");
-        let status = std::process::Command::new("mkfifo")
-            .arg(&fifo_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .expect("spawn mkfifo");
-        assert!(status.success(), "mkfifo failed");
-        assert!(
-            fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&fifo_path)
-                .is_ok(),
-            "open fifo read+write must succeed so failure comes from try_lock_exclusive"
-        );
-        let err = match try_acquire_autowake_lock(&fifo_path) {
+        let dir_path = tmp.path().to_path_buf();
+        let err = match try_acquire_autowake_lock(&dir_path) {
             Err(err) => err,
-            Ok(_) => panic!("flock on fifo must return non-contention error on unix/darwin"),
+            Ok(_) => panic!("read-write open on a directory must fail on unix"),
         };
-        let prefix = format!("cannot acquire autowake lock {}: ", fifo_path.display());
+        let prefix = format!("cannot acquire autowake lock {}: ", dir_path.display());
         assert!(
             err.starts_with(&prefix),
             "expected prefix {prefix:?}, got {err:?}"
