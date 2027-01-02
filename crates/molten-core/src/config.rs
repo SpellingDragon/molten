@@ -755,6 +755,8 @@ pub struct MoltenConfig {
     pub queue_timeout_ms: u64,
     #[serde(alias = "abort_wait_ms")]
     pub abort_wait_ms: u64,
+    #[serde(alias = "shutdown_drain_ms")]
+    pub shutdown_drain_ms: u64,
     #[serde(alias = "max_inbound_bytes")]
     pub max_inbound_bytes: usize,
     #[serde(alias = "max_body_bytes")]
@@ -826,6 +828,7 @@ impl Default for MoltenConfig {
             jitter_ms: 250,
             queue_timeout_ms: 30_000,
             abort_wait_ms: 10_000,
+            shutdown_drain_ms: 10_000,
             max_inbound_bytes: 256 * 1024 * 1024,
             max_body_bytes: 4 * 1024 * 1024,
             max_contents: 200,

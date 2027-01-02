@@ -1456,6 +1456,7 @@ pub struct TurnEngine {
     ssh_auth: Mutex<Option<Arc<molten_core::ssh_auth::SshAuthVerifier>>>,
     opening_summaries: Mutex<HashMap<String, String>>,
     shutting_down: AtomicBool,
+    force_shutdown: AtomicBool,
     next_gate_token: AtomicU64,
     next_start_ms: Mutex<i64>,
     consecutive_failures: AtomicU64,
@@ -1598,6 +1599,7 @@ impl TurnEngine {
             ssh_auth: Mutex::new(None),
             opening_summaries: Mutex::new(HashMap::new()),
             shutting_down: AtomicBool::new(false),
+            force_shutdown: AtomicBool::new(false),
             next_gate_token: AtomicU64::new(1),
             next_start_ms: Mutex::new(0),
             consecutive_failures: AtomicU64::new(0),
@@ -8828,10 +8830,49 @@ impl TurnEngine {
         Some(summary)
     }
 
+    pub fn force_shutdown(&self) {
+        self.force_shutdown.store(true, Ordering::Release);
+    }
+
+    async fn drain_turns_to_safe_point(&self) -> (u128, usize, bool) {
+        const POLL: Duration = Duration::from_millis(100);
+        let started = tokio::time::Instant::now();
+        let deadline = started + Duration::from_millis(self.cfg.shutdown_drain_ms);
+        loop {
+            let snapshot: Vec<Arc<ActiveTurn>> = self
+                .active_turns
+                .lock()
+                .map(|g| g.values().cloned().collect())
+                .unwrap_or_default();
+            let busy = snapshot
+                .iter()
+                .filter(|t| {
+                    let i = t.inner.lock().unwrap();
+                    !(i.finished
+                        || i.aborted
+                        || i.superseded
+                        || i.mcp_orphaned
+                        || !i.sent
+                        || i.suspended.is_some())
+                })
+                .count();
+            if busy == 0 {
+                return (started.elapsed().as_millis(), 0, false);
+            }
+            if self.force_shutdown.load(Ordering::Acquire)
+                || tokio::time::Instant::now() >= deadline
+            {
+                return (started.elapsed().as_millis(), busy, true);
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
     pub async fn shutdown(&self, signal_name: &str) {
         if self.shutting_down.swap(true, Ordering::AcqRel) {
             return;
         }
+        let (drain_ms, drain_busy, drain_timed_out) = self.drain_turns_to_safe_point().await;
         let turns: Vec<Arc<ActiveTurn>> = self
             .active_turns
             .lock()
@@ -8929,6 +8970,9 @@ impl TurnEngine {
             "signal": signal_name,
             "active": turns.len(),
             "checkpoints": checkpoints,
+            "drain_ms": drain_ms,
+            "drain_busy": drain_busy,
+            "drain_timed_out": drain_timed_out,
         }));
 
         for sid in sids_to_cancel {
@@ -18694,8 +18738,14 @@ mod tests {
     async fn wo_03_4_ledger_parent_session_hook_and_shutdown_client_fp() {
         let tmp = TempDir::new().expect("tempdir");
         let (driver, _rx) = ScriptedDriver::new(&[], 0, false);
-        let (engine, _pool) =
-            spatiotemporal_03_4_make_engine(tmp.path(), MoltenConfig::default(), driver);
+        let (engine, _pool) = spatiotemporal_03_4_make_engine(
+            tmp.path(),
+            MoltenConfig {
+                shutdown_drain_ms: 0,
+                ..Default::default()
+            },
+            driver,
+        );
 
         engine.record_subagent_parent("sess-sd-sub", "sess-sd-main");
         assert_eq!(
@@ -18747,6 +18797,129 @@ mod tests {
             .find(|b| b.session_id == "sess-sd-sub")
             .expect("sub checkpoint persisted");
         assert_eq!(sub_rec.client_session_fp, None);
+    }
+
+    fn drain_test_turn(session_id: &str, suspended: bool) -> Arc<ActiveTurn> {
+        let suspended_state = suspended.then(|| SuspendedState {
+            calls: Vec::new(),
+            payload: Vec::new(),
+            usage: json!({}),
+            request_turn_items: 1,
+            request_chain: "c".to_string(),
+            round: 1,
+        });
+        let turn = make_synthetic_active_turn(session_id, "sc-drain", false, false, suspended_state);
+        {
+            let mut inner = turn.inner.lock().unwrap();
+            inner.sent = true;
+            inner.checkpoint = Some(CheckpointState {
+                items: 1,
+                turn_items: 1,
+                chain: "c".to_string(),
+            });
+        }
+        turn
+    }
+
+    #[tokio::test]
+    async fn shutdown_drain_skips_wait_for_tool_suspended_turn_and_checkpoints_it() {
+        let tmp = TempDir::new().expect("tempdir");
+        let (driver, _rx) = ScriptedDriver::new(&[], 0, false);
+        let (engine, _pool) =
+            spatiotemporal_03_4_make_engine(tmp.path(), MoltenConfig::default(), driver);
+        engine
+            .active_turns
+            .lock()
+            .unwrap()
+            .insert("sess-drain-susp".into(), drain_test_turn("sess-drain-susp", true));
+
+        let t0 = std::time::Instant::now();
+        engine.shutdown("SIGTERM").await;
+        assert!(t0.elapsed() < Duration::from_secs(2), "suspended turn must not be waited on");
+        assert!(engine.is_shutting_down());
+        assert!(
+            engine
+                .book
+                .all()
+                .iter()
+                .any(|b| b.session_id == "sess-drain-susp"),
+            "suspended turn checkpoint persisted for cold replay"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_drain_waits_for_in_flight_turn_until_it_finishes() {
+        let tmp = TempDir::new().expect("tempdir");
+        let (driver, _rx) = ScriptedDriver::new(&[], 0, false);
+        let (engine, _pool) =
+            spatiotemporal_03_4_make_engine(tmp.path(), MoltenConfig::default(), driver);
+        let turn = drain_test_turn("sess-drain-busy", false);
+        engine
+            .active_turns
+            .lock()
+            .unwrap()
+            .insert("sess-drain-busy".into(), turn.clone());
+
+        let finisher = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            turn.inner.lock().unwrap().finished = true;
+        });
+        let t0 = std::time::Instant::now();
+        engine.shutdown("SIGTERM").await;
+        finisher.await.unwrap();
+        let waited = t0.elapsed();
+        assert!(waited >= Duration::from_millis(250), "must poll until the turn finished: {waited:?}");
+        assert!(waited < Duration::from_secs(3), "must not run to the drain deadline: {waited:?}");
+    }
+
+    #[tokio::test]
+    async fn shutdown_drain_times_out_then_aborts_in_flight_turn() {
+        let tmp = TempDir::new().expect("tempdir");
+        let (driver, _rx) = ScriptedDriver::new(&[], 0, false);
+        let cfg = MoltenConfig {
+            shutdown_drain_ms: 300,
+            ..Default::default()
+        };
+        let (engine, _pool) = spatiotemporal_03_4_make_engine(tmp.path(), cfg, driver);
+        let turn = drain_test_turn("sess-drain-stuck", false);
+        engine
+            .active_turns
+            .lock()
+            .unwrap()
+            .insert("sess-drain-stuck".into(), turn.clone());
+
+        let t0 = std::time::Instant::now();
+        engine.shutdown("SIGTERM").await;
+        assert!(t0.elapsed() >= Duration::from_millis(300));
+        assert!(turn.inner.lock().unwrap().shutting_down);
+        assert!(
+            engine
+                .book
+                .all()
+                .iter()
+                .any(|b| b.session_id == "sess-drain-stuck")
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_drain_force_signal_skips_the_wait() {
+        let tmp = TempDir::new().expect("tempdir");
+        let (driver, _rx) = ScriptedDriver::new(&[], 0, false);
+        let (engine, _pool) =
+            spatiotemporal_03_4_make_engine(tmp.path(), MoltenConfig::default(), driver);
+        engine.active_turns.lock().unwrap().insert(
+            "sess-drain-force".into(),
+            drain_test_turn("sess-drain-force", false),
+        );
+
+        let forcer = engine.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            forcer.force_shutdown();
+        });
+        let t0 = std::time::Instant::now();
+        engine.shutdown("SIGTERM").await;
+        assert!(t0.elapsed() < Duration::from_secs(3));
     }
 
     #[tokio::test]

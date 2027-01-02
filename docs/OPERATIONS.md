@@ -104,6 +104,7 @@ molten reasoning-worker --hub <url> --slot <id> [--kind <acp|dsh|claude-code|cod
 | `jitter_ms` | `250` | 出站间隔随机抖动上限（ms） |
 | `queue_timeout_ms` | `30000` | 并发节流队列最大等待超时（ms） |
 | `abort_wait_ms` | `10000` | 同会话前序断连请求释放门禁的最大等待超时（ms） |
+| `shutdown_drain_ms` | `10000` | 收到 `SIGTERM` 后等待在途推理轮次到达安全点（结束或工具挂起）的上限（ms）；`0` 表示不等待。需小于 launchd `ExitTimeOut`（默认 20s） |
 | `max_inbound_bytes` | `268435456`（256 MiB） | 入站 HTTP JSON 请求体字节上限（超限返 `413`） |
 | `max_body_bytes` | `4194304`（4 MiB） | `gemini-api` 出站请求体裁剪上限 |
 | `max_contents` | `200` | `gemini-api` 最大保留历史消息条数 |
@@ -416,7 +417,7 @@ models = ["gpt-6.3-astra", "gpt-6.2-sol"]
 
 ### 优雅重启、PID 活性护栏与 Trace 脱敏
 
-- **优雅排空重启**：向 `molten` 发送 `SIGTERM` 后，服务自动置 `draining = true`（新请求返回 `503 Retry-After: 3`），把在途已发送轮次的最新 `v=2` 检查点以增量 UPSERT 写入 `state.db`（`session_branches`），取消上游在途调用并关闭全部 `local_mcp` 池；重启后下一轮请求通过 `session/load` / `session/resume` 无缝热恢复，同时 `$MOLTEN_VAULT` 凭 `vault.key` 与 `state.db`（`vault_handles`）跨重启保持可逆还原。
+- **优雅排空重启**：向 `molten` 发送 `SIGTERM` 后，服务自动置 `draining = true`（新请求返回 `503 Retry-After: 3`），随后每 100ms 轮询在途轮次，等待其全部到达安全点（已结束，或已 `tool_suspend` 等待客户端执行工具），上限 `shutdown_drain_ms`；再次发送信号可跳过等待。排空结束后才把在途已发送轮次的最新 `v=2` 检查点以增量 UPSERT 写入 `state.db`（`session_branches`），取消仍未到达安全点的上游调用并关闭全部 `local_mcp` 池；工具挂起中的会话无需等待，重启后客户端回传工具结果时经冷回放接续，重启后下一轮请求通过 `session/load` / `session/resume` 无缝热恢复，同时 `$MOLTEN_VAULT` 凭 `vault.key` 与 `state.db`（`vault_handles`）跨重启保持可逆还原。
 - **自动唤醒 PID 活性自愈**：`molten up` / `molten connect` 在复用本地服务前检查 `autowake-serve.pid` 对应进程存活状态，自动清理僵死残留 PID 文件，同时保留仍在运行的守护进程。
 - **隔离联调**：验证新配置或升级上游 CLI 时，务必使用独立 `MOLTEN_DIR=/tmp/molten-dev` 与 `--port` 启动临时实例，切勿直接覆盖正在承载活跃会话的状态目录。
 - **Trace 隐私安全**：`[acp.trace]` 默认 `redact = false`，会在 `0600` 快照中保留原始请求头与会话正文。排查完毕后应立即关闭并清理 `<state-dir>/traces/`；向外部提交 Issue 或 PR 前必须设置 `redact = true`。

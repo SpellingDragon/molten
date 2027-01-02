@@ -1221,7 +1221,13 @@ async fn cmd_serve(args: ServeArgs) -> Result<ExitCode, String> {
     );
 
     wait_for_shutdown_signal().await;
-    eprintln!("molten shutting down...");
+    eprintln!("molten shutting down (draining in-flight turns; signal again to force)...");
+    let engine = running.engine.clone();
+    tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        eprintln!("molten forcing shutdown...");
+        engine.force_shutdown();
+    });
     running.stop().await;
     Ok(ExitCode::SUCCESS)
 }
