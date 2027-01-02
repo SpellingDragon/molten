@@ -12,7 +12,7 @@ Modern AI coding tools fall into two common styles:
 
 - **Full-Featured IDE / CLI Clients (`Qoder CLI 1.1.112`)**: Includes workspace search, cross-session memory, custom rules, `10` active plugins, `71` skills, diff review prompts, and an **on-demand 3-tool MCP loader** (`mcp_list`, `mcp_get`, `mcp_call`) alongside `26` built-in local tools (`21,159` initial prompt tokens).
 - **Compact Terminal Agents (`DeepSeek Harness` / `dsh`)**: Built around a smaller `22`-tool surface (`apply_patch`, `7,338` initial prompt tokens), append-only multi-turn sessions, `1.38`-tool/call parallel batching, and an **upfront 1:1 MCP loader** (`mcp__local_mcp__*`) in `--profile acp` mode.
-- **AI Agent Runtime Kernel (`molten`, shipped `v0.1` binary)**: A `< 10 MB` local Rust runtime kernel (default `:8318`, isolated benchmark port `:8319`) that decouples OpenAI/Anthropic control clients from stateful ACP/CLI reasoning runtimes, projects client tools over local stdio MCP (`molten mcp-stdio`), and deduplicates repeated multi-turn HTTP chat history.
+- **AI Agent Runtime Kernel (`molten`, shipped `v0.1` binary)**: A `< 15 MB` local Rust runtime kernel (default `:8318`, isolated benchmark port `:8319`) that decouples OpenAI/Anthropic control clients from stateful ACP/CLI reasoning runtimes, projects client tools over local stdio MCP (`molten mcp-stdio`), and deduplicates repeated multi-turn HTTP chat history.
 
 > **Evaluation Scope**: This overview and the [Full Technical Report](../benches/results/SWEBENCH_6ARM_TECHNICAL_REPORT.md) measure strictly the **shipped single-machine `molten` v0.1 binary (`commit 71be44fc`)** across 564 live runs.
 

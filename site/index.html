@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>molten — Distributed AI Agent Runtime Kernel: 4-End Topology for Control, Reasoning &amp; Execution</title>
-  <meta name="description" content="A lightweight distributed AI Agent Runtime Kernel (<10 MB single Rust binary) — run co-located on one workstation or across a 4-end topology connecting control clients, a 4th-end session hub, native CLI reasoning pools, and zero-key MCP execution hosts with SSH public-key auth.">
+  <meta name="description" content="A lightweight distributed AI Agent Runtime Kernel (<15 MB single Rust binary) — run co-located on one workstation or across a 4-end topology connecting control clients, a 4th-end session hub, native CLI reasoning pools, and zero-key MCP execution hosts with SSH public-key auth.">
   <meta name="keywords" content="molten, distributed AI agent runtime, 4-end agent topology, stateful AI session hub, Claude Code, OpenAI Codex, Qoder, DeepSeek Harness dsh, ACP, Model Context Protocol, mcp-serve, SSH auth, SWE-bench, Rust">
   <meta name="theme-color" content="#070b14">
   <link rel="icon" type="image/png" href="../assets/readme/icon.png">
@@ -13,7 +13,7 @@
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="molten">
   <meta property="og:title" content="molten — Distributed AI Agent Runtime Kernel: 4-End Topology for Control, Reasoning &amp; Execution">
-  <meta property="og:description" content="One <10 MB Rust binary: single-machine drop-in OR 4-end distributed session hub with 0-prefix live takeover, zero-key standard MCP execution (mcp-serve / plane-worker), failover reasoning pools, and GitHub-style SSH auth.">
+  <meta property="og:description" content="One <15 MB Rust binary: single-machine drop-in OR 4-end distributed session hub with 0-prefix live takeover, zero-key standard MCP execution (mcp-serve / plane-worker), failover reasoning pools, and GitHub-style SSH auth.">
   <meta property="og:url" content="https://spellingdragon.github.io/molten/">
   <meta property="og:image" content="https://raw.githubusercontent.com/SpellingDragon/molten/main/assets/readme/social-preview.png">
   <meta property="og:image:width" content="1280">
@@ -21,7 +21,7 @@
 
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="molten — Distributed AI Agent Runtime Kernel: 4-End Topology for Control, Reasoning &amp; Execution">
-  <meta name="twitter:description" content="<10 MB Rust runtime kernel: co-located on one machine or distributed across Control, 4th-End Session Hub, Native CLI Reasoning Pools &amp; Zero-Key MCP Execution Hosts.">
+  <meta name="twitter:description" content="<15 MB Rust runtime kernel: co-located on one machine or distributed across Control, 4th-End Session Hub, Native CLI Reasoning Pools &amp; Zero-Key MCP Execution Hosts.">
   <meta name="twitter:image" content="https://raw.githubusercontent.com/SpellingDragon/molten/main/assets/readme/social-preview.png">
 
   <link rel="stylesheet" href="./styles.css">
@@ -40,7 +40,7 @@
         "url": "https://spellingdragon.github.io/molten/",
         "downloadUrl": "https://github.com/SpellingDragon/molten/releases",
         "codeRepository": "https://github.com/SpellingDragon/molten",
-        "description": "Distributed AI Agent Runtime Kernel in Rust (<10 MB) decoupling control clients, a 4th-end stateful session hub, native CLI reasoning pools, and zero-key standard MCP execution hosts.",
+        "description": "Distributed AI Agent Runtime Kernel in Rust (<15 MB) decoupling control clients, a 4th-end stateful session hub, native CLI reasoning pools, and zero-key standard MCP execution hosts.",
         "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
       }
     ]
@@ -83,8 +83,8 @@
       <div class="container">
         <div class="hero-head">
           <div class="eyebrow">
-            <span data-i18n="en">Distributed AI Agent Runtime Kernel &middot; 1 &lt;10 MB Rust Binary &middot; 4-End Free Topology</span>
-            <span data-i18n="zh">分布式 AI Agent 运行时内核 &middot; 单一 &lt;10 MB Rust 二进制 &middot; 四端自由分布式互联</span>
+            <span data-i18n="en">Distributed AI Agent Runtime Kernel &middot; 1 &lt;15 MB Rust Binary &middot; 4-End Free Topology</span>
+            <span data-i18n="zh">分布式 AI Agent 运行时内核 &middot; 单一 &lt;15 MB Rust 二进制 &middot; 四端自由分布式互联</span>
           </div>
           <h1 data-i18n="en">
             Disaggregate <span class="accent-blue">Control</span>, <span class="accent-amber">Session Hub</span>, <span class="accent-green">Reasoning</span> &amp; <span class="accent-amber">0-Key Execution</span>.<br>
@@ -411,8 +411,8 @@
       <div class="container">
         <div class="section-head">
           <div class="section-tag">
-            <span data-i18n="en">Four-End Distributed Architecture &middot; Same &lt; 10 MB Binary Everywhere</span>
-            <span data-i18n="zh">四端分布式自由拓扑 &middot; 全节点共用同一 &lt; 10 MB 静态二进制</span>
+            <span data-i18n="en">Four-End Distributed Architecture &middot; Same &lt; 15 MB Binary Everywhere</span>
+            <span data-i18n="zh">四端分布式自由拓扑 &middot; 全节点共用同一 &lt; 15 MB 静态二进制</span>
           </div>
           <h2>
             <span data-i18n="en">Scale from a single laptop to cross-host session hubs, zero-key MCP sandboxes, and failover reasoning pools</span>
@@ -1797,8 +1797,8 @@ OPENAI_BASE_URL="http://127.0.0.1:8318/v1" codex -m deepseek-v4-pro</code></pre>
             <!-- Layer 2: molten Runtime Kernel / 4th-End Hub Beam -->
             <rect x="20" y="76" width="1060" height="50" rx="11" fill="#231908" stroke="#f59e0b" stroke-width="2"/>
             <g font-family="-apple-system, BlinkMacSystemFont, Inter, PingFang SC, sans-serif" font-size="12.5" font-weight="800">
-              <text data-i18n="en" x="550" y="106" text-anchor="middle" fill="#fde68a">molten Kernel &amp; 4th-End Hub (&lt;10 MB) &mdash; Session Tree &middot; 0-Key MCP Fleet (mcp-serve / plane-worker) &middot; SSH Auth &middot; $VAULT</text>
-              <text data-i18n="zh" x="550" y="106" text-anchor="middle" fill="#fde68a">molten 内核与第四端中枢（&lt;10 MB）&mdash; 会话记忆树 &middot; 零密钥标准 MCP 集群 (mcp-serve / plane-worker) &middot; SSH 公钥鉴权 &middot; $VAULT</text>
+              <text data-i18n="en" x="550" y="106" text-anchor="middle" fill="#fde68a">molten Kernel &amp; 4th-End Hub (&lt;15 MB) &mdash; Session Tree &middot; 0-Key MCP Fleet (mcp-serve / plane-worker) &middot; SSH Auth &middot; $VAULT</text>
+              <text data-i18n="zh" x="550" y="106" text-anchor="middle" fill="#fde68a">molten 内核与第四端中枢（&lt;15 MB）&mdash; 会话记忆树 &middot; 零密钥标准 MCP 集群 (mcp-serve / plane-worker) &middot; SSH 公钥鉴权 &middot; $VAULT</text>
             </g>
 
             <!-- Arrows into Backends -->
@@ -1839,7 +1839,7 @@ OPENAI_BASE_URL="http://127.0.0.1:8318/v1" codex -m deepseek-v4-pro</code></pre>
                 <td><span class="mat-badge mat-no"><span data-i18n="en">HTTP API Router</span><span data-i18n="zh">HTTP API 路由器</span></span></td>
                 <td><span class="mat-badge mat-part"><span data-i18n="en">Launcher + TUI/Web</span><span data-i18n="zh">启动器 + 监控面板</span></span></td>
                 <td><span class="mat-badge mat-part"><span data-i18n="en">Multi-Worktree GUI</span><span data-i18n="zh">多工作树图形 IDE</span></span></td>
-                <td class="col-molten"><span class="mat-badge mat-yes"><span data-i18n="en">&lt;10 MB Runtime Kernel</span><span data-i18n="zh">&lt;10 MB 运行时内核</span></span></td>
+                <td class="col-molten"><span class="mat-badge mat-yes"><span data-i18n="en">&lt;15 MB Runtime Kernel</span><span data-i18n="zh">&lt;15 MB 运行时内核</span></span></td>
               </tr>
               <tr>
                 <td><strong><span data-i18n="en">Drive stdio ACP CLIs</span><span data-i18n="zh">驱动登录态 stdio CLI</span></strong></td>
@@ -2036,8 +2036,8 @@ OPENAI_BASE_URL="http://127.0.0.1:8318/v1" codex -m deepseek-v4-pro</code></pre>
     <div class="container footer-inner">
       <div>
         <strong>molten</strong> &middot;
-        <span data-i18n="en">AI Agent Runtime Kernel in Rust (&lt; 10 MB, <code>unsafe_code = "deny"</code>) &middot; MITNC-1.0 License</span>
-        <span data-i18n="zh">Rust 编写的轻量 AI Agent 运行时内核（&lt; 10 MB，<code>unsafe_code = "deny"</code>）&middot; MITNC-1.0 许可证</span>
+        <span data-i18n="en">AI Agent Runtime Kernel in Rust (&lt; 15 MB, <code>unsafe_code = "deny"</code>) &middot; MITNC-1.0 License</span>
+        <span data-i18n="zh">Rust 编写的轻量 AI Agent 运行时内核（&lt; 15 MB，<code>unsafe_code = "deny"</code>）&middot; MITNC-1.0 许可证</span>
       </div>
       <div class="footer-links">
         <a href="https://github.com/SpellingDragon/molten" target="_blank" rel="noopener">GitHub</a>

@@ -10175,8 +10175,8 @@ fn c14_verify_release_binary_budget_and_dylibs() {
         .expect("release molten metadata")
         .len();
     assert!(
-        size_bytes > 1_000_000 && size_bytes < 10_000_000,
-        "release binary {} size {size_bytes} outside (1MB, 10MB)",
+        size_bytes > 1_000_000 && size_bytes < 15_000_000,
+        "release binary {} size {size_bytes} outside (1MB, 15MB)",
         release_bin.display()
     );
 

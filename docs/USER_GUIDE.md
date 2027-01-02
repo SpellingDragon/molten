@@ -2,7 +2,7 @@
 
 **English** | [简体中文](USER_GUIDE.zh-CN.md) | [Back to README](../README.md)
 
-This guide gets you productive with `molten` by starting from **what you want to accomplish**, not internal architecture terms. Every recipe uses the same `< 10 MB` single binary (`molten`).
+This guide gets you productive with `molten` by starting from **what you want to accomplish**, not internal architecture terms. Every recipe uses the same `< 15 MB` single binary (`molten`).
 
 ---
 
@@ -34,7 +34,7 @@ flowchart LR
     CC["Claude Code / Codex CLI"]
     QD["Qoder / dsh / Cursor"]
   end
-  subgraph Hub["2. molten Hub (< 10 MB, state.db)"]
+  subgraph Hub["2. molten Hub (< 15 MB, state.db)"]
     SB["Session Memory + Delta Dedup\n+ Unified /v1/mcp + AEAD $MOLTEN_VAULT + SSH Auth"]
   end
   subgraph Reasoning["3. Stateful Reasoning Slots"]
@@ -332,7 +332,7 @@ What `molten` does automatically under the hood (all `[features]` enabled by def
 | **Cross-Client / Cross-Protocol Live Session Handoff** | No | No | No | Within Orca UI tabs | **Yes (`/s/:id/v1`, `x-molten-session-id`, tail sync & `/activate`, OpenAI <-> Anthropic)** |
 | **Remote Zero-API-Key Execution & Zero-Idle-Process Wake** | No | Runs containerized MCP servers locally/remotely | Local-first | SSH / local worktrees | **Yes (`plane-worker` / `mcp-serve --harness` + SSH public-key auth)** |
 | **Reversible Secret Redaction (`$MOLTEN_VAULT`)** | One-way masking / logging guardrails | Container secret injection | No | No | **Yes (restart-safe AEAD `$MOLTEN_VAULT_<16-hex>` + parent-child subagent sharing)** |
-| **Runtime Footprint** | Python service + external DB (for spend/teams) | Docker Desktop / Engine | Single Go/Rust binary + UI | Electron Desktop App | **`< 10 MB` single static Rust binary, embedded SQLite WAL `state.db`** |
+| **Runtime Footprint** | Python service + external DB (for spend/teams) | Docker Desktop / Engine | Single Go/Rust binary + UI | Electron Desktop App | **`< 15 MB` single static Rust binary, embedded SQLite WAL `state.db`** |
 
 ### Quick Decision Guide
 - **Choose LiteLLM or OpenRouter** when you want one API key, centralized team billing, and spend analytics across 100+ stateless cloud LLM providers. *(You can also point a backend CLI or client through LiteLLM while using `molten` for session memory and remote plane execution.)*

@@ -1,9 +1,9 @@
 # 架构设计：AI Agent 运行时内核——解耦控制端、原生推理与工具执行
 
-`molten` 是面向 AI Agent 的**轻量级有状态会话与工具调用总线运行时内核**（单一 `< 10 MB` Rust 静态二进制，`unsafe_code = "deny"`）。它永久驻留在**“有状态会话记忆（`BranchBook` + `ContextStore`）”与“每一次工具系统调用（`local_mcp_<env>` + `SyscallInterceptor`）”的唯一闭环交汇点**上，将传统单机编码工具中 1:1 焊死在同一进程里的**控制端界面**、**原生推理运行时**与**工作区工具执行**彻底拆开：
+`molten` 是面向 AI Agent 的**轻量级有状态会话与工具调用总线运行时内核**（单一 `< 15 MB` Rust 静态二进制，`unsafe_code = "deny"`）。它永久驻留在**“有状态会话记忆（`BranchBook` + `ContextStore`）”与“每一次工具系统调用（`local_mcp_<env>` + `SyscallInterceptor`）”的唯一闭环交汇点**上，将传统单机编码工具中 1:1 焊死在同一进程里的**控制端界面**、**原生推理运行时**与**工作区工具执行**彻底拆开：
 
 - **单机共驻模式（60 秒接入）**：将任意 OpenAI / Anthropic 控制客户端（Claude Code、Codex、Qoder Desktop、`dsh`、SDK）通过一键 `molten connect` 与统一单总线 `molten mcp` 接入本机已登录的官方有状态推理运行时（`agy acp`、`dsh --profile acp`、`claude`、`codex` 以及 `gemini-api`）。每个模型都运行在它出厂原生的有状态推理循环内，而文件读写、多环境路由与权限确认弹窗 **100% 留在你的客户端**，登录凭据 **100% 留在官方 CLI**。
-- **四端自由拓扑 · 双向自由互联（同一 `< 10 MB` 二进制）**：`molten` 既可与控制端、执行端或推理端任一节点同机共驻，也可作为独立的 **第四端会话中枢（Session Hub）** 部署——任意异构控制端可凭 `x-molten-session-id`、`/s/:id/v1`、多轮 `/activate` 或 `molten_session_sync` 尾窗追平跨协议热接管同一会话；执行端首选运行 `molten mcp-serve` 发布标准 HTTP(S) MCP 供中枢经 `plane_endpoints` 直连（兼容标准 JSON 与 SSE 响应），NAT/内网零大模型密钥主机亦可运行 `molten plane-worker` 出站注册（未挂载平面自动回退控制客户端，**绝不内置远程命令执行器**）；推理端支持 `reasoning_slots` 混合编排 `local`、`remote-peer` 与内网出站 `molten reasoning-worker` 节点，并在首包发出前按 `fallback_slots` 自动脱敏重放容灾且在备槽健康时保持槽位粘性。所有跨机非本地流量统一采用 **GitHub 风格 SSH 公钥认证**（纯 Rust `ssh-key` 进程内 SSHSIG 验签与签发，仅 `sk-*`/加密私钥/ssh-agent 客户端签名时回退系统 `ssh-keygen -Y sign`；默认持久 `Bearer` 令牌 `token_ttl_secs = 0`，吊销公钥即时失效，无需 SSH 隧道）。
+- **四端自由拓扑 · 双向自由互联（同一 `< 15 MB` 二进制）**：`molten` 既可与控制端、执行端或推理端任一节点同机共驻，也可作为独立的 **第四端会话中枢（Session Hub）** 部署——任意异构控制端可凭 `x-molten-session-id`、`/s/:id/v1`、多轮 `/activate` 或 `molten_session_sync` 尾窗追平跨协议热接管同一会话；执行端首选运行 `molten mcp-serve` 发布标准 HTTP(S) MCP 供中枢经 `plane_endpoints` 直连（兼容标准 JSON 与 SSE 响应），NAT/内网零大模型密钥主机亦可运行 `molten plane-worker` 出站注册（未挂载平面自动回退控制客户端，**绝不内置远程命令执行器**）；推理端支持 `reasoning_slots` 混合编排 `local`、`remote-peer` 与内网出站 `molten reasoning-worker` 节点，并在首包发出前按 `fallback_slots` 自动脱敏重放容灾且在备槽健康时保持槽位粘性。所有跨机非本地流量统一采用 **GitHub 风格 SSH 公钥认证**（纯 Rust `ssh-key` 进程内 SSHSIG 验签与签发，仅 `sk-*`/加密私钥/ssh-agent 客户端签名时回退系统 `ssh-keygen -Y sign`；默认持久 `Bearer` 令牌 `token_ttl_secs = 0`，吊销公钥即时失效，无需 SSH 隧道）。
 
 `molten` 完全基于**官方公开的 ACP、stdio MCP 与 `PreToolUse` Hooks 接口**，衔接会话增量续接与本地工具挂起恢复（`tool_suspend` <-> `tool_resume`）。协议逐字段映射见 [PROTOCOLS.md](PROTOCOLS.md)，后端驱动细节见 [DRIVERS.md](DRIVERS.md)，运维配置见 [OPERATIONS.md](OPERATIONS.md)，564 场实测基准见 [BENCHMARK_OVERVIEW.zh-CN.md](BENCHMARK_OVERVIEW.zh-CN.md)。
 
@@ -236,7 +236,7 @@ flowchart LR
 
 ## 10. 顶层架构图谱：从四端自由拓扑底座走向五大系统级演进
 
-> **范围声明（现已交付内核能力 vs. 实测基线 vs. 下一程演进）**：[564 场实测评测总览](BENCHMARK_OVERVIEW.zh-CN.md) 锁定评测单机 `v0.1` 基线（`commit 71be44fc`）的端到端保真度与回环开销；在此之上，当前单一 `< 10 MB` 静态二进制已完整交付 **“控制端 × 第四端会话中枢 × 分布式推理面 × 分布式零密钥执行面”四端自由拓扑与双向自由互联**（统一鉴权 `/v1/mcp` 单总线、单一 SQLite WAL `state.db`、`ExecutionFabricRegistry`、`PeerReasoningDriver` + `ReasoningFabricRegistry`、粘性 `fallback_slots`、AEAD `$MOLTEN_VAULT`、零前缀跨协议热接管），并始终严守“`molten` 绝不内置远程命令执行器、仅桥接标准 MCP”的职责红线。
+> **范围声明（现已交付内核能力 vs. 实测基线 vs. 下一程演进）**：[564 场实测评测总览](BENCHMARK_OVERVIEW.zh-CN.md) 锁定评测单机 `v0.1` 基线（`commit 71be44fc`）的端到端保真度与回环开销；在此之上，当前单一 `< 15 MB` 静态二进制已完整交付 **“控制端 × 第四端会话中枢 × 分布式推理面 × 分布式零密钥执行面”四端自由拓扑与双向自由互联**（统一鉴权 `/v1/mcp` 单总线、单一 SQLite WAL `state.db`、`ExecutionFabricRegistry`、`PeerReasoningDriver` + `ReasoningFabricRegistry`、粘性 `fallback_slots`、AEAD `$MOLTEN_VAULT`、零前缀跨协议热接管），并始终严守“`molten` 绝不内置远程命令执行器、仅桥接标准 MCP”的职责红线。
 
 ```mermaid
 flowchart LR

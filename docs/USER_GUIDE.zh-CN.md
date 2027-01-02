@@ -2,7 +2,7 @@
 
 [English](USER_GUIDE.md) | **简体中文** | [返回首页 README](../README.zh-CN.md)
 
-本指南不讲内核结构体名称，而是直接从**你手头的实际使用场景**出发，给出可直接复制粘贴的完整配置。所有场景均由同一个 `< 10 MB` 的 `molten` 单文件二进制完成。
+本指南不讲内核结构体名称，而是直接从**你手头的实际使用场景**出发，给出可直接复制粘贴的完整配置。所有场景均由同一个 `< 15 MB` 的 `molten` 单文件二进制完成。
 
 ---
 
@@ -13,7 +13,7 @@
 2. **推理循环**（某家厂商的有状态官方 CLI 或云端模型），
 3. **工具执行**（在目标机器上读写文件、跑测试命令）。
 
-`molten` 作为一个不到 `10 MB`、内嵌单一 SQLite WAL 状态库（`state.db`）的运行时中枢夹在三者之间，让你像搭积木一样**自由组合这三端**：
+`molten` 作为一个不到 `15 MB`、内嵌单一 SQLite WAL 状态库（`state.db`）的运行时中枢夹在三者之间，让你像搭积木一样**自由组合这三端**：
 - 继续用 **Claude Code、Codex CLI、Qoder、`dsh`、Cursor 或 Cline** 做你的前端界面和权限审批——通过 `molten connect` 一次性接入统一单总线 `molten mcp`；
 - 把推理交给本机或远端算力机上已登录的**官方有状态 CLI**（`agy`、`dsh`、`claude`、`codex`）或 **Gemini API**，多轮对话每轮只发 `~200 B` 新增增量，不再每轮重传 30 KB 历史；
 - 让文件读写和命令执行既可以留在本地客户端，也可以安全跑在**零大模型 API Key、空闲时零驻留进程**的远端开发机或容器里，跨机访问统一走标准 HTTP/HTTPS 上的 **GitHub 风格 SSH 公钥认证**。
@@ -34,7 +34,7 @@ flowchart LR
     CC["Claude Code / Codex CLI"]
     QD["Qoder / dsh / Cursor"]
   end
-  subgraph Hub["2. molten 中枢 (< 10 MB, state.db)"]
+  subgraph Hub["2. molten 中枢 (< 15 MB, state.db)"]
     SB["会话记忆 + 增量去重\n+ 统一 /v1/mcp + AEAD $MOLTEN_VAULT + SSH 鉴权"]
   end
   subgraph Reasoning["3. 有状态推理槽位"]
@@ -330,7 +330,7 @@ kind = "dsh"
 | **跨客户端 / 跨协议实时会话接力** | 不支持 | 不支持 | 不支持 | 仅限 Orca 内部标签页 | **原生支持（`/s/:id/v1`、`x-molten-session-id`、尾窗同步与 `/activate`，OpenAI <-> Anthropic 互通）** |
 | **远端零 API Key 执行与空闲 0 进程冷唤醒** | 不支持 | 以容器方式运行本地/远端 MCP 服务 | 偏重单机使用 | 本地或 SSH Worktree | **原生支持（`plane-worker` / `mcp-serve --harness` + SSH 公钥鉴权）** |
 | **可逆密钥脱敏（`$MOLTEN_VAULT`）** | 单向掩码或日志脱敏 | 容器环境变量注入 | 不支持 | 不支持 | **原生支持（重启安全 AEAD `$MOLTEN_VAULT_<16-hex>`，父子代理共享无损还原）** |
-| **部署体积与依赖** | Python 服务 + 外部数据库（团队/计费模式） | 依赖 Docker Desktop / Engine | 单二进制 + 内置面板 | Electron 桌面应用 | **`< 10 MB` 单一静态 Rust 二进制，内嵌 SQLite WAL `state.db`** |
+| **部署体积与依赖** | Python 服务 + 外部数据库（团队/计费模式） | 依赖 Docker Desktop / Engine | 单二进制 + 内置面板 | Electron 桌面应用 | **`< 15 MB` 单一静态 Rust 二进制，内嵌 SQLite WAL `state.db`** |
 
 ### 快速选型建议
 - **选 LiteLLM 或 OpenRouter**：当你需要用一个 API Key 统一管理上百家无状态云端大模型、做团队预算控制和费用统计时。*（你也可以让上游 CLI 走 LiteLLM，同时用 `molten` 管会话记忆与远端零密钥执行。）*

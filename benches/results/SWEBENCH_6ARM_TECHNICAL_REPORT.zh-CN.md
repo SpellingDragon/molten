@@ -12,7 +12,7 @@
 
 - **全功能集成开发 Harness（`Qoder CLI 1.1.112`）**：面向大型工程的日常交互式研发构建，原生集成工作区语义检索、跨会话长期记忆、工程规则库（Rules）、10 个活跃插件与 71 项技能库（Skills）、人工 Diff 审批闭环，并内置 **Lazy 3-Tool 按需 MCP 客户端网关**（`mcp_list`、`mcp_get`、`mcp_call`）：直连时将 26 个非联网原生工具直接平铺进请求（首步 `ctx0 = 21,159` tokens），对接外部 MCP Server 时则自动转为 3 元工具按需加载 Schema。
 - **精简有状态终端运行时（`DeepSeek Harness` / `dsh`）**：与底层模型深度协同设计，围绕紧凑原生工具集（含 `apply_patch` 在内 22 个非联网工具，首步 `ctx0 = 7,338` tokens）、严格的只追加（Append-Only）多轮会话态、高密度单步并行工具批处理（平均每次 LLM 请求并发执行 `1.38` 个工具），以及 **Eager 1:1 扁平注入式 MCP 客户端**（`mcp__local_mcp__*`）构建。
-- **本地分平面控制微内核（`molten`，已发布 v0.1 单机静态二进制）**：`< 10 MB` 的本地 Rust 守护进程（监听 `127.0.0.1:8319`），向下兼容标准 OpenAI / Anthropic HTTP+SSE 客户端（`h_down`），向上对接官方 ACP / CLI 有状态运行时（`h_up`）。`molten` 物理关闭上游原生宿主工具，将下游客户端工具**统一封装为单一标准回环 stdio MCP Server**（`molten mcp-stdio`，`tools/list` + `tools/call`），经由 `BranchBook v=2` 前缀摘要链消除多轮重复 HTTP 传输，并将超长载荷分页落盘（`32 KiB` 内联上限）。
+- **本地分平面控制微内核（`molten`，已发布 v0.1 单机静态二进制）**：`< 15 MB` 的本地 Rust 守护进程（监听 `127.0.0.1:8319`），向下兼容标准 OpenAI / Anthropic HTTP+SSE 客户端（`h_down`），向上对接官方 ACP / CLI 有状态运行时（`h_up`）。`molten` 物理关闭上游原生宿主工具，将下游客户端工具**统一封装为单一标准回环 stdio MCP Server**（`molten mcp-stdio`，`tools/list` + `tools/call`），经由 `BranchBook v=2` 前缀摘要链消除多轮重复 HTTP 传输，并将超长载荷分页落盘（`32 KiB` 内联上限）。
 
 > **报告职责边界声明**：本报告严格针对**已发布单机版 `molten` v0.1 二进制（`commit 71be44fc`，sha256 `a0dfc3123aa9`）**在 564 场可复现真机实验（`300` 场官方 `SWE-bench Verified` + `264` 场 3 轮多语言稳定性实验）中的**任务完成效果**与**系统执行效率**负责，不对超出单机分平面执行范围的远期跨机路线图做外推背书。
 

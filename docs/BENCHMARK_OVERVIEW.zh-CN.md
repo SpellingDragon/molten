@@ -12,7 +12,7 @@
 
 - **全功能 IDE / CLI 客户端（`Qoder CLI 1.1.112`）**：集成工作区检索、跨会话长期记忆、项目规则、10 个插件与 71 项技能、Diff 审查闭环，并采用 **按需加载的 3 工具 MCP 客户端**（`mcp_list`、`mcp_get`、`mcp_call`），直连时自带 `26` 个本地工具（首轮上下文 `21,159` tokens）。
 - **紧凑型有状态终端工具（`DeepSeek Harness` / `dsh`）**：围绕精简的 `22` 个本地工具（含 `apply_patch`，首轮上下文 `7,338` tokens）、只追加多轮会话、单步 `1.38` 工具并发调用，以及 **首轮一次性加载全部 MCP 工具**（`mcp__local_mcp__*`）进行优化。
-- **AI Agent 运行时内核（`molten`，已发布 `v0.1` 二进制）**：`< 10 MB` 的本地 Rust 运行时内核（默认 `:8318`，评测隔离端口 `:8319`），将前端 OpenAI / Anthropic 控制客户端与后端有状态 ACP / CLI 推理运行时解耦，把客户端工具统一投影为标准本地 stdio MCP 服务（`molten mcp-stdio`），并自动去除多轮 HTTP 请求中的重复历史消息。
+- **AI Agent 运行时内核（`molten`，已发布 `v0.1` 二进制）**：`< 15 MB` 的本地 Rust 运行时内核（默认 `:8318`，评测隔离端口 `:8319`），将前端 OpenAI / Anthropic 控制客户端与后端有状态 ACP / CLI 推理运行时解耦，把客户端工具统一投影为标准本地 stdio MCP 服务（`molten mcp-stdio`），并自动去除多轮 HTTP 请求中的重复历史消息。
 
 > **评测范围说明**：本文与 **[六组对比完整技术报告](../benches/results/SWEBENCH_6ARM_TECHNICAL_REPORT.zh-CN.md)** 严格评测**已发布单机版 `molten` v0.1（`commit 71be44fc`）的真实任务通过率与运行开销**。
 

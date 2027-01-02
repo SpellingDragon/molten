@@ -2,11 +2,11 @@
 
 [English](README.md) | **简体中文** | [官方网站](https://spellingdragon.github.io/molten/?lang=zh) | [用户指南与食谱](docs/USER_GUIDE.zh-CN.md) | [60 秒快速上手](#60-秒快速上手) | [支持的客户端与后端](#支持的客户端与后端) | [核心机制](#核心机制与可选进阶能力) | [564 场实测](#564-场真机实测表现) | [同类项目对比](#与同类开源项目的定位对比) | [文档导航](#文档导航)
 
-**面向 AI Agent 的轻量运行时内核（`< 10 MB` 单一 Rust 二进制）——把焊死在单一窗口里的“控制界面 · 原生推理 · 工具执行”彻底拆开，围绕统一的会话记忆与工具调用总线自由组合。**
+**面向 AI Agent 的轻量运行时内核（`< 15 MB` 单一 Rust 二进制）——把焊死在单一窗口里的“控制界面 · 原生推理 · 工具执行”彻底拆开，围绕统一的会话记忆与工具调用总线自由组合。**
 
 > **单机即装即用（60 秒接入）**：把 Claude Code、Codex、Qoder、`dsh` 等任意客户端接入本机官方有状态推理运行时（`agy`、`dsh`、`claude`），让每个模型跑在它出厂原生的推理循环里，同时把文件读写、环境路由与权限审批 **100% 留在你自己的客户端**。
 >
-> **四端自由拓扑 · 双向自由互联（同一 `< 10 MB` 二进制）**：既可与任一端同机共驻，也可作为独立的 **第四端会话中枢（Session Hub）** 部署——自由互联任意控制端（凭 `x-molten-session-id` 零历史前缀跨协议热接管）、执行端双向标准 MCP 节点（远端零密钥主机以 `molten mcp-serve` 发布标准 HTTP(S) MCP 供 `plane_endpoints` 直连，或 NAT 主机以 `molten plane-worker` 出站注册，**绝不内置远程命令执行器**）以及推理端分布式槽位（`local` / `remote-peer` / `molten reasoning-worker` 出站注册，支持首包前 `fallback_slots` 自动容灾重放），所有跨机非本地流量统一采用 **GitHub 风格 SSH 公钥认证**（封装系统 `ssh-keygen -Y`，走普通 HTTP/HTTPS 换取短期 `Bearer` 令牌，无需 SSH 隧道）。
+> **四端自由拓扑 · 双向自由互联（同一 `< 15 MB` 二进制）**：既可与任一端同机共驻，也可作为独立的 **第四端会话中枢（Session Hub）** 部署——自由互联任意控制端（凭 `x-molten-session-id` 零历史前缀跨协议热接管）、执行端双向标准 MCP 节点（远端零密钥主机以 `molten mcp-serve` 发布标准 HTTP(S) MCP 供 `plane_endpoints` 直连，或 NAT 主机以 `molten plane-worker` 出站注册，**绝不内置远程命令执行器**）以及推理端分布式槽位（`local` / `remote-peer` / `molten reasoning-worker` 出站注册，支持首包前 `fallback_slots` 自动容灾重放），所有跨机非本地流量统一采用 **GitHub 风格 SSH 公钥认证**（封装系统 `ssh-keygen -Y`，走普通 HTTP/HTTPS 换取短期 `Bearer` 令牌，无需 SSH 隧道）。
 
 ![molten 实时会话与工具调用总线演示](assets/readme/live-demo.gif)
 
@@ -24,9 +24,9 @@
 - **如果直接拉起另一家的官方 CLI**：不仅丢掉了你沉淀在现有客户端里的工作流，还往往被迫开启 `--yolo` / `--dangerously-skip-permissions`，放任后端进程绕过你的审批弹窗直接改盘；
 - **如果靠外部拼凑“客户端 + HTTP 路由网关（LiteLLM / CCR）+ 外挂 MCP + 多分支工作台（Orca）”**：外部工具之间的边界在物理上是断裂的——HTTP 网关只看得见请求包却插手不了工具执行闭环；外挂 MCP 只能多加几个新工具却接管不了客户端内置的 `Read`/`Edit`/`Bash` 与历史消息；多分支管理器管得住终端标签页却打不通不同厂商各自封闭的会话记忆。
 
-`molten` **不是又一个无状态 HTTP API 转发器**。它用不到 `10 MB` 的纯内存安全 Rust 二进制（`unsafe_code = "deny"`），永久驻留在**“会话状态记忆”与“每一次工具调用”的唯一闭环交汇点**上：
+`molten` **不是又一个无状态 HTTP API 转发器**。它用不到 `15 MB` 的纯内存安全 Rust 二进制（`unsafe_code = "deny"`），永久驻留在**“会话状态记忆”与“每一次工具调用”的唯一闭环交汇点**上：
 
-1. **同一 `< 10 MB` 二进制现已完整交付——单机共驻或四端自由拓扑**：
+1. **同一 `< 15 MB` 二进制现已完整交付——单机共驻或四端自由拓扑**：
    - **保留客户端工具主权，挂载原生有状态推理栈**：锁死后端 CLI 自带的读写与 Shell 工具（实测 `0 / 200` 越权逃逸），通过真实标准 MCP（本机中位 `2–3 ms`）调度每一次工具调用。
    - **多轮历史自动去重（`30 KB -> ~200 B`）与零前缀跨协议热接管**：自动剥离每轮重发的几十 KB 历史与动态提醒，保住 `99%+` 前缀缓存命中率，超长上下文（`> 32 KiB`）与大输出（`> 8 KiB`）无损分页；任意异构客户端（OpenAI <-> Anthropic）仅需携带响应头返回的 `x-molten-session-id` 与新消息即可零历史前缀无缝接管热会话。
    - **四端双向互联、首包前自动容灾与可逆密钥脱敏**：支持 `reasoning_slots` 混合编排 `local`、`remote-peer` 与内网出站 `molten reasoning-worker` 节点，并在首包发出前按 `fallback_slots` 自动容灾重放；支持 `plane_endpoints` 直连或内网零密钥主机以 `molten plane-worker` 出站桥接标准 MCP 工具面（未挂载平面平滑回退给控制客户端），配合写盘前 `$MOLTEN_VAULT` 可逆脱敏。
@@ -284,7 +284,7 @@ params = { target = "gpu-dev-01", workdir = "/workspace/repo" }
 | **Docker MCP Toolkit & Gateway** | **容器化 MCP 服务目录与聚合网关** | 一键运行容器化第三方 MCP 服务（数据库、Playwright、GitHub 等）；**可直接与 `molten` 组合**（`molten plane-worker --mcp-stdio docker mcp gateway run`），由 `molten` 补齐有状态 CLI 推理、`30 KB -> 200 B` 增量续接与远端零密钥 `--harness` 冷唤醒执行 |
 | **[Liftgate](https://github.com/acking-you/liftgate)** | **一体化本地 Agent 网关 + 启动器** | 捆绑了 CLI 快捷启动器（`lg cc`、`lg cx`）、路由图与终端/Web 仪表盘，开箱即用；部分 ACP 路径通过提示词 XML 模拟工具适配 |
 | **[Orca](https://github.com/stablyai/orca)** | **上层多 Git Worktree 可视化工作台** | 桌面与手机端并行编排多个分支会话与 Slack/GitHub Bot（其内部直接拉起各独立 CLI，多分支常配合 `--yolo`）；**`molten` 可直接垫在 Orca 下层**，为其补齐零 `--yolo` 工具沙箱、跨后端热切与 `$MOLTEN_VAULT` 脱敏 |
-| **`molten`** | **无头有状态会话与工具调用运行时内核（`< 10 MB`）** | 不做 UI 外壳，专注扼守**“会话记忆（`30 KB -> 200 B` + `/s/:id/v1` 热接管）+ 真实标准 MCP 工具总线与槽位自愈”**的闭环中心：既可单机共驻，也可作为独立第四端会话中枢驱动四端自由互联 |
+| **`molten`** | **无头有状态会话与工具调用运行时内核（`< 15 MB`）** | 不做 UI 外壳，专注扼守**“会话记忆（`30 KB -> 200 B` + `/s/:id/v1` 热接管）+ 真实标准 MCP 工具总线与槽位自愈”**的闭环中心：既可单机共驻，也可作为独立第四端会话中枢驱动四端自由互联 |
 
 ---
 
